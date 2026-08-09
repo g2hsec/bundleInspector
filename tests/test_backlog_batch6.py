@@ -209,10 +209,10 @@ def test_dqi05_url_secret_guard_is_not_redos():
     out = Orchestrator._sanitize_html_document_for_analysis(page, "text/html")
     assert time.perf_counter() - t < 2.0            # was ~55s pre-fix
     assert blob.encode() not in out                 # benign long blob still stripped
-    # a genuinely short firebase/auth0 domain (anchorless pattern) is still recognized as a secret
-    assert Orchestrator._url_value_bears_secret("https://myproj.firebaseio.com")
-    # the formerly-unbounded firebase/auth0/telegram/google-oauth patterns are now upper-bounded at
-    # the source, so even a 200KB value ending in the anchor scans linearly (no ReDoS, no gate)
+    # Public provider identifiers belong to the config taxonomy and are not credentials.
+    assert not Orchestrator._url_value_bears_secret("https://myproj.firebaseio.com")
+    # The formerly-unbounded provider patterns are now upper-bounded at the source, so even a
+    # 200KB value ending in an old provider anchor scans linearly (no ReDoS, no gate).
     t = time.perf_counter()
     Orchestrator._url_value_bears_secret("a" * 200000 + ".firebaseio.com")
     assert time.perf_counter() - t < 1.0
@@ -806,14 +806,20 @@ def test_dqp08_no_sourcemap_or_empty_is_noop():
     assert an._analyze_virtual_sources(empty, True, []) == []
 
 
-# ------------------------------------------------------------ FU-JSON non-UTF8 raw serialize
+# ------------------------------------------------------------ FU-JSON non-UTF8 raw serialization
 
-def test_fujson_include_raw_non_utf8_content_serializes_base64():
+def test_fujson_include_raw_non_utf8_content_respects_masking_boundary():
     raw = bytes([0xff, 0xfe, 0x00, 0x80, 0x81])
     report = Report(assets=[JSAsset(url="u", content=raw)])
-    out = JSONReporter(include_raw=True).generate(report)        # previously raised UnicodeDecodeError
-    data = json.loads(out)
-    assert base64.b64decode(data["assets"][0]["content"]) == raw
+    masked = JSONReporter(include_raw=True).generate(report)
+    masked_data = json.loads(masked)
+    assert base64.b64decode(masked_data["assets"][0]["content"]) == b"***redacted***"
+    assert base64.b64encode(raw).decode("ascii") not in masked
+
+    trusted_local = JSONReporter(include_raw=True, mask_secrets=False).generate(report)
+    trusted_local_data = json.loads(trusted_local)
+    assert base64.b64decode(trusted_local_data["assets"][0]["content"]) == raw
+
     # sourcemap_content None must not crash the serializer
     report2 = Report(assets=[JSAsset(url="u", content=b"ok", sourcemap_content=None)])
     json.loads(JSONReporter(include_raw=True).generate(report2))

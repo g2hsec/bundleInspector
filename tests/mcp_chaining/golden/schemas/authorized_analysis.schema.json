@@ -1,0 +1,97 @@
+{
+  "$defs": {
+    "AnalysisCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "assets": {
+          "minimum": 0,
+          "title": "Assets",
+          "type": "integer"
+        },
+        "clusters": {
+          "minimum": 0,
+          "title": "Clusters",
+          "type": "integer"
+        },
+        "correlations": {
+          "minimum": 0,
+          "title": "Correlations",
+          "type": "integer"
+        },
+        "findings": {
+          "minimum": 0,
+          "title": "Findings",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "findings",
+        "assets",
+        "correlations",
+        "clusters"
+      ],
+      "title": "AnalysisCounts",
+      "type": "object"
+    },
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "FinalizationState": {
+      "description": "Whether the report reached the canonical finalization point (doc 09 sec. 5.1 / 7.1).",
+      "enum": [
+        "canonical",
+        "legacy_pre_finalization"
+      ],
+      "title": "FinalizationState",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One entry from ``list_authorized_analyses`` (doc 09 sec. 9.2) — opaque, no raw path/job id.",
+  "properties": {
+    "analysis_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+      "title": "Analysis Id",
+      "type": "string"
+    },
+    "analysis_kind": {
+      "$ref": "#/$defs/AnalysisKind"
+    },
+    "counts": {
+      "$ref": "#/$defs/AnalysisCounts"
+    },
+    "dashboard_analysis_ref": {
+      "anyOf": [
+        {
+          "pattern": "^dashboard-analysis-[0-9a-f]{32}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Dashboard Analysis Ref"
+    },
+    "finalization_state": {
+      "$ref": "#/$defs/FinalizationState"
+    }
+  },
+  "required": [
+    "analysis_id",
+    "analysis_kind",
+    "finalization_state",
+    "counts"
+  ],
+  "title": "AuthorizedAnalysis",
+  "type": "object"
+}

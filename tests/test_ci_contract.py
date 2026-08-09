@@ -10,6 +10,7 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "quality.yml"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 CONSTRAINTS = REPO_ROOT / "benchmarks" / "performance-constraints.txt"
 PACKAGING_CONSTRAINTS = REPO_ROOT / "benchmarks" / "packaging-constraints.txt"
+PRIVILEGED_INSTALLED_SMOKE = REPO_ROOT / "scripts" / "smoke_installed_privileged_mcp.py"
 
 
 def _parse_exact_constraints(path: Path) -> dict[str, str]:
@@ -46,6 +47,9 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
         "runs-on: windows-latest",
         'python-version: "3.13"',
         "Run Windows full test suite",
+        "dashboard-browser:\n    name: Dashboard file browser contracts",
+        'BUNDLEINSPECTOR_DASHBOARD_BROWSER: "1"',
+        "tests/test_reporter/test_dashboard_ui.py",
         'python -m pip install --upgrade "pip==26.1.2"',
         'python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"',
         "python -m ruff check --no-cache src tests scripts",
@@ -62,9 +66,13 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
         "Build and smoke-test the installed Windows wheel",
         'Scripts/bundleInspector.exe',
         'Scripts/bundleInspector-mcp.exe',
+        'Scripts/bundleInspector-mcp-config.exe',
+        'Scripts/bundleInspector-mcp-privileged.exe',
         '$wheelSpec = "$($wheel.FullName)[mcp]"',
         'bin/bundleInspector" version',
         'python" -m pip install "${wheel}[mcp]"',
+        'bin/bundleInspector-mcp-config" --help',
+        'bin/bundleInspector-mcp-privileged" --help',
         'MCP_ENTRYPOINT="$RUNNER_TEMP/bundleinspector-wheel/bin/bundleInspector-mcp"',
         "from mcp import ClientSession",
         "await client.initialize()",
@@ -79,6 +87,12 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
         'assert "wheel-report-1" not in stderr',
         'assert "WHEEL_PRIVATE_" not in stderr',
         "assert tree_hash(cache_path) == before",
+        'assert listed_payload["schema_version"] == 3',
+        'assert listed_payload["jobs"][0]["schema_version"] == 3',
+        'assert status_payload["schema_version"] == 3',
+        'assert report_payload["schema_version"] == 3',
+        "scripts/smoke_installed_privileged_mcp.py",
+        "--entrypoint",
         "await asyncio.wait_for(smoke(), timeout=30)",
         'python" -m playwright install --with-deps chromium',
         "await playwright.chromium.launch(headless=True)",
@@ -146,14 +160,86 @@ def test_quality_workflow_preserves_governance_runs_and_browser_dependencies() -
     assert "python -m build --wheel" in windows_wheel_smoke
     assert "Scripts/bundleInspector.exe" in windows_wheel_smoke
     assert "Scripts/bundleInspector-mcp.exe" in windows_wheel_smoke
+    assert "Scripts/bundleInspector-mcp-config.exe" in windows_wheel_smoke
+    assert "Scripts/bundleInspector-mcp-privileged.exe" in windows_wheel_smoke
+    assert "$mcpConfigCli --help" in windows_wheel_smoke
+    assert "$privilegedMcpCli --help" in windows_wheel_smoke
     assert 'await client.list_resource_templates()' in windows_wheel_smoke
     assert 'await client.read_resource(' in windows_wheel_smoke
     assert 'stderr_path.read_text(encoding="utf-8")' in windows_wheel_smoke
     assert "asyncio.wait_for(smoke(), timeout=30)" in windows_wheel_smoke
+    for installed_smoke in (wheel_smoke, windows_wheel_smoke):
+        assert 'assert listed.structuredContent == listed_payload' in installed_smoke
+        assert 'assert listed_payload["schema_version"] == 3' in installed_smoke
+        assert 'assert listed_payload["jobs"][0]["schema_version"] == 3' in installed_smoke
+        assert '"get_job_status"' in installed_smoke
+        assert 'assert status.structuredContent == status_payload' in installed_smoke
+        assert 'assert status_payload["schema_version"] == 3' in installed_smoke
+        assert '"get_report_page"' in installed_smoke
+        assert 'assert report.structuredContent == report_payload' in installed_smoke
+        assert 'assert report_payload["schema_version"] == 3' in installed_smoke
+        assert 'assert payload == status_payload' in installed_smoke
+        assert "scripts/smoke_installed_privileged_mcp.py" in installed_smoke
+        assert "--entrypoint" in installed_smoke
+    dashboard_job = workflow["jobs"]["dashboard-browser"]
+    assert dashboard_job["runs-on"] == "ubuntu-latest"
+    assert dashboard_job["timeout-minutes"] == 12
+    assert "if" not in dashboard_job
+    dashboard_setup = next(
+        step
+        for step in dashboard_job["steps"]
+        if str(step.get("uses", "")).startswith("actions/setup-python@")
+    )
+    assert dashboard_setup["with"]["python-version"] == "3.13"
+    browser_install = next(
+        step["run"]
+        for step in dashboard_job["steps"]
+        if step.get("name") == "Install project and browser dependencies"
+    )
+    assert '-e ".[dev]"' in browser_install
+    assert "python -m pip check" in browser_install
+    assert "python -m playwright install --with-deps chromium" in browser_install
+    browser_gate = next(
+        step
+        for step in dashboard_job["steps"]
+        if step.get("name") == "Run generated dashboard from file URL"
+    )
+    assert browser_gate["env"] == {"BUNDLEINSPECTOR_DASHBOARD_BROWSER": "1"}
+    assert browser_gate["run"] == (
+        "python -m pytest -q -p no:cacheprovider --tb=short "
+        "tests/test_reporter/test_dashboard_ui.py"
+    )
+    assert "if" not in browser_gate
     heldout_condition = workflow["jobs"]["heldout-governance"]["if"]
     assert "github.event_name == 'push'" in heldout_condition
     assert "startsWith(github.ref, 'refs/tags/v')" in heldout_condition
     assert "github.event_name == 'release'" in heldout_condition
+
+
+def test_installed_privileged_mcp_smoke_is_signed_and_exact() -> None:
+    content = PRIVILEGED_INSTALLED_SMOKE.read_text(encoding="utf-8")
+    required = (
+        "write_signed_config",
+        "materialize_startup_config_bindings",
+        '"tier": "passive-privileged"',
+        '"tier": "collaboration-privileged"',
+        '"bundleinspector://capabilities"',
+        'client.call_tool("get_capabilities", {})',
+        '"list_authorized_analyses"',
+        '"get_analysis_manifest"',
+        '"get_collaboration_manifest"',
+        '"expected_analysis_revision": analysis_revision',
+        "len(tools.tools) != len(expected)",
+        "len(resource_names) != len(expected)",
+        "len(tool_capability_names) != len(expected)",
+        "_successful_content_json(",
+        '"tool_count": observed_tool_count',
+        'environment.pop("BUNDLEINSPECTOR_PRIVILEGED_CONFIG", None)',
+        'environment.pop("BUNDLEINSPECTOR_PRIVILEGED_CONFIG_KEY", None)',
+        '"disabled by default"',
+    )
+    missing = [fragment for fragment in required if fragment not in content]
+    assert not missing, f"installed privileged smoke lost contract checks: {missing}"
 
 
 def test_distribution_metadata_keeps_runtime_and_artifact_contracts() -> None:
@@ -167,7 +253,7 @@ def test_distribution_metadata_keeps_runtime_and_artifact_contracts() -> None:
         '"Programming Language :: Python :: 3.13"',
         'bundleInspector = "bundleInspector.cli:main"',
         'bundleInspector-mcp = "bundleInspector.mcp_server.server:main"',
-        'mcp = [\n    "mcp>=1.28.1,<2"',
+        'mcp = [\n    "jsonschema>=4.20,<5",\n    "mcp>=1.28.1,<2"',
         '"PyYAML>=6.0,<7"',
         'requires = ["hatchling==1.31.0"]',
         '"build==1.5.0"',

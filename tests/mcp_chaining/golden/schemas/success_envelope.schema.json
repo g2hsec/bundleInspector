@@ -1,0 +1,394 @@
+{
+  "$defs": {
+    "AnalysisSubject": {
+      "additionalProperties": false,
+      "description": "The revision-bound analysis a response is about.",
+      "properties": {
+        "analysis_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Analysis Id"
+        }
+      },
+      "title": "AnalysisSubject",
+      "type": "object"
+    },
+    "AvailabilityState": {
+      "description": "Discriminated availability of an optional evidence component (doc 09 sec. 5.2).",
+      "enum": [
+        "available",
+        "not_collected",
+        "unavailable",
+        "redacted",
+        "truncated",
+        "failed"
+      ],
+      "title": "AvailabilityState",
+      "type": "string"
+    },
+    "CapabilityTier": {
+      "description": "The four isolated privilege namespaces (doc 09 sec. 6).",
+      "enum": [
+        "public",
+        "passive-privileged",
+        "collaboration-privileged",
+        "active-privileged"
+      ],
+      "title": "CapabilityTier",
+      "type": "string"
+    },
+    "Completeness": {
+      "additionalProperties": false,
+      "properties": {
+        "components": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CompletenessComponent"
+          },
+          "title": "Components",
+          "type": "array"
+        },
+        "status": {
+          "enum": [
+            "complete",
+            "partial",
+            "failed",
+            "cancelled",
+            "unknown",
+            "not_applicable"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "title": "Completeness",
+      "type": "object"
+    },
+    "CompletenessComponent": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/AvailabilityState"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "title": "CompletenessComponent",
+      "type": "object"
+    },
+    "ReasonCode": {
+      "description": "Closed privacy-safe reasons emitted by passive DTOs and their wire envelopes.",
+      "enum": [
+        "analysis_mode_local",
+        "collector_evidence_complete",
+        "collector_evidence_incomplete",
+        "collector_evidence_unavailable",
+        "legacy_resume_runtime_observation_unknown",
+        "runtime_observation_marker_missing",
+        "runtime_observation_reason_unspecified",
+        "source_not_collected",
+        "request_contract_not_detected",
+        "flow_path_not_detected",
+        "correlations_not_detected",
+        "collaboration_tier_not_enabled",
+        "collaboration_evidence_not_collected",
+        "source_disclosure_not_provisioned",
+        "source_artifact_unavailable",
+        "provenance_not_available",
+        "provenance_incomplete",
+        "completeness_not_available",
+        "correlation_analysis_complete",
+        "correlation_graph_truncated",
+        "correlation_quality_marker_missing",
+        "correlation_quality_invalid",
+        "legacy_resume_correlation_quality_unknown",
+        "analysis_issue",
+        "retryable",
+        "no_sourcemap",
+        "PAGE_LIMIT",
+        "COMPLETENESS_ISSUE_LIMIT",
+        "HANDOFF_HISTORY_LIMIT",
+        "SOURCE_SLICE_LIMIT",
+        "GRAPH_LIMIT",
+        "REQUEST_CONTRACT_LIMIT",
+        "REQUEST_CONTRACT_NAME_LIMIT",
+        "REQUEST_CONTRACT_SOURCE_LIMIT",
+        "REQUEST_CONTRACT_NOTE_LIMIT",
+        "FLOW_DEPTH_LIMIT",
+        "TOTAL_NOT_COMPUTED",
+        "SOURCE_EXTENT_NOT_DISCLOSED",
+        "REQUEST_CONTRACT_SOURCE_EXTENT_NOT_COMPUTED",
+        "COMPLETENESS_NOT_REPORTED"
+      ],
+      "title": "ReasonCode",
+      "type": "string"
+    },
+    "ResourceLink": {
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Mime Type"
+        },
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Revision"
+        },
+        "uri": {
+          "title": "Uri",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "title": "ResourceLink",
+      "type": "object"
+    },
+    "TotalItemsKnown": {
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "const": "known",
+          "title": "State",
+          "type": "string"
+        },
+        "value": {
+          "minimum": 0,
+          "title": "Value",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "state",
+        "value"
+      ],
+      "title": "TotalItemsKnown",
+      "type": "object"
+    },
+    "TotalItemsUnknown": {
+      "additionalProperties": false,
+      "properties": {
+        "reason_code": {
+          "$ref": "#/$defs/ReasonCode"
+        },
+        "state": {
+          "const": "unknown",
+          "title": "State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "reason_code"
+      ],
+      "title": "TotalItemsUnknown",
+      "type": "object"
+    },
+    "Truncation": {
+      "additionalProperties": false,
+      "properties": {
+        "estimated_context_tokens": {
+          "minimum": 0,
+          "title": "Estimated Context Tokens",
+          "type": "integer"
+        },
+        "next_cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Next Cursor"
+        },
+        "reason_codes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ReasonCode"
+          },
+          "title": "Reason Codes",
+          "type": "array"
+        },
+        "returned_items": {
+          "minimum": 0,
+          "title": "Returned Items",
+          "type": "integer"
+        },
+        "total_items": {
+          "discriminator": {
+            "mapping": {
+              "known": "#/$defs/TotalItemsKnown",
+              "unknown": "#/$defs/TotalItemsUnknown"
+            },
+            "propertyName": "state"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/TotalItemsKnown"
+            },
+            {
+              "$ref": "#/$defs/TotalItemsUnknown"
+            }
+          ],
+          "title": "Total Items"
+        },
+        "truncated": {
+          "title": "Truncated",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "truncated",
+        "returned_items",
+        "total_items",
+        "estimated_context_tokens"
+      ],
+      "title": "Truncation",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The success envelope returned by every new privileged tool (doc 09 sec. 8.1).",
+  "properties": {
+    "analysis_revision": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Analysis Revision"
+    },
+    "capability_tier": {
+      "$ref": "#/$defs/CapabilityTier"
+    },
+    "completeness": {
+      "$ref": "#/$defs/Completeness"
+    },
+    "data": {
+      "additionalProperties": true,
+      "title": "Data",
+      "type": "object"
+    },
+    "evidence_revision": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Evidence Revision"
+    },
+    "projection_revision": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Projection Revision"
+    },
+    "request_id": {
+      "title": "Request Id",
+      "type": "string"
+    },
+    "resource_links": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ResourceLink"
+      },
+      "title": "Resource Links",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "mcp-ai-1",
+      "default": "mcp-ai-1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "subject": {
+      "$ref": "#/$defs/AnalysisSubject"
+    },
+    "truncation": {
+      "$ref": "#/$defs/Truncation"
+    }
+  },
+  "required": [
+    "request_id",
+    "capability_tier",
+    "subject",
+    "completeness",
+    "truncation"
+  ],
+  "title": "SuccessEnvelope",
+  "type": "object"
+}

@@ -301,6 +301,24 @@ class TestSensitiveValueMasking:
 
         assert mask_sensitive_value(value, visible_start=-1, visible_end=-1) == "*" * len(value)
 
+    def test_mask_shaped_secret_never_returns_the_original_value(self):
+        """A first-time secret that resembles our mask cannot self-authorize as sanitized."""
+        value = "ABCD********WXYZ"
+        finding = Finding(
+            rule_id="mask-shaped-secret",
+            category=Category.SECRET,
+            severity=Severity.CRITICAL,
+            confidence=Confidence.HIGH,
+            title="Mask-shaped secret",
+            evidence=Evidence(file_url="fixture.js", file_hash="h", line=1),
+            extracted_value=value,
+        )
+
+        assert mask_sensitive_value(value) == "<REDACTED>"
+        assert finding.mask_value() == "<REDACTED>"
+        assert finding.extracted_value == value
+        assert finding.masked_value != finding.extracted_value
+
 
 def test_is_path_safe_blocks_dotdot_traversal_with_symlinks_allowed():
     """allow_symlinks=True must still reject a '..'-escaping path -- it collapses '..' lexically

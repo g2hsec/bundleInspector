@@ -154,6 +154,7 @@ def test_wordlist_and_api_map_outputs_use_the_atomic_output_contract(
                 snippet='fetch("/api/users")',
             ),
             extracted_value="/api/users",
+            value_type="api_endpoint",
         )
     )
     published: list[tuple[Path, str]] = []

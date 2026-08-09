@@ -126,9 +126,9 @@ def test_json_reporter_masks_secret_in_snippet():
     assert _SECRET not in out  # not in extracted_value NOR evidence.snippet NOR metadata
 
 
-def test_html_reporter_masks_secret():
-    from bundleInspector.reporter.html_reporter import HTMLReporter
-    assert _SECRET not in HTMLReporter(mask_secrets=True).generate(_secret_report())
+def test_dashboard_reporter_masks_secret():
+    from bundleInspector.reporter.dashboard_reporter import DashboardReporter
+    assert _SECRET not in DashboardReporter(mask_secrets=True).generate(_secret_report())
 
 
 def test_sarif_reporter_masks_secret():
@@ -138,8 +138,8 @@ def test_sarif_reporter_masks_secret():
 
 # ---------------------------------------------------------------- HTML XSS escaping
 
-def test_html_reporter_escapes_all_script_breakout_variants():
-    from bundleInspector.reporter.html_reporter import HTMLReporter
+def test_dashboard_reporter_escapes_all_script_breakout_variants():
+    from bundleInspector.reporter.dashboard_reporter import DashboardReporter
     report = Report(findings=[Finding(
         rule_id="endpoint-detector", category=Category.ENDPOINT, severity=Severity.MEDIUM,
         confidence=Confidence.HIGH, title="e",
@@ -147,7 +147,7 @@ def test_html_reporter_escapes_all_script_breakout_variants():
                           snippet='</script foo><script>alert(1)</script/>'),
         extracted_value="</script foo><script>alert(1)</script/>",
     )])
-    html = HTMLReporter(mask_secrets=False).generate(report)
+    html = DashboardReporter(mask_secrets=False).generate(report)
     embedded = html.split('type="application/json">', 1)[1].split("</script>", 1)[0]
     assert "<" not in embedded            # every "<" escaped
     assert "<script>" not in embedded and "</script" not in embedded

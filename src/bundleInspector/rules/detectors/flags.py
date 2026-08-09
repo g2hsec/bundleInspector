@@ -7,11 +7,18 @@ Detects feature flags, A/B tests, and hidden functionality.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Set
-from typing import Any
+from collections.abc import Iterator, Mapping
 
 from bundleInspector.core.url_utils import safe_urlsplit as urlsplit
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
+from bundleInspector.rules.detectors.public_config import (
+    public_static_analysis,
+    source_bound_ir_view,
+)
+from bundleInspector.rules.semantic_evidence import (
+    VerifiedSDKFlagRead,
+    verified_flag_static_evidence,
+)
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -20,6 +27,58 @@ from bundleInspector.storage.models import (
     Severity,
     StringLiteral,
 )
+
+_FLAG_KEYWORDS = (
+    "feature_flag",
+    "feature-flag",
+    "featureflag",
+    "feature_toggle",
+    "feature-toggle",
+    "toggle",
+    "experiment",
+    "variant",
+    "ab_test",
+    "abtest",
+    "a_b_test",
+    "rollout",
+    "canary",
+    "beta_feature",
+    "alpha_feature",
+    "preview_feature",
+    "hidden_feature",
+    "internal_only",
+    "admin_only",
+    "debug_mode",
+    "dev_mode",
+    "dev_only",
+)
+_FLAG_KEY_SHAPE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$", re.IGNORECASE)
+
+
+def _flag_key_tokens(value: str) -> tuple[str, ...]:
+    expanded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value or "")
+    return tuple(part.lower() for part in re.split(r"[._-]+", expanded) if part)
+
+
+_FLAG_KEYWORD_TOKENS = tuple((keyword, _flag_key_tokens(keyword)) for keyword in _FLAG_KEYWORDS)
+
+
+def match_feature_flag_key(value: str) -> str | None:
+    """Return the canonical matched keyword when value has feature-flag key semantics."""
+    if len(value) < 3 or _FLAG_KEY_SHAPE.fullmatch(value) is None:
+        return None
+
+    value_tokens = _flag_key_tokens(value)
+    if len(value_tokens) == 1 and value_tokens[0] in {"toggle", "variant"}:
+        return None
+    for keyword, keyword_tokens in _FLAG_KEYWORD_TOKENS:
+        width = len(keyword_tokens)
+        if any(
+            value_tokens[index : index + width] == keyword_tokens
+            for index in range(len(value_tokens) - width + 1)
+        ):
+            return keyword
+    return None
 
 
 class FlagDetector(BaseRule):
@@ -40,30 +99,7 @@ class FlagDetector(BaseRule):
     severity = Severity.LOW
 
     # Flag-related keywords in variable/function names
-    FLAG_KEYWORDS = [
-        "feature_flag",
-        "feature-flag",
-        "featureflag",
-        "feature_toggle",
-        "feature-toggle",
-        "toggle",
-        "experiment",
-        "variant",
-        "ab_test",
-        "abtest",
-        "a_b_test",
-        "rollout",
-        "canary",
-        "beta_feature",
-        "alpha_feature",
-        "preview_feature",
-        "hidden_feature",
-        "internal_only",
-        "admin_only",
-        "debug_mode",
-        "dev_mode",
-        "dev_only",
-    ]
+    FLAG_KEYWORDS = _FLAG_KEYWORDS
 
     # Common feature flag SDKs
     FLAG_SDKS = [
@@ -90,7 +126,7 @@ class FlagDetector(BaseRule):
 
     # DQ-D05: a flag key is a single token (identifier / snake / kebab / dotted), never prose. This
     # shape gate drops sentences like "This experiment shows..." that merely contain a keyword.
-    _FLAG_KEY_SHAPE = re.compile(r"^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$", re.IGNORECASE)
+    _FLAG_KEY_SHAPE = _FLAG_KEY_SHAPE
     _CONFIG_SEGMENTS = frozenset(
         {
             "flag",
@@ -114,22 +150,19 @@ class FlagDetector(BaseRule):
         }
     )
     _STATIC_EXTENSIONS = (".js", ".mjs", ".cjs", ".css", ".map", ".json", ".png", ".svg")
+    _FLAG_FUNCTIONS = frozenset(
+        {
+            "isfeatureenabled",
+            "isflagon",
+            "hasfeature",
+            "getvariant",
+            "getexperiment",
+        }
+    )
 
     @staticmethod
     def _tokens(value: str) -> list[str]:
-        expanded = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", value or "")
-        return [part.lower() for part in re.split(r"[._-]+", expanded) if part]
-
-    def _keyword_in_key(self, value: str, keyword: str) -> bool:
-        value_tokens = self._tokens(value)
-        keyword_tokens = self._tokens(keyword)
-        if not keyword_tokens:
-            return False
-        width = len(keyword_tokens)
-        return any(
-            value_tokens[i : i + width] == keyword_tokens
-            for i in range(len(value_tokens) - width + 1)
-        )
+        return list(_flag_key_tokens(value))
 
     def _looks_like_config_endpoint(self, value: str) -> bool:
         parsed = urlsplit(
@@ -144,82 +177,118 @@ class FlagDetector(BaseRule):
                 return True
         return False
 
-    # DQ-D05: import-source substrings -> SDK name, so a flag read via an imported client
-    # (`client.variation('key')`) is attributed even though the vendor name is not in the call chain.
-    _SDK_MODULE_HINTS = {
-        "launchdarkly": "launchdarkly",
-        "optimizely": "optimizely",
-        "@splitsoftware/splitio": "splitio",
-        "splitio": "splitio",
-        "configcat": "configcat",
-        "unleash": "unleash",
-        "flagsmith": "flagsmith",
-        "growthbook": "growthbook",
-    }
-    # Canonical, vendor-DISTINCT flag-read methods (lowercased) -- attributed on ANY receiver when an
-    # SDK is imported, since these names are flag-specific.
-    _SDK_READ_METHODS = {
-        "variation",
-        "variationdetail",
-        "gettreatment",
-        "gettreatments",
-        "isfeatureenabled",
-        "getfeatureflag",
-        "boolvariation",
-        "stringvariation",
-    }
-    # DQ-D05: GENERIC read methods (ConfigCat getValue/getValueAsync, OpenFeature getBooleanValue/
-    # getStringValue) collide with ubiquitous non-flag APIs (RxJS BehaviorSubject.getValue()), so they
-    # are attributed ONLY when the receiver is a variable bound to an SDK client (see
-    # _detect_sdk_clients) -- not on an arbitrary receiver.
-    _SDK_GENERIC_READ_METHODS = {
-        "getvalue",
-        "getvalueasync",
-        "getbooleanvalue",
-        "getbooleanvalueasync",
-        "getstringvalue",
-        "getnumbervalue",
-        "getobjectvalue",
-        "isenabled",
-        "getflag",
-    }
-    # Generic init/singleton method names -> only qualify a variable as an SDK client when the call
-    # is also SDK-hinted (see _detect_sdk_clients).
-    _SDK_INIT_METHODS = {"initialize", "init", "getinstance", "createinstance", "setup"}
-    # Client-FACTORY method names that qualify on their own (exact match, NOT a bare "client"
-    # substring -- else createHttpClient()/apolloClient()/createAnalyticsClient() would wrongly count).
-    _SDK_CLIENT_METHODS = {
-        "getclient",
-        "newclient",
-        "createclient",
-        "makeclient",
-        "buildclient",
-        "initclient",
-        "client",
-    }
-
     def match(
         self,
         ir: IntermediateRepresentation,
         context: AnalysisContext,
     ) -> Iterator[RuleResult]:
         """Match feature flags in IR."""
-        imported_sdks = self._detect_sdk_imports(ir)
-        sdk_clients = self._detect_sdk_clients(ir, imported_sdks)
+        static_analysis = public_static_analysis(ir, context)
+        if not static_analysis.source_binding_valid:
+            return
+        source_view = source_bound_ir_view(ir, context, analysis=static_analysis)
+        if source_view is None:
+            return
+        property_names = frozenset(
+            name for name in source_view.identifiers if match_feature_flag_key(name) is not None
+        )
+        lexical_call_names = frozenset(
+            call.name.lower()
+            for call in source_view.function_calls
+            if isinstance(call.name, str) and self._looks_like_flag_call_name(call.name)
+        )
+        flag_evidence = (
+            verified_flag_static_evidence(
+                ir=ir,
+                source_content=context.source_content,
+                analysis_file_hash=context.file_hash,
+                analysis_metadata=context.metadata,
+                analysis_context=context,
+                property_names=property_names,
+                lexical_call_names=lexical_call_names,
+            )
+            if static_analysis.authority_valid
+            else None
+        )
+        verified_sdk_reads: dict[tuple[int, int], list[VerifiedSDKFlagRead]] = {}
+        if flag_evidence is not None:
+            for read in flag_evidence.sdk_reads:
+                verified_sdk_reads.setdefault((read.line, read.column), []).append(read)
 
-        # Check string literals
-        for literal in ir.string_literals:
-            yield from self._check_literal(literal)
+        # A composed candidate is the authoritative value for its expression. Its direct literal
+        # pieces must not independently emit partial or duplicate findings.
+        for literal in source_view.direct_string_literals:
+            literal_key = (literal.line, literal.column, literal.value)
+            yield from self._check_literal(
+                literal,
+                include_feature_flag=(
+                    literal_key not in static_analysis.composed_direct_literal_keys
+                ),
+                include_config_endpoint=(
+                    literal_key not in static_analysis.composed_direct_literal_keys
+                ),
+            )
 
-        # Check function calls
-        for call in ir.function_calls:
-            yield from self._check_call(call, imported_sdks, sdk_clients)
+        seen_composed: set[tuple[int, int, str]] = set()
+        for candidate in static_analysis.candidates:
+            if not candidate.composed:
+                continue
+            candidate_key = (candidate.source_start, candidate.source_end, candidate.value)
+            if candidate_key in seen_composed:
+                continue
+            seen_composed.add(candidate_key)
+            result = self._feature_flag_result(
+                candidate.value,
+                line=candidate.line,
+                column=candidate.column,
+                ast_node_type=candidate.ast_node_type,
+                static_composed=True,
+            )
+            if result is not None:
+                yield result
+                continue
+            config_result = self._config_endpoint_result(
+                candidate.value,
+                line=candidate.line,
+                column=candidate.column,
+                ast_node_type=candidate.ast_node_type,
+                static_composed=True,
+            )
+            if config_result is not None:
+                yield config_result
 
-        # Check identifiers
-        for name, identifiers in ir.identifiers.items():
-            yield from self._check_identifier(name, identifiers)
+        if not static_analysis.authority_valid or source_view.partial:
+            return
 
-    def _check_literal(self, literal: StringLiteral) -> Iterator[RuleResult]:
+        if flag_evidence is not None:
+            for property_key in flag_evidence.property_keys:
+                result = self._feature_flag_result(
+                    property_key.value,
+                    line=property_key.line,
+                    column=property_key.column,
+                    ast_node_type="Property",
+                )
+                if result is not None:
+                    yield result
+
+        # Generic call and identifier heuristics require a complete AST-rebuilt view.
+        for call in source_view.function_calls:
+            yield from self._check_call(
+                call,
+                verified_sdk_reads,
+                (flag_evidence.lexically_bound_calls if flag_evidence is not None else frozenset()),
+            )
+
+        for name, identifiers in source_view.identifiers.items():
+            yield from self._check_identifier(name, list(identifiers))
+
+    def _check_literal(
+        self,
+        literal: StringLiteral,
+        *,
+        include_feature_flag: bool = True,
+        include_config_endpoint: bool = True,
+    ) -> Iterator[RuleResult]:
         """Check string literals for flag patterns."""
         value = literal.value.lower()
 
@@ -227,45 +296,49 @@ class FlagDetector(BaseRule):
         if len(value) < 3:
             return
 
-        # DQ-D05: only a flag-key-SHAPED literal (a single identifier/snake/kebab/dotted token) can
-        # be a flag key. This drops prose that merely contains a keyword ("run the experiment now"),
-        # while keeping real keys like feature_flag_new_checkout / new-checkout-flow.
-        key_shaped = bool(self._FLAG_KEY_SHAPE.match(value))
-
-        # Check for flag keywords
-        matched_keyword = False
-        if key_shaped:
-            for keyword in self.FLAG_KEYWORDS:
-                if self._keyword_in_key(literal.value, keyword):
-                    yield RuleResult(
-                        rule_id=self.id,
-                        category=self.category,
-                        severity=Severity.LOW,
-                        confidence=Confidence.MEDIUM,
-                        title=f"Feature Flag: {literal.value[:50]}",
-                        description=f"Found potential feature flag reference: {literal.value}",
-                        extracted_value=literal.value,
-                        value_type="feature_flag",
-                        line=literal.line,
-                        column=literal.column,
-                        ast_node_type="Literal",
-                        tags=["flag", keyword],
-                    )
-                    matched_keyword = True
-                    break
+        if include_feature_flag:
+            result = self._feature_flag_result(
+                literal.value,
+                line=literal.line,
+                column=literal.column,
+                ast_node_type="Literal",
+            )
+            if result is not None:
+                yield result
+                return
 
         # Check for config endpoints (skip if already matched as keyword). DQ-D05: the value must
         # look like a path/URL (no spaces), not arbitrary prose; a bare /settings or /config path is
         # only weak evidence, so it is reported at LOW.
-        if matched_keyword:
+        if not include_config_endpoint:
             return
-        stripped = value.strip()
+        result = self._config_endpoint_result(
+            literal.value,
+            line=literal.line,
+            column=literal.column,
+            ast_node_type="Literal",
+        )
+        if result is not None:
+            yield result
+
+    def _config_endpoint_result(
+        self,
+        value: str,
+        *,
+        line: int,
+        column: int,
+        ast_node_type: str,
+        static_composed: bool = False,
+    ) -> RuleResult | None:
+        """Return one complete config endpoint, never a component of a static composition."""
+
+        stripped = value.lower().strip()
         # DQ-D05: the value must be an ABSOLUTE path/URL (no spaces; leads with '/' or http). A
         # relative form like "dashboard/settings" or "./config" is a route / require specifier /
         # asset path, not an API config endpoint -- those false-positived when the gate merely
         # required a '/'. A genuine relative API endpoint is still surfaced by the endpoint detector.
         if " " in stripped or not (stripped.startswith("/") or stripped.startswith("http")):
-            return
+            return None
         if self._looks_like_config_endpoint(stripped):
             bare = (
                 urlsplit(stripped if stripped.startswith("http") else f"https://host{stripped}")
@@ -275,120 +348,56 @@ class FlagDetector(BaseRule):
             sev = (
                 Severity.LOW if bare in ("settings", "config", "configuration") else Severity.MEDIUM
             )
-            yield RuleResult(
+            return RuleResult(
                 rule_id=self.id,
                 category=self.category,
                 severity=sev,
                 confidence=Confidence.MEDIUM,
-                title=f"Config Endpoint: {literal.value[:50]}",
-                description=f"Found feature/config endpoint: {literal.value}",
-                extracted_value=literal.value,
+                title=f"Config Endpoint: {value[:50]}",
+                description=f"Found feature/config endpoint: {value}",
+                extracted_value=value,
                 value_type="config_endpoint",
-                line=literal.line,
-                column=literal.column,
-                ast_node_type="Literal",
+                line=line,
+                column=column,
+                ast_node_type=ast_node_type,
                 tags=["flag", "endpoint"],
+                metadata={"static_composed": True} if static_composed else {},
             )
+        return None
 
-    @staticmethod
-    def _callee_method_name(callee: Any) -> str:
-        """Last method/identifier name of a raw-AST callee node, lowercased."""
-        if not isinstance(callee, dict):
-            return ""
-        if callee.get("type") == "Identifier":
-            return (callee.get("name") or "").lower()
-        if callee.get("type") == "MemberExpression":
-            prop = callee.get("property") or {}
-            return (prop.get("name") or "").lower()
-        return ""
-
-    @staticmethod
-    def _member_root(callee: Any) -> str:
-        """Root/object identifier of a callee (LDClient.initialize -> 'ldclient'), lowercased."""
-        cur = callee
-        for _ in range(10):
-            if not isinstance(cur, dict):
-                return ""
-            t = cur.get("type")
-            if t == "Identifier":
-                return (cur.get("name") or "").lower()
-            if t == "MemberExpression":
-                cur = cur.get("object")
-            elif t == "CallExpression":
-                cur = cur.get("callee")
-            else:
-                return ""
-        return ""
-
-    def _detect_sdk_clients(
+    def _feature_flag_result(
         self,
-        ir: IntermediateRepresentation,
-        imported_sdks: Set[str],
-    ) -> set[str]:
-        """DQ-D05: names (lowercased) of variables bound to a flag-SDK client -- `const c =
-        getClient(...)` / `initialize(...)` / `new ConfigCatClient(...)`. A GENERIC read method
-        (c.getValue('flag')) is attributed only on such a client, not on an unrelated receiver."""
-        if not imported_sdks:
-            return set()
-        clients: set[str] = set()
-        raw = getattr(ir, "raw_ast", None)
-        stack = [raw] if isinstance(raw, dict) else []
-        seen = 0
-        while stack:
-            node = stack.pop()
-            seen += 1
-            if seen > 500000 or not isinstance(node, dict):
-                continue
-            if node.get("type") == "VariableDeclarator":
-                idn = node.get("id") or {}
-                init = node.get("init") or {}
-                if (
-                    isinstance(idn, dict)
-                    and idn.get("type") == "Identifier"
-                    and isinstance(init, dict)
-                ):
-                    name = (idn.get("name") or "").lower()
-                    itype = init.get("type")
-                    if itype == "CallExpression":
-                        m = self._callee_method_name(init.get("callee"))
-                        root = self._member_root(init.get("callee"))
-                        # DQ-D05: a client-specific method name (getClient/newClient) qualifies on its
-                        # own; a generic init (initialize/init/setup/getInstance) only when SDK-hinted
-                        # (LDClient.initialize / configcat.getClient) -- NOT a bare initialize(reducer).
-                        obj_hint = "client" in root or any(s in root for s in imported_sdks)
-                        if m in self._SDK_CLIENT_METHODS or (
-                            m in self._SDK_INIT_METHODS and obj_hint
-                        ):
-                            clients.add(name)
-                    elif itype == "NewExpression":
-                        cn = ((init.get("callee") or {}).get("name") or "").lower()
-                        if "client" in cn or any(s in cn for s in imported_sdks):
-                            clients.add(name)
-            for v in node.values():
-                if isinstance(v, dict):
-                    stack.append(v)
-                elif isinstance(v, list):
-                    stack.extend(it for it in v if isinstance(it, dict))
-        return clients
-
-    def _detect_sdk_imports(self, ir: IntermediateRepresentation) -> set[str]:
-        """DQ-D05: map imported module sources (launchdarkly-js-client-sdk, @splitsoftware/splitio,
-        ...) to SDK names, so a flag read via the imported client is attributed to its vendor."""
-        found: set[str] = set()
-        for imp in getattr(ir, "imports", None) or []:
-            src = (getattr(imp, "source", "") or "").lower()
-            if not src:
-                continue
-            for hint, name in self._SDK_MODULE_HINTS.items():
-                if hint in src:
-                    found.add(name)
-        return found
+        value: str,
+        *,
+        line: int,
+        column: int,
+        ast_node_type: str,
+        static_composed: bool = False,
+    ) -> RuleResult | None:
+        keyword = match_feature_flag_key(value)
+        if keyword is None:
+            return None
+        return RuleResult(
+            rule_id=self.id,
+            category=self.category,
+            severity=Severity.LOW,
+            confidence=Confidence.MEDIUM,
+            title=f"Feature Flag: {value[:50]}",
+            description=f"Found potential feature flag reference: {value}",
+            extracted_value=value,
+            value_type="feature_flag",
+            line=line,
+            column=column,
+            ast_node_type=ast_node_type,
+            tags=["flag", keyword],
+            metadata={"static_composed": True} if static_composed else {},
+        )
 
     def _check_call(
         self,
         call: FunctionCall,
-        imported_sdks: Set[str] = frozenset(),
-        sdk_clients: Set[str] = frozenset(),
+        verified_sdk_reads: Mapping[tuple[int, int], list[VerifiedSDKFlagRead]],
+        lexically_bound_calls: frozenset[tuple[int, int, str]],
     ) -> Iterator[RuleResult]:
         """Check function calls for flag SDKs."""
         full_name = call.full_name.lower()
@@ -406,77 +415,40 @@ class FlagDetector(BaseRule):
         if any(part in EXCLUDE_OBJECTS for part in parts[:-1]):
             return
 
-        # Check for flag SDK usage
-        sdk_matched = False
-        for sdk in self.FLAG_SDKS:
-            if sdk in full_name:
-                # Try to extract flag name
-                flag_name = self._extract_flag_from_args(call.arguments)
-
-                yield RuleResult(
-                    rule_id=self.id,
-                    category=self.category,
-                    severity=Severity.MEDIUM,
-                    confidence=Confidence.HIGH,
-                    title=f"Feature Flag SDK: {sdk.title()}",
-                    description=f"Found {sdk} SDK usage"
-                    + (f" for flag: {flag_name}" if flag_name else ""),
-                    extracted_value=flag_name or call.full_name,
-                    value_type="flag_sdk",
-                    line=call.line,
-                    column=call.column,
-                    ast_node_type="CallExpression",
-                    tags=["flag", "sdk", sdk],
-                    metadata={"sdk": sdk, "flag": flag_name},
-                )
-                sdk_matched = True
-                break
-
-        # Skip function pattern check if already matched as SDK call
-        if sdk_matched:
-            return
-
-        # DQ-D05: with a flag SDK imported, its canonical read methods are flag reads even when the
-        # vendor name is not in the call chain (const client = LDClient.initialize(...); ...
-        # client.variation('key', false)). Attribute the SDK and capture the flag key.
-        # A vendor-distinct read fires on any receiver; a GENERIC read (getValue/isEnabled) fires
-        # only when the receiver is a tracked SDK client (DQ-D05).
-        receiver = full_name.split(".", 1)[0] if "." in full_name else ""
-        is_sdk_read = name in self._SDK_READ_METHODS or (
-            name in self._SDK_GENERIC_READ_METHODS and receiver in sdk_clients
-        )
-        if imported_sdks and is_sdk_read:
-            flag_name = self._extract_flag_from_args(call.arguments)
-            sdk = sorted(imported_sdks)[0]
+        argument_range = self._first_argument_range(call.arguments)
+        for verified_read in verified_sdk_reads.get((call.line, call.column), ()):
+            if argument_range != verified_read.argument_range or (
+                name != verified_read.method and name != "[computed]"
+            ):
+                continue
             yield RuleResult(
                 rule_id=self.id,
                 category=self.category,
                 severity=Severity.MEDIUM,
                 confidence=Confidence.HIGH,
-                title=f"Feature Flag SDK: {sdk.title()}",
-                description=f"Found {sdk} flag read via {call.name}"
-                + (f" for flag: {flag_name}" if flag_name else ""),
-                extracted_value=flag_name or call.full_name,
+                title=f"Feature Flag SDK: {verified_read.sdk.title()}",
+                description=(
+                    f"Found {verified_read.sdk} flag read via {call.name} "
+                    f"for flag: {verified_read.flag_value}"
+                ),
+                extracted_value=verified_read.flag_value,
                 value_type="flag_sdk",
                 line=call.line,
                 column=call.column,
                 ast_node_type="CallExpression",
-                tags=["flag", "sdk", sdk],
-                metadata={"sdk": sdk, "flag": flag_name},
+                tags=["flag", "sdk", verified_read.sdk],
+                metadata={
+                    "sdk": verified_read.sdk,
+                    "flag": verified_read.flag_value,
+                },
             )
             return
 
+        if (call.line, call.column, name) in lexically_bound_calls:
+            return
+
         # Check for common flag function patterns
-        flag_functions = [
-            "isfeatureenabled",
-            "isflagon",
-            "hasfeature",
-            "getvariant",
-            "getexperiment",
-        ]
-        if name in flag_functions or any(
-            re.search(rf"(?<![a-z]){f}(?![a-z])", name) for f in ["flag", "feature", "variant"]
-        ):
+        if self._looks_like_flag_call_name(name):
             flag_name = self._extract_flag_from_args(call.arguments)
 
             yield RuleResult(
@@ -495,6 +467,29 @@ class FlagDetector(BaseRule):
                 tags=["flag"],
                 metadata={"flag": flag_name},
             )
+
+    @classmethod
+    def _looks_like_flag_call_name(cls, name: str) -> bool:
+        normalized = name.lower()
+        return normalized in cls._FLAG_FUNCTIONS or any(
+            re.search(rf"(?<![a-z]){keyword}(?![a-z])", normalized)
+            for keyword in ("flag", "feature", "variant")
+        )
+
+    @staticmethod
+    def _first_argument_range(arguments: list) -> tuple[int, int] | None:
+        if not arguments or not isinstance(arguments[0], dict):
+            return None
+        raw_range = arguments[0].get("range")
+        if (
+            not isinstance(raw_range, (list, tuple))
+            or len(raw_range) != 2
+            or type(raw_range[0]) is not int
+            or type(raw_range[1]) is not int
+            or raw_range[1] <= raw_range[0]
+        ):
+            return None
+        return raw_range[0], raw_range[1]
 
     def _check_identifier(self, name: str, identifiers: list) -> Iterator[RuleResult]:
         """Check identifier names for flag patterns."""

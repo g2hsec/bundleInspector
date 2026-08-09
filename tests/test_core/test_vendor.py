@@ -60,10 +60,18 @@ def test_vendor_files_tagged(url, expect):
         "https://x/js/moment-picker.js",  # 'moment'
         "https://x/js/ace-editor-config.js",  # 'ace'
         "https://x/plugins/checkout-rules.js",  # app-owned plugin directory is not vendor evidence
+        # `lib`/`libs` are also conventional first-party source directories. Directory spelling
+        # alone must never hide an application credential under first-party-only filtering.
+        "https://x/app/lib/auth.js",
+        "https://x/assets/libs/payment-client.js",
     ],
 )
 def test_first_party_files_not_tagged(url):
     assert classify_vendor_file(url) is None
+
+
+def test_named_library_in_lib_directory_still_uses_strong_basename_evidence():
+    assert classify_vendor_file("https://x/app/lib/jquery-3.7.1.min.js") == "jquery"
 
 
 def test_banner_detection():

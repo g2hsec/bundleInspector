@@ -107,11 +107,13 @@ def test_method_flip_full_set_when_only_get():
     assert f.metadata["method_flip"] == ["POST", "PUT", "PATCH", "DELETE"]
 
 
-def test_websocket_gets_idor_no_method_flip():
+def test_websocket_numeric_path_is_neutral_path_parameter():
     f = [f for f in _eps("new WebSocket('wss://h/socket/7');") if "socket/7" in f.extracted_value][
         0
     ]
-    assert "idor_candidate" in f.tags and "method_flip" not in f.metadata
+    assert "path_parameter" in f.tags
+    assert "idor_candidate" not in f.tags
+    assert "method_flip" not in f.metadata
 
 
 def test_multi_param_positions():

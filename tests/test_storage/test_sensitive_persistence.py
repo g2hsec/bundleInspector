@@ -14,9 +14,13 @@ from pathlib import Path
 import pytest
 from cryptography.exceptions import InvalidTag
 
-import bundleInspector.storage.artifact_store as artifact_store_module
 import bundleInspector.storage.atomic as atomic_module
-from bundleInspector.storage.artifact_store import ArtifactStore
+import bundleInspector.storage.finding_store as finding_store_module
+from bundleInspector.reporter.redaction import REDACTED, SecretPatternBudgetExceeded
+from bundleInspector.storage.artifact_store import (
+    ArtifactKeyUnavailableError,
+    ArtifactStore,
+)
 from bundleInspector.storage.atomic import (
     atomic_read_bytes,
     atomic_update_bytes,
@@ -31,6 +35,7 @@ from bundleInspector.storage.models import (
     JSReference,
     LoadMethod,
     PipelineCheckpoint,
+    Report,
     Severity,
 )
 
@@ -86,6 +91,255 @@ async def test_checkpoint_is_sealed_and_restores_distinct_secret_semantics(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_finding_store_never_persists_semantic_request_body_canary(tmp_path) -> None:
+    canary = "BI_CANARY_BODY_SECRET_7f9a2d91"
+    finding = Finding(
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title="Login endpoint",
+        evidence=Evidence(
+            file_url="app.js",
+            file_hash="h",
+            line=1,
+            snippet=f'fetch("/api/login",{{body:"password={canary}"}});',
+        ),
+        extracted_value="/api/login",
+        value_type="api_endpoint",
+        metadata={
+            "request_contract": {
+                "method": "POST",
+                "url": "/api/login",
+                "body": {
+                    "kind": "urlencoded",
+                    "shape": {"password": "string"},
+                    "raw_preview": None,
+                },
+            }
+        },
+    )
+    report = Report(findings=[finding])
+    store = FindingStore(tmp_path)
+
+    await store.store_finding(finding)
+    report_path = await store.store_report(report)
+    restored_finding = await store.get_finding(finding.id)
+    restored_report = await store.get_report(report.id)
+
+    assert canary not in report_path.read_text(encoding="utf-8")
+    assert all(
+        canary.encode() not in path.read_bytes()
+        for path in tmp_path.rglob("*")
+        if path.is_file()
+    )
+    assert restored_finding is not None
+    assert restored_report is not None
+    assert canary not in restored_finding.model_dump_json()
+    assert canary not in restored_report.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_finding_store_redacts_values_containing_an_existing_mask_at_rest(
+    tmp_path,
+) -> None:
+    secret = "AT_REST_MASK_SOURCE_SECRET_0123456789"
+    prefix_canary = "AT_REST_RAW_PREFIX_7f9a_"
+    suffix_canary = "_AT_REST_RAW_SUFFIX_7f9a"
+    secret_finding = Finding(
+        rule_id="secret-detector",
+        category=Category.SECRET,
+        severity=Severity.HIGH,
+        confidence=Confidence.HIGH,
+        title="Secret",
+        evidence=Evidence(file_url="app.js", file_hash="h", line=1),
+        extracted_value=secret,
+    )
+    stored_mask = secret_finding.mask_value(4)
+    endpoint_finding = Finding(
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title="Login endpoint",
+        evidence=Evidence(
+            file_url="app.js",
+            file_hash="h",
+            line=2,
+            snippet=(
+                f'fetch("/api/login",{{body:"token='
+                f'{prefix_canary}{stored_mask}{suffix_canary}"}});'
+            ),
+        ),
+        extracted_value="/api/login",
+        value_type="api_endpoint",
+    )
+    report = Report(findings=[secret_finding, endpoint_finding])
+    store = FindingStore(tmp_path)
+
+    report_path = await store.store_report(report)
+    restored = await store.get_report(report.id)
+
+    assert restored is not None
+    restored_payload = restored.model_dump_json()
+    persisted_payload = report_path.read_bytes()
+    for canary in (secret, prefix_canary, suffix_canary):
+        assert canary not in restored_payload
+        assert canary.encode() not in persisted_payload
+        assert all(
+            canary.encode() not in path.read_bytes()
+            for path in tmp_path.rglob("*")
+            if path.is_file()
+        )
+    assert restored.findings[0].extracted_value == stored_mask
+    assert 'token=***redacted***' in restored.findings[1].evidence.snippet
+
+
+@pytest.mark.asyncio
+async def test_finding_store_closes_semantic_uri_transforms_before_raw_authority_is_lost(
+    tmp_path: Path,
+) -> None:
+    case_secret = "casecanaryxqz"
+    unicode_secret = "p\u00e4ss"
+    encoded_context_label = f"x{unicode_secret}y".encode("idna").decode("ascii")
+
+    def secret_finding(index: int, raw: str) -> Finding:
+        return Finding(
+            id=f"semantic-secret-{index}",
+            rule_id="secret-detector",
+            category=Category.SECRET,
+            severity=Severity.HIGH,
+            confidence=Confidence.HIGH,
+            title="Secret",
+            evidence=Evidence(file_url="app.js", file_hash="hash", line=index + 1),
+            extracted_value=raw,
+        )
+
+    endpoint = Finding(
+        id="semantic-transform-endpoint",
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title=(
+            f"https://{case_secret.upper()}.example/a "
+            f"https://{encoded_context_label}.example/b"
+        ),
+        evidence=Evidence(file_url="app.js", file_hash="hash", line=3),
+        extracted_value="/api/items",
+    )
+    report = Report(
+        id="semantic-transform-report",
+        job_id="semantic-transform-job",
+        findings=[
+            secret_finding(0, case_secret),
+            secret_finding(1, unicode_secret),
+            endpoint,
+        ],
+    )
+    store = FindingStore(tmp_path)
+
+    report_path = await store.store_report(report)
+    first_bytes = report_path.read_bytes()
+    restored = await store.get_report(report.id)
+    assert restored is not None
+    await store.store_report(restored)
+    second_bytes = report_path.read_bytes()
+
+    serialized = restored.model_dump_json().casefold()
+    for reversible in (
+        case_secret,
+        case_secret.upper(),
+        unicode_secret,
+        encoded_context_label,
+    ):
+        assert reversible.casefold() not in serialized
+        assert reversible.casefold().encode("utf-8") not in first_bytes.lower()
+    assert first_bytes == second_bytes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("store_kind", ("finding", "report"))
+async def test_sensitive_persistence_budget_overflow_fails_before_any_file_write(
+    tmp_path: Path,
+    store_kind: str,
+) -> None:
+    raw = "persistence-byte-budget"
+    finding = Finding(
+        id="persistence-budget-secret",
+        rule_id="secret-detector",
+        category=Category.SECRET,
+        severity=Severity.HIGH,
+        confidence=Confidence.HIGH,
+        title="Secret",
+        evidence=Evidence(file_url="app.js", file_hash="hash", line=1),
+        extracted_value=raw,
+        masked_value="*" * (16 * 1_024 - len(raw.encode("utf-8")) + 1),
+    )
+    store = FindingStore(tmp_path)
+
+    with pytest.raises(SecretPatternBudgetExceeded, match="byte budget"):
+        if store_kind == "finding":
+            await store.store_finding(finding)
+        else:
+            await store.store_report(Report(
+                id="persistence-budget-report",
+                job_id="persistence-budget-job",
+                findings=[finding],
+            ))
+
+    assert not any(path.is_file() for path in tmp_path.rglob("*"))
+
+
+@pytest.mark.asyncio
+async def test_many_valid_unique_masks_fall_back_to_one_canonical_storage_marker(
+    tmp_path: Path,
+) -> None:
+    findings = [
+        Finding(
+            id=f"many-mask-secret-{index}",
+            rule_id="secret-detector",
+            category=Category.SECRET,
+            severity=Severity.MEDIUM,
+            confidence=Confidence.HIGH,
+            title="Secret",
+            evidence=Evidence(
+                file_url="app.js",
+                file_hash="hash",
+                line=index + 1,
+            ),
+            extracted_value=f"sk_test_{index:024d}",
+            masked_value=f"sk_t{'*' * 24}{index:04d}",
+        )
+        for index in range(275)
+    ]
+    report = Report(
+        id="many-mask-report",
+        job_id="many-mask-job",
+        findings=findings,
+    )
+    report.compute_summary()
+    store = FindingStore(tmp_path)
+
+    path = await store.store_report(report)
+    first_payload = path.read_bytes()
+    restored = await store.get_report(report.id)
+    assert restored is not None
+    await store.store_report(restored)
+
+    assert path.read_bytes() == first_payload
+    assert len(restored.findings) == len(findings)
+    assert all(
+        finding.extracted_value == REDACTED
+        and finding.masked_value == REDACTED
+        for finding in restored.findings
+    )
+    for finding in findings:
+        assert finding.extracted_value.encode("utf-8") not in first_payload
+        assert finding.masked_value.encode("utf-8") not in first_payload
+
+
+@pytest.mark.asyncio
 async def test_sealed_checkpoint_restores_browser_captured_body_without_plaintext(tmp_path) -> None:
     captured = b"AUTHENTICATED_BROWSER_BODY_CANARY"
     checkpoint = PipelineCheckpoint(
@@ -111,24 +365,31 @@ async def test_sealed_checkpoint_restores_browser_captured_body_without_plaintex
 
 
 @pytest.mark.asyncio
-async def test_legacy_plaintext_checkpoint_is_validated_then_migrated(tmp_path) -> None:
+async def test_plaintext_checkpoint_is_rejected_untouched_without_key_creation(
+    tmp_path,
+) -> None:
     store = FindingStore(tmp_path)
     checkpoint = _checkpoint("LEGACY_CHECKPOINT_SECRET_012345")
     checkpoint_path = tmp_path / "checkpoint.json"
-    checkpoint_path.write_text(checkpoint.model_dump_json(), encoding="utf-8")
+    plaintext = checkpoint.model_dump_json().encode("utf-8")
+    checkpoint_path.write_bytes(plaintext)
+
     restored = await store.get_checkpoint()
-    assert restored is not None
-    assert restored.findings[0].extracted_value == "LEGACY_CHECKPOINT_SECRET_012345"
-    migrated = checkpoint_path.read_bytes()
-    assert migrated.startswith(b"BICP1")
-    assert b"LEGACY_CHECKPOINT_SECRET_012345" not in migrated
+
+    assert restored is None
+    assert checkpoint_path.read_bytes() == plaintext
+    assert not (tmp_path / ".checkpoint-key").exists()
 
 
 @pytest.mark.asyncio
-async def test_concurrent_legacy_checkpoint_read_seals_once(tmp_path, monkeypatch) -> None:
+async def test_concurrent_plaintext_checkpoint_reads_all_reject_without_sealing(
+    tmp_path,
+    monkeypatch,
+) -> None:
     checkpoint = _checkpoint("CONCURRENT_LEGACY_CHECKPOINT_SECRET_012345")
     checkpoint_path = tmp_path / "checkpoint.json"
-    checkpoint_path.write_text(checkpoint.model_dump_json(), encoding="utf-8")
+    plaintext = checkpoint.model_dump_json().encode("utf-8")
+    checkpoint_path.write_bytes(plaintext)
     seal_calls = 0
     seal_calls_lock = threading.Lock()
     original_seal = FindingStore._seal_checkpoint_with_cipher
@@ -144,9 +405,98 @@ async def test_concurrent_legacy_checkpoint_read_seals_once(tmp_path, monkeypatc
     stores = [FindingStore(tmp_path) for _ in range(8)]
     restored = await asyncio.gather(*[store.get_checkpoint() for store in stores])
 
-    assert seal_calls == 1
-    assert all(item == checkpoint for item in restored)
-    assert checkpoint_path.read_bytes().startswith(b"BICP1")
+    assert seal_calls == 0
+    assert restored == [None] * len(stores)
+    assert checkpoint_path.read_bytes() == plaintext
+    assert not (tmp_path / ".checkpoint-key").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sealed_prefix", [False, True])
+async def test_oversized_checkpoint_fails_closed_before_key_or_parse(
+    tmp_path,
+    monkeypatch,
+    sealed_prefix: bool,
+) -> None:
+    monkeypatch.setattr(finding_store_module, "_MAX_CHECKPOINT_BYTES", 64)
+    checkpoint_path = tmp_path / "checkpoint.json"
+    oversized = (b"BICP1" if sealed_prefix else b"{") + (b"x" * 64)
+    checkpoint_path.write_bytes(oversized)
+
+    store = FindingStore(tmp_path)
+    assert await store.get_checkpoint() is None
+    assert checkpoint_path.read_bytes() == oversized
+    assert not (tmp_path / ".checkpoint-key").exists()
+
+
+@pytest.mark.asyncio
+async def test_magic_checkpoint_without_key_is_rejected_untouched_without_key_creation(
+    tmp_path,
+) -> None:
+    checkpoint_path = tmp_path / "checkpoint.json"
+    magic_shaped = b"BICP1" + os.urandom(12 + 16)
+    checkpoint_path.write_bytes(magic_shaped)
+
+    store = FindingStore(tmp_path)
+    assert await store.get_checkpoint() is None
+    assert checkpoint_path.read_bytes() == magic_shaped
+    assert not (tmp_path / ".checkpoint-key").exists()
+
+
+@pytest.mark.asyncio
+async def test_existing_checkpoint_key_read_is_bounded_and_files_are_untouched(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    store = FindingStore(tmp_path)
+    await store.store_checkpoint(_checkpoint("BOUNDED_KEY_READ_SECRET_012345"))
+    checkpoint_path = tmp_path / "checkpoint.json"
+    key_path = tmp_path / ".checkpoint-key"
+    checkpoint_bytes = checkpoint_path.read_bytes()
+    oversized_key = b"k" * 1_000_000
+    key_path.write_bytes(oversized_key)
+    bounded_reads: list[tuple[str, int]] = []
+    original_read = finding_store_module.atomic_read_bytes_bounded
+
+    def record_bounded_read(path: Path, *, max_bytes: int) -> bytes:
+        bounded_reads.append((path.name, max_bytes))
+        return original_read(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(
+        finding_store_module,
+        "atomic_read_bytes_bounded",
+        record_bounded_read,
+    )
+
+    with pytest.raises(ValueError, match="invalid checkpoint encryption key"):
+        await store.get_checkpoint()
+
+    assert bounded_reads == [
+        ("checkpoint.json", finding_store_module._MAX_CHECKPOINT_BYTES),
+        (".checkpoint-key", finding_store_module._CHECKPOINT_KEY_BYTES),
+    ]
+    assert checkpoint_path.read_bytes() == checkpoint_bytes
+    assert key_path.read_bytes() == oversized_key
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_store_refuses_oversized_plaintext_before_encryption(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    checkpoint = _checkpoint("WRITE_LIMIT_CHECKPOINT_SECRET_012345")
+    serialized_size = len(checkpoint.model_dump_json(indent=2).encode("utf-8"))
+    monkeypatch.setattr(
+        finding_store_module,
+        "_MAX_CHECKPOINT_BYTES",
+        serialized_size,
+    )
+
+    with pytest.raises(finding_store_module.CheckpointSizeLimitError):
+        await FindingStore(tmp_path).store_checkpoint(checkpoint)
+
+    assert not (tmp_path / "checkpoint.json").exists()
+    assert not (tmp_path / ".checkpoint-key").exists()
 
 
 @pytest.mark.asyncio
@@ -386,19 +736,32 @@ async def test_concurrent_store_js_has_one_creator_and_refresh_survives_cleanup(
     os.utime(payload_path, (1, 1))
     refresh_holds_lock = threading.Event()
     release_refresh = threading.Event()
-    original_create_or_refresh = artifact_store_module.atomic_create_or_refresh_bytes
+    original_create_or_refresh = ArtifactStore._store_js_sync
 
-    def blocking_create_or_refresh(path, payload, validate_existing):
+    def blocking_create_or_refresh(
+        store,
+        path,
+        payload,
+        validate_existing,
+        *,
+        cancellation_requested=None,
+    ):
         def blocking_validate(current: bytes) -> None:
             validate_existing(current)
             refresh_holds_lock.set()
             assert release_refresh.wait(timeout=5)
 
-        return original_create_or_refresh(path, payload, blocking_validate)
+        return original_create_or_refresh(
+            store,
+            path,
+            payload,
+            blocking_validate,
+            cancellation_requested=cancellation_requested,
+        )
 
     monkeypatch.setattr(
-        artifact_store_module,
-        "atomic_create_or_refresh_bytes",
+        ArtifactStore,
+        "_store_js_sync",
         blocking_create_or_refresh,
     )
     refresh_task = asyncio.create_task(
@@ -448,8 +811,10 @@ def test_legacy_artifact_hash_mismatches_fail_closed(
     legacy_path.parent.mkdir(parents=True)
     legacy_path.write_bytes(payload)
 
-    with pytest.raises(ValueError, match="hash mismatch"):
+    with pytest.raises(ArtifactKeyUnavailableError):
         ArtifactStore(tmp_path)
+    assert legacy_path.read_bytes() == payload
+    assert not (tmp_path / ".artifact-key").exists()
 
 
 @pytest.mark.asyncio
@@ -458,7 +823,7 @@ async def test_cleanup_preserves_lock_files_during_concurrent_write(tmp_path) ->
     content = b"cleanup-lock-contract"
     content_hash, _ = await store.store_js(content, "https://example.com/a.js")
     payload_path = tmp_path / "js" / f"{content_hash}.js"
-    lock_path = atomic_module._lock_path(payload_path)
+    lock_path = atomic_module._lock_path(tmp_path / ".artifact-key")
     old = 1
     os.utime(payload_path, (old, old))
     os.utime(lock_path, (old, old))

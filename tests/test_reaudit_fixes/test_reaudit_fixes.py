@@ -71,6 +71,28 @@ def test_ir_builder_deep_ast_degrades_not_crashes():
     assert "/api/arr" in _endpoints(f'fetch("/api/arr");const z={arr};')
 
 
+def test_endpoint_flow_graph_clone_is_iterative_and_preserves_identity():
+    from bundleInspector.rules.detectors.endpoints import _clone_flow_graph
+
+    root = {}
+    cursor = root
+    for _ in range(5000):
+        child = {}
+        cursor["next"] = child
+        cursor = child
+    root["alias"] = root["next"]
+    cursor["root"] = root
+
+    cloned = _clone_flow_graph(root)
+
+    assert cloned is not root
+    assert cloned["alias"] is cloned["next"]
+    cursor = cloned
+    for _ in range(5000):
+        cursor = cursor["next"]
+    assert cursor["root"] is cloned
+
+
 def test_route_detector_deep_ast_does_not_wipe_file():
     src = 'const r=createBrowserRouter([' + ('{path:"/a",children:[' * 400) + \
           '{path:"/admin"}' + (']}' * 400) + ']);fetch("/api/route-normal");'
@@ -100,18 +122,36 @@ def test_iter_nodes_iterative_matches_recursive_order():
 
 # ------------------------------------------------------------------ ast_hash resume alignment
 
-def test_local_ast_hash_matches_artifact_store_key():
-    ast = parse_js('fetch("/x");const a={b:1};').ast
-    canonical = json.dumps(ast, separators=(",", ":"), sort_keys=True)
-    expected = hashlib.sha256(canonical.encode()).hexdigest()[:16]
-    # ArtifactStore.store_ast keys files by exactly this; the local parse stage must match.
-    import inspect
+@pytest.mark.asyncio
+async def test_local_ast_hash_matches_artifact_store_key(tmp_path):
+    from bundleInspector.core.orchestrator import Orchestrator
+    from bundleInspector.storage.models import JSAsset
 
-    from bundleInspector.storage.artifact_store import ArtifactStore
-    src = inspect.getsource(ArtifactStore.store_ast)
-    assert 'json.dumps(ast, separators=(",", ":"), sort_keys=True)' in src
-    # str(ast) hash must NOT equal it (the old, broken form).
-    assert hashlib.sha256(str(ast).encode()).hexdigest()[:16] != expected
+    source = b'fetch("/x");const a={b:1};'
+    result = parse_js(source.decode("utf-8"))
+    assert result.success
+    assert result.ast is not None
+    canonical = json.dumps(
+        result.ast,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    expected = hashlib.sha256(canonical).hexdigest()[:16]
+    asset = JSAsset(url="file:///ast-hash.js", content=source, size=len(source))
+    asset.compute_hash()
+    orchestrator = Orchestrator(
+        Config(cache_dir=tmp_path, job_id="ast-hash-contract")
+    )
+
+    assert await orchestrator._store_parse_result(asset, result) is True
+    assert asset.ast_hash == expected
+    assert orchestrator._artifact_store is not None
+    assert (
+        await orchestrator._artifact_store.get_ast(asset.content_hash, expected)
+        == result.ast
+    )
+    # str(ast) hash must NOT equal the canonical persisted form (the old, broken key).
+    assert hashlib.sha256(str(result.ast).encode()).hexdigest()[:16] != expected
 
 
 # ------------------------------------------------------------------ max_concurrent clamp

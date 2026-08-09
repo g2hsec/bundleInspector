@@ -1,0 +1,313 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "AvailabilityState": {
+      "description": "Discriminated availability of an optional evidence component (doc 09 sec. 5.2).",
+      "enum": [
+        "available",
+        "not_collected",
+        "unavailable",
+        "redacted",
+        "truncated",
+        "failed"
+      ],
+      "title": "AvailabilityState",
+      "type": "string"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Revision-bound anchor a material claim resolves to (doc 09 sec. 5.1, MCP-AI-016).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "asset_ref": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "coordinate_space": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coordinate Space"
+        },
+        "finding_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding Id"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        },
+        "scoped_evidence_digest": {
+          "maxLength": 64,
+          "minLength": 32,
+          "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$",
+          "title": "Scoped Evidence Digest",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "scoped_evidence_digest"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A bounded, credential-redacted UTF-8 slice with a keyed scoped digest (doc 09 sec. 5.3).",
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "analysis_revision": {
+      "title": "Analysis Revision",
+      "type": "string"
+    },
+    "anchor_ref": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "title": "Anchor Ref",
+      "type": "string"
+    },
+    "byte_end": {
+      "minimum": 0,
+      "title": "Byte End",
+      "type": "integer"
+    },
+    "byte_length": {
+      "maximum": 16384,
+      "minimum": 0,
+      "title": "Byte Length",
+      "type": "integer"
+    },
+    "byte_start": {
+      "minimum": 0,
+      "title": "Byte Start",
+      "type": "integer"
+    },
+    "coordinate_space": {
+      "const": "normalized_utf8",
+      "title": "Coordinate Space",
+      "type": "string"
+    },
+    "disclosure_committed_bytes": {
+      "minimum": 0,
+      "title": "Disclosure Committed Bytes",
+      "type": "integer"
+    },
+    "disclosure_plan_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Disclosure Plan Id",
+      "type": "string"
+    },
+    "disclosure_remaining_bytes": {
+      "minimum": 0,
+      "title": "Disclosure Remaining Bytes",
+      "type": "integer"
+    },
+    "end_line": {
+      "minimum": 0,
+      "title": "End Line",
+      "type": "integer"
+    },
+    "evidence_ref": {
+      "$ref": "#/$defs/EvidenceRef"
+    },
+    "item_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Item Id",
+      "type": "string"
+    },
+    "projection_revision": {
+      "title": "Projection Revision",
+      "type": "string"
+    },
+    "redacted": {
+      "title": "Redacted",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "scoped_digest": {
+      "maxLength": 32,
+      "minLength": 32,
+      "pattern": "^[0-9a-f]{32}$",
+      "title": "Scoped Digest",
+      "type": "string"
+    },
+    "source_map_relation": {
+      "$ref": "#/$defs/AvailabilityState"
+    },
+    "source_revision": {
+      "title": "Source Revision",
+      "type": "string"
+    },
+    "start_line": {
+      "minimum": 0,
+      "title": "Start Line",
+      "type": "integer"
+    },
+    "text": {
+      "description": "Credential-redacted source text. The schema maxLength caps characters at 16,384; runtime validation separately caps the UTF-8 encoding at 16 KiB (16,384 bytes).",
+      "maxLength": 16384,
+      "title": "Text",
+      "type": "string"
+    },
+    "truncated": {
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "evidence_ref",
+    "disclosure_plan_id",
+    "item_id",
+    "anchor_ref",
+    "analysis_revision",
+    "projection_revision",
+    "source_revision",
+    "coordinate_space",
+    "text",
+    "byte_start",
+    "byte_end",
+    "byte_length",
+    "start_line",
+    "end_line",
+    "scoped_digest",
+    "redacted",
+    "truncated",
+    "source_map_relation",
+    "disclosure_committed_bytes",
+    "disclosure_remaining_bytes"
+  ],
+  "title": "SourceSlice",
+  "type": "object"
+}

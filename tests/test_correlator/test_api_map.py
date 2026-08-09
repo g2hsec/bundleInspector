@@ -1,5 +1,7 @@
 """Tests for API map output."""
 
+import json
+
 from bundleInspector.correlator.api_map import APIMapBuilder
 from bundleInspector.storage.models import (
     Category,
@@ -25,6 +27,7 @@ def _endpoint_finding(url: str, value: str) -> Finding:
             column=0,
         ),
         extracted_value=value,
+        value_type="api_endpoint",
     )
 
 
@@ -76,3 +79,47 @@ def test_template_and_concrete_id_merge_into_one_route():
 
     res = build_api_map(Report(findings=[_ep("/users/42", "GET"), _ep("/users/${uid}", "POST")]))
     assert sum(dom.total_endpoints for dom in res.domains.values()) == 1
+
+
+def test_client_route_inventory_is_not_reinterpreted_as_http_api() -> None:
+    route = _endpoint_finding("https://example.com/app.js", "/reports/export")
+    route.value_type = "client_route"
+    route.metadata = {
+        "framework": "static-catalog",
+        "kind": "route_catalog",
+    }
+
+    result = APIMapBuilder().build(Report(findings=[route]))
+
+    assert result == {}
+
+
+def test_dynamic_import_inventory_is_not_reinterpreted_as_http_api() -> None:
+    dynamic_import = _endpoint_finding(
+        "https://example.com/app.js",
+        "/reports/export",
+    )
+    dynamic_import.value_type = "dynamic_import"
+
+    result = APIMapBuilder().build(Report(findings=[dynamic_import]))
+
+    assert result == {}
+
+
+def test_finding_indexes_are_dashboard_opt_in_and_default_json_is_unchanged() -> None:
+    endpoint = _endpoint_finding(
+        "https://example.com/app.js",
+        "/api/users/42",
+    )
+    report = Report(findings=[endpoint])
+
+    default_builder = APIMapBuilder()
+    default_builder.build(report)
+    dashboard_builder = APIMapBuilder(include_finding_indexes=True)
+    dashboard_builder.build(report)
+
+    assert "finding_indexes" not in default_builder.to_json()
+    dashboard_leaf = json.loads(dashboard_builder.to_json())["(relative)"]["routes"][
+        "api"
+    ]["children"]["users"]["children"]["{id}"]
+    assert dashboard_leaf["finding_indexes"] == [0]

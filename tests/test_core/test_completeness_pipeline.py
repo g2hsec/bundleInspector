@@ -47,6 +47,10 @@ async def _noop(*_args: Any, **_kwargs: Any) -> None:
     return None
 
 
+async def _persist_ok(*_args: Any, **_kwargs: Any) -> bool:
+    return True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("scenario", "expected_reason"),
@@ -134,7 +138,7 @@ async def test_discovered_sourcemap_failure_is_promoted_to_completeness(
 def _slow_only_in_child(payload):
     if multiprocessing.current_process().name != "MainProcess":
         time.sleep(10)
-    return payload[0], True, [], None, [], []
+    return payload[0], True, [], None, None, [], []
 
 
 @pytest.mark.asyncio
@@ -497,7 +501,7 @@ async def test_correlation_cap_promotes_to_report_sarif_and_public_details(
         "truncated_candidates_unknown": 2,
     })
     monkeypatch.setattr(orchestrator.correlator, "correlate", lambda _findings: graph)
-    monkeypatch.setattr(orchestrator, "_persist_report", _noop)
+    monkeypatch.setattr(orchestrator, "_persist_report", _persist_ok)
     correlated = await orchestrator._stage_correlate([])
     report = await orchestrator._stage_report(
         ["https://example.com"],

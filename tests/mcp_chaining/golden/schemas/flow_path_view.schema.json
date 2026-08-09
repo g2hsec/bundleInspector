@@ -1,0 +1,337 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Revision-bound anchor a material claim resolves to (doc 09 sec. 5.1, MCP-AI-016).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "asset_ref": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "coordinate_space": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coordinate Space"
+        },
+        "finding_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding Id"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        },
+        "scoped_evidence_digest": {
+          "maxLength": 64,
+          "minLength": 32,
+          "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$",
+          "title": "Scoped Evidence Digest",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "scoped_evidence_digest"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "FlowEndpoint": {
+      "additionalProperties": false,
+      "description": "A flow source or sink: its kind and line, never a raw captured value.",
+      "properties": {
+        "attribute": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Attribute"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        },
+        "line": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Line"
+        },
+        "sink_source": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sink Source"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence_ref"
+      ],
+      "title": "FlowEndpoint",
+      "type": "object"
+    },
+    "FlowStep": {
+      "additionalProperties": false,
+      "description": "One ordered step along the data-flow path (a redacted human-readable description).",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "order": {
+          "minimum": 0,
+          "title": "Order",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "order",
+        "description",
+        "evidence_ref"
+      ],
+      "title": "FlowStep",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "An ordered source→sink flow path for one taint-flow finding (doc 09 sec. 9.2).",
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "direction": {
+      "title": "Direction",
+      "type": "string"
+    },
+    "evidence_ref": {
+      "$ref": "#/$defs/EvidenceRef"
+    },
+    "finding_ref": {
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Finding Ref",
+      "type": "string"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Cursor"
+    },
+    "returned": {
+      "minimum": 0,
+      "title": "Returned",
+      "type": "integer"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "sink": {
+      "$ref": "#/$defs/FlowEndpoint"
+    },
+    "source": {
+      "$ref": "#/$defs/FlowEndpoint"
+    },
+    "state": {
+      "title": "State",
+      "type": "string"
+    },
+    "step_count": {
+      "minimum": 0,
+      "title": "Step Count",
+      "type": "integer"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/FlowStep"
+      },
+      "maxItems": 8,
+      "title": "Steps",
+      "type": "array"
+    },
+    "total": {
+      "minimum": 0,
+      "title": "Total",
+      "type": "integer"
+    },
+    "truncated": {
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "evidence_ref",
+    "finding_ref",
+    "state",
+    "direction",
+    "source",
+    "sink",
+    "steps",
+    "step_count",
+    "total",
+    "returned",
+    "truncated"
+  ],
+  "title": "FlowPathView",
+  "type": "object"
+}

@@ -35,17 +35,31 @@ def test_react_createbrowserrouter_nested_join():
     assert secret.metadata["chunk"] == "./AdminSecret"
 
 
-def test_react_router_sensitive_severity():
+def test_react_router_sensitive_route_is_not_hidden_without_runtime_evidence():
     fs = _routes('createBrowserRouter([{path:"/admin",element:A},{path:"/login",element:L}]);')
     admin = [f for f in fs if f.extracted_value == "/admin"][0]
     login = [f for f in fs if f.extracted_value == "/login"][0]
-    assert admin.severity == Severity.MEDIUM and "hidden-candidate" in admin.tags
+    assert admin.severity == Severity.INFO
+    assert "sensitive-route" in admin.tags and "hidden-candidate" not in admin.tags
+    assert admin.metadata["sensitive"] is True
     assert login.severity == Severity.INFO
 
 
 def test_compiled_jsx_route_and_svg_reject():
     assert "/x" in _vals('jsx(Route,{path:"/x",element:E});')
     assert _routes("jsx('path',{d:'M0 0L10 10'});") == []
+
+
+def test_compiled_jsx_intrinsic_and_non_route_component_rejected():
+    assert _routes('jsx("a",{path:"/docs",children:"Docs"});') == []
+    assert _routes('jsx(Link,{path:"/docs",children:"Docs"});') == []
+
+
+def test_compiled_jsx_import_alias_and_route_wrapper_kept():
+    assert "/alias" in _vals(
+        'import {Route as R} from "react-router-dom"; jsx(R,{path:"/alias",element:E});'
+    )
+    assert "/private" in _vals('jsx(PrivateRoute,{path:"/private",element:E});')
 
 
 def test_vue_createrouter_unwrap_and_framework():

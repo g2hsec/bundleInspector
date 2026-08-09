@@ -1,0 +1,573 @@
+{
+  "$defs": {
+    "AnalysisCounts": {
+      "additionalProperties": false,
+      "properties": {
+        "assets": {
+          "minimum": 0,
+          "title": "Assets",
+          "type": "integer"
+        },
+        "clusters": {
+          "minimum": 0,
+          "title": "Clusters",
+          "type": "integer"
+        },
+        "correlations": {
+          "minimum": 0,
+          "title": "Correlations",
+          "type": "integer"
+        },
+        "findings": {
+          "minimum": 0,
+          "title": "Findings",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "findings",
+        "assets",
+        "correlations",
+        "clusters"
+      ],
+      "title": "AnalysisCounts",
+      "type": "object"
+    },
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "AnalysisStage": {
+      "description": "Closed, privacy-safe stage names shared by local and remote analysis.",
+      "enum": [
+        "analyze",
+        "classify",
+        "collect",
+        "correlate",
+        "crawl",
+        "download",
+        "normalize",
+        "parse",
+        "report",
+        "unknown"
+      ],
+      "title": "AnalysisStage",
+      "type": "string"
+    },
+    "AvailabilityState": {
+      "description": "Discriminated availability of an optional evidence component (doc 09 sec. 5.2).",
+      "enum": [
+        "available",
+        "not_collected",
+        "unavailable",
+        "redacted",
+        "truncated",
+        "failed"
+      ],
+      "title": "AvailabilityState",
+      "type": "string"
+    },
+    "CorrelationQuality": {
+      "additionalProperties": false,
+      "description": "Closed raw-free quality counters for the persisted correlation graph.",
+      "properties": {
+        "candidate_attempts": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Candidate Attempts"
+        },
+        "duplicate_dropped": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Duplicate Dropped"
+        },
+        "emitted": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Emitted"
+        },
+        "reason_code": {
+          "$ref": "#/$defs/ReasonCode"
+        },
+        "state": {
+          "enum": [
+            "complete",
+            "truncated",
+            "unavailable"
+          ],
+          "title": "State",
+          "type": "string"
+        },
+        "truncated_candidates": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated Candidates"
+        },
+        "truncated_candidates_lower_bound": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated Candidates Lower Bound"
+        },
+        "truncated_candidates_unknown": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated Candidates Unknown"
+        }
+      },
+      "required": [
+        "state",
+        "reason_code"
+      ],
+      "title": "CorrelationQuality",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Revision-bound anchor a material claim resolves to (doc 09 sec. 5.1, MCP-AI-016).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "asset_ref": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "coordinate_space": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coordinate Space"
+        },
+        "finding_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding Id"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        },
+        "scoped_evidence_digest": {
+          "maxLength": 64,
+          "minLength": 32,
+          "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$",
+          "title": "Scoped Evidence Digest",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "scoped_evidence_digest"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "FeatureAvailability": {
+      "additionalProperties": false,
+      "description": "Per-feature availability so reduced coverage is never mistaken for a clean result.",
+      "properties": {
+        "feature": {
+          "enum": [
+            "runtime_observation",
+            "source_slice",
+            "request_contract",
+            "flow_path",
+            "correlations",
+            "provenance",
+            "completeness",
+            "external_validation"
+          ],
+          "title": "Feature",
+          "type": "string"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/AvailabilityState"
+        }
+      },
+      "required": [
+        "feature",
+        "state"
+      ],
+      "title": "FeatureAvailability",
+      "type": "object"
+    },
+    "FinalizationState": {
+      "description": "Whether the report reached the canonical finalization point (doc 09 sec. 5.1 / 7.1).",
+      "enum": [
+        "canonical",
+        "legacy_pre_finalization"
+      ],
+      "title": "FinalizationState",
+      "type": "string"
+    },
+    "ReasonCode": {
+      "description": "Closed privacy-safe reasons emitted by passive DTOs and their wire envelopes.",
+      "enum": [
+        "analysis_mode_local",
+        "collector_evidence_complete",
+        "collector_evidence_incomplete",
+        "collector_evidence_unavailable",
+        "legacy_resume_runtime_observation_unknown",
+        "runtime_observation_marker_missing",
+        "runtime_observation_reason_unspecified",
+        "source_not_collected",
+        "request_contract_not_detected",
+        "flow_path_not_detected",
+        "correlations_not_detected",
+        "collaboration_tier_not_enabled",
+        "collaboration_evidence_not_collected",
+        "source_disclosure_not_provisioned",
+        "source_artifact_unavailable",
+        "provenance_not_available",
+        "provenance_incomplete",
+        "completeness_not_available",
+        "correlation_analysis_complete",
+        "correlation_graph_truncated",
+        "correlation_quality_marker_missing",
+        "correlation_quality_invalid",
+        "legacy_resume_correlation_quality_unknown",
+        "analysis_issue",
+        "retryable",
+        "no_sourcemap",
+        "PAGE_LIMIT",
+        "COMPLETENESS_ISSUE_LIMIT",
+        "HANDOFF_HISTORY_LIMIT",
+        "SOURCE_SLICE_LIMIT",
+        "GRAPH_LIMIT",
+        "REQUEST_CONTRACT_LIMIT",
+        "REQUEST_CONTRACT_NAME_LIMIT",
+        "REQUEST_CONTRACT_SOURCE_LIMIT",
+        "REQUEST_CONTRACT_NOTE_LIMIT",
+        "FLOW_DEPTH_LIMIT",
+        "TOTAL_NOT_COMPUTED",
+        "SOURCE_EXTENT_NOT_DISCLOSED",
+        "REQUEST_CONTRACT_SOURCE_EXTENT_NOT_COMPUTED",
+        "COMPLETENESS_NOT_REPORTED"
+      ],
+      "title": "ReasonCode",
+      "type": "string"
+    },
+    "StageCompleteness": {
+      "additionalProperties": false,
+      "description": "Per-stage completeness with a stable reason and affected count.",
+      "properties": {
+        "affected_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Affected Count"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stage": {
+          "$ref": "#/$defs/AnalysisStage"
+        },
+        "state": {
+          "$ref": "#/$defs/AvailabilityState"
+        }
+      },
+      "required": [
+        "stage",
+        "state"
+      ],
+      "title": "StageCompleteness",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Describes an analysis without loading all findings (doc 09 sec. 7.2 MCP-AI-010, sec. 9.2).",
+  "properties": {
+    "correlation_quality": {
+      "$ref": "#/$defs/CorrelationQuality"
+    },
+    "correlator_identities": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "title": "Correlator Identities",
+      "type": "array"
+    },
+    "counts": {
+      "$ref": "#/$defs/AnalysisCounts"
+    },
+    "evidence_ref": {
+      "$ref": "#/$defs/EvidenceRef"
+    },
+    "feature_availability": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/FeatureAvailability"
+      },
+      "title": "Feature Availability",
+      "type": "array"
+    },
+    "finalization_state": {
+      "$ref": "#/$defs/FinalizationState"
+    },
+    "parser_identities": {
+      "default": [],
+      "items": {
+        "enum": [
+          "acorn",
+          "esprima",
+          "esprima-normalized",
+          "pyjsparser",
+          "regex",
+          "tree-sitter",
+          "tree-sitter-javascript",
+          "tree-sitter-jsx",
+          "tree-sitter-typescript",
+          "tree-sitter-tsx"
+        ],
+        "type": "string"
+      },
+      "maxItems": 10,
+      "title": "Parser Identities",
+      "type": "array"
+    },
+    "ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "rule_identities": {
+      "default": [],
+      "items": {
+        "maxLength": 100,
+        "minLength": 1,
+        "type": "string"
+      },
+      "maxItems": 1000,
+      "title": "Rule Identities",
+      "type": "array"
+    },
+    "rule_identities_total": {
+      "minimum": 0,
+      "title": "Rule Identities Total",
+      "type": "integer"
+    },
+    "rule_identities_truncated": {
+      "default": false,
+      "title": "Rule Identities Truncated",
+      "type": "boolean"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "stage_completeness": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/StageCompleteness"
+      },
+      "title": "Stage Completeness",
+      "type": "array"
+    }
+  },
+  "required": [
+    "ref",
+    "evidence_ref",
+    "finalization_state",
+    "counts",
+    "rule_identities_total",
+    "correlation_quality"
+  ],
+  "title": "AnalysisManifest",
+  "type": "object"
+}

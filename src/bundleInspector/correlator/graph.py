@@ -9,9 +9,16 @@ import posixpath
 import sys
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import PurePosixPath
+from types import FrameType
 from typing import Any, TypeVar, cast
 
+from bundleInspector.core.finding_semantics import (
+    is_network_request_finding,
+    is_replayable_http_finding,
+)
 from bundleInspector.correlator.cluster import ClusterBuilder, canonicalize_origin
 from bundleInspector.correlator.edges import (
     create_call_chain_edge,
@@ -37,6 +44,73 @@ from bundleInspector.storage.models import (
 # A->B and B->A are distinct, so their orientation is preserved in the dedup key.
 _SYMMETRIC_EDGE_TYPES = frozenset({EdgeType.SAME_FILE, EdgeType.CONFIG, EdgeType.ENV})
 _T = TypeVar("_T")
+_DEFAULT_TRAVERSAL_WORK_LIMIT = 4096
+_AssetKey = tuple[str, str]
+
+
+@dataclass
+class _TraversalBudget:
+    """One deterministic per-root traversal budget and its coverage accounting."""
+
+    name: str
+    pass_name: str
+    max_work: int
+    work: int = 0
+    max_frontier: int = 0
+    cycle_skipped: int = 0
+    depth_cap_hits: int = 0
+    depth_frontier_dropped: int = 0
+    path_cap_hits: int = 0
+    path_candidates_dropped: int = 0
+    work_cap_hits: int = 0
+    work_frontier_dropped_lower_bound: int = 0
+    exhausted: bool = False
+
+    def observe_frontier(self, size: int) -> None:
+        self.max_frontier = max(self.max_frontier, max(0, size))
+
+    def consume(self, *, frontier_lower_bound: int = 1) -> bool:
+        """Consume one candidate evaluation, failing before work exceeds the hard limit."""
+        if self.exhausted:
+            return False
+        if self.work < self.max_work:
+            self.work += 1
+            return True
+        self.exhausted = True
+        self.work_cap_hits += 1
+        self.work_frontier_dropped_lower_bound += max(1, frontier_lower_bound)
+        return False
+
+    def consume_span(self, candidate_count: int) -> bool:
+        """Consume an ordered candidate span without changing cap accounting semantics."""
+        if candidate_count <= 0:
+            return True
+        if self.exhausted:
+            return False
+        remaining = self.max_work - self.work
+        if candidate_count <= remaining:
+            self.work += candidate_count
+            return True
+        self.work = self.max_work
+        self.exhausted = True
+        self.work_cap_hits += 1
+        self.work_frontier_dropped_lower_bound += candidate_count - remaining
+        return False
+
+    def note_cycle(self) -> None:
+        self.cycle_skipped += 1
+
+    def note_depth_cap(self, frontier_dropped: int) -> None:
+        if frontier_dropped <= 0:
+            return
+        self.depth_cap_hits += 1
+        self.depth_frontier_dropped += frontier_dropped
+
+    def note_path_cap(self, candidates_dropped: int = 1) -> None:
+        if candidates_dropped <= 0:
+            return
+        self.path_cap_hits += 1
+        self.path_candidates_dropped += candidates_dropped
 
 
 class _TelemetryEdgeCap(int):
@@ -98,8 +172,23 @@ class CorrelationGraph:
             "truncated_candidates_unknown": 0,
             "capped_passes": {},
             "passes": {},
+            "traversal": {
+                "roots": 0,
+                "work": 0,
+                "work_limit_per_root": 0,
+                "max_frontier": 0,
+                "cycle_skipped": 0,
+                "depth_cap_hits": 0,
+                "depth_frontier_dropped": 0,
+                "path_cap_hits": 0,
+                "path_candidates_dropped": 0,
+                "work_cap_hits": 0,
+                "work_frontier_dropped_lower_bound": 0,
+                "by_traversal": {},
+            },
         }
-        self._last_cap_markers: dict[str, int] = {}
+        self._last_cap_markers: dict[tuple[str, str], int] = {}
+        self._traversal_sequence = 0
 
     def _pass_stats(self, pass_name: str) -> dict[str, int]:
         passes = self.telemetry["passes"]
@@ -133,33 +222,109 @@ class CorrelationGraph:
         self,
         pass_name: str,
         truncated_candidates: int | None = None,
+        *,
+        unknown_lower_bound: int = 1,
+        cap_key: str = "edge",
     ) -> None:
         """Record truncation separately from candidates actually evaluated by ``add_edge``.
 
         When a pass can supply its full candidate cardinality, ``truncated_candidates`` is exact.
-        Otherwise telemetry records a one-candidate lower bound and increments the unknown counter.
+        Otherwise telemetry records the proven frontier lower bound in the unknown counter; the
+        undiscovered descendants behind that frontier are intentionally not guessed.
         """
         stats = self._pass_stats(pass_name)
         marker = stats["emitted"] + stats["duplicate_dropped"]
-        if self._last_cap_markers.get(pass_name) == marker:
+        marker_key = (pass_name, cap_key)
+        if self._last_cap_markers.get(marker_key) == marker:
             return
         if truncated_candidates == 0:
             return
-        self._last_cap_markers[pass_name] = marker
-        lower_bound = truncated_candidates if truncated_candidates is not None else 1
+        self._last_cap_markers[marker_key] = marker
+        lower_bound = (
+            truncated_candidates
+            if truncated_candidates is not None
+            else max(1, unknown_lower_bound)
+        )
         self.telemetry["cap_dropped"] += lower_bound
         self.telemetry["truncated_candidates_lower_bound"] += lower_bound
         stats["cap_dropped"] += lower_bound
         stats["truncated_candidates_lower_bound"] += lower_bound
         if truncated_candidates is None:
-            self.telemetry["truncated_candidates_unknown"] += 1
-            stats["truncated_candidates_unknown"] += 1
+            self.telemetry["truncated_candidates_unknown"] += lower_bound
+            stats["truncated_candidates_unknown"] += lower_bound
         else:
             self.telemetry["truncated_candidates"] += truncated_candidates
             stats["truncated_candidates"] += truncated_candidates
         capped_passes = self.telemetry["capped_passes"]
         assert isinstance(capped_passes, dict)
         capped_passes[pass_name] = capped_passes.get(pass_name, 0) + 1
+
+    def note_traversal(self, budget: _TraversalBudget) -> None:
+        """Merge one root traversal into stable telemetry and graph completeness counters."""
+        raw = self.telemetry["traversal"]
+        assert isinstance(raw, dict)
+        raw["roots"] += 1
+        raw["work"] += budget.work
+        raw["work_limit_per_root"] = max(raw["work_limit_per_root"], budget.max_work)
+        raw["max_frontier"] = max(raw["max_frontier"], budget.max_frontier)
+        for name in (
+            "cycle_skipped",
+            "depth_cap_hits",
+            "depth_frontier_dropped",
+            "path_cap_hits",
+            "path_candidates_dropped",
+            "work_cap_hits",
+            "work_frontier_dropped_lower_bound",
+        ):
+            raw[name] += getattr(budget, name)
+
+        by_traversal = raw["by_traversal"]
+        assert isinstance(by_traversal, dict)
+        stats = by_traversal.setdefault(
+            budget.name,
+            {
+                "roots": 0,
+                "work": 0,
+                "work_limit_per_root": budget.max_work,
+                "max_frontier": 0,
+                "cycle_skipped": 0,
+                "depth_cap_hits": 0,
+                "depth_frontier_dropped": 0,
+                "path_cap_hits": 0,
+                "path_candidates_dropped": 0,
+                "work_cap_hits": 0,
+                "work_frontier_dropped_lower_bound": 0,
+            },
+        )
+        stats["roots"] += 1
+        stats["work"] += budget.work
+        stats["work_limit_per_root"] = max(stats["work_limit_per_root"], budget.max_work)
+        stats["max_frontier"] = max(stats["max_frontier"], budget.max_frontier)
+        for name in (
+            "cycle_skipped",
+            "depth_cap_hits",
+            "depth_frontier_dropped",
+            "path_cap_hits",
+            "path_candidates_dropped",
+            "work_cap_hits",
+            "work_frontier_dropped_lower_bound",
+        ):
+            stats[name] += getattr(budget, name)
+
+        self._traversal_sequence += 1
+        exact_dropped = budget.depth_frontier_dropped + budget.path_candidates_dropped
+        if exact_dropped:
+            self.note_cap(
+                budget.pass_name,
+                truncated_candidates=exact_dropped,
+                cap_key=f"traversal:{self._traversal_sequence}:exact",
+            )
+        if budget.work_frontier_dropped_lower_bound:
+            self.note_cap(
+                budget.pass_name,
+                unknown_lower_bound=budget.work_frontier_dropped_lower_bound,
+                cap_key=f"traversal:{self._traversal_sequence}:work",
+            )
 
     def add_edge(self, edge: Edge, *, pass_name: str | None = None) -> None:
         """Add an edge to the graph, deduplicating identical relations.
@@ -219,6 +384,7 @@ class CorrelationGraph:
                 target_finding_id=edge.target_id,
                 confidence=edge.confidence,
                 reasoning=edge.reasoning,
+                metadata=dict(edge.metadata) if edge.metadata else {},
             )
             for edge in self.edges
         ]
@@ -229,10 +395,24 @@ class Correlator:
     Build correlations between findings.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        traversal_work_limit: int = _DEFAULT_TRAVERSAL_WORK_LIMIT,
+    ) -> None:
+        if (
+            isinstance(traversal_work_limit, bool)
+            or not isinstance(traversal_work_limit, int)
+            or traversal_work_limit < 1
+        ):
+            raise ValueError("traversal_work_limit must be a positive integer")
         self._cluster_builder = ClusterBuilder()
         self._correlation_cache: dict[tuple[object, ...], object] | None = None
         self._ambiguous_import_resolutions: set[tuple[str, str, tuple[str, ...]]] = set()
+        self._active_graph: CorrelationGraph | None = None
+        self._active_traversals: list[_TraversalBudget] = []
+        self._traversal_work_limit = traversal_work_limit
+        self._finding_priorities: dict[str, tuple[int, int, int]] = {}
 
     @staticmethod
     def _finding_sort_key(f: Finding) -> tuple:
@@ -249,6 +429,7 @@ class Correlator:
         )
         return (
             (getattr(ev, "file_url", "") or "") if ev else "",
+            (getattr(ev, "file_hash", "") or "") if ev else "",
             (getattr(ev, "line", 0) or 0) if ev else 0,
             (getattr(ev, "column", 0) or 0) if ev else 0,
             getattr(cat, "value", "") if cat is not None else "",
@@ -277,22 +458,41 @@ class Correlator:
         graph = CorrelationGraph()
         self._correlation_cache = {}
         self._ambiguous_import_resolutions = set()
+        self._active_graph = graph
+        self._active_traversals = []
 
         # DQ-G02: process findings in a deterministic content order so the correlation output -- which
         # the per-pass edge caps make order-sensitive -- does not depend on the CALLER's finding order
         # (reversing it previously flipped which related edges/risk survived the cap). A local copy;
         # the caller's list is not reordered.
         findings = sorted(findings, key=self._finding_sort_key)
+        severity_order = {
+            Severity.CRITICAL: 4,
+            Severity.HIGH: 3,
+            Severity.MEDIUM: 2,
+            Severity.LOW: 1,
+            Severity.INFO: 0,
+        }
+        confidence_order = {"high": 3, "medium": 2, "low": 1}
+        self._finding_priorities = {
+            finding.id: (
+                int(finding.metadata.get("confirmed") is True),
+                severity_order.get(finding.severity, 0),
+                confidence_order.get(finding.confidence.value, 0),
+            )
+            for finding in findings
+        }
         for finding in findings:
             finding.cluster_id = None
 
         try:
             # Index findings by various attributes
             by_file = self._group_by_file(findings)
+            by_asset = self._group_by_asset(findings)
             by_base_url = self._group_by_base_url(findings)
 
             # Create same-file edges
-            for file_url, file_findings in by_file.items():
+            for (file_url, _file_hash), file_findings in by_asset.items():
                 self._add_same_file_edges(graph, file_findings, file_url)
 
             # Create config edges (same base URL)
@@ -330,20 +530,20 @@ class Correlator:
             self._add_load_context_execution_call_chain_edges(graph, by_file)
             self._add_load_context_runtime_execution_scope_call_graph_edges(graph, by_file)
             self._add_load_context_runtime_execution_call_graph_edges(graph, by_file)
-            self._add_load_context_scope_call_chain_edges(graph, by_file)
-            self._add_load_context_call_chain_edges(graph, by_file)
+            self._add_load_context_scope_call_chain_edges(graph, by_asset)
+            self._add_load_context_call_chain_edges(graph, by_file, by_asset)
 
             # Create call-graph edges
-            self._add_call_graph_edges(graph, by_file)
+            self._add_call_graph_edges(graph, by_asset)
 
             # Create inter-module imported-call edges
-            self._add_inter_module_call_edges(graph, by_file)
+            self._add_inter_module_call_edges(graph, by_file, by_asset)
 
             # Create secret-endpoint edges
-            self._add_secret_endpoint_edges(graph, findings)
+            self._add_secret_endpoint_edges(graph, by_asset)
 
             # Light taint: connect an upload surface / response field to a DOM src/href sink
-            self._add_taint_chain_edges(graph, by_file)
+            self._add_taint_chain_edges(graph, by_asset)
 
             # Build clusters
             graph.clusters = self._cluster_builder.build(findings)
@@ -376,6 +576,9 @@ class Correlator:
             return graph
         finally:
             self._correlation_cache = None
+            self._active_graph = None
+            self._active_traversals = []
+            self._finding_priorities = {}
 
     def _cache_result(
         self,
@@ -389,6 +592,47 @@ class Correlator:
         if key not in cache:
             cache[key] = factory()
         return cast(_T, cache[key])
+
+    @staticmethod
+    def _nearest_correlation_pass() -> str:
+        """Return the closest fixed `_add_*` consumer without exposing input-derived text."""
+        frame: FrameType | None = sys._getframe(1)
+        while frame is not None:
+            name = frame.f_code.co_name
+            if name.startswith("_add_"):
+                return name
+            frame = frame.f_back
+        return "_add_runtime_execution_graph_edges"
+
+    @contextmanager
+    def _traversal_scope(self, name: str) -> Iterator[_TraversalBudget]:
+        """Apply one shared hard budget to a root traversal and all same-kind recursion."""
+        if self._active_traversals and self._active_traversals[-1].name == name:
+            yield self._active_traversals[-1]
+            return
+
+        budget = _TraversalBudget(
+            name=name,
+            pass_name=self._nearest_correlation_pass(),
+            max_work=self._traversal_work_limit,
+        )
+        self._active_traversals.append(budget)
+        try:
+            yield budget
+        finally:
+            popped = self._active_traversals.pop()
+            assert popped is budget
+            if self._active_graph is not None:
+                self._active_graph.note_traversal(budget)
+
+    def _active_traversal(self) -> _TraversalBudget | None:
+        return self._active_traversals[-1] if self._active_traversals else None
+
+    def _edge_priority(self, edge: Edge) -> tuple[int, int, int]:
+        return max(
+            self._finding_priorities.get(edge.source_id, (0, 0, 0)),
+            self._finding_priorities.get(edge.target_id, (0, 0, 0)),
+        )
 
     def _emit_fair_edges(
         self,
@@ -404,23 +648,50 @@ class Correlator:
         materializing the Cartesian products that the cap exists to bound.
         """
         pass_name = sys._getframe(1).f_code.co_name
-        max_edges = graph.edge_cap(limit, pass_name=pass_name)
-        active: deque[tuple[str, Iterator[Edge]]] = deque(
-            (partition_key, iter(candidates))
-            for partition_key, candidates in sorted(partitions, key=lambda item: item[0])
-        )
-        count = 0
-        while active:
-            partition_key, candidates = active.popleft()
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError("limit must be a non-negative integer")
+        active: list[tuple[str, Iterator[Edge], Edge]] = []
+        for partition_key, raw_candidates in sorted(partitions, key=lambda item: item[0]):
+            candidates = iter(raw_candidates)
             try:
                 edge = next(candidates)
             except StopIteration:
                 continue
-            if count >= max_edges:
+            active.append((partition_key, candidates, edge))
+
+        count = 0
+        while active:
+            active.sort(
+                key=lambda item: (
+                    tuple(-component for component in self._edge_priority(item[2])),
+                    item[0],
+                )
+            )
+            next_round: list[tuple[str, Iterator[Edge], Edge]] = []
+            for index, (partition_key, candidates, edge) in enumerate(active):
+                if count >= limit:
+                    known_frontier = len(active) - index + len(next_round)
+                    graph.note_cap(
+                        pass_name,
+                        unknown_lower_bound=known_frontier,
+                        cap_key=f"fair-frontier:{count}",
+                    )
+                    return
+                graph.add_edge(edge, pass_name=pass_name)
+                count += 1
+                try:
+                    next_edge = next(candidates)
+                except StopIteration:
+                    continue
+                next_round.append((partition_key, candidates, next_edge))
+            active = next_round
+            if count >= limit and active:
+                graph.note_cap(
+                    pass_name,
+                    unknown_lower_bound=len(active),
+                    cap_key=f"fair-frontier:{count}",
+                )
                 return
-            graph.add_edge(edge, pass_name=pass_name)
-            count += 1
-            active.append((partition_key, candidates))
 
     @staticmethod
     def _compound_partition_key(*components: str) -> str:
@@ -440,6 +711,19 @@ class Correlator:
 
         return groups
 
+    def _group_by_asset(
+        self,
+        findings: list[Finding],
+    ) -> dict[_AssetKey, list[Finding]]:
+        """Group findings by the static asset version that produced them."""
+        groups: dict[_AssetKey, list[Finding]] = defaultdict(list)
+
+        for finding in findings:
+            evidence = finding.evidence
+            groups[(evidence.file_url, evidence.file_hash)].append(finding)
+
+        return groups
+
     def _group_by_base_url(
         self,
         findings: list[Finding],
@@ -448,7 +732,7 @@ class Correlator:
         groups: dict[str, list[Finding]] = defaultdict(list)
 
         for finding in findings:
-            if finding.category == Category.ENDPOINT:
+            if is_replayable_http_finding(finding):
                 base = canonicalize_origin(finding.extracted_value)
                 if base:
                     groups[base].append(finding)
@@ -512,26 +796,20 @@ class Correlator:
         by_file: dict[str, list[Finding]],
     ) -> None:
         """Add edges for findings connected by imports between files."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        direct_edges = self._build_direct_dependency_edges(by_file)
 
         def candidates_for(file_url: str, source_findings: list[Finding]) -> Iterator[Edge]:
-            imports = self._collect_imports(source_findings)
-            for import_source in sorted(imports):
-                target_urls = self._resolve_import_targets(
-                    import_source,
-                    file_url,
-                    file_aliases,
-                )
-                for target_url in target_urls:
-                    target_findings = by_file[target_url]
-
-                    for source_finding in source_findings:
-                        for target_finding in target_findings:
-                            yield create_import_edge(
-                                source_finding.id,
-                                target_finding.id,
-                                import_source,
-                            )
+            for target_url, import_source in direct_edges.get(file_url, []):
+                if import_source.startswith("dynamic:"):
+                    continue
+                target_findings = by_file[target_url]
+                for source_finding in source_findings:
+                    for target_finding in target_findings:
+                        yield create_import_edge(
+                            source_finding.id,
+                            target_finding.id,
+                            import_source,
+                        )
 
         self._emit_fair_edges(
             graph,
@@ -547,26 +825,20 @@ class Correlator:
         by_file: dict[str, list[Finding]],
     ) -> None:
         """Add edges for findings connected by dynamic imports between files."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        direct_edges = self._build_direct_dependency_edges(by_file)
 
         def candidates_for(file_url: str, source_findings: list[Finding]) -> Iterator[Edge]:
-            dynamic_imports = self._collect_dynamic_imports(source_findings)
-            for import_source in sorted(dynamic_imports):
-                target_urls = self._resolve_import_targets(
-                    import_source,
-                    file_url,
-                    file_aliases,
-                )
-                for target_url in target_urls:
-                    target_findings = by_file[target_url]
-
-                    for source_finding in source_findings:
-                        for target_finding in target_findings:
-                            yield create_import_edge(
-                                source_finding.id,
-                                target_finding.id,
-                                f"dynamic:{import_source}",
-                            )
+            for target_url, import_source in direct_edges.get(file_url, []):
+                if not import_source.startswith("dynamic:"):
+                    continue
+                target_findings = by_file[target_url]
+                for source_finding in source_findings:
+                    for target_finding in target_findings:
+                        yield create_import_edge(
+                            source_finding.id,
+                            target_finding.id,
+                            import_source,
+                        )
 
         self._emit_fair_edges(
             graph,
@@ -1631,7 +1903,10 @@ class Correlator:
     ) -> None:
         """Add runtime edges for same-file call chains inside runtime-reached modules."""
         file_load_contexts = self._build_file_load_contexts(by_file) if include_load_context else {}
-        scope_target_cache: dict[tuple[str, str], list[tuple[Finding, list[str]]]] = {}
+        scope_target_cache: dict[
+            tuple[str, str, str],
+            list[tuple[Finding, list[str]]],
+        ] = {}
 
         def candidates_for(
             source_url: str,
@@ -1653,43 +1928,51 @@ class Correlator:
                 if not intermediate_findings:
                     continue
 
-                intermediate_scopes = sorted(
-                    {
-                        (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-                        for finding in intermediate_findings
-                    }
-                )
-                if not intermediate_scopes:
-                    continue
-
-                for intermediate_scope in intermediate_scopes:
-                    cache_key = (intermediate_url, intermediate_scope)
-                    if cache_key not in scope_target_cache:
-                        scope_target_cache[cache_key] = self._resolve_intra_module_call_targets(
-                            intermediate_findings,
+                for (
+                    _asset_url,
+                    intermediate_hash,
+                ), asset_findings in self._group_by_asset(intermediate_findings).items():
+                    intermediate_scopes = sorted(
+                        {
+                            (finding.metadata.get("enclosing_scope") or "global").strip()
+                            or "global"
+                            for finding in asset_findings
+                        }
+                    )
+                    for intermediate_scope in intermediate_scopes:
+                        cache_key = (
+                            intermediate_url,
+                            intermediate_hash,
                             intermediate_scope,
                         )
-
-                    for target_finding, target_chain in scope_target_cache[cache_key]:
-                        if target_finding.evidence.file_url == source_url:
-                            continue
-                        for path_chain in path_chains:
-                            context_suffix = " -> ".join(
-                                [*path_chain, intermediate_scope, *target_chain]
-                            )
-                            context = (
-                                f"{context_prefix}:{load_context} -> {context_suffix}"
-                                if include_load_context
-                                else f"{context_prefix}:{source_url} -> {context_suffix}"
-                            )
-                            for source_finding in source_findings:
-                                if source_finding.id == target_finding.id:
-                                    continue
-                                yield create_runtime_edge(
-                                    source_finding.id,
-                                    target_finding.id,
-                                    context,
+                        if cache_key not in scope_target_cache:
+                            scope_target_cache[cache_key] = (
+                                self._resolve_intra_module_call_targets(
+                                    asset_findings,
+                                    intermediate_scope,
                                 )
+                            )
+
+                        for target_finding, target_chain in scope_target_cache[cache_key]:
+                            if target_finding.evidence.file_url == source_url:
+                                continue
+                            for path_chain in path_chains:
+                                context_suffix = " -> ".join(
+                                    [*path_chain, intermediate_scope, *target_chain]
+                                )
+                                context = (
+                                    f"{context_prefix}:{load_context} -> {context_suffix}"
+                                    if include_load_context
+                                    else f"{context_prefix}:{source_url} -> {context_suffix}"
+                                )
+                                for source_finding in source_findings:
+                                    if source_finding.id == target_finding.id:
+                                        continue
+                                    yield create_runtime_edge(
+                                        source_finding.id,
+                                        target_finding.id,
+                                        context,
+                                    )
 
         partitions = (
             (
@@ -1714,7 +1997,7 @@ class Correlator:
     def _add_call_graph_edges(
         self,
         graph: CorrelationGraph,
-        by_file: dict[str, list[Finding]],
+        by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Add edges for findings connected through intra-file function call graphs."""
         def candidates_for(file_findings: list[Finding]) -> Iterator[Edge]:
@@ -1752,8 +2035,11 @@ class Correlator:
         self._emit_fair_edges(
             graph,
             (
-                (file_url, candidates_for(by_file[file_url]))
-                for file_url in sorted(by_file)
+                (
+                    self._compound_partition_key(*asset_key),
+                    candidates_for(by_asset[asset_key]),
+                )
+                for asset_key in sorted(by_asset)
             ),
         )
 
@@ -1761,23 +2047,29 @@ class Correlator:
         self,
         graph: CorrelationGraph,
         by_file: dict[str, list[Finding]],
+        by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Add call-chain edges for imported symbols actually invoked by scope."""
         file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
-        scope_target_cache: dict[tuple[str, str], list[tuple[Finding, list[str]]]] = {}
+        scope_target_cache: dict[
+            tuple[str, str, str],
+            list[tuple[Finding, list[str]]],
+        ] = {}
 
-        def candidates_for(file_url: str, source_findings: list[Finding]) -> Iterator[Edge]:
+        def candidates_for(asset_key: _AssetKey, source_findings: list[Finding]) -> Iterator[Edge]:
+            file_url, file_hash = asset_key
             for source_finding in source_findings:
                 source_scope = (
                     source_finding.metadata.get("enclosing_scope") or "global"
                 ).strip() or "global"
-                cache_key = (file_url, source_scope)
+                cache_key = (file_url, file_hash, source_scope)
                 if cache_key not in scope_target_cache:
                     scope_target_cache[cache_key] = self._resolve_inter_module_call_targets(
                         file_url,
                         source_scope,
                         by_file,
                         file_aliases,
+                        file_hash=file_hash,
                     )
 
                 for target_finding, target_chain in scope_target_cache[cache_key]:
@@ -1792,8 +2084,11 @@ class Correlator:
         self._emit_fair_edges(
             graph,
             (
-                (file_url, candidates_for(file_url, by_file[file_url]))
-                for file_url in sorted(by_file)
+                (
+                    self._compound_partition_key(*asset_key),
+                    candidates_for(asset_key, by_asset[asset_key]),
+                )
+                for asset_key in sorted(by_asset)
             ),
         )
 
@@ -1801,31 +2096,44 @@ class Correlator:
         self,
         graph: CorrelationGraph,
         by_file: dict[str, list[Finding]],
+        by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Add runtime edges for load-context-rooted imported call chains."""
         file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
-        file_load_contexts = self._build_file_load_contexts(by_file)
-        scope_target_cache: dict[tuple[str, str], list[tuple[Finding, list[str]]]] = {}
+        asset_load_contexts = {
+            asset_key: {
+                load_context
+                for finding in asset_findings
+                if (load_context := (finding.metadata.get("load_context") or "").strip())
+            }
+            for asset_key, asset_findings in by_asset.items()
+        }
+        scope_target_cache: dict[
+            tuple[str, str, str],
+            list[tuple[Finding, list[str]]],
+        ] = {}
 
         def candidates_for(
-            file_url: str,
+            asset_key: _AssetKey,
             load_context: str,
             source_findings: list[Finding],
         ) -> Iterator[Edge]:
             if not source_findings:
                 return
 
+            file_url, file_hash = asset_key
             for source_finding in source_findings:
                 source_scope = (
                     source_finding.metadata.get("enclosing_scope") or "global"
                 ).strip() or "global"
-                cache_key = (file_url, source_scope)
+                cache_key = (file_url, file_hash, source_scope)
                 if cache_key not in scope_target_cache:
                     scope_target_cache[cache_key] = self._resolve_inter_module_call_targets(
                         file_url,
                         source_scope,
                         by_file,
                         file_aliases,
+                        file_hash=file_hash,
                     )
 
                 for target_finding, target_chain in scope_target_cache[cache_key]:
@@ -1842,21 +2150,28 @@ class Correlator:
             graph,
             (
                 (
-                    self._compound_partition_key(file_url, load_context),
-                    candidates_for(file_url, load_context, by_file[file_url]),
+                    self._compound_partition_key(*asset_key, load_context),
+                    candidates_for(asset_key, load_context, by_asset[asset_key]),
                 )
-                for file_url in sorted(by_file)
-                for load_context in sorted(file_load_contexts.get(file_url, set()))
+                for asset_key in sorted(by_asset)
+                for load_context in sorted(asset_load_contexts.get(asset_key, set()))
             ),
         )
 
     def _add_load_context_scope_call_chain_edges(
         self,
         graph: CorrelationGraph,
-        by_file: dict[str, list[Finding]],
+        by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Add runtime edges for same-file transitive call chains inside load-context root files."""
-        file_load_contexts = self._build_file_load_contexts(by_file)
+        asset_load_contexts = {
+            asset_key: {
+                load_context
+                for finding in asset_findings
+                if (load_context := (finding.metadata.get("load_context") or "").strip())
+            }
+            for asset_key, asset_findings in by_asset.items()
+        }
 
         def candidates_for(
             file_url: str,
@@ -1905,28 +2220,24 @@ class Correlator:
             graph,
             (
                 (
-                    self._compound_partition_key(file_url, load_context),
-                    candidates_for(file_url, load_context, by_file[file_url]),
+                    self._compound_partition_key(*asset_key, load_context),
+                    candidates_for(asset_key[0], load_context, by_asset[asset_key]),
                 )
-                for file_url in sorted(by_file)
-                for load_context in sorted(file_load_contexts.get(file_url, set()))
+                for asset_key in sorted(by_asset)
+                for load_context in sorted(asset_load_contexts.get(asset_key, set()))
             ),
         )
 
     def _add_secret_endpoint_edges(
         self,
         graph: CorrelationGraph,
-        findings: list[Finding],
+        by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Add edges between secrets and endpoints in same file."""
-        by_file: dict[str, list[Finding]] = defaultdict(list)
-        for finding in findings:
-            by_file[finding.evidence.file_url].append(finding)
-
         def candidates_for(file_findings: list[Finding]) -> Iterator[Edge]:
             secrets = [finding for finding in file_findings if finding.category == Category.SECRET]
             endpoints = [
-                finding for finding in file_findings if finding.category == Category.ENDPOINT
+                finding for finding in file_findings if is_network_request_finding(finding)
             ]
             for secret in secrets:
                 for endpoint in endpoints:
@@ -1950,8 +2261,11 @@ class Correlator:
         self._emit_fair_edges(
             graph,
             (
-                (file_url, candidates_for(by_file[file_url]))
-                for file_url in sorted(by_file)
+                (
+                    self._compound_partition_key(*asset_key),
+                    candidates_for(by_asset[asset_key]),
+                )
+                for asset_key in sorted(by_asset)
             ),
         )
 
@@ -1989,7 +2303,7 @@ class Correlator:
     def _add_taint_chain_edges(
         self,
         graph: CorrelationGraph,
-        by_file: dict[str, list[Finding]],
+        by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Light taint correlation: within one asset, connect a file-upload surface (or an
         upload/file/image endpoint) to a DOM `src`/`href`/`on*` sink whose interpolated value
@@ -2002,7 +2316,7 @@ class Correlator:
             for f in file_findings:
                 if f.category == Category.UPLOAD:
                     sources.append(f)
-                elif f.category == Category.ENDPOINT:
+                elif is_replayable_http_finding(f):
                     v = (f.extracted_value or "").lower()
                     if any(h in v for h in self._TAINT_UPLOAD_EP_HINTS):
                         sources.append(f)
@@ -2048,8 +2362,11 @@ class Correlator:
         self._emit_fair_edges(
             graph,
             (
-                (file_url, candidates_for(by_file[file_url]))
-                for file_url in sorted(by_file)
+                (
+                    self._compound_partition_key(*asset_key),
+                    candidates_for(by_asset[asset_key]),
+                )
+                for asset_key in sorted(by_asset)
             ),
         )
 
@@ -2307,17 +2624,54 @@ class Correlator:
         by_file: dict[str, list[Finding]],
         file_aliases: dict[str, set[str]],
         max_depth: int = 3,
-        visited: set[tuple[str, str]] | None = None,
+        visited: set[tuple[str, str, str]] | None = None,
         requested_symbol: str = "",
         requested_export: str = "",
         requested_member_access: bool = False,
+        file_hash: str | None = None,
     ) -> list[tuple[Finding, list[str]]]:
         """Resolve directly and transitively reachable cross-module call targets."""
         visited_key = tuple(sorted(visited or set()))
+
+        def resolve() -> list[tuple[Finding, list[str]]]:
+            with self._traversal_scope("inter_module_call") as _budget:
+                variant_hashes = (
+                    [file_hash]
+                    if file_hash is not None
+                    else sorted(
+                        {
+                            finding.evidence.file_hash
+                            for finding in by_file.get(file_url, [])
+                        }
+                    )
+                )
+                resolved: dict[str, tuple[Finding, list[list[str]]]] = {}
+                for variant_hash in variant_hashes:
+                    targets = self._resolve_inter_module_call_targets_uncached(
+                        file_url,
+                        variant_hash,
+                        entry_scope,
+                        by_file,
+                        file_aliases,
+                        max_depth=max_depth,
+                        visited=visited,
+                        requested_symbol=requested_symbol,
+                        requested_export=requested_export,
+                        requested_member_access=requested_member_access,
+                    )
+                    for target_finding, target_chain in targets:
+                        self._store_shortest_target_chain(
+                            resolved,
+                            target_finding,
+                            target_chain,
+                        )
+                return self._flatten_resolved_target_chains(resolved)
+
         return self._cache_result(
             (
                 "resolve_inter_module_call_targets",
                 file_url,
+                file_hash,
                 entry_scope,
                 id(by_file),
                 id(file_aliases),
@@ -2327,43 +2681,42 @@ class Correlator:
                 requested_export,
                 requested_member_access,
             ),
-            lambda: self._resolve_inter_module_call_targets_uncached(
-                file_url,
-                entry_scope,
-                by_file,
-                file_aliases,
-                max_depth=max_depth,
-                visited=visited,
-                requested_symbol=requested_symbol,
-                requested_export=requested_export,
-                requested_member_access=requested_member_access,
-            ),
+            resolve,
         )
 
     def _resolve_inter_module_call_targets_uncached(
         self,
         file_url: str,
+        file_hash: str,
         entry_scope: str,
         by_file: dict[str, list[Finding]],
         file_aliases: dict[str, set[str]],
         max_depth: int = 3,
-        visited: set[tuple[str, str]] | None = None,
+        visited: set[tuple[str, str, str]] | None = None,
         requested_symbol: str = "",
         requested_export: str = "",
         requested_member_access: bool = False,
     ) -> list[tuple[Finding, list[str]]]:
         """Resolve directly and transitively reachable cross-module call targets."""
+        budget = self._active_traversal()
+        module_findings = [
+            finding
+            for finding in by_file.get(file_url, [])
+            if finding.evidence.file_hash == file_hash
+        ]
         if max_depth <= 0:
+            if budget is not None and self._collect_import_bindings(module_findings):
+                budget.note_depth_cap(1)
             return []
 
         visit_key = (
             file_url,
+            file_hash,
             f"{entry_scope}:{requested_export}:{requested_symbol}:{int(requested_member_access)}",
         )
         if visited and visit_key in visited:
             return []
 
-        module_findings = by_file.get(file_url, [])
         if not module_findings:
             return []
 
@@ -2383,13 +2736,21 @@ class Correlator:
         next_visited.add(visit_key)
         resolved: dict[str, tuple[Finding, list[list[str]]]] = {}
 
-        for scope, scope_prefixes in scope_paths.items():
+        for scope, scope_prefixes in sorted(scope_paths.items()):
+            if budget is not None and budget.exhausted:
+                break
             scope_calls = scope_call_map.get(scope, [])
             if not scope_calls and not requested_symbol:
                 continue
 
             for scope_prefix in scope_prefixes:
-                for binding in bindings:
+                if budget is not None and budget.exhausted:
+                    break
+                for binding_index, binding in enumerate(bindings):
+                    if budget is not None and not budget.consume(
+                        frontier_lower_bound=len(bindings) - binding_index
+                    ):
+                        break
                     if not self._binding_visible_in_scope(
                         str(binding.get("scope") or "global"),
                         scope,
@@ -2446,73 +2807,89 @@ class Correlator:
                         file_aliases,
                     )
                     for target_url in target_urls:
-                        target_findings = by_file[target_url]
-                        effective_target_symbol = target_symbol
-                        if (
-                            not effective_target_symbol
-                            and can_forward_default_object_member
-                            and requested_symbol
-                            in self._collect_default_object_exports(target_findings)
-                        ):
-                            effective_target_symbol = requested_symbol
-                        if not effective_target_symbol and can_forward_named_object_member:
-                            imported_symbol = str(binding.get("imported") or "").strip()
-                            if requested_symbol in self._collect_named_object_exports(
-                                target_findings
-                            ).get(imported_symbol, set()):
+                        if budget is not None and budget.exhausted:
+                            break
+                        target_assets = self._group_by_asset(by_file[target_url])
+                        for (
+                            _target_asset_url,
+                            target_hash,
+                        ), target_findings in sorted(target_assets.items()):
+                            effective_target_symbol = target_symbol
+                            if (
+                                not effective_target_symbol
+                                and can_forward_default_object_member
+                                and requested_symbol
+                                in self._collect_default_object_exports(target_findings)
+                            ):
                                 effective_target_symbol = requested_symbol
-                        if not effective_target_symbol:
-                            continue
+                            if (
+                                not effective_target_symbol
+                                and can_forward_named_object_member
+                            ):
+                                imported_symbol = str(binding.get("imported") or "").strip()
+                                if requested_symbol in self._collect_named_object_exports(
+                                    target_findings
+                                ).get(imported_symbol, set()):
+                                    effective_target_symbol = requested_symbol
+                            if not effective_target_symbol:
+                                continue
 
-                        next_requested_export = target_export
-                        next_requested_member_access = target_member_access
-                        if can_forward_default_object_member:
-                            next_requested_export = "default"
-                            next_requested_member_access = True
-                        elif can_forward_named_object_member:
-                            next_requested_export = str(binding.get("imported") or "").strip()
-                            next_requested_member_access = True
+                            next_requested_export = target_export
+                            next_requested_member_access = target_member_access
+                            if can_forward_default_object_member:
+                                next_requested_export = "default"
+                                next_requested_member_access = True
+                            elif can_forward_named_object_member:
+                                next_requested_export = str(binding.get("imported") or "").strip()
+                                next_requested_member_access = True
 
-                        matched_targets = self._match_exported_target_findings(
-                            target_findings,
-                            effective_target_symbol,
-                        )
-                        for target_finding, target_chain in matched_targets:
-                            effective_import_step = (
-                                f"{import_prefix}{import_source}:{effective_target_symbol}"
+                            matched_targets = self._match_exported_target_findings(
+                                target_findings,
+                                effective_target_symbol,
                             )
-                            chain = [*scope_prefix, effective_import_step, *target_chain]
-                            self._store_shortest_target_chain(
-                                resolved,
-                                target_finding,
-                                chain,
-                            )
-
-                        for target_entry_scope in self._entry_scopes_for_symbol(
-                            target_findings,
-                            effective_target_symbol,
-                        ):
-                            downstream_targets = self._resolve_inter_module_call_targets(
-                                target_url,
-                                target_entry_scope,
-                                by_file,
-                                file_aliases,
-                                max_depth=max_depth - 1,
-                                visited=next_visited,
-                                requested_symbol=effective_target_symbol,
-                                requested_export=next_requested_export,
-                                requested_member_access=next_requested_member_access,
-                            )
-                            for target_finding, downstream_chain in downstream_targets:
+                            for target_finding, target_chain in matched_targets:
                                 effective_import_step = (
                                     f"{import_prefix}{import_source}:{effective_target_symbol}"
                                 )
-                                chain = [*scope_prefix, effective_import_step, *downstream_chain]
+                                chain = [*scope_prefix, effective_import_step, *target_chain]
                                 self._store_shortest_target_chain(
                                     resolved,
                                     target_finding,
                                     chain,
                                 )
+
+                            for target_entry_scope in self._entry_scopes_for_symbol(
+                                target_findings,
+                                effective_target_symbol,
+                            ):
+                                if budget is not None and budget.exhausted:
+                                    break
+                                downstream_targets = self._resolve_inter_module_call_targets(
+                                    target_url,
+                                    target_entry_scope,
+                                    by_file,
+                                    file_aliases,
+                                    max_depth=max_depth - 1,
+                                    visited=next_visited,
+                                    requested_symbol=effective_target_symbol,
+                                    requested_export=next_requested_export,
+                                    requested_member_access=next_requested_member_access,
+                                    file_hash=target_hash,
+                                )
+                                for target_finding, downstream_chain in downstream_targets:
+                                    effective_import_step = (
+                                        f"{import_prefix}{import_source}:{effective_target_symbol}"
+                                    )
+                                    chain = [
+                                        *scope_prefix,
+                                        effective_import_step,
+                                        *downstream_chain,
+                                    ]
+                                    self._store_shortest_target_chain(
+                                        resolved,
+                                        target_finding,
+                                        chain,
+                                    )
 
         return self._flatten_resolved_target_chains(resolved)
 
@@ -2541,6 +2918,11 @@ class Correlator:
         max_chains: int = 3,
     ) -> None:
         """Keep a small set of distinct shortest chains for a target finding."""
+        if max_chains < 1:
+            budget = self._active_traversal()
+            if budget is not None:
+                budget.note_path_cap()
+            return
         existing = resolved.get(finding.id)
         if existing is None:
             resolved[finding.id] = (finding, [chain])
@@ -2548,9 +2930,14 @@ class Correlator:
         chains = existing[1]
         if chain in chains:
             return
+        before = len(chains)
         chains.append(chain)
-        chains.sort(key=len)
+        chains.sort(key=lambda item: (len(item), tuple(item)))
         del chains[max_chains:]
+        if before >= max_chains:
+            budget = self._active_traversal()
+            if budget is not None:
+                budget.note_path_cap()
 
     def _store_shortest_path_group(
         self,
@@ -2560,15 +2947,25 @@ class Correlator:
         max_chains: int = 3,
     ) -> bool:
         """Keep a bounded set of shortest paths and report whether `chain` survived."""
+        if max_chains < 1:
+            budget = self._active_traversal()
+            if budget is not None:
+                budget.note_path_cap()
+            return False
         existing = resolved.get(key)
         if existing is None:
             resolved[key] = [chain]
             return True
         if chain in existing:
             return False
+        before = len(existing)
         existing.append(chain)
-        existing.sort(key=len)
+        existing.sort(key=lambda item: (len(item), tuple(item)))
         del existing[max_chains:]
+        if before >= max_chains:
+            budget = self._active_traversal()
+            if budget is not None:
+                budget.note_path_cap()
         return chain in existing
 
     def _flatten_resolved_target_chains(
@@ -2589,7 +2986,11 @@ class Correlator:
     ) -> list[tuple[Finding, list[str]]]:
         """Resolve same-file target findings reachable from an entry scope via call graph."""
         return self._cache_result(
-            ("resolve_intra_module_call_targets", id(findings), entry_scope),
+            (
+                "resolve_intra_module_call_targets",
+                tuple(id(finding) for finding in findings),
+                entry_scope,
+            ),
             lambda: self._resolve_intra_module_call_targets_uncached(findings, entry_scope),
         )
 
@@ -2779,23 +3180,35 @@ class Correlator:
         max_depth: int = 5,
     ) -> list[list[str]]:
         """Collect direct and transitive initiator chains for a target file."""
-        chains: list[list[str]] = []
-        queue: list[tuple[str, list[str], set[str], int]] = [(file_url, [], {file_url}, 0)]
+        with self._traversal_scope("initiator_ancestor") as budget:
+            chains: list[list[str]] = []
+            queue: deque[tuple[str, list[str], set[str], int]] = deque(
+                [(file_url, [], {file_url}, 0)]
+            )
 
-        while queue:
-            current, ancestry, visited, depth = queue.pop(0)
-            if depth >= max_depth:
-                continue
-            initiators = sorted(initiator_map.get(current, set()))
-            for initiator in initiators:
-                if initiator in visited:
+            while queue and not budget.exhausted:
+                budget.observe_frontier(len(queue))
+                current, ancestry, visited, depth = queue.popleft()
+                initiators = sorted(initiator_map.get(current, set()))
+                if depth >= max_depth:
+                    budget.note_depth_cap(
+                        sum(1 for initiator in initiators if initiator not in visited)
+                    )
                     continue
-                next_ancestry = [initiator, *ancestry]
-                chains.append(next_ancestry)
-                queue.append((initiator, next_ancestry, {initiator, *visited}, depth + 1))
+                for index, initiator in enumerate(initiators):
+                    if initiator in visited:
+                        budget.note_cycle()
+                        continue
+                    if not budget.consume(
+                        frontier_lower_bound=len(initiators) - index
+                    ):
+                        break
+                    next_ancestry = [initiator, *ancestry]
+                    chains.append(next_ancestry)
+                    queue.append((initiator, next_ancestry, {initiator, *visited}, depth + 1))
 
-        chains.sort(key=len, reverse=True)
-        return chains
+            chains.sort(key=lambda item: (-len(item), tuple(item)))
+            return chains
 
     def _collect_initiator_descendant_paths(
         self,
@@ -2829,26 +3242,35 @@ class Correlator:
         max_paths_per_target: int = 3,
     ) -> dict[str, list[list[str]]]:
         """Collect direct and transitive initiator-descendant paths from a root file."""
-        paths: dict[str, list[list[str]]] = {}
-        queue: deque[tuple[str, list[str], set[str], int]] = deque(
-            [(source_url, [], {source_url}, 0)]
-        )
+        with self._traversal_scope("initiator_descendant") as budget:
+            paths: dict[str, list[list[str]]] = {}
+            queue: deque[tuple[str, list[str], set[str], int]] = deque(
+                [(source_url, [], {source_url}, 0)]
+            )
 
-        while queue:
-            current_url, current_path, visited, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
-            for child_url in sorted(initiator_children.get(current_url, set())):
-                if child_url in visited:
+            while queue and not budget.exhausted:
+                budget.observe_frontier(len(queue))
+                current_url, current_path, visited, depth = queue.popleft()
+                children = sorted(initiator_children.get(current_url, set()))
+                if depth >= max_depth:
+                    budget.note_depth_cap(sum(1 for child in children if child not in visited))
                     continue
-                next_path = [*current_path, f"initiator:{child_url}"]
-                retained = self._store_shortest_path_group(
-                    paths, child_url, next_path, max_chains=max_paths_per_target
-                )
-                if retained:
-                    queue.append((child_url, next_path, {child_url, *visited}, depth + 1))
+                for index, child_url in enumerate(children):
+                    if child_url in visited:
+                        budget.note_cycle()
+                        continue
+                    if not budget.consume(
+                        frontier_lower_bound=len(children) - index
+                    ):
+                        break
+                    next_path = [*current_path, f"initiator:{child_url}"]
+                    retained = self._store_shortest_path_group(
+                        paths, child_url, next_path, max_chains=max_paths_per_target
+                    )
+                    if retained:
+                        queue.append((child_url, next_path, {child_url, *visited}, depth + 1))
 
-        return paths
+            return paths
 
     def _collect_transitive_scope_paths(
         self,
@@ -2857,12 +3279,18 @@ class Correlator:
         max_depth: int = 5,
     ) -> dict[str, list[list[str]]]:
         """Collect reachable intra-module call-graph scopes from an exported entry scope."""
-        # NOT cached by id(call_graph): call_graph is a transient dict freed after use, and
-        # CPython reuses the freed address for the next module's call_graph, so an id-keyed
-        # cache would return scope paths computed for an UNRELATED module -> wrong inter-module
-        # edges and non-deterministic risk scores. Each (call_graph, entry_scope) is computed
-        # once per graph, so dropping the cache costs nothing.
-        return self._collect_transitive_scope_paths_uncached(call_graph, entry_scope, max_depth)
+        graph_key = tuple(
+            (scope, tuple(sorted(targets)))
+            for scope, targets in sorted(call_graph.items())
+        )
+        return self._cache_result(
+            ("transitive_scope_paths", graph_key, entry_scope, max_depth),
+            lambda: self._collect_transitive_scope_paths_uncached(
+                call_graph,
+                entry_scope,
+                max_depth,
+            ),
+        )
 
     def _collect_transitive_scope_paths_uncached(
         self,
@@ -2874,25 +3302,35 @@ class Correlator:
         if not entry_scope:
             return {}
 
-        paths: dict[str, list[list[str]]] = {entry_scope: [[]]}
-        queue: deque[tuple[str, list[str], int]] = deque([(entry_scope, [], 0)])
+        with self._traversal_scope("transitive_scope") as budget:
+            paths: dict[str, list[list[str]]] = {entry_scope: [[]]}
+            queue: deque[tuple[str, list[str], int]] = deque([(entry_scope, [], 0)])
 
-        while queue:
-            current_scope, current_path, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
-            for target_scope in call_graph.get(current_scope, []):
-                next_path = [*current_path, target_scope]
-                existing = paths.get(target_scope, [])
-                if next_path in existing:
+            while queue and not budget.exhausted:
+                budget.observe_frontier(len(queue))
+                current_scope, current_path, depth = queue.popleft()
+                targets = sorted(call_graph.get(current_scope, []))
+                if depth >= max_depth:
+                    budget.note_depth_cap(len(targets))
                     continue
-                if any(len(path) < len(next_path) for path in existing):
-                    continue
-                if self._store_shortest_path_group(paths, target_scope, next_path):
-                    queue.append((target_scope, next_path, depth + 1))
+                for index, target_scope in enumerate(targets):
+                    if not budget.consume(
+                        frontier_lower_bound=len(targets) - index
+                    ):
+                        break
+                    next_path = [*current_path, target_scope]
+                    existing = paths.get(target_scope, [])
+                    if next_path in existing:
+                        budget.note_cycle()
+                        continue
+                    if any(len(path) < len(next_path) for path in existing):
+                        budget.note_path_cap()
+                        continue
+                    if self._store_shortest_path_group(paths, target_scope, next_path):
+                        queue.append((target_scope, next_path, depth + 1))
 
-        paths.pop(entry_scope, None)
-        return paths
+            paths.pop(entry_scope, None)
+            return paths
 
     def _build_file_aliases(self, file_url: str) -> set[str]:
         """Build import-match aliases for a finding file URL."""
@@ -2994,8 +3432,28 @@ class Correlator:
         """
         from bundleInspector.core.url_utils import safe_urlparse as urlparse
 
+        budget = self._active_traversal()
+        ordered_targets, absolute_targets, relative_targets = self._import_resolution_index(
+            file_aliases
+        )
+        target_count = len(ordered_targets)
         value = import_source.split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
-        is_path_relative = value.startswith(("./", "../", "/"))
+        absolute_identity = self._absolute_import_identity(value, importer_url)
+        if absolute_identity is not None:
+            if budget is not None and not budget.consume_span(target_count):
+                return []
+            matched = [
+                target_url
+                for target_url in absolute_targets.get(absolute_identity, ())
+                if target_url != importer_url
+            ]
+            if len(matched) == 1:
+                return matched
+            if len(matched) > 1:
+                self._record_ambiguous_import(importer_url, import_source, matched)
+            return []
+
+        is_path_relative = value.startswith(("./", "../", "/")) and not value.startswith("//")
         if is_path_relative:
             importer = urlparse(importer_url)
             importer_path = importer.path or importer_url
@@ -3006,41 +3464,25 @@ class Correlator:
                     posixpath.join(posixpath.dirname(importer_path), value)
                 )
             resolved_path = "/" + resolved_path.lstrip("/")
-            ranked: dict[int, list[str]] = defaultdict(list)
+            if budget is not None and not budget.consume_span(target_count):
+                return []
+            origin = (importer.scheme, importer.netloc)
+            resolved_path_lower = resolved_path.lower()
             requested_has_suffix = bool(posixpath.splitext(resolved_path)[1])
-            for target_url in sorted(file_aliases):
-                if target_url == importer_url:
+            ranked_candidates = [
+                relative_targets[0].get((*origin, resolved_path_lower), ()),
+            ]
+            if not requested_has_suffix:
+                ranked_candidates.extend([
+                    relative_targets[1].get((*origin, resolved_path_lower), ()),
+                    relative_targets[2].get((*origin, resolved_path_lower), ()),
+                ])
+            for candidates in ranked_candidates:
+                best_targets = [
+                    target_url for target_url in candidates if target_url != importer_url
+                ]
+                if not best_targets:
                     continue
-                (
-                    target_scheme,
-                    target_netloc,
-                    target_path,
-                    target_without_suffix,
-                    target_parent,
-                    target_is_index,
-                ) = self._import_target_record(target_url)
-                if (importer.scheme, importer.netloc) != (target_scheme, target_netloc):
-                    continue
-                rank: int | None = None
-                if target_path.lower() == resolved_path.lower():
-                    rank = 0
-                elif (
-                    not requested_has_suffix
-                    and target_without_suffix != target_path
-                    and target_without_suffix.lower() == resolved_path.lower()
-                ):
-                    rank = 1
-                elif (
-                    not requested_has_suffix
-                    and target_is_index
-                    and target_parent.lower() == resolved_path.lower()
-                ):
-                    rank = 2
-                if rank is not None:
-                    ranked[rank].append(target_url)
-
-            if ranked:
-                best_targets = sorted(ranked[min(ranked)])
                 if len(best_targets) == 1:
                     return best_targets
                 self._record_ambiguous_import(importer_url, import_source, best_targets)
@@ -3049,17 +3491,110 @@ class Correlator:
         normalized_import = self._normalize_import_source(import_source)
         if not normalized_import:
             return []
-        matched = sorted(
-            target_url
-            for target_url, target_aliases in file_aliases.items()
-            if target_url != importer_url
-            and self._import_matches(normalized_import, target_aliases)
-        )
+        if budget is not None and not budget.consume_span(target_count):
+            return []
+        matched = []
+        for target_url in ordered_targets:
+            target_aliases = file_aliases[target_url]
+            if (
+                target_url != importer_url
+                and self._import_matches(normalized_import, target_aliases)
+            ):
+                matched.append(target_url)
         if len(matched) == 1:
             return matched
         if len(matched) > 1:
             self._record_ambiguous_import(importer_url, import_source, matched)
         return []
+
+    def _import_resolution_index(
+        self,
+        file_aliases: dict[str, set[str]],
+    ) -> tuple[
+        tuple[str, ...],
+        dict[tuple[str, str, int | None, str], tuple[str, ...]],
+        tuple[
+            dict[tuple[str, str, str], tuple[str, ...]],
+            dict[tuple[str, str, str], tuple[str, ...]],
+            dict[tuple[str, str, str], tuple[str, ...]],
+        ],
+    ]:
+        """Index immutable import identities once for a correlation file set."""
+        ordered_targets = tuple(sorted(file_aliases))
+
+        def build() -> tuple[
+            tuple[str, ...],
+            dict[tuple[str, str, int | None, str], tuple[str, ...]],
+            tuple[
+                dict[tuple[str, str, str], tuple[str, ...]],
+                dict[tuple[str, str, str], tuple[str, ...]],
+                dict[tuple[str, str, str], tuple[str, ...]],
+            ],
+        ]:
+            absolute: dict[tuple[str, str, int | None, str], list[str]] = defaultdict(list)
+            exact: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+            without_suffix: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+            index_parent: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+
+            for target_url in ordered_targets:
+                absolute_identity = self._absolute_import_identity(target_url, target_url)
+                if absolute_identity is not None:
+                    absolute[absolute_identity].append(target_url)
+                (
+                    target_scheme,
+                    target_netloc,
+                    target_path,
+                    target_without_suffix,
+                    target_parent,
+                    target_is_index,
+                ) = self._import_target_record(target_url)
+                exact[(target_scheme, target_netloc, target_path.lower())].append(target_url)
+                if target_without_suffix != target_path:
+                    without_suffix[
+                        (target_scheme, target_netloc, target_without_suffix.lower())
+                    ].append(target_url)
+                if target_is_index:
+                    index_parent[
+                        (target_scheme, target_netloc, target_parent.lower())
+                    ].append(target_url)
+
+            return (
+                ordered_targets,
+                {key: tuple(targets) for key, targets in absolute.items()},
+                (
+                    {key: tuple(targets) for key, targets in exact.items()},
+                    {key: tuple(targets) for key, targets in without_suffix.items()},
+                    {key: tuple(targets) for key, targets in index_parent.items()},
+                ),
+            )
+
+        return self._cache_result(("import_resolution_index", ordered_targets), build)
+
+    @staticmethod
+    def _absolute_import_identity(
+        value: str,
+        importer_url: str,
+    ) -> tuple[str, str, int | None, str] | None:
+        """Canonical exact identity for absolute and protocol-relative module specifiers."""
+        from bundleInspector.core.url_utils import safe_urlparse as urlparse
+
+        candidate = value.split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
+        importer = urlparse(importer_url)
+        parsed = urlparse(candidate, scheme=importer.scheme if candidate.startswith("//") else "")
+        scheme = parsed.scheme.lower()
+        if len(scheme) <= 1 or (not parsed.netloc and scheme != "file"):
+            return None
+        try:
+            host = (parsed.hostname or "").rstrip(".").encode("idna").decode("ascii").lower()
+            port = parsed.port
+        except (UnicodeError, ValueError):
+            return None
+        if scheme == "http" and port == 80:
+            port = None
+        elif scheme == "https" and port == 443:
+            port = None
+        path = "/" + posixpath.normpath(parsed.path or "/").lstrip("/")
+        return scheme, host, port, path
 
     def _import_target_record(self, target_url: str) -> tuple[str, str, str, str, str, bool]:
         """Cache normalized target URL/path fields used by relative import resolution."""
@@ -3140,43 +3675,63 @@ class Correlator:
         direct_edges = self._build_direct_dependency_edges(by_file)
 
         reachable: dict[str, dict[str, list[list[str]]]] = {}
-        for source_url in by_file:
-            source_reachable: dict[str, list[list[str]]] = {}
-            queue: deque[tuple[str, list[str], int, set[str]]] = deque(
-                (
-                    target_url,
-                    [label],
-                    1,
-                    {source_url, target_url},
-                )
-                for target_url, label in direct_edges.get(source_url, [])
-            )
-            while queue:
-                current_url, chain, depth, visited = queue.popleft()
-                if depth > max_depth:
+        for source_url in sorted(by_file):
+            with self._traversal_scope("dependency_graph") as budget:
+                source_reachable: dict[str, list[list[str]]] = {}
+                direct = sorted(direct_edges.get(source_url, []))
+                queue: deque[tuple[str, list[str], int, set[str]]] = deque()
+                if max_depth < 1:
+                    budget.note_depth_cap(len(direct))
+                    reachable[source_url] = source_reachable
                     continue
-                retained = self._store_shortest_path_group(
-                    source_reachable,
-                    current_url,
-                    chain,
-                    max_chains=max_paths_per_target,
-                )
-                if not retained:
-                    continue
-                if depth == max_depth:
-                    continue
-                for next_url, label in direct_edges.get(current_url, []):
-                    if next_url in visited:
-                        continue
+                for index, (target_url, label) in enumerate(direct):
+                    if not budget.consume(
+                        frontier_lower_bound=len(direct) - index + len(queue)
+                    ):
+                        break
                     queue.append(
                         (
-                            next_url,
-                            [*chain, label],
-                            depth + 1,
-                            {next_url, *visited},
+                            target_url,
+                            [label],
+                            1,
+                            {source_url, target_url},
                         )
                     )
-            reachable[source_url] = source_reachable
+
+                while queue and not budget.exhausted:
+                    budget.observe_frontier(len(queue))
+                    current_url, chain, depth, visited = queue.popleft()
+                    retained = self._store_shortest_path_group(
+                        source_reachable,
+                        current_url,
+                        chain,
+                        max_chains=max_paths_per_target,
+                    )
+                    if not retained:
+                        continue
+                    next_edges = sorted(direct_edges.get(current_url, []))
+                    if depth >= max_depth:
+                        budget.note_depth_cap(
+                            sum(1 for next_url, _label in next_edges if next_url not in visited)
+                        )
+                        continue
+                    for index, (next_url, label) in enumerate(next_edges):
+                        if next_url in visited:
+                            budget.note_cycle()
+                            continue
+                        if not budget.consume(
+                            frontier_lower_bound=len(next_edges) - index + len(queue)
+                        ):
+                            break
+                        queue.append(
+                            (
+                                next_url,
+                                [*chain, label],
+                                depth + 1,
+                                {next_url, *visited},
+                            )
+                        )
+                reachable[source_url] = source_reachable
 
         return reachable
 
@@ -3198,35 +3753,47 @@ class Correlator:
         file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
         direct_edges: dict[str, list[tuple[str, str]]] = defaultdict(list)
 
-        for file_url, source_findings in by_file.items():
-            imports = {
-                (import_source, False) for import_source in self._collect_imports(source_findings)
-            }
-            imports.update(
-                (import_source, True)
-                for import_source in self._collect_dynamic_imports(source_findings)
-            )
-            for binding in self._collect_import_bindings(source_findings):
-                import_source = str(binding.get("source") or "").strip()
-                if not import_source:
-                    continue
-                imports.add((import_source, bool(binding.get("is_dynamic"))))
-
-            for import_source, is_dynamic in sorted(imports):
-                target_urls = self._resolve_import_targets(
-                    import_source,
-                    file_url,
-                    file_aliases,
+        for file_url in sorted(by_file):
+            with self._traversal_scope("direct_dependency") as budget:
+                source_findings = by_file[file_url]
+                imports = {
+                    (import_source, False) for import_source in self._collect_imports(source_findings)
+                }
+                imports.update(
+                    (import_source, True)
+                    for import_source in self._collect_dynamic_imports(source_findings)
                 )
-                for target_url in target_urls:
-                    direct_edges[file_url].append(
-                        (
-                            target_url,
-                            f"dynamic:{import_source}" if is_dynamic else import_source,
-                        )
-                    )
+                for binding in self._collect_import_bindings(source_findings):
+                    import_source = str(binding.get("source") or "").strip()
+                    if not import_source:
+                        continue
+                    imports.add((import_source, bool(binding.get("is_dynamic"))))
 
-        return direct_edges
+                ordered_imports = sorted(imports)
+                for index, (import_source, is_dynamic) in enumerate(ordered_imports):
+                    if not budget.consume(
+                        frontier_lower_bound=len(ordered_imports) - index
+                    ):
+                        break
+                    target_urls = self._resolve_import_targets(
+                        import_source,
+                        file_url,
+                        file_aliases,
+                    )
+                    if budget.exhausted:
+                        break
+                    for target_url in target_urls:
+                        direct_edges[file_url].append(
+                            (
+                                target_url,
+                                f"dynamic:{import_source}" if is_dynamic else import_source,
+                            )
+                        )
+
+        return {
+            source_url: sorted(set(targets))
+            for source_url, targets in sorted(direct_edges.items())
+        }
 
     def _collect_mixed_runtime_execution_paths(
         self,
@@ -3264,61 +3831,73 @@ class Correlator:
         max_paths_per_target: int = 3,
     ) -> dict[str, list[list[str]]]:
         """Collect mixed import/initiator execution paths that start from one root file."""
-        resolved: dict[str, list[list[str]]] = {}
-        queued_paths: dict[tuple[str, bool, bool], list[list[str]]] = {
-            (source_url, False, False): [[]]
-        }
-        queue: deque[tuple[str, list[str], bool, bool, set[str], int]] = deque(
-            [(source_url, [], False, False, {source_url}, 0)]
-        )
-
-        while queue:
-            current_url, chain, saw_import, saw_initiator, visited, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
-
-            next_steps: list[tuple[str, str, bool, bool]] = [
-                (target_url, label, True, False)
-                for target_url, label in direct_dependency_edges.get(current_url, [])
-            ]
-            next_steps.extend(
-                (child_url, f"initiator:{child_url}", False, True)
-                for child_url in sorted(initiator_children.get(current_url, set()))
+        with self._traversal_scope("mixed_runtime_execution") as budget:
+            resolved: dict[str, list[list[str]]] = {}
+            queued_paths: dict[tuple[str, bool, bool], list[list[str]]] = {
+                (source_url, False, False): [[]]
+            }
+            queue: deque[tuple[str, list[str], bool, bool, set[str], int]] = deque(
+                [(source_url, [], False, False, {source_url}, 0)]
             )
 
-            for next_url, step_label, is_import, is_initiator in next_steps:
-                if next_url in visited:
+            while queue and not budget.exhausted:
+                budget.observe_frontier(len(queue))
+                current_url, chain, saw_import, saw_initiator, visited, depth = queue.popleft()
+                next_steps: list[tuple[str, str, bool, bool]] = [
+                    (target_url, label, True, False)
+                    for target_url, label in sorted(
+                        direct_dependency_edges.get(current_url, [])
+                    )
+                ]
+                next_steps.extend(
+                    (child_url, f"initiator:{child_url}", False, True)
+                    for child_url in sorted(initiator_children.get(current_url, set()))
+                )
+                next_steps.sort()
+                if depth >= max_depth:
+                    budget.note_depth_cap(
+                        sum(1 for next_url, *_rest in next_steps if next_url not in visited)
+                    )
                     continue
-                next_chain = [*chain, step_label]
-                next_saw_import = saw_import or is_import
-                next_saw_initiator = saw_initiator or is_initiator
-                if next_saw_import and next_saw_initiator:
-                    self._store_shortest_path_group(
-                        resolved,
-                        next_url,
+
+                for index, (next_url, step_label, is_import, is_initiator) in enumerate(next_steps):
+                    if next_url in visited:
+                        budget.note_cycle()
+                        continue
+                    if not budget.consume(
+                        frontier_lower_bound=len(next_steps) - index
+                    ):
+                        break
+                    next_chain = [*chain, step_label]
+                    next_saw_import = saw_import or is_import
+                    next_saw_initiator = saw_initiator or is_initiator
+                    if next_saw_import and next_saw_initiator:
+                        self._store_shortest_path_group(
+                            resolved,
+                            next_url,
+                            next_chain,
+                            max_chains=max_paths_per_target,
+                        )
+                    state_key = (next_url, next_saw_import, next_saw_initiator)
+                    if not self._store_shortest_path_group(
+                        queued_paths,
+                        state_key,
                         next_chain,
                         max_chains=max_paths_per_target,
+                    ):
+                        continue
+                    queue.append(
+                        (
+                            next_url,
+                            next_chain,
+                            next_saw_import,
+                            next_saw_initiator,
+                            {next_url, *visited},
+                            depth + 1,
+                        )
                     )
-                state_key = (next_url, next_saw_import, next_saw_initiator)
-                if not self._store_shortest_path_group(
-                    queued_paths,
-                    state_key,
-                    next_chain,
-                    max_chains=max_paths_per_target,
-                ):
-                    continue
-                queue.append(
-                    (
-                        next_url,
-                        next_chain,
-                        next_saw_import,
-                        next_saw_initiator,
-                        {next_url, *visited},
-                        depth + 1,
-                    )
-                )
 
-        return resolved
+            return resolved
 
     def _collect_runtime_execution_paths(
         self,
@@ -3356,47 +3935,56 @@ class Correlator:
         max_paths_per_target: int = 3,
     ) -> dict[str, list[list[str]]]:
         """Collect transitive runtime execution paths across any practical import/dynamic/initiator mix."""
-        resolved: dict[str, list[list[str]]] = {}
-        queue: deque[tuple[str, list[str], set[str], int]] = deque(
-            [(source_url, [], {source_url}, 0)]
-        )
-
-        while queue:
-            current_url, chain, visited, depth = queue.popleft()
-            if depth >= max_depth:
-                continue
-
-            next_steps: list[tuple[str, str]] = [
-                (target_url, label)
-                for target_url, label in direct_dependency_edges.get(current_url, [])
-            ]
-            next_steps.extend(
-                (child_url, f"initiator:{child_url}")
-                for child_url in sorted(initiator_children.get(current_url, set()))
+        with self._traversal_scope("runtime_execution") as budget:
+            resolved: dict[str, list[list[str]]] = {}
+            queue: deque[tuple[str, list[str], set[str], int]] = deque(
+                [(source_url, [], {source_url}, 0)]
             )
 
-            for next_url, step_label in next_steps:
-                if next_url in visited:
-                    continue
-                next_chain = [*chain, step_label]
-                retained = self._store_shortest_path_group(
-                    resolved,
-                    next_url,
-                    next_chain,
-                    max_chains=max_paths_per_target,
+            while queue and not budget.exhausted:
+                budget.observe_frontier(len(queue))
+                current_url, chain, visited, depth = queue.popleft()
+                next_steps: list[tuple[str, str]] = sorted(
+                    direct_dependency_edges.get(current_url, [])
                 )
-                if not retained:
+                next_steps.extend(
+                    (child_url, f"initiator:{child_url}")
+                    for child_url in sorted(initiator_children.get(current_url, set()))
+                )
+                next_steps.sort()
+                if depth >= max_depth:
+                    budget.note_depth_cap(
+                        sum(1 for next_url, _label in next_steps if next_url not in visited)
+                    )
                     continue
-                queue.append(
-                    (
+
+                for index, (next_url, step_label) in enumerate(next_steps):
+                    if next_url in visited:
+                        budget.note_cycle()
+                        continue
+                    if not budget.consume(
+                        frontier_lower_bound=len(next_steps) - index
+                    ):
+                        break
+                    next_chain = [*chain, step_label]
+                    retained = self._store_shortest_path_group(
+                        resolved,
                         next_url,
                         next_chain,
-                        {next_url, *visited},
-                        depth + 1,
+                        max_chains=max_paths_per_target,
                     )
-                )
+                    if not retained:
+                        continue
+                    queue.append(
+                        (
+                            next_url,
+                            next_chain,
+                            {next_url, *visited},
+                            depth + 1,
+                        )
+                    )
 
-        return resolved
+            return resolved
 
     def _chain_targets(
         self,

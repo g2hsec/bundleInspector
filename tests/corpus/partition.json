@@ -49,6 +49,14 @@
     {"case_id": "minified-multidetector-positive", "split": "training_calibration", "group_id": "minified-multidetector", "vendor_family_id": "public-minified-multidetector"},
     {"case_id": "flow-probable-conditional-positive", "split": "validation", "group_id": "flow-probable", "vendor_family_id": "public-flow-probable"},
     {"case_id": "dom-sink-safe-attribute-negative", "split": "training_calibration", "group_id": "sink-negative", "vendor_family_id": "public-sink-negative"},
+    {"case_id": "config-stripe-publishable-positive", "split": "training_calibration", "group_id": "config-stripe-public", "vendor_family_id": "public-config-stripe"},
+    {"case_id": "config-auth0-domain-positive", "split": "validation", "group_id": "config-auth0-public", "vendor_family_id": "public-config-auth0"},
+    {"case_id": "config-private-credential-negative", "split": "training_calibration", "group_id": "config-private-negative", "vendor_family_id": "public-config-private-negative"},
+    {"case_id": "config-provider-prose-negative", "split": "training_calibration", "group_id": "config-prose-negative", "vendor_family_id": "public-config-prose-negative"},
+    {"case_id": "graphql-transport-positive", "split": "training_calibration", "group_id": "graphql-transport", "vendor_family_id": "public-graphql-transport"},
+    {"case_id": "graphql-unattached-document-negative", "split": "training_calibration", "group_id": "graphql-document-negative", "vendor_family_id": "public-graphql-document-negative"},
+    {"case_id": "typed-web-flow-positive", "split": "validation", "group_id": "typed-web-flow", "vendor_family_id": "public-typed-web-flow"},
+    {"case_id": "typed-web-flow-shadow-negative", "split": "training_calibration", "group_id": "typed-web-flow-shadow", "vendor_family_id": "public-typed-web-flow-shadow"},
     {"case_id": "endpoint-quote-double", "split": "training_calibration", "group_id": "endpoint-literal", "vendor_family_id": "public-endpoint-literal"},
     {"case_id": "endpoint-quote-single", "split": "training_calibration", "group_id": "endpoint-literal", "vendor_family_id": "public-endpoint-literal"}
   ]

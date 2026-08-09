@@ -228,6 +228,11 @@ class TestNormalizeUrl:
             "https://EXAMPLE.COM/path"
         ) == "https://example.com/path"
 
+    def test_authority_normalization_preserves_case_sensitive_userinfo(self):
+        assert normalize_url(
+            "HTTPS://User:Pass@EXAMPLE.COM/path"
+        ) == "https://User:Pass@example.com/path"
+
     def test_whitespace_is_removed_from_the_actual_candidate(self):
         assert normalize_url(
             "  app.js  ", " https://example.com/path/ "

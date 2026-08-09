@@ -1,0 +1,166 @@
+{
+  "$defs": {
+    "FindingSortKey": {
+      "description": "The allowed deterministic sort keys for ``query_findings`` (no expression language).",
+      "enum": [
+        "severity",
+        "confidence",
+        "risk",
+        "finding_id"
+      ],
+      "title": "FindingSortKey",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Deterministic finding filter/sort (doc 09 sec. 9.2 MCP-AI-011).\n\nEvery filter is an exact value or a bounded literal substring; no regex or expression language.\n``literal`` is a case-insensitive substring match on the redacted title, capped at 256 scalars.",
+  "properties": {
+    "category": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Category"
+    },
+    "confidence": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Confidence"
+    },
+    "confirmed": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Confirmed"
+    },
+    "dashboard_finding_ref": {
+      "anyOf": [
+        {
+          "pattern": "^dashboard-finding-[0-9a-f]{32}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Dashboard Finding Ref"
+    },
+    "is_noise": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Is Noise"
+    },
+    "likely_false_positive": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Likely False Positive"
+    },
+    "literal": {
+      "anyOf": [
+        {
+          "maxLength": 256,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Literal"
+    },
+    "risk_tier": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Risk Tier"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "severity": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Severity"
+    },
+    "sort": {
+      "$ref": "#/$defs/FindingSortKey",
+      "default": "severity"
+    },
+    "tag": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Tag"
+    },
+    "value_type": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Value Type"
+    }
+  },
+  "title": "FindingQuery",
+  "type": "object"
+}

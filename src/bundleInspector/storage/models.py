@@ -13,11 +13,23 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, computed_field, field_serializer, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    computed_field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from bundleInspector.core.security import mask_sensitive_value
+from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 
 
 class Severity(str, Enum):
     """Finding severity levels."""
+
     CRITICAL = "critical"
     HIGH = "high"
     MEDIUM = "medium"
@@ -27,6 +39,7 @@ class Severity(str, Enum):
 
 class Confidence(str, Enum):
     """Confidence levels for findings."""
+
     HIGH = "high"
     MEDIUM = "medium"
     LOW = "low"
@@ -34,17 +47,20 @@ class Confidence(str, Enum):
 
 class Category(str, Enum):
     """Finding categories."""
+
     ENDPOINT = "endpoint"
     SECRET = "secret"
+    CONFIG = "config"
     DOMAIN = "domain"
     FLAG = "flag"
     DEBUG = "debug"
-    SINK = "sink"        # DOM-XSS / code-injection sinks (innerHTML, .html(), eval, ...)
-    UPLOAD = "upload"    # file-upload surface (FormData, client-side-only validation)
+    SINK = "sink"  # DOM-XSS / code-injection sinks (innerHTML, .html(), eval, ...)
+    UPLOAD = "upload"  # file-upload surface (FormData, client-side-only validation)
 
 
 class RiskTier(str, Enum):
     """Risk priority tiers."""
+
     P0 = "P0"  # Critical - immediate action required
     P1 = "P1"  # High - action required
     P2 = "P2"  # Medium - should investigate
@@ -86,8 +102,314 @@ class AnalysisCompleteness(BaseModel):
         return any(issue.retryable for issue in self.issues)
 
 
+class DashboardAnalysisJoinContext(BaseModel):
+    """Trusted persisted state for a non-authorizing dashboard analysis reference."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    context_id: str = Field(
+        min_length=50,
+        max_length=50,
+        pattern=r"^dashboard-context-[0-9a-f]{32}$",
+    )
+    analysis_ref: str = Field(
+        min_length=51,
+        max_length=51,
+        pattern=r"^dashboard-analysis-[0-9a-f]{32}$",
+    )
+    report_id: str
+    job_id: str
+
+
+class DashboardFindingJoinContext(BaseModel):
+    """Trusted persisted state binding one random finding reference to an analysis context."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    analysis_context_id: str = Field(
+        min_length=50,
+        max_length=50,
+        pattern=r"^dashboard-context-[0-9a-f]{32}$",
+    )
+    finding_ref: str = Field(
+        min_length=50,
+        max_length=50,
+        pattern=r"^dashboard-finding-[0-9a-f]{32}$",
+    )
+    finding_id: str
+
+
+class SourceSecretWitness(BaseModel):
+    """Raw-free recovery witness for one detected secret in normalized source bytes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    content_hash: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    content_size: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+    byte_start: int = Field(ge=0, le=(1 << 63) - 1, strict=True)
+    byte_end: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+    pattern_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _ordered_span(self) -> SourceSecretWitness:
+        if self.byte_end <= self.byte_start:
+            raise ValueError("source-secret witness span must be non-empty and ordered")
+        if self.byte_end > self.content_size:
+            raise ValueError("source-secret witness span exceeds its verified content size")
+        return self
+
+
+class SourceRedactionAuthority(BaseModel):
+    """Authenticated proof that persisted source redaction can recover every secret pattern."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    coordinate_space: Literal["normalized_utf8"] = "normalized_utf8"
+    report_id: str
+    job_id: str
+    witnesses: tuple[SourceSecretWitness, ...] = Field(min_length=1, max_length=4096)
+    raw_pattern_count: int = Field(ge=1, le=4096, strict=True)
+    raw_pattern_bytes: int = Field(ge=1, le=16384, strict=True)
+    expanded_pattern_count: int = Field(ge=1, le=4096, strict=True)
+    expanded_pattern_bytes: int = Field(ge=1, le=16384, strict=True)
+    secret_subject_commitment: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    asset_set_commitment: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    authentication: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+
+    @model_validator(mode="after")
+    def _complete_witness_set(self) -> SourceRedactionAuthority:
+        if len(self.witnesses) != self.raw_pattern_count:
+            raise ValueError("source-redaction authority witness count is inconsistent")
+        witness_keys = tuple(
+            (
+                witness.pattern_digest,
+                witness.content_hash,
+                witness.content_size,
+                witness.byte_start,
+                witness.byte_end,
+            )
+            for witness in self.witnesses
+        )
+        if witness_keys != tuple(sorted(witness_keys)) or len(set(witness_keys)) != len(
+            witness_keys
+        ):
+            raise ValueError("source-redaction authority witnesses are not canonical")
+        if len({witness.pattern_digest for witness in self.witnesses}) != len(self.witnesses):
+            raise ValueError("source-redaction authority witness digests are not unique")
+        if self.expanded_pattern_count < self.raw_pattern_count:
+            raise ValueError("source-redaction authority pattern count is inconsistent")
+        if self.expanded_pattern_bytes < self.raw_pattern_bytes:
+            raise ValueError("source-redaction authority pattern bytes are inconsistent")
+        return self
+
+
+class SourceRedactionRecipeSegment(BaseModel):
+    """One authenticated decoded-value segment mapped to normalized UTF-8 bytes."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    value_start: int = Field(ge=0, le=(1 << 63) - 1, strict=True)
+    value_end: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+    byte_start: int = Field(ge=0, le=(1 << 63) - 1, strict=True)
+    byte_end: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+    decode_mode: Literal[
+        "utf8_identity_v1",
+        "js_string_escape_v1",
+        "js_template_escape_v1",
+    ]
+
+    @model_validator(mode="after")
+    def _ordered_non_empty_ranges(self) -> SourceRedactionRecipeSegment:
+        if self.value_end <= self.value_start:
+            raise ValueError("source-redaction recipe value span must be non-empty")
+        if self.byte_end <= self.byte_start:
+            raise ValueError("source-redaction recipe byte span must be non-empty")
+        return self
+
+
+class SourceRedactionRecipe(BaseModel):
+    """Raw-free authenticated recipe for one detected decoded-secret occurrence."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    finding_id: str = Field(min_length=1)
+    content_hash: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    content_size: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+    segments: tuple[SourceRedactionRecipeSegment, ...] = Field(
+        min_length=1,
+        max_length=16_384,
+    )
+    pattern_authentication: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    authentication: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+
+    @model_validator(mode="after")
+    def _complete_ordered_recipe(self) -> SourceRedactionRecipe:
+        cursor = 0
+        for segment in self.segments:
+            if segment.value_start != cursor:
+                raise ValueError(
+                    "source-redaction recipe segments must exactly cover decoded value"
+                )
+            if segment.byte_end > self.content_size:
+                raise ValueError("source-redaction recipe segment exceeds verified content size")
+            cursor = segment.value_end
+        return self
+
+
+class SourceProtectedInterval(BaseModel):
+    """One raw-free normalized UTF-8 interval protected during source disclosure."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    content_hash: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    content_size: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+    byte_start: int = Field(ge=0, le=(1 << 63) - 1, strict=True)
+    byte_end: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+
+    @model_validator(mode="after")
+    def _ordered_non_empty_interval(self) -> SourceProtectedInterval:
+        if self.byte_end <= self.byte_start:
+            raise ValueError("source protected interval must be non-empty and ordered")
+        if self.byte_end > self.content_size:
+            raise ValueError("source protected interval exceeds verified content size")
+        return self
+
+
+class FindingSourceProtectionInterval(BaseModel):
+    """Private detector handoff for one exact normalized-source code-point interval."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    coordinate_space: Literal["unicode_code_point"] = "unicode_code_point"
+    file_hash: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+    codepoint_start: int = Field(ge=0, le=(1 << 63) - 1, strict=True)
+    codepoint_end: int = Field(gt=0, le=(1 << 63) - 1, strict=True)
+
+    @model_validator(mode="after")
+    def _ordered_non_empty_interval(self) -> FindingSourceProtectionInterval:
+        if self.codepoint_end <= self.codepoint_start:
+            raise ValueError("finding source-protection interval must be non-empty")
+        return self
+
+
+class SourceRedactionAuthorityV2(BaseModel):
+    """Authenticated JavaScript-cooking recipes for persisted source redaction."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[2] = 2
+    coordinate_space: Literal["normalized_utf8"] = "normalized_utf8"
+    decode_profile: Literal["js-cooked-provenance/v1"] = "js-cooked-provenance/v1"
+    report_id: str
+    job_id: str
+    recipes: tuple[SourceRedactionRecipe, ...] = Field(default=(), max_length=4096)
+    protected_intervals: tuple[SourceProtectedInterval, ...] = Field(
+        default=(),
+        max_length=16_384,
+    )
+    raw_pattern_count: int = Field(default=0, ge=0, le=4096, strict=True)
+    raw_pattern_bytes: int = Field(default=0, ge=0, le=16384, strict=True)
+    expanded_pattern_count: int = Field(default=0, ge=0, le=4096, strict=True)
+    expanded_pattern_bytes: int = Field(default=0, ge=0, le=16384, strict=True)
+    secret_subject_commitment: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    asset_set_commitment: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    authentication: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+
+    @model_validator(mode="after")
+    def _complete_canonical_recipes(self) -> SourceRedactionAuthorityV2:
+        if not self.recipes and not self.protected_intervals:
+            raise ValueError("source-redaction authority must protect source content")
+        recipe_keys = tuple(
+            (
+                recipe.pattern_authentication,
+                recipe.finding_id,
+                recipe.content_hash,
+                recipe.content_size,
+                tuple(
+                    (
+                        segment.value_start,
+                        segment.value_end,
+                        segment.byte_start,
+                        segment.byte_end,
+                        segment.decode_mode,
+                    )
+                    for segment in recipe.segments
+                ),
+            )
+            for recipe in self.recipes
+        )
+        if recipe_keys != tuple(sorted(recipe_keys)) or len(set(recipe_keys)) != len(recipe_keys):
+            raise ValueError("source-redaction recipes are not canonical")
+        if self.raw_pattern_count > len(self.recipes):
+            raise ValueError("source-redaction recipe count is inconsistent")
+        if not self.recipes and any(
+            (
+                self.raw_pattern_count,
+                self.raw_pattern_bytes,
+                self.expanded_pattern_count,
+                self.expanded_pattern_bytes,
+            )
+        ):
+            raise ValueError("interval-only source authority cannot declare secret patterns")
+        if self.expanded_pattern_count < self.raw_pattern_count:
+            raise ValueError("source-redaction authority pattern count is inconsistent")
+        if self.expanded_pattern_bytes < self.raw_pattern_bytes:
+            raise ValueError("source-redaction authority pattern bytes are inconsistent")
+        interval_keys = tuple(
+            (
+                interval.content_hash,
+                interval.content_size,
+                interval.byte_start,
+                interval.byte_end,
+            )
+            for interval in self.protected_intervals
+        )
+        if interval_keys != tuple(sorted(interval_keys)) or len(set(interval_keys)) != len(
+            interval_keys
+        ):
+            raise ValueError("source protected intervals are not canonical")
+        return self
+
+
 class LoadMethod(str, Enum):
     """How the JS file was loaded."""
+
     SCRIPT_TAG = "script_tag"
     DYNAMIC_IMPORT = "dynamic_import"
     PRELOAD = "preload"
@@ -100,14 +422,16 @@ class LoadMethod(str, Enum):
 
 class AssetSource(str, Enum):
     """Source of the asset."""
-    STATIC = "static"       # Static HTML parsing
-    HEADLESS = "headless"   # Headless browser
-    MANIFEST = "manifest"   # Build manifest
-    LOCAL = "local"         # Local filesystem
+
+    STATIC = "static"  # Static HTML parsing
+    HEADLESS = "headless"  # Headless browser
+    MANIFEST = "manifest"  # Build manifest
+    LOCAL = "local"  # Local filesystem
 
 
 class EdgeType(str, Enum):
     """Correlation edge types."""
+
     SAME_FILE = "same_file"
     IMPORT = "import"
     CALL_CHAIN = "call_chain"
@@ -121,8 +445,30 @@ class EdgeType(str, Enum):
 # JS Asset Models
 # =============================================================================
 
+
+class JSReferenceBodyRef(BaseModel):
+    """Authenticated job-artifact reference for one checkpointed JavaScript body."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    version: Literal[1] = 1
+    authority: Literal["job_artifact_store"] = "job_artifact_store"
+    kind: Literal["captured_bytes", "inline_utf8"]
+    sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+    )
+    plaintext_size: int = Field(
+        ge=0,
+        le=SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX,
+        strict=True,
+    )
+
+
 class JSReference(BaseModel):
     """Reference to a JS file discovered during crawling."""
+
     url: str
     initiator: str = ""  # URL/script that triggered this load
     load_context: str = ""  # Route/page context
@@ -131,11 +477,11 @@ class JSReference(BaseModel):
     # In-page inline <script> body (DQ-I01). When set, the ref has no fetchable URL: the download
     # stage synthesizes the asset directly from this content, bypassing SSRF/HTTP/rate-limit.
     inline_content: str | None = None
-    # Browser-authenticated response bodies must survive a crawl checkpoint so resume does not
-    # refetch without the browser session. FindingStore seals the whole checkpoint with AES-GCM;
-    # reports and public projections never contain JSReference objects.
+    # Legacy schema-v1 checkpoints may carry this raw browser-authenticated body. Schema v2 uses
+    # body_ref so checkpoint JSON no longer embeds it; reports/public projections never expose refs.
     captured_content: bytes | None = Field(default=None, repr=False)
     captured_status_code: int = 200
+    body_ref: JSReferenceBodyRef | None = None
     provenance: list[AssetProvenance] = Field(default_factory=list)
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -153,9 +499,23 @@ class JSReference(BaseModel):
                 raise ValueError("captured_content must be valid base64") from exc
         return value
 
+    @model_validator(mode="after")
+    def _single_body_authority(self) -> JSReference:
+        authority_count = sum(
+            (
+                self.inline_content is not None,
+                self.captured_content is not None,
+                self.body_ref is not None,
+            )
+        )
+        if authority_count > 1:
+            raise ValueError("JavaScript body authorities cannot coexist")
+        return self
+
 
 class AssetProvenance(BaseModel):
     """One deterministic discovery path for content that may appear at several URLs."""
+
     url: str
     initiator: str = ""
     load_context: str = ""
@@ -164,6 +524,7 @@ class AssetProvenance(BaseModel):
 
 class JSAsset(BaseModel):
     """A collected JavaScript asset."""
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     url: str
     content_hash: str = ""  # SHA-256 of content
@@ -198,6 +559,12 @@ class JSAsset(BaseModel):
     normalized_hash: str | None = None
     ast_hash: str | None = None
     parse_success: bool = False
+    parser_used: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[a-z0-9][a-z0-9-]*$",
+    )
     parse_errors: list[str] = Field(default_factory=list)
 
     @field_serializer("content", "sourcemap_content", when_used="json")
@@ -225,8 +592,10 @@ class JSAsset(BaseModel):
 # Finding Models
 # =============================================================================
 
+
 class Evidence(BaseModel):
     """Evidence supporting a finding."""
+
     file_url: str
     file_hash: str
     line: int
@@ -245,6 +614,7 @@ class Evidence(BaseModel):
 
 class Finding(BaseModel):
     """A security finding."""
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     rule_id: str
     category: Category
@@ -282,26 +652,29 @@ class Finding(BaseModel):
     tags: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # Trusted persistence injects this excluded field explicitly. Ordinary report/JSON/SARIF/public
+    # serialization cannot expose the binding or opaque join reference by dumping the model.
+    dashboard_join_context: DashboardFindingJoinContext | None = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+    )
+    # Detectors may attach authenticated normalized-source coordinates here for persistence. The
+    # sanitizer snapshots this raw-free state, but every ordinary model dump excludes it.
+    source_protection_intervals: tuple[FindingSourceProtectionInterval, ...] = Field(
+        default=(),
+        max_length=16_384,
+        exclude=True,
+        repr=False,
+    )
 
     def mask_value(self, visible_chars: int = 4) -> str:
         """Create masked version of extracted value."""
-        value = self.extracted_value
-        visible_chars = max(0, visible_chars)
-        if not value:
-            self.masked_value = ""
-            return self.masked_value
-        if len(value) <= visible_chars * 2:
-            self.masked_value = "*" * len(value)
-        else:
-            # Keep the model method aligned with core.security.mask_sensitive_value: even for a
-            # large requested window, no side can reveal more than one quarter of the value.
-            effective = min(visible_chars, len(value) // 4)
-            end_part = value[-effective:] if effective > 0 else ""
-            self.masked_value = (
-                value[:effective] +
-                "*" * (len(value) - effective * 2) +
-                end_part
-            )
+        self.masked_value = mask_sensitive_value(
+            self.extracted_value,
+            visible_start=visible_chars,
+            visible_end=visible_chars,
+        )
         return self.masked_value
 
 
@@ -309,8 +682,10 @@ class Finding(BaseModel):
 # Correlation Models
 # =============================================================================
 
+
 class Edge(BaseModel):
     """A correlation edge between findings."""
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     source_id: str
     target_id: str
@@ -322,17 +697,22 @@ class Edge(BaseModel):
 
 class Correlation(BaseModel):
     """Correlation between findings."""
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     edge_type: EdgeType
     source_finding_id: str
     target_finding_id: str
     confidence: Confidence
     reasoning: str
+    # Structured edge context carried from the underlying Edge (import_source, chain, context, ...).
+    # INTERNAL ONLY: the public projection (PublicCorrelation) deliberately does not expose this.
+    metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class Cluster(BaseModel):
     """A cluster of related findings."""
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     name: str
     description: str = ""
@@ -349,8 +729,10 @@ class Cluster(BaseModel):
 # Report Models
 # =============================================================================
 
+
 class ReportSummary(BaseModel):
     """Summary statistics for a report."""
+
     total_js_files: int = 0
     total_findings: int = 0
     findings_by_severity: dict[str, int] = Field(default_factory=dict)
@@ -362,6 +744,7 @@ class ReportSummary(BaseModel):
 
 class Report(BaseModel):
     """Complete analysis report."""
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     job_id: str = ""
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -385,6 +768,22 @@ class Report(BaseModel):
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+    # See Finding.dashboard_join_context. This state is intentionally absent from every ordinary
+    # model dump and is serialized only by FindingStore's trusted-at-rest path.
+    dashboard_join_context: DashboardAnalysisJoinContext | None = Field(
+        default=None,
+        exclude=True,
+        repr=False,
+    )
+    # FindingStore alone injects this raw-free authenticated proof into the at-rest payload. Public
+    # reporters and ordinary model dumps cannot expose it or accidentally treat it as authorization.
+    source_redaction_authority: SourceRedactionAuthority | SourceRedactionAuthorityV2 | None = (
+        Field(
+            default=None,
+            exclude=True,
+            repr=False,
+        )
+    )
 
     def compute_summary(self) -> ReportSummary:
         """Compute summary statistics."""
@@ -392,12 +791,10 @@ class Report(BaseModel):
             total_js_files=len(self.assets),
             total_findings=len(self.findings),
             findings_by_severity={
-                sev.value: sum(1 for f in self.findings if f.severity == sev)
-                for sev in Severity
+                sev.value: sum(1 for f in self.findings if f.severity == sev) for sev in Severity
             },
             findings_by_category={
-                cat.value: sum(1 for f in self.findings if f.category == cat)
-                for cat in Category
+                cat.value: sum(1 for f in self.findings if f.category == cat) for cat in Category
             },
             findings_by_tier={
                 tier.value: sum(1 for f in self.findings if f.risk_tier == tier)
@@ -413,8 +810,31 @@ class Report(BaseModel):
 # IR Models (for parser)
 # =============================================================================
 
+
+class DecodedSourceSpan(BaseModel):
+    """One ordered mapping segment from a decoded string value to source coordinates."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    value_start: int = Field(ge=0, strict=True)
+    value_end: int = Field(gt=0, strict=True)
+    source_start: int = Field(ge=0, strict=True)
+    source_end: int = Field(gt=0, strict=True)
+    kind: Literal["identity", "escape"]
+    mode: Literal["string", "template"]
+
+    @model_validator(mode="after")
+    def _ordered_non_empty_ranges(self) -> DecodedSourceSpan:
+        if self.value_end <= self.value_start:
+            raise ValueError("decoded value span must be non-empty and ordered")
+        if self.source_end <= self.source_start:
+            raise ValueError("decoded source span must be non-empty and ordered")
+        return self
+
+
 class StringLiteral(BaseModel):
-    """A string literal extracted from AST."""
+    """A string literal extracted from AST with optional, versioned decode provenance."""
+
     value: str
     raw: str | None = None
     line: int = 0
@@ -422,10 +842,56 @@ class StringLiteral(BaseModel):
     end_line: int | None = None
     end_column: int | None = None
     context: str = ""  # Parent node type
+    source_start: int | None = Field(default=None, ge=0)
+    source_end: int | None = Field(default=None, ge=0)
+    source_coordinate_space: (
+        Literal[
+            "unicode_code_point",
+            "utf16_code_unit",
+            "estree_range",
+        ]
+        | None
+    ) = None
+    source_file_hash: str | None = None
+    decoded_source_provenance_version: Literal[1] | None = None
+    decoded_source_spans: tuple[DecodedSourceSpan, ...] = ()
+
+    @model_validator(mode="after")
+    def _valid_decode_provenance(self) -> StringLiteral:
+        if (self.source_start is None) != (self.source_end is None):
+            raise ValueError("string literal source range must provide both endpoints")
+        if (
+            self.source_start is not None
+            and self.source_end is not None
+            and self.source_end <= self.source_start
+        ):
+            raise ValueError("string literal source range must be non-empty and ordered")
+        if self.decoded_source_provenance_version is None:
+            if self.decoded_source_spans:
+                raise ValueError("decoded source spans require a provenance version")
+            return self
+        if (
+            self.source_start is None
+            or self.source_end is None
+            or self.source_coordinate_space is None
+            or self.source_file_hash is None
+        ):
+            raise ValueError("versioned decode provenance requires source identity and range")
+        cursor = 0
+        for span in self.decoded_source_spans:
+            if span.value_start != cursor:
+                raise ValueError("decoded source spans must exactly and monotonically cover value")
+            if span.source_start < self.source_start or span.source_end > self.source_end:
+                raise ValueError("decoded source span exceeds its literal range")
+            cursor = span.value_end
+        if cursor != len(self.value):
+            raise ValueError("decoded source spans must cover the complete decoded value")
+        return self
 
 
 class FunctionCall(BaseModel):
     """A function call extracted from AST."""
+
     name: str
     full_name: str = ""  # e.g., axios.get, window.fetch
     arguments: list[Any] = Field(default_factory=list)
@@ -436,6 +902,7 @@ class FunctionCall(BaseModel):
 
 class ImportDecl(BaseModel):
     """An import declaration."""
+
     source: str
     specifiers: list[str] = Field(default_factory=list)
     is_dynamic: bool = False
@@ -444,6 +911,7 @@ class ImportDecl(BaseModel):
 
 class ExportDecl(BaseModel):
     """An export declaration."""
+
     name: str
     is_default: bool = False
     line: int = 0
@@ -451,6 +919,7 @@ class ExportDecl(BaseModel):
 
 class Identifier(BaseModel):
     """An identifier with scope info."""
+
     name: str
     scope: str = ""  # global, function, block
     line: int = 0
@@ -459,19 +928,25 @@ class Identifier(BaseModel):
 
 class FunctionDef(BaseModel):
     """A function definition with source range info."""
+
     name: str
     scope: str = ""
     line: int = 0
     end_line: int = 0
-    start_offset: int = -1     # absolute char offset of the function's start (for enh1 early-return guards)
-    end_offset: int = -1       # absolute char offset of the function's end (for enh1 early-return guards)
+    start_offset: int = (
+        -1
+    )  # absolute char offset of the function's start (for enh1 early-return guards)
+    end_offset: int = (
+        -1
+    )  # absolute char offset of the function's end (for enh1 early-return guards)
 
 
 class GuardCondition(BaseModel):
     """enh1: a client-side conditional guarding a source region (for access-control detection)."""
+
     scope: str = ""
-    node_kind: str = ""        # if | ternary | logical | early_return
-    polarity: str = ""         # positive | negative_early_return
+    node_kind: str = ""  # if | ternary | logical | early_return
+    polarity: str = ""  # positive | negative_early_return
     guarded_start: int = 0
     guarded_end: int = 0
     test_start: int = 0
@@ -483,11 +958,14 @@ class GuardCondition(BaseModel):
     test_start_off: int = 0
     test_end_off: int = -1
     tokens: list[str] = Field(default_factory=list)
-    kind: str = ""             # filled by classify_guard: role|permission|flag|feature|entitlement|generic-authz
+    kind: str = (
+        ""  # filled by classify_guard: role|permission|flag|feature|entitlement|generic-authz
+    )
 
 
 class IntermediateRepresentation(BaseModel):
     """Intermediate representation of parsed JS."""
+
     file_url: str
     file_hash: str
 
@@ -512,8 +990,11 @@ class IntermediateRepresentation(BaseModel):
 # Checkpoint Models
 # =============================================================================
 
+
 class PipelineCheckpoint(BaseModel):
     """Serializable pipeline checkpoint for stage resume."""
+
+    schema_version: Literal[1, 2] = 1
     job_id: str
     seed_urls: list[str] = Field(default_factory=list)
     stage: str = ""
@@ -525,3 +1006,16 @@ class PipelineCheckpoint(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
     stage_state: dict[str, Any] = Field(default_factory=dict)
     completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+
+    @model_validator(mode="after")
+    def _body_encoding_matches_schema(self) -> PipelineCheckpoint:
+        if self.schema_version == 1:
+            if any(reference.body_ref is not None for reference in self.js_refs):
+                raise ValueError("checkpoint schema v1 cannot contain body_ref descriptors")
+            return self
+        if any(
+            reference.inline_content is not None or reference.captured_content is not None
+            for reference in self.js_refs
+        ):
+            raise ValueError("checkpoint schema v2 cannot contain raw JavaScript bodies")
+        return self

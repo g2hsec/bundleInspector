@@ -40,6 +40,8 @@ CASE_GROUPS = {
     "governance-confirmed-boundary": "frozen-confirmed-boundary",
     "governance-probable-a": "frozen-probable-a",
     "governance-probable-b": "frozen-probable-b",
+    "governance-config-public": "frozen-config-public",
+    "governance-config-negative": "frozen-config-negative",
 }
 
 

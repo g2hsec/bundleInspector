@@ -1,6 +1,18 @@
 {
-  "baseline_sha256": "71e92c4250e2be14b8eb07b4629ef69b15746723a02c22ef2ef8f85121dd1796",
+  "baseline_sha256": "6594db2ff855e9858d0236e3cdaa62feabe015ee8794cd47dd2e3cfcc0f46978",
   "cases": [
+    {
+      "asset_sha256": "a9438acffa55b5629589d90e759df5ecf159d8abc9b990a7de3aeadfb53acfe4",
+      "case_id": "governance-config-negative",
+      "group_id": "frozen-config-negative",
+      "vendor_family_id": "bundleinspector-frozen-governance-v1"
+    },
+    {
+      "asset_sha256": "ebee948b2ac713966563533109b27bf1c871fc80ab660455490f9f99c982dceb",
+      "case_id": "governance-config-public",
+      "group_id": "frozen-config-public",
+      "vendor_family_id": "bundleinspector-frozen-governance-v1"
+    },
     {
       "asset_sha256": "364e4735f7b3cdf0950c2c6768ba62c309ac9766e1bb238cb464bcdebc4d4cae",
       "case_id": "governance-confirmed-boundary",
@@ -50,7 +62,7 @@
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "45a14b86c1b652ded15105c4a6ec4eea3ed594e97479f0cfa514b13c7d047274",
+      "asset_sha256": "65dd5c3ee9d360daf312d0703589be5a9369f252ac59c3054fa85fd795e3aaef",
       "case_id": "governance-probable-b",
       "group_id": "frozen-probable-b",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
@@ -62,17 +74,17 @@
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "c19b91a4b737318e18d4e09a348bf71922e007dcbd593709d08ee3076f0675a7",
+      "asset_sha256": "2704166f4aa262f04f94bdeadb45a3a78e351d7ad5e88516e88ccff0c77f31cf",
       "case_id": "governance-surface-b",
       "group_id": "frozen-detector-surface-b",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     }
   ],
-  "gates_sha256": "811a509890936629c4a78003a9d5397bb103f3dfb23ac1243a94e26feebaed15",
-  "held_out_case_count": 11,
-  "public_case_count": 45,
-  "public_partition_sha256": "f6fe113a803f21edb4754090a9f2f2754451e8ec4cef239d4bef3ea423c7194c",
-  "public_snapshot_sha256": "f7773c960625aaed1f6c4acd4c4fb3a0026d334af684ece50c9e0cc3b6c03db2",
+  "gates_sha256": "a938d56a601626f8dac3303d27bf6a243e0bb66507f433b609ed1c558ec7c8f9",
+  "held_out_case_count": 13,
+  "public_case_count": 53,
+  "public_partition_sha256": "945e7a70038f967dda851cb46d69a86daf53a7cd56fd31dc8eafa27ac27b8836",
+  "public_snapshot_sha256": "5aff132e8c17dc6889978468fe88b2157162021645da0247079804008dd3a9ac",
   "schema_version": 2,
   "source_clone_policy_version": 1,
   "split": "held-out",

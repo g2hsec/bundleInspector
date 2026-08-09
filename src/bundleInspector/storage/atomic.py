@@ -8,7 +8,7 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
@@ -53,6 +53,101 @@ class AtomicCommitError(OSError):
         )
         self.operation = operation
         self.cause = cause
+
+
+class AtomicReadLimitError(ValueError):
+    """A persistent file exceeded a caller-supplied lock-held read limit."""
+
+    def __init__(self, path: Path, *, max_bytes: int) -> None:
+        super().__init__(
+            f"persistent file exceeds the {max_bytes}-byte read limit: {path}"
+        )
+        self.path = path
+        self.max_bytes = max_bytes
+
+
+class AtomicRepairValidationError(ValueError):
+    """A caller with authoritative replacement bytes rejected the current file."""
+
+
+class AtomicRepairCancelledError(RuntimeError):
+    """A cooperative repair was cancelled before its mutation point."""
+
+
+class AtomicFileTransaction:
+    """Lock-held operations over sibling persistent files.
+
+    Instances are yielded only by :func:`atomic_file_transaction`. Methods deliberately
+    bypass nested path locks because the transaction already owns the shared lock.
+    """
+
+    __slots__ = ("_allowed_directories", "_lock_target")
+
+    def __init__(
+        self,
+        lock_target: Path,
+        *,
+        include_parent_directory: bool = False,
+        additional_directories: Iterable[Path] = (),
+    ) -> None:
+        directory = lock_target.parent
+        allowed = [directory, *additional_directories]
+        if include_parent_directory:
+            parent = directory.parent
+            if parent == directory:
+                raise ValueError("atomic transaction directory has no distinct parent")
+            allowed.append(parent)
+        self._allowed_directories = frozenset(allowed)
+        self._lock_target = lock_target
+
+    def _validate_lock_target(self, path: Path) -> None:
+        if path != self._lock_target:
+            raise ValueError("atomic transaction lock target does not match path")
+
+    def _validate_child(self, path: Path) -> None:
+        if path.parent not in self._allowed_directories:
+            raise ValueError("atomic transaction path is outside its allowlisted directories")
+
+    def read_bytes(self, path: Path, *, max_bytes: int) -> bytes:
+        """Read one safe regular child with a strict allocation ceiling."""
+        self._validate_child(path)
+        return _read_existing_regular_bytes_bounded(path, max_bytes=max_bytes)
+
+    def write_bytes(self, path: Path, payload: bytes) -> None:
+        """Atomically replace one safe regular child while the transaction lock is held."""
+        self._validate_child(path)
+        _write_payload_locked(path, payload)
+
+    def unlink(self, path: Path) -> bool:
+        """Delete one safe regular child while the transaction lock is held."""
+        self._validate_child(path)
+        return _unlink_if_locked(path, lambda _metadata: True)
+
+    def unlink_if(
+        self,
+        path: Path,
+        predicate: Callable[[os.stat_result], bool],
+    ) -> bool:
+        """Delete one safe regular child when its current metadata satisfies *predicate*."""
+        self._validate_child(path)
+        return _unlink_if_locked(path, predicate)
+
+    def create_or_refresh_repair_bytes(
+        self,
+        path: Path,
+        payload: bytes,
+        validate_existing: Callable[[bytes], None],
+        *,
+        cancellation_requested: threading.Event | None = None,
+    ) -> bool:
+        """Create, refresh, or repair one child without acquiring a nested path lock."""
+        self._validate_child(path)
+        return _create_or_refresh_repair_locked(
+            path,
+            payload,
+            validate_existing,
+            cancellation_requested=cancellation_requested,
+        )
 
 
 def _call_windows_move_file_ex(
@@ -325,6 +420,17 @@ def _read_existing_regular_bytes(path: Path) -> bytes:
         return payload
 
 
+def _read_existing_regular_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
+    if max_bytes < 0:
+        raise ValueError("max_bytes must be non-negative")
+    with _open_existing_regular_handle(path) as handle:
+        payload = handle.read(max_bytes + 1)
+        _verify_regular_identity(path, handle.fileno())
+        if len(payload) > max_bytes:
+            raise AtomicReadLimitError(path, max_bytes=max_bytes)
+        return payload
+
+
 def _touch_open_file(handle: BinaryIO) -> None:
     if os.name != "nt":
         os.utime(handle.fileno())
@@ -377,11 +483,17 @@ def _set_private_mode(file_descriptor: int, path: Path) -> None:
 def is_safe_regular_file(path: Path) -> bool:
     """Return whether *path* currently names one non-linked regular file."""
     try:
-        metadata = os.lstat(path)
-        _validate_regular_stat(metadata, path, kind="persistent file")
+        safe_regular_file_stat(path)
     except OSError:
         return False
     return True
+
+
+def safe_regular_file_stat(path: Path) -> os.stat_result:
+    """Return lstat metadata for one safe regular file or raise the typed unsafe-path error."""
+    metadata = os.lstat(path)
+    _validate_regular_stat(metadata, path, kind="persistent file")
+    return metadata
 
 
 def ensure_safe_directory(path: Path) -> Path:
@@ -451,6 +563,23 @@ def _path_lock(path: Path, *, read_only_fallback: bool = False) -> Iterator[None
                 _unlock_file(lock_handle)
     finally:
         _PATH_LOCK_STATE.active_path = None
+
+
+@contextmanager
+def atomic_file_transaction(
+    lock_path: Path,
+    *,
+    read_only_fallback: bool = False,
+    include_parent_directory: bool = False,
+    additional_directories: Iterable[Path] = (),
+) -> Iterator[AtomicFileTransaction]:
+    """Serialize bounded operations in explicitly allowlisted directories under one lock."""
+    with _path_lock(lock_path, read_only_fallback=read_only_fallback):
+        yield AtomicFileTransaction(
+            lock_path,
+            include_parent_directory=include_parent_directory,
+            additional_directories=additional_directories,
+        )
 
 
 def _replace_with_writer(path: Path, writer: Callable[[BinaryIO], None]) -> None:
@@ -576,6 +705,12 @@ def atomic_read_bytes(path: Path) -> bytes:
         return _read_existing_regular_bytes(path)
 
 
+def atomic_read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
+    """Read at most ``max_bytes + 1`` bytes under the path lock and fail if oversized."""
+    with _path_lock(path, read_only_fallback=True):
+        return _read_existing_regular_bytes_bounded(path, max_bytes=max_bytes)
+
+
 def atomic_read_text(path: Path) -> str:
     """Read a UTF-8 file without racing a cooperating replacement."""
     return atomic_read_bytes(path).decode("utf-8")
@@ -652,55 +787,146 @@ def atomic_create_or_refresh_bytes(
         )
 
 
+def _raise_if_repair_cancelled(
+    cancellation_requested: threading.Event | None,
+) -> None:
+    if cancellation_requested is not None and cancellation_requested.is_set():
+        raise AtomicRepairCancelledError(
+            "content-addressed artifact repair cancelled before mutation"
+        )
+
+
+def _create_or_refresh_repair_locked(
+    path: Path,
+    payload: bytes,
+    validate_existing: Callable[[bytes], None],
+    *,
+    cancellation_requested: threading.Event | None = None,
+) -> bool:
+    """Create, refresh, or explicitly repair one exact-size content-addressed file.
+
+    An existing file is replaced only when it exceeds the authoritative replacement
+    envelope size or when ``validate_existing`` raises
+    :class:`AtomicRepairValidationError`. Every other exception preserves the file.
+    The return value is true only when the path was missing.
+    """
+
+    _raise_if_repair_cancelled(cancellation_requested)
+    try:
+        existing_handle = _open_existing_regular_handle(path, writable=True)
+    except FileNotFoundError:
+        _raise_if_repair_cancelled(cancellation_requested)
+        _write_payload_locked(path, payload)
+        return True
+
+    repair = False
+    with existing_handle:
+        current = existing_handle.read(len(payload) + 1)
+        _verify_regular_identity(path, existing_handle.fileno())
+        if len(current) > len(payload):
+            repair = True
+        else:
+            try:
+                validate_existing(current)
+            except AtomicRepairValidationError:
+                repair = True
+            else:
+                _raise_if_repair_cancelled(cancellation_requested)
+                _touch_open_file(existing_handle)
+                _verify_regular_identity(path, existing_handle.fileno())
+                return False
+
+    if repair:
+        _raise_if_repair_cancelled(cancellation_requested)
+        _write_payload_locked(path, payload)
+    return False
+
+
+def atomic_create_or_refresh_repair_bytes(
+    path: Path,
+    payload: bytes,
+    validate_existing: Callable[[bytes], None],
+    *,
+    cancellation_requested: threading.Event | None = None,
+) -> bool:
+    """Create, refresh, or explicitly repair one exact-size content-addressed file."""
+    _raise_if_repair_cancelled(cancellation_requested)
+    with _path_lock(path):
+        return _create_or_refresh_repair_locked(
+            path,
+            payload,
+            validate_existing,
+            cancellation_requested=cancellation_requested,
+        )
+
+
+def _unlink_if_locked(path: Path, predicate: Callable[[os.stat_result], bool]) -> bool:
+    try:
+        handle = _open_existing_regular_handle(path)
+    except FileNotFoundError:
+        return False
+    with handle:
+        current_stat = _verify_regular_identity(path, handle.fileno())
+        if not predicate(current_stat):
+            return False
+        _verify_regular_identity(path, handle.fileno())
+    # Windows cannot unlink a CRT-open file. Revalidate immediately after close;
+    # a hostile writer with parent-directory access remains outside the cooperative contract.
+    try:
+        current_path_stat = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    _validate_regular_stat(current_path_stat, path, kind="persistent file")
+    if (current_stat.st_dev, current_stat.st_ino) != (
+        current_path_stat.st_dev,
+        current_path_stat.st_ino,
+    ):
+        raise _unsafe_path_error(
+            path,
+            "persistent file",
+            "file changed before unlink",
+        )
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    try:
+        _fsync_parent_directory(path.parent)
+    except Exception as exc:
+        raise AtomicCommitError(path, operation="unlink", cause=exc) from exc
+    return True
+
+
 def atomic_unlink_if(path: Path, predicate: Callable[[os.stat_result], bool]) -> bool:
     """Delete *path* only when its locked, current stat satisfies *predicate*."""
     with _path_lock(path):
-        try:
-            handle = _open_existing_regular_handle(path)
-        except FileNotFoundError:
-            return False
-        with handle:
-            current_stat = _verify_regular_identity(path, handle.fileno())
-            if not predicate(current_stat):
-                return False
-            _verify_regular_identity(path, handle.fileno())
-        # Windows cannot unlink a CRT-open file. Revalidate immediately after close;
-        # a hostile writer with parent-directory access remains outside the cooperative contract.
-        try:
-            current_path_stat = os.lstat(path)
-        except FileNotFoundError:
-            return False
-        _validate_regular_stat(current_path_stat, path, kind="persistent file")
-        if (current_stat.st_dev, current_stat.st_ino) != (
-            current_path_stat.st_dev,
-            current_path_stat.st_ino,
-        ):
-            raise _unsafe_path_error(
-                path,
-                "persistent file",
-                "file changed before unlink",
-            )
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            return False
-        try:
-            _fsync_parent_directory(path.parent)
-        except Exception as exc:
-            raise AtomicCommitError(path, operation="unlink", cause=exc) from exc
-        return True
+        return _unlink_if_locked(path, predicate)
 
 
-def load_or_create_key(path: Path, *, length: int = 32) -> bytes:
+def load_or_create_key(
+    path: Path,
+    *,
+    length: int = 32,
+    before_create: Callable[[], None] | None = None,
+    transaction: AtomicFileTransaction | None = None,
+) -> bytes:
     """Load or create a fixed-size key under the same cross-process lock discipline."""
-    with _path_lock(path, read_only_fallback=True):
+
+    def load_or_create(locked: AtomicFileTransaction) -> bytes:
         try:
-            key = _read_existing_regular_bytes(path)
+            key = locked.read_bytes(path, max_bytes=length)
         except FileNotFoundError:
+            if before_create is not None:
+                before_create()
             key = os.urandom(length)
-            _write_payload_locked(path, key)
+            locked.write_bytes(path, key)
             return key
-        else:
-            if len(key) != length:
-                raise ValueError("invalid encryption key length")
-            return key
+        if len(key) != length:
+            raise ValueError("invalid encryption key length")
+        return key
+
+    if transaction is not None:
+        transaction._validate_lock_target(path)
+        return load_or_create(transaction)
+    with atomic_file_transaction(path, read_only_fallback=True) as locked:
+        return load_or_create(locked)

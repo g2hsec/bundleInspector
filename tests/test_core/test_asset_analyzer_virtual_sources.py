@@ -60,7 +60,7 @@ def _asset(source: str) -> JSAsset:
     return JSAsset(
         url="https://example.test/bundle.js",
         content=content,
-        content_hash=hashlib.sha256(content).hexdigest()[:16],
+        content_hash=hashlib.sha256(content).hexdigest(),
         is_first_party=True,
     )
 
@@ -102,6 +102,10 @@ def _semantic_snapshot(findings: list[Finding]) -> list[tuple[Any, ...]]:
 
 async def _noop(*_args: Any, **_kwargs: Any) -> None:
     return None
+
+
+async def _persist_ok(*_args: Any, **_kwargs: Any) -> bool:
+    return True
 
 
 class _ExplodingLineMapper(LineMapper):
@@ -185,10 +189,11 @@ def test_partial_tsx_sources_content_survives_parallel_worker_contract() -> None
             config,
         )
     )
-    index, parse_success, parse_errors, _, findings, events = result
+    index, parse_success, parse_errors, _, parser_used, findings, events = result
 
     assert index == 0
     assert parse_success is True
+    assert parser_used is not None
     assert any("virtual source analysis incomplete" in error for error in parse_errors)
     parser_event = next(event for event in events if event.get("component") == "virtual_source_parser")
     assert parser_event["reason"] == "partial"
@@ -445,7 +450,7 @@ async def test_virtual_source_partial_report_is_serial_parallel_invariant(
         orchestrator._seed_urls = ["https://example.test"]
         monkeypatch.setattr(orchestrator, "_persist_ast", _noop)
         monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
-        monkeypatch.setattr(orchestrator, "_persist_report", _noop)
+        monkeypatch.setattr(orchestrator, "_persist_report", _persist_ok)
         if parallel:
             monkeypatch.setenv("BUNDLEINSPECTOR_PARALLEL", "2")
         else:
@@ -480,6 +485,7 @@ async def test_virtual_source_partial_report_is_serial_parallel_invariant(
             issue_snapshot,
             finding_snapshot,
             sorted(asset.parse_errors),
+            asset.parser_used,
         )
 
     serial = await run(False)
@@ -506,7 +512,7 @@ async def test_enrichment_failure_report_is_serial_parallel_invariant(
         orchestrator._seed_urls = ["https://example.test"]
         monkeypatch.setattr(orchestrator, "_persist_ast", _noop)
         monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
-        monkeypatch.setattr(orchestrator, "_persist_report", _noop)
+        monkeypatch.setattr(orchestrator, "_persist_report", _persist_ok)
         if parallel:
             monkeypatch.setenv("BUNDLEINSPECTOR_PARALLEL", "2")
         else:
@@ -539,6 +545,7 @@ async def test_enrichment_failure_report_is_serial_parallel_invariant(
                 for finding in report.findings
             ),
             sorted(asset.parse_errors),
+            asset.parser_used,
         )
 
     serial = await run(False)

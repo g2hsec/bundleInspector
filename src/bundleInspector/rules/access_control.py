@@ -13,8 +13,8 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from bundleInspector.core.finding_semantics import is_network_request_finding
 from bundleInspector.storage.models import (
-    Category,
     Finding,
     GuardCondition,
     IntermediateRepresentation,
@@ -29,6 +29,30 @@ _SEVERITY_RANK = {
     Severity.CRITICAL: 4,
 }
 
+_AUTH_SUBJECT_ROOTS = frozenset(
+    {
+        "account",
+        "auth",
+        "authorization",
+        "claims",
+        "context",
+        "ctx",
+        "currentuser",
+        "identity",
+        "member",
+        "principal",
+        "session",
+        "subject",
+        "user",
+    }
+)
+_BROWSER_PERMISSION_PATHS = (
+    "navigator.permissions",
+    "notification.permission",
+    "permissionstatus.",
+    "pushmanager.permission",
+)
+
 
 def _subtokens(tokens: Iterable[object] | None) -> set[str]:
     subs: set[str] = set()
@@ -40,13 +64,46 @@ def _subtokens(tokens: Iterable[object] | None) -> set[str]:
     return subs
 
 
+def _raw_tokens(tokens: Iterable[object] | None) -> set[str]:
+    return {str(token).strip() for token in tokens or () if str(token).strip()}
+
+
+def _has_auth_subject_path(raw: set[str], names: set[str]) -> bool:
+    for token in raw:
+        lowered = token.lower()
+        if "." not in lowered:
+            continue
+        root, leaf = lowered.split(".", 1)
+        if root in _AUTH_SUBJECT_ROOTS and any(
+            part in names for part in re.split(r"[._]", leaf) if part
+        ):
+            return True
+    return False
+
+
+def _has_compound_can_token(raw: set[str]) -> bool:
+    for token in raw:
+        for part in re.split(r"[._]", token):
+            if re.fullmatch(r"(?:can|cant)(?:[A-Z][A-Za-z0-9]*|_[A-Za-z0-9_]+)", part):
+                return True
+    return False
+
+
 def classify_guard(tokens: Iterable[object] | None) -> str | None:
     """Classify a guard's tokens into an access-control kind, or None (FP gate)."""
+    raw = _raw_tokens(tokens)
+    lowered_raw = {token.lower() for token in raw}
     subs = _subtokens(tokens)
     if subs & {"entitlement", "entitlements", "hasentitlement", "isentitled"}:
         return "entitlement"
-    if subs & {
-        "permission",
+    browser_permission = any(
+        token == prefix.rstrip(".") or token.startswith(prefix)
+        for token in lowered_raw
+        for prefix in _BROWSER_PERMISSION_PATHS
+    )
+    if not browser_permission and (
+        subs
+        & {
         "permissions",
         "haspermission",
         "checkpermission",
@@ -55,7 +112,9 @@ def classify_guard(tokens: Iterable[object] | None) -> str | None:
         "acl",
         "grant",
         "grants",
-    }:
+        }
+        or _has_auth_subject_path(raw, {"permission", "permissions", "perm", "perms"})
+    ):
         return "permission"
     if subs & {
         "admin",
@@ -66,7 +125,8 @@ def classify_guard(tokens: Iterable[object] | None) -> str | None:
         "sysadmin",
         "superuser",
         "issuperuser",
-        "root",
+        "isroot",
+        "hasroot",
     }:
         return "role"
     if subs & {"role", "roles", "hasrole", "checkrole", "inrole"}:
@@ -77,16 +137,16 @@ def classify_guard(tokens: Iterable[object] | None) -> str | None:
         "authorization",
         "isauthorized",
         "hasauthorization",
-        "access",
         "hasaccess",
         "checkaccess",
         "accesscontrol",
         "canaccess",
         "isallowed",
-        "allowed",
     }:
         return "generic-authz"
-    if subs & {"can", "cant"}:
+    if _has_auth_subject_path(raw, {"access", "allowed", "authorization"}):
+        return "generic-authz"
+    if _has_compound_can_token(raw):
         return "generic-authz"
     return None
 
@@ -197,7 +257,7 @@ def annotate_client_side_gating(
     }
 
     for finding in findings:
-        if finding.category != Category.ENDPOINT:
+        if not is_network_request_finding(finding):
             continue
         if "client_side_gated_endpoint" in finding.tags:
             continue

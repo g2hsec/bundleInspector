@@ -15,6 +15,7 @@ CATEGORY_IMPACT = {
     Category.UPLOAD: 0.6,
     Category.ENDPOINT: 0.5,
     Category.FLAG: 0.3,
+    Category.CONFIG: 0.2,
 }
 
 # Severity multipliers

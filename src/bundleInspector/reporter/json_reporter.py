@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from bundleInspector.core.report_finalizer import normalize_report_completeness
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.storage.models import Report
 
@@ -41,6 +42,7 @@ class JSONReporter(BaseReporter):
             )
         else:
             report = report.model_copy(deep=True)
+        normalize_report_completeness(report)
         # Compute summary
         report.compute_summary()
 

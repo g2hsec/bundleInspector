@@ -10,6 +10,11 @@ from __future__ import annotations
 import re
 from urllib.parse import parse_qs
 
+from bundleInspector.core.finding_semantics import (
+    is_fuzzable_path_finding,
+    is_replayable_http_finding,
+    is_route_inventory_finding,
+)
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.storage.models import Category, Report
@@ -62,11 +67,14 @@ class WordlistReporter(BaseReporter):
         endpoints = []
 
         for finding in report.findings:
-            if finding.category != Category.ENDPOINT:
+            if not is_fuzzable_path_finding(finding):
                 continue
 
             value = finding.extracted_value
             if not value:
+                continue
+            if is_route_inventory_finding(finding) and value.startswith("#/"):
+                endpoints.append(value)
                 continue
 
             # Full URLs ??extract path
@@ -104,7 +112,7 @@ class WordlistReporter(BaseReporter):
         paths = set()
 
         for finding in report.findings:
-            if finding.category != Category.ENDPOINT:
+            if not is_fuzzable_path_finding(finding):
                 continue
 
             value = finding.extracted_value
@@ -118,6 +126,8 @@ class WordlistReporter(BaseReporter):
                 path = parsed.path
             elif "?" in value:
                 path = value.split("?", 1)[0]
+            if is_route_inventory_finding(finding) and path.startswith("#/"):
+                path = path[1:]
 
             if not path or path == "/":
                 continue
@@ -155,7 +165,7 @@ class WordlistReporter(BaseReporter):
         params: set[str] = set()
 
         for finding in report.findings:
-            if finding.category != Category.ENDPOINT:
+            if not is_fuzzable_path_finding(finding):
                 continue
             value = finding.extracted_value
             if not value:
@@ -171,13 +181,14 @@ class WordlistReporter(BaseReporter):
                     pass
 
             # Extract parameter names from metadata
-            meta = finding.metadata or {}
-            if "parameters" in meta:
-                params.update(meta["parameters"])
+            if is_replayable_http_finding(finding):
+                meta = finding.metadata or {}
+                if "parameters" in meta:
+                    params.update(meta["parameters"])
 
         # Also look for common API parameter patterns in source
         for finding in report.findings:
-            if finding.category != Category.ENDPOINT:
+            if not is_replayable_http_finding(finding):
                 continue
             if finding.evidence.snippet:
                 # Match object property patterns: { key: value }
@@ -213,7 +224,7 @@ class WordlistReporter(BaseReporter):
                     domains.add(domain)
 
             # From endpoint findings with full URLs
-            if finding.category == Category.ENDPOINT:
+            if is_replayable_http_finding(finding):
                 if value.startswith(("http://", "https://", "//")):
                     parsed = urlparse(value)
                     # Use hostname (not netloc): netloc includes userinfo (user:pass@host), so a
@@ -244,7 +255,7 @@ class WordlistReporter(BaseReporter):
         dirs = set()
 
         for finding in report.findings:
-            if finding.category != Category.ENDPOINT:
+            if not is_fuzzable_path_finding(finding):
                 continue
 
             value = finding.extracted_value
@@ -257,6 +268,8 @@ class WordlistReporter(BaseReporter):
                 path = parsed.path
             elif "?" in value:
                 path = value.split("?", 1)[0]
+            if is_route_inventory_finding(finding) and path.startswith("#/"):
+                path = path[1:]
 
             if not path or not path.startswith("/"):
                 continue

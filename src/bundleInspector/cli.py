@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import sys
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from time import perf_counter
 from typing import Any, cast
@@ -34,14 +35,25 @@ from bundleInspector.config import (
 )
 from bundleInspector.core.asset_analysis import _build_analyzer
 from bundleInspector.core.asset_analyzer import _virtual_event_summary
+from bundleInspector.core.checkpoint_schedule import DurableCheckpointSchedule
+from bundleInspector.core.correlation_quality import (
+    correlation_quality_marker,
+    ensure_correlation_quality_marker,
+    mark_correlation_quality,
+)
 from bundleInspector.core.download_surface import (
-    annotate_download_surfaces,
     download_surfaces,
     risk_label,
 )
-from bundleInspector.core.fp_annotate import annotate_false_positives
 from bundleInspector.core.orchestrator import BundleInspector
 from bundleInspector.core.progress import PipelineStage, StageProgress
+from bundleInspector.core.report_finalizer import (
+    correlation_graph_completeness_issue,
+    finalize_report,
+    finalize_report_for_output,
+    is_canonical_report,
+    mark_report_presentation_only,
+)
 from bundleInspector.core.resume_policy import (
     build_local_resume_signature,
     build_stage_state_with_resume_signature,
@@ -49,9 +61,19 @@ from bundleInspector.core.resume_policy import (
     embed_report_resume_signature,
     report_matches_resume_signature,
 )
+from bundleInspector.core.runtime_observation import (
+    mark_runtime_observation,
+    runtime_observation_marker,
+)
 from bundleInspector.core.text_decode import decode_js_bytes
+from bundleInspector.core.triage import (
+    finding_effective_risk_score,
+    finding_effective_risk_tier,
+    finding_effective_severity,
+    finding_is_noise,
+)
 from bundleInspector.reporter.base import BaseReporter
-from bundleInspector.reporter.html_reporter import HTMLReporter
+from bundleInspector.reporter.dashboard_reporter import DashboardReporter
 from bundleInspector.reporter.json_reporter import JSONReporter
 from bundleInspector.reporter.sarif_reporter import SARIFReporter
 from bundleInspector.storage.atomic import AtomicCommitError, UnsafePathError, atomic_publish_text
@@ -85,12 +107,12 @@ def _apply_fail_on_gate(report: Report, fail_on: str | None) -> None:
     min_rank = _SEVERITY_ORDER.index(threshold)
     matched = [
         f for f in (report.findings or [])
-        if f.severity.value.lower() in _SEVERITY_ORDER
-        and _SEVERITY_ORDER.index(f.severity.value.lower()) >= min_rank
+        if finding_effective_severity(f) in _SEVERITY_ORDER
+        and _SEVERITY_ORDER.index(finding_effective_severity(f)) >= min_rank
     ]
     if matched:
         console.print(
-            f"[red]✗ fail-on gate: {len(matched)} finding(s) at severity "
+            f"[red]✗ fail-on gate: {len(matched)} actionable finding(s) at effective severity "
             f">= {threshold} (exit 2)[/red]"
         )
         sys.exit(2)
@@ -120,11 +142,10 @@ def _apply_output_filters(report: Report, config: Config) -> Report:
     )
     kept = []
     for f in (report.findings or []):
-        sev = f.severity.value.lower() if f.severity else "info"
+        sev = finding_effective_severity(f)
         if sev not in _SEVERITY_ORDER or _SEVERITY_ORDER.index(sev) < sev_floor:
             continue
-        risk_tier = f.risk_tier
-        tier = risk_tier.value if risk_tier is not None else None
+        tier = finding_effective_risk_tier(f)
         if tier in _RISK_TIER_ORDER and _RISK_TIER_ORDER.index(tier) > tier_ceiling:
             continue
         kept.append(f)
@@ -430,8 +451,8 @@ def main() -> None:
 @click.option(
     "--format", "-f",
     type=click.Choice(["json", "html", "sarif"]),
-    default="json",
-    help="Output format (default: json)",
+    default="html",
+    help="Output format; html renders the self-contained dashboard (default: html)",
 )
 @click.option(
     "--verbose", "-v",
@@ -643,9 +664,7 @@ def scan(
             default_basename="bundleInspector_report",
         )
 
-        _tag_vendor_files(report)
-        annotate_false_positives(report)
-        annotate_download_surfaces(report)
+        finalize_report_for_output(report)
         content = reporter.generate(_apply_output_filters(report, config))
         atomic_publish_text(output_path, content)
 
@@ -1011,7 +1030,8 @@ def _build_reporter(config: Config) -> BaseReporter:
     """Build a reporter from the effective output configuration."""
     report_format = config.output.format.value
     if report_format == "html":
-        return HTMLReporter(
+        # The `html` format renders the self-contained enterprise dashboard.
+        return DashboardReporter(
             mask_secrets=config.rules.mask_secrets,
             secret_visible_chars=config.rules.secret_visible_chars,
         )
@@ -1039,28 +1059,11 @@ def _resolve_output_path(
     if config.output.output_file:
         return Path(config.output.output_file)
 
-    extension = "sarif" if config.output.format.value == "sarif" else config.output.format.value
-    filename = f"{default_basename}.{extension}"
+    fmt = config.output.format.value
+    filename = f"{default_basename}.{fmt}"
     if config.output.output_dir:
         return Path(config.output.output_dir) / filename
     return Path(filename)
-
-
-def _tag_vendor_files(report: Report) -> int:
-    """Tag findings in third-party library files (jquery/swiper/...) with
-    metadata['third_party_file']. Non-destructive: labels only; nothing is dropped."""
-    try:
-        from bundleInspector.core.vendor import classify_vendor_file
-    except Exception:
-        return 0
-    count = 0
-    for f in getattr(report, "findings", []) or []:
-        url = f.evidence.file_url if getattr(f, "evidence", None) else ""
-        lib = classify_vendor_file(url)
-        if lib:
-            f.metadata["third_party_file"] = lib
-            count += 1
-    return count
 
 
 def _print_summary(
@@ -1072,10 +1075,7 @@ def _print_summary(
     console.print()
 
     def _is_noise(f: Finding) -> bool:
-        md = f.metadata or {}
-        if md.get("confirmed"):
-            return False  # a proven source->sink flow is never noise, even in a vendor file
-        return bool(md.get("third_party_file") or md.get("likely_fp"))
+        return finding_is_noise(f)
 
     all_findings = list(report.findings or [])
     noise_n = sum(1 for f in all_findings if _is_noise(f))
@@ -1147,7 +1147,12 @@ def _print_summary(
         else:
             shown = list(all_findings)
             hidden_noise = 0
-        shown.sort(key=lambda f: (1 if _is_noise(f) else 0, -(f.risk_score or 0)))
+        shown.sort(
+            key=lambda f: (
+                1 if _is_noise(f) else 0,
+                -finding_effective_risk_score(f),
+            )
+        )
 
         limit = 20 if len(shown) > 20 else len(shown)
         scope = "first-party only" if first_party_only else "highest risk first"
@@ -1234,8 +1239,8 @@ def _finding_row(finding: Finding) -> tuple[str, str, str, str]:
     Kills the old `title :: value` redundancy (value is shown only when it adds information beyond
     the title), marks confirmed flows with a check, and tags vendor / likely-FP noise. All dynamic
     text is markup-escaped so a finding value can't inject console markup."""
-    tier = finding.risk_tier.value if finding.risk_tier else "P?"
-    sev = finding.severity.value if finding.severity else "info"
+    tier = finding_effective_risk_tier(finding) or "P?"
+    sev = finding_effective_severity(finding)
     clr = _SEV_COLOR.get(sev, "white")
     risk = f"[{clr}]{tier} {_SEV_ABBR.get(sev, sev.upper())}[/{clr}]"
     typ = finding.category.value.upper() if finding.category else "?"
@@ -1267,8 +1272,8 @@ def _finding_row(finding: Finding) -> tuple[str, str, str, str]:
 
 def _format_cli_finding_line(finding: Finding) -> str:
     """Render a concise one-line finding summary for terminal output."""
-    tier = finding.risk_tier.value if finding.risk_tier else "?"
-    sev = finding.severity.value.upper() if finding.severity else "?"
+    tier = finding_effective_risk_tier(finding) or "?"
+    sev = finding_effective_severity(finding).upper()
     cat = finding.category.value.upper() if finding.category else "?"
     location = finding.evidence.file_url.rsplit("/", 1)[-1] if finding.evidence and finding.evidence.file_url else "?"
     line = finding.evidence.line if finding.evidence else 0
@@ -1328,8 +1333,8 @@ def _format_cli_finding_line(finding: Finding) -> str:
 @click.option(
     "--format", "-f",
     type=click.Choice(["json", "html", "sarif"]),
-    default="json",
-    help="Output format (default: json)",
+    default="html",
+    help="Output format; html renders the self-contained dashboard (default: html)",
 )
 @click.option(
     "--verbose", "-v",
@@ -1487,9 +1492,7 @@ def analyze(
             default_basename="bundleInspector_local_report",
         )
 
-        _tag_vendor_files(report)
-        annotate_false_positives(report)
-        annotate_download_surfaces(report)
+        finalize_report_for_output(report)
         content = reporter.generate(_apply_output_filters(report, config))
         atomic_publish_text(output_path, content)
 
@@ -1603,19 +1606,22 @@ async def _run_local_analysis(
 
     artifact_store = None
     finding_store = None
+    storage_owned: bool | None = None
 
-    def _open_local_stores(cache_dir: Path) -> tuple[ArtifactStore, FindingStore]:
-        _, job_root, _ = _prepare_local_job_storage(
+    def _open_local_stores(cache_dir: Path) -> tuple[ArtifactStore, FindingStore, bool]:
+        _, job_root, owned = _prepare_local_job_storage(
             cache_dir,
             analysis_config.job_id or "",
             create=True,
         )
         if job_root is None:
             raise JobAccessError("local job storage is unavailable")
-        return ArtifactStore(job_root / "artifacts"), FindingStore(job_root)
+        return ArtifactStore(job_root / "artifacts"), FindingStore(job_root), owned
 
     try:
-        artifact_store, finding_store = _open_local_stores(analysis_config.cache_dir)
+        artifact_store, finding_store, storage_owned = _open_local_stores(
+            analysis_config.cache_dir
+        )
     except (AtomicCommitError, JobAccessError, UnsafePathError, ValueError):
         raise
     except PermissionError:
@@ -1623,7 +1629,9 @@ async def _run_local_analysis(
         fallback_cache_dir.mkdir(parents=True, exist_ok=True)
         analysis_config.cache_dir = fallback_cache_dir
         try:
-            artifact_store, finding_store = _open_local_stores(analysis_config.cache_dir)
+            artifact_store, finding_store, storage_owned = _open_local_stores(
+                analysis_config.cache_dir
+            )
         except (AtomicCommitError, JobAccessError, UnsafePathError, ValueError):
             raise
         except Exception as e:
@@ -1631,7 +1639,7 @@ async def _run_local_analysis(
     except Exception as e:
         logger.warning("local_storage_init_error", error=str(e))
 
-    local_stage_order = ["collect", "normalize", "parse", "analyze"]
+    local_stage_order = ["", "collect", "normalize", "parse", "analyze"]
     checkpoint_snapshot: PipelineCheckpoint | None = None
     retry_barriers: set[str] = set()
     completeness_issues: list[CompletenessIssue] = []
@@ -1722,9 +1730,9 @@ async def _run_local_analysis(
         candidates = [stage, *retry_barriers]
         return min(candidates, key=local_stage_order.index)
 
-    async def _store_asset(asset: JSAsset) -> None:
+    async def _store_asset(asset: JSAsset, *, stage: str) -> bool:
         if not artifact_store:
-            return
+            return True
         try:
             await artifact_store.store_js(asset.content, asset.url)
             if asset.sourcemap_content:
@@ -1737,28 +1745,55 @@ async def _run_local_analysis(
             raise
         except Exception as e:
             logger.warning("local_asset_store_error", url=asset.url[:100], error=str(e))
+            _add_issue(
+                "asset_persistence_failed",
+                stage,
+                f"Artifact persistence failed for {asset.url}",
+                retryable=True,
+            )
+            return False
+        return True
 
-    async def _store_ast(asset: JSAsset, ast: dict[str, Any]) -> None:
+    async def _store_ast(asset: JSAsset, ast: dict[str, Any]) -> bool:
         if not artifact_store:
-            return
+            return True
         try:
             await artifact_store.store_ast(ast, asset.content_hash)
         except (AtomicCommitError, UnsafePathError):
             raise
         except Exception as e:
             logger.warning("local_ast_store_error", url=asset.url[:100], error=str(e))
+            _add_issue(
+                "ast_persistence_failed",
+                "parse",
+                f"AST persistence failed for {asset.url}",
+                retryable=True,
+            )
+            return False
+        return True
 
-    async def _store_report(report: Report) -> None:
+    async def _store_report(report: Report) -> bool:
         if not finding_store:
-            return
-        try:
-            for finding in report.findings:
+            return False
+        for finding in report.findings:
+            try:
                 await finding_store.store_finding(finding)
+            except (AtomicCommitError, UnsafePathError):
+                raise
+            except Exception as e:
+                logger.warning(
+                    "local_finding_store_error",
+                    finding_id=finding.id,
+                    error=str(e),
+                )
+        try:
             await finding_store.store_report(report)
         except (AtomicCommitError, UnsafePathError):
             raise
         except Exception as e:
             logger.warning("local_report_store_error", report_id=report.id, error=str(e))
+            return False
+        return True
 
     def _local_stage_at_least(stage: str, target: str) -> bool:
         try:
@@ -1815,10 +1850,10 @@ async def _run_local_analysis(
         findings: list[Finding] | None = None,
         line_mappers_map: dict[str, Any] | None = None,
         stage_state: dict[str, Any] | None = None,
-    ) -> None:
+    ) -> bool:
         nonlocal checkpoint_snapshot
         if not finding_store:
-            return
+            return False
         previous = checkpoint_snapshot
         merged_state = dict(previous.stage_state) if previous else {}
         merged_state.update(stage_state or {})
@@ -1851,13 +1886,37 @@ async def _run_local_analysis(
             ),
             completeness=_completeness(),
         )
-        try:
-            await finding_store.store_checkpoint(checkpoint)
-            checkpoint_snapshot = checkpoint
-        except (AtomicCommitError, UnsafePathError):
-            raise
-        except Exception as e:
-            logger.warning("local_checkpoint_store_error", stage=stage, error=str(e))
+        await finding_store.store_checkpoint(checkpoint)
+        checkpoint_snapshot = checkpoint
+        return True
+
+    async def _publish_scheduled_checkpoint(
+        schedule: DurableCheckpointSchedule,
+        stage: str,
+        *,
+        assets: list[JSAsset],
+        findings: list[Finding] | None = None,
+        line_mappers_map: dict[str, Any] | None = None,
+        stage_state: dict[str, Any] | None = None,
+        force: bool = False,
+    ) -> bool:
+        if not force and not schedule.publication_due:
+            return False
+        stored = await _store_local_checkpoint(
+            stage,
+            assets=assets,
+            findings=findings,
+            line_mappers_map=line_mappers_map,
+            stage_state=stage_state,
+        )
+        if stored and schedule.has_unpublished_progress:
+            schedule.acknowledge()
+        return stored
+
+    def _observe_checkpoint(schedule: DurableCheckpointSchedule) -> bool:
+        if not finding_store:
+            return False
+        return schedule.observe()
 
     async def _restore_assets_from_checkpoint(
         checkpoint: PipelineCheckpoint,
@@ -1888,13 +1947,29 @@ async def _run_local_analysis(
                 raise
             except Exception:
                 return None
+        normalize_complete_keys = set(
+            checkpoint.stage_state.get("normalize_complete_assets", [])
+        )
+        legacy_normalized_hashes = set(
+            checkpoint.stage_state.get("normalize_complete_hashes", [])
+        )
+        normalize_stage_complete = _local_stage_at_least(
+            checkpoint.stage,
+            "normalize",
+        )
         for asset in candidates:
             if not asset:
                 return None
-            # Restore the NORMALIZED (beautified) content, matching the stored AST/line maps;
-            # restoring the raw download would run analyze against mismatched source (wrong
-            # evidence positions / dropped findings on --resume).
-            storage_hash = asset.normalized_hash or asset.content_hash
+            normalized_is_authoritative = (
+                normalize_stage_complete
+                or _asset_key(asset) in normalize_complete_keys
+                or asset.content_hash in legacy_normalized_hashes
+            )
+            storage_hash = (
+                asset.normalized_hash or asset.content_hash
+                if normalized_is_authoritative
+                else asset.content_hash
+            )
             try:
                 content = await artifact_store.get_js(storage_hash)
             except (AtomicCommitError, UnsafePathError):
@@ -1904,6 +1979,14 @@ async def _run_local_analysis(
             if content is None:
                 return None
             asset.content = content
+            asset.size = len(content)
+            if not normalized_is_authoritative:
+                # Artifact metadata can be newer than the authenticated marker. Replaying an
+                # uncommitted suffix always starts from the original content-addressed bytes.
+                asset.normalized_hash = None
+                asset.ast_hash = None
+                asset.parse_success = False
+                asset.parser_used = None
             if asset.sourcemap_hash:
                 try:
                     asset.sourcemap_content = await artifact_store.get_sourcemap(
@@ -1943,12 +2026,15 @@ async def _run_local_analysis(
     collector = LocalCollector(
         recursive=recursive,
         include_json=include_json,
+        include_source_maps=analysis_config.parser.resolve_sourcemaps,
         max_file_size_mb=analysis_config.crawler.max_file_size / (1024 * 1024),
     )
 
     line_mappers = {}
     sourcemaps: dict[str, SourceMapInfo] = {}
     assets: list[JSAsset] | None = None
+    collect_schedule = DurableCheckpointSchedule()
+    collected_asset_keys: set[str] = set()
     if checkpoint and _local_stage_at_least(checkpoint.stage, "collect"):
         assets = await _restore_assets_from_checkpoint(checkpoint)
         if assets is None:
@@ -1964,11 +2050,28 @@ async def _run_local_analysis(
     if assets is None:
         assets = []
         local_paths: list[str | Path] = list(paths)
-        async for asset in collector.collect(local_paths):
-            assets.append(asset)
-            if verbose and not quiet:
-                console.print(f"  Found: {asset.url}")
-            await _store_asset(asset)
+        collected_assets = collector.collect(local_paths)
+        try:
+            async for asset in collected_assets:
+                assets.append(asset)
+                if verbose and not quiet:
+                    console.print(f"  Found: {asset.url}")
+                if await _store_asset(asset, stage="collect"):
+                    collected_asset_keys.add(_asset_key(asset))
+                else:
+                    retry_barriers.add("collect")
+                _observe_checkpoint(collect_schedule)
+                await _publish_scheduled_checkpoint(
+                    collect_schedule,
+                    "",
+                    assets=assets,
+                    stage_state={
+                        "collect_complete_assets": sorted(collected_asset_keys),
+                    },
+                )
+        finally:
+            if isinstance(collected_assets, AsyncGenerator):
+                await collected_assets.aclose()
 
     for diagnostic in collector.diagnostics:
         _add_issue(
@@ -1980,7 +2083,15 @@ async def _run_local_analysis(
         )
 
     if checkpoint is None or not _local_stage_at_least(checkpoint.stage, "collect"):
-        await _store_local_checkpoint("collect", assets=assets)
+        await _publish_scheduled_checkpoint(
+            collect_schedule,
+            "collect",
+            assets=assets,
+            stage_state={
+                "collect_complete_assets": sorted(collected_asset_keys),
+            },
+            force=True,
+        )
 
     async def _parse_local_sourcemap(asset: JSAsset) -> None:
         if not analysis_config.parser.resolve_sourcemaps:
@@ -2125,6 +2236,7 @@ async def _run_local_analysis(
                     for asset_key, data in checkpoint.line_mappers.items()
                 }
             processed_normalized_keys = set(partial_normalized_keys)
+            normalize_schedule = DurableCheckpointSchedule()
             for i, asset in enumerate(assets):
                 asset_key = _asset_key(asset)
                 if asset_key in processed_normalized_keys:
@@ -2180,17 +2292,30 @@ async def _run_local_analysis(
                     )
                 if not normalized:
                     retry_barriers.add("collect")
-                await _store_asset(asset)
-                if normalized:
+                persisted = await _store_asset(asset, stage="normalize")
+                if normalized and persisted:
                     processed_normalized_keys.add(asset_key)
-                await _store_local_checkpoint(
+                else:
+                    retry_barriers.add("collect")
+                _observe_checkpoint(normalize_schedule)
+                await _publish_scheduled_checkpoint(
+                    normalize_schedule,
                     "collect",
                     assets=assets,
                     line_mappers_map=line_mappers,
                     stage_state={"normalize_complete_assets": sorted(processed_normalized_keys)},
                 )
                 _update(10 + (i + 1) / len(assets) * 15, "Normalize", f"{i + 1}/{len(assets)} assets")
-            await _store_local_checkpoint("normalize", assets=assets, line_mappers_map=line_mappers)
+            await _publish_scheduled_checkpoint(
+                normalize_schedule,
+                "normalize",
+                assets=assets,
+                line_mappers_map=line_mappers,
+                stage_state={
+                    "normalize_complete_assets": sorted(processed_normalized_keys),
+                },
+                force=True,
+            )
             _complete_stage("Normalize", f"({len(assets)} assets)")
 
         # Parse
@@ -2219,6 +2344,7 @@ async def _run_local_analysis(
                 else []
             )
             processed_parse_keys = set(partial_parse_keys)
+            parse_schedule = DurableCheckpointSchedule()
             for i, asset in enumerate(assets):
                 asset_key = _asset_key(asset)
                 if asset_key in processed_parse_keys and asset.ast_hash:
@@ -2231,6 +2357,7 @@ async def _run_local_analysis(
                         content_str,
                         language_hint=asset.language_hint,
                     )
+                    asset.parser_used = parse_result.parser_used
                     if parse_result.success and parse_result.ast:
                         ir = ir_builder.build(parse_result.ast, asset.url, asset.content_hash)
                         ir_list.append(ir)
@@ -2250,9 +2377,15 @@ async def _run_local_analysis(
                         asset.ast_hash = hashlib.sha256(
                             json.dumps(parse_result.ast, separators=(",", ":"), sort_keys=True).encode()
                         ).hexdigest()[:16]
-                        await _store_ast(asset, parse_result.ast)
-                        await _store_asset(asset)
-                        parsed = True
+                        ast_persisted = await _store_ast(asset, parse_result.ast)
+                        metadata_persisted = (
+                            await _store_asset(asset, stage="parse")
+                            if ast_persisted
+                            else False
+                        )
+                        parsed = ast_persisted and metadata_persisted
+                        if not parsed:
+                            asset.ast_hash = None
                         if asset.parse_errors:
                             _add_issue(
                                 "degraded_parse",
@@ -2281,14 +2414,25 @@ async def _run_local_analysis(
                     processed_parse_keys.add(asset_key)
                 else:
                     retry_barriers.add("normalize")
-                await _store_local_checkpoint(
+                _observe_checkpoint(parse_schedule)
+                await _publish_scheduled_checkpoint(
+                    parse_schedule,
                     "normalize",
                     assets=assets,
                     line_mappers_map=line_mappers,
                     stage_state={"parse_complete_assets": sorted(processed_parse_keys)},
                 )
                 _update(25 + (i + 1) / len(assets) * 20, "Parse", f"{i + 1}/{len(assets)} assets")
-            await _store_local_checkpoint("parse", assets=assets, line_mappers_map=line_mappers)
+            await _publish_scheduled_checkpoint(
+                parse_schedule,
+                "parse",
+                assets=assets,
+                line_mappers_map=line_mappers,
+                stage_state={
+                    "parse_complete_assets": sorted(processed_parse_keys),
+                },
+                force=True,
+            )
             _complete_stage("Parse", f"({len(ir_list)} IR objects)")
 
         # Analyze
@@ -2317,6 +2461,7 @@ async def _run_local_analysis(
                 for asset in assets
                 if asset.content_hash in legacy_analyzed_hashes
             )
+            analyze_schedule = DurableCheckpointSchedule()
             for i, ir in enumerate(ir_list):
                 analyzed_asset = asset_by_identity.get((ir.file_hash, ir.file_url))
                 analyzed_asset_key = (
@@ -2385,12 +2530,14 @@ async def _run_local_analysis(
                         f"Analysis failed for {ir.file_url}: {e}",
                         retryable=True,
                     )
-                findings.extend(file_findings)
                 if analyzed:
+                    findings.extend(file_findings)
                     analyzed_asset_keys.add(analyzed_asset_key)
                 else:
                     retry_barriers.add("parse")
-                await _store_local_checkpoint(
+                _observe_checkpoint(analyze_schedule)
+                await _publish_scheduled_checkpoint(
+                    analyze_schedule,
                     "parse",
                     assets=assets,
                     findings=findings,
@@ -2398,7 +2545,17 @@ async def _run_local_analysis(
                     stage_state={"analyze_complete_assets": sorted(analyzed_asset_keys)},
                 )
                 _update(45 + (i + 1) / max(len(ir_list), 1) * 40, "Analyze", f"{i + 1}/{max(len(ir_list), 1)} assets")
-            await _store_local_checkpoint("analyze", assets=assets, findings=findings, line_mappers_map=line_mappers)
+            await _publish_scheduled_checkpoint(
+                analyze_schedule,
+                "analyze",
+                assets=assets,
+                findings=findings,
+                line_mappers_map=line_mappers,
+                stage_state={
+                    "analyze_complete_assets": sorted(analyzed_asset_keys),
+                },
+                force=True,
+            )
             _complete_stage("Analyze", f"({len(findings)} findings)")
 
         # Correlate
@@ -2406,6 +2563,16 @@ async def _run_local_analysis(
         _update(85, "Correlate", f"{len(findings)} findings")
         correlator = Correlator()
         correlation_graph = correlator.correlate(findings)
+        correlation_issue = correlation_graph_completeness_issue(correlation_graph)
+        if correlation_issue is not None:
+            _add_issue(
+                correlation_issue.code,
+                correlation_issue.stage,
+                correlation_issue.message,
+                retryable=correlation_issue.retryable,
+                affected_count=correlation_issue.affected_count,
+                details=dict(correlation_issue.details),
+            )
         correlations = correlation_graph.to_correlations()
         clusters = correlation_graph.clusters
         _complete_stage("Correlate", f"({len(correlations)} edges)")
@@ -2472,8 +2639,24 @@ async def _run_local_analysis(
             completed_at=end_time,
             completeness=_completeness(),
         )
+        mark_runtime_observation(
+            report,
+            state="not_collected",
+            observed_request_count=0,
+            reason_code="analysis_mode_local",
+        )
+        mark_correlation_quality(report, correlation_graph)
+        finalize_report(report)
         report.compute_summary()
-        await _store_report(report)
+        if storage_owned is False:
+            mark_report_presentation_only(
+                report,
+                reason="mcp_publication_unavailable",
+            )
+            await _store_report(report)
+        elif storage_owned is not True or not await _store_report(report):
+            mark_report_presentation_only(report, reason="persistence_failed")
+        report.compute_summary()
 
         _complete_stage("Report", f"({report.summary.total_findings} findings)")
         _update(100, "Complete", f"{report.summary.total_findings} findings")
@@ -2515,14 +2698,54 @@ async def _try_resume_local_report(
             include_json=include_json,
             input_paths=list(paths),  # DQ-C05: same content-aware signature as the write path
         )
-        if report_matches_resume_signature(
+        if report is None or not report_matches_resume_signature(
             report,
             expected_job_id=job_id,
             seed_urls=paths,
             expected_signature=expected_signature,
         ):
+            return None
+        if not owned:
+            mark_report_presentation_only(
+                report,
+                reason="mcp_publication_unavailable",
+            )
+            report.compute_summary()
             return report
-        return None
+
+        repaired = False
+        if runtime_observation_marker(report) is None:
+            mark_runtime_observation(
+                report,
+                state="not_collected",
+                observed_request_count=0,
+                reason_code="analysis_mode_local",
+            )
+            repaired = True
+        if correlation_quality_marker(report) is None:
+            ensure_correlation_quality_marker(report)
+            repaired = True
+        if not is_canonical_report(report):
+            finalize_report(report)
+            repaired = True
+        if repaired:
+            from bundleInspector.storage.finding_store import FindingStore
+
+            report.compute_summary()
+            try:
+                await FindingStore(job_root).store_report(report)
+            except (AtomicCommitError, UnsafePathError):
+                raise
+            except Exception as e:
+                logger.warning(
+                    "local_resume_report_store_error",
+                    job_id=job_id,
+                    report_id=report.id,
+                    error=str(e),
+                )
+                mark_report_presentation_only(report, reason="persistence_failed")
+                report.compute_summary()
+        return report
     except (AtomicCommitError, JobAccessError, UnsafePathError):
         raise
     except Exception as e:
@@ -2536,7 +2759,7 @@ async def _try_resume_local_report(
     "--format", "-f",
     type=click.Choice(["json", "html"]),
     default="html",
-    help="Output format",
+    help="Output format; html renders the self-contained dashboard",
 )
 @click.option(
     "--output", "-o",
@@ -2554,14 +2777,15 @@ def convert(report_file: str, format: str, output: str | None) -> None:
 
     # Re-apply the presentation-layer noise annotation so a converted report gets the same
     # vendor/likely-FP demotion as a fresh scan (non-destructive; nothing is dropped).
-    _tag_vendor_files(report)
-    annotate_false_positives(report)
-    annotate_download_surfaces(report)
+    # Conversion reads an external JSON/HTML projection, not trusted persisted report state.
+    # Discard any embedded join context and never mint an unstable in-memory dashboard/MCP identity:
+    # external JSON/HTML is not FindingStore-authenticated trusted state.
+    finalize_report(report, provision_join_context=False)
 
-    # Generate output
+    # Generate output. The `html` format renders the self-contained enterprise dashboard.
     reporter: BaseReporter
     if format == "html":
-        reporter = HTMLReporter()
+        reporter = DashboardReporter()
     else:
         reporter = JSONReporter()
 

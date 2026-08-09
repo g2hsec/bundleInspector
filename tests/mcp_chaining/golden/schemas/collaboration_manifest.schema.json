@@ -1,0 +1,219 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "EvidenceHead": {
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "sequence": {
+          "minimum": 0,
+          "title": "Sequence",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sequence",
+        "revision"
+      ],
+      "title": "EvidenceHead",
+      "type": "object"
+    },
+    "ValidationHandoffSummary": {
+      "additionalProperties": false,
+      "description": "Bounded reconnect view of one already-minted non-authorizing handoff.",
+      "properties": {
+        "expires_at": {
+          "minimum": 0,
+          "title": "Expires At",
+          "type": "integer"
+        },
+        "handoff_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Handoff Digest",
+          "type": "string"
+        },
+        "handoff_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Handoff Id",
+          "type": "string"
+        },
+        "issued_at": {
+          "minimum": 0,
+          "title": "Issued At",
+          "type": "integer"
+        },
+        "subject_refs": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "title": "Subject Refs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "handoff_id",
+        "handoff_digest",
+        "subject_refs",
+        "issued_at",
+        "expires_at"
+      ],
+      "title": "ValidationHandoffSummary",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Current collaboration lineage without protected context or evidence bodies.",
+  "properties": {
+    "active_integration_state": {
+      "const": "unavailable",
+      "default": "unavailable",
+      "title": "Active Integration State",
+      "type": "string"
+    },
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "assurance": {
+      "const": "caller_asserted_unverified",
+      "default": "caller_asserted_unverified",
+      "title": "Assurance",
+      "type": "string"
+    },
+    "comparison_state": {
+      "const": "comparison_unavailable",
+      "default": "comparison_unavailable",
+      "title": "Comparison State",
+      "type": "string"
+    },
+    "evidence_event_count": {
+      "minimum": 0,
+      "title": "Evidence Event Count",
+      "type": "integer"
+    },
+    "evidence_head": {
+      "$ref": "#/$defs/EvidenceHead"
+    },
+    "feedback_event_count": {
+      "minimum": 0,
+      "title": "Feedback Event Count",
+      "type": "integer"
+    },
+    "handoffs": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ValidationHandoffSummary"
+      },
+      "maxItems": 100,
+      "title": "Handoffs",
+      "type": "array"
+    },
+    "handoffs_truncated": {
+      "default": false,
+      "title": "Handoffs Truncated",
+      "type": "boolean"
+    },
+    "journal_state": {
+      "const": "durable_sealed_sidecar",
+      "default": "durable_sealed_sidecar",
+      "title": "Journal State",
+      "type": "string"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Cursor"
+    },
+    "returned": {
+      "minimum": 0,
+      "title": "Returned",
+      "type": "integer"
+    },
+    "total": {
+      "minimum": 0,
+      "title": "Total",
+      "type": "integer"
+    },
+    "truncated": {
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "evidence_head",
+    "total",
+    "returned",
+    "truncated",
+    "evidence_event_count",
+    "feedback_event_count"
+  ],
+  "title": "CollaborationManifest",
+  "type": "object"
+}

@@ -10,6 +10,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal, cast
 
+from bundleInspector.parser.js_string_codec import (
+    attach_ast_source_coordinate_metadata,
+    decode_js_string_literal,
+    decode_js_template_element,
+)
 from bundleInspector.parser.lexical_context import LexicalGoal, is_line_terminator
 
 LanguageHint = Literal["javascript", "jsx", "typescript", "tsx"]
@@ -407,7 +412,7 @@ def _scan_syntax(root: Any, source: str) -> _SyntaxScan:
                 line, column = diagnostic_position(node.start_byte)
                 errors.append(
                     f"Tree-sitter ERROR at {line}:{column} near "
-                    f"{source_bytes[node.start_byte:node.end_byte][:80]!r}"
+                    f"{source_bytes[node.start_byte : node.end_byte][:80]!r}"
                 )
         if node.is_missing:
             missing_count += 1
@@ -445,8 +450,10 @@ def parse_tree_sitter(
             tree = parser.parse(source_bytes)
             scan = _scan_syntax(tree.root_node, source)
             candidates.append(_Candidate(hint, tree.root_node, scan, priority))
-            if language_hint is None and hint == "javascript" and not (
-                scan.error_count or scan.missing_count or scan.truncated
+            if (
+                language_hint is None
+                and hint == "javascript"
+                and not (scan.error_count or scan.missing_count or scan.truncated)
             ):
                 break
         except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
@@ -519,6 +526,11 @@ def parse_tree_sitter(
         "converted_nodes": converter.converted_nodes,
         "scanned_nodes": candidate.scan.scanned_nodes,
     }
+    attach_ast_source_coordinate_metadata(
+        ast,
+        source,
+        "unicode_code_point",
+    )
 
     return TreeSitterParseResult(
         success=True,
@@ -667,13 +679,12 @@ class _ESTreeConverter:
         return result
 
     def _text(self, node: Any) -> str:
-        return self.source_bytes[node.start_byte:node.end_byte].decode("utf-8", "replace")
+        return self.source_bytes[node.start_byte : node.end_byte].decode("utf-8", "replace")
 
     @staticmethod
     def _named(node: Any) -> list[Any]:
         return [
-            child for child in node.named_children
-            if child.type not in {"comment", "html_comment"}
+            child for child in node.named_children if child.type not in {"comment", "html_comment"}
         ]
 
     @staticmethod
@@ -712,7 +723,7 @@ class _ESTreeConverter:
                 "Tree-sitter root did not convert to Program",
                 capability="invalid_estree_projection",
             )
-            return self._base(root, "Program", body=[])
+            converted = self._base(root, "Program", body=[])
         return converted
 
     def convert(self, node: Any | None, depth: int = 0) -> dict[str, Any] | None:
@@ -725,13 +736,13 @@ class _ESTreeConverter:
             return self._base(node, "TreeSitterTruncatedNode", originalType=node.type)
         self.converted_nodes += 1
         if self.converted_nodes > MAX_CONVERTED_NODES:
-            self._mark_truncated(
-                f"Tree-sitter converted-node cap ({MAX_CONVERTED_NODES}) reached"
-            )
+            self._mark_truncated(f"Tree-sitter converted-node cap ({MAX_CONVERTED_NODES}) reached")
             return self._base(node, "TreeSitterTruncatedNode", originalType=node.type)
 
         if node.is_error or node.type == "ERROR":
-            self._mark_partial("Tree-sitter recovery ERROR node retained", capability="syntax_error_nodes")
+            self._mark_partial(
+                "Tree-sitter recovery ERROR node retained", capability="syntax_error_nodes"
+            )
             return self._unknown(node, depth, mark_unsupported=False)
         if node.is_missing:
             self._mark_partial(
@@ -867,6 +878,10 @@ class _ESTreeConverter:
             alternate=self._convert_field(node, "alternative", depth),
         )
 
+    def _convert_else_clause(self, node: Any, depth: int) -> dict[str, Any] | None:
+        children = self._named(node)
+        return self.convert(children[0], depth + 1) if children else None
+
     def _convert_while_statement(self, node: Any, depth: int) -> dict[str, Any]:
         return self._base(
             node,
@@ -898,9 +913,12 @@ class _ESTreeConverter:
         left = self._convert_field(node, "left", depth)
         kind = self._token(node, {"const", "let", "var", "using"})
         if kind and left is not None and left.get("type") != "VariableDeclaration":
-            left = self._base(node, "VariableDeclaration", declarations=[
-                self._base(node, "VariableDeclarator", id=left, init=None)
-            ], kind=kind)
+            left = self._base(
+                node,
+                "VariableDeclaration",
+                declarations=[self._base(node, "VariableDeclarator", id=left, init=None)],
+                kind=kind,
+            )
         fields: dict[str, Any] = {
             "left": left,
             "right": self._convert_field(node, "right", depth),
@@ -918,7 +936,8 @@ class _ESTreeConverter:
         body = self._field(node, "body")
         cases = [
             converted
-            for child in self._named(body) if body is not None
+            for child in self._named(body)
+            if body is not None
             if (converted := self.convert(child, depth + 1)) is not None
         ]
         return self._base(
@@ -974,6 +993,12 @@ class _ESTreeConverter:
     def _convert_lexical_declaration(self, node: Any, depth: int) -> dict[str, Any]:
         return self._convert_variable_declaration(node, depth)
 
+    def _convert_using_declaration(self, node: Any, depth: int) -> dict[str, Any]:
+        declaration = self._convert_variable_declaration(node, depth)
+        declaration["kind"] = "using"
+        declaration["await"] = self._token(node, {"await"}) == "await"
+        return declaration
+
     def _convert_variable_declaration(self, node: Any, depth: int) -> dict[str, Any]:
         declarations = [
             converted
@@ -1015,9 +1040,8 @@ class _ESTreeConverter:
             "body": body,
             "generator": "generator" in node.type or self._token(node, {"*"}) == "*",
             "async": self._token(node, {"async"}) == "async",
-            "expression": node_type == "ArrowFunctionExpression" and (
-                body is not None and body.get("type") != "BlockStatement"
-            ),
+            "expression": node_type == "ArrowFunctionExpression"
+            and (body is not None and body.get("type") != "BlockStatement"),
         }
         return self._base(
             node,
@@ -1058,15 +1082,21 @@ class _ESTreeConverter:
         )
         super_class = None
         if heritage is not None:
+            heritage_children = self._named(heritage)
             extends = next(
-                (child for child in self._named(heritage) if child.type == "extends_clause"),
+                (child for child in heritage_children if child.type == "extends_clause"),
                 None,
             )
             if extends is not None:
                 value = self._field(extends, "value")
                 if value is None:
                     value = next(iter(self._named(extends)), None)
-                super_class = self.convert(value, depth + 1)
+            else:
+                value = next(
+                    (child for child in heritage_children if not self._is_type_only(child.type)),
+                    None,
+                )
+            super_class = self.convert(value, depth + 1)
         decorators = [
             converted
             for child in node.children_by_field_name("decorator")
@@ -1093,7 +1123,11 @@ class _ESTreeConverter:
         name_node = self._field(node, "name")
         key = self.convert(name_node, depth + 1)
         value = self._function(node, depth, "FunctionExpression")
-        kind = "constructor" if isinstance(key, dict) and key.get("name") == "constructor" else "method"
+        kind = (
+            "constructor"
+            if isinstance(key, dict) and key.get("name") == "constructor"
+            else "method"
+        )
         accessor = self._token(node, {"get", "set"})
         if accessor:
             kind = accessor
@@ -1222,12 +1256,14 @@ class _ESTreeConverter:
             for pair in self._named(object_node):
                 if pair.type != "pair":
                     continue
-                attributes.append(self._base(
-                    pair,
-                    "ImportAttribute",
-                    key=self._convert_field(pair, "key", depth),
-                    value=self._convert_field(pair, "value", depth),
-                ))
+                attributes.append(
+                    self._base(
+                        pair,
+                        "ImportAttribute",
+                        key=self._convert_field(pair, "key", depth),
+                        value=self._convert_field(pair, "value", depth),
+                    )
+                )
         return attributes
 
     def _convert_export_statement(self, node: Any, depth: int) -> dict[str, Any]:
@@ -1244,7 +1280,8 @@ class _ESTreeConverter:
             declaration = self.convert(declaration_node or value_node, depth + 1)
             if declaration is None:
                 candidates = [
-                    child for child in self._named(node)
+                    child
+                    for child in self._named(node)
                     if child.type not in {"decorator", "export_clause"}
                 ]
                 declaration = self.convert(candidates[0], depth + 1) if candidates else None
@@ -1286,11 +1323,15 @@ class _ESTreeConverter:
             (child for child in self._named(node) if child.type == "export_clause"),
             None,
         )
-        specifiers = [] if clause is None else [
-            converted
-            for child in self._named(clause)
-            if (converted := self.convert(child, depth + 1)) is not None
-        ]
+        specifiers = (
+            []
+            if clause is None
+            else [
+                converted
+                for child in self._named(clause)
+                if (converted := self.convert(child, depth + 1)) is not None
+            ]
+        )
         return self._base(
             node,
             "ExportNamedDeclaration",
@@ -1314,11 +1355,15 @@ class _ESTreeConverter:
 
     def _convert_enum_declaration(self, node: Any, depth: int) -> dict[str, Any]:
         body_node = self._field(node, "body")
-        members = [] if body_node is None else [
-            converted
-            for child in self._named(body_node)
-            if (converted := self.convert(child, depth + 1)) is not None
-        ]
+        members = (
+            []
+            if body_node is None
+            else [
+                converted
+                for child in self._named(body_node)
+                if (converted := self.convert(child, depth + 1)) is not None
+            ]
+        )
         return self._base(
             node,
             "TSEnumDeclaration",
@@ -1368,86 +1413,32 @@ class _ESTreeConverter:
     def _decode_string(self, raw: str) -> str:
         if len(raw) < 2:
             return raw
-        body = raw[1:-1]
-        escapes = {
-            "b": "\b",
-            "f": "\f",
-            "n": "\n",
-            "r": "\r",
-            "t": "\t",
-            "v": "\v",
-            "0": "\0",
-        }
-        result: list[str] = []
-        index = 0
-        while index < len(body):
-            char = body[index]
-            if char != "\\" or index + 1 >= len(body):
-                result.append(char)
-                index += 1
-                continue
-            escaped = body[index + 1]
-            if escaped in "\r\n":
-                index += 2
-                if escaped == "\r" and index < len(body) and body[index] == "\n":
-                    index += 1
-                continue
-            if escaped in "01234567":
-                # Annex-B legacy octal escapes remain valid in classic/sloppy scripts. The
-                # leading digit determines whether two or three octal digits may be consumed.
-                max_digits = 3 if escaped in "0123" else 2
-                end = index + 1
-                while (
-                    end < len(body)
-                    and end < index + 1 + max_digits
-                    and body[end] in "01234567"
-                ):
-                    end += 1
-                result.append(chr(int(body[index + 1:end], 8)))
-                index = end
-                continue
-            if escaped in escapes:
-                result.append(escapes[escaped])
-                index += 2
-                continue
-            if escaped == "x" and re.match(r"[0-9A-Fa-f]{2}", body[index + 2:index + 4]):
-                result.append(chr(int(body[index + 2:index + 4], 16)))
-                index += 4
-                continue
-            if escaped == "u":
-                braced = re.match(r"\{([0-9A-Fa-f]{1,6})\}", body[index + 2:])
-                if braced:
-                    codepoint = int(braced.group(1), 16)
-                    if codepoint <= 0x10FFFF and not 0xD800 <= codepoint <= 0xDFFF:
-                        result.append(chr(codepoint))
-                        index += 2 + len(braced.group(0))
-                        continue
-                digits = body[index + 2:index + 6]
-                if re.fullmatch(r"[0-9A-Fa-f]{4}", digits):
-                    codepoint = int(digits, 16)
-                    if 0xD800 <= codepoint <= 0xDBFF:
-                        following = body[index + 6:index + 12]
-                        if re.fullmatch(r"\\u[0-9A-Fa-f]{4}", following):
-                            low = int(following[2:], 16)
-                            if 0xDC00 <= low <= 0xDFFF:
-                                combined = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00)
-                                result.append(chr(combined))
-                                index += 12
-                                continue
-                    if not 0xD800 <= codepoint <= 0xDFFF:
-                        result.append(chr(codepoint))
-                        index += 6
-                        continue
-                    result.append(body[index:index + 6])
-                    index += 6
-                    continue
-            result.append(escaped)
-            index += 2
-        return "".join(result)
+        if raw[0] == "`" and raw[-1] == "`":
+            decoded = decode_js_template_element(
+                raw[1:-1],
+                preserve_lone_surrogate_escapes=True,
+            )
+        else:
+            decoded = decode_js_string_literal(
+                raw,
+                preserve_lone_surrogate_escapes=True,
+            )
+        return decoded.value if decoded.complete else raw[1:-1]
 
     def _convert_string(self, node: Any, depth: int) -> dict[str, Any]:
         raw = self._text(node)
-        return self._base(node, "Literal", value=self._decode_string(raw), raw=raw)
+        decoded = decode_js_string_literal(
+            raw,
+            source_start=self._char_offset(node.start_byte),
+            preserve_lone_surrogate_escapes=True,
+        )
+        if not decoded.complete or not decoded.valid:
+            self._mark_partial(
+                f"Tree-sitter string literal could not be decoded completely: {raw[:80]!r}",
+                capability="literal_decode_error",
+            )
+        value = decoded.value if decoded.complete else raw[1:-1]
+        return self._base(node, "Literal", value=value, raw=raw)
 
     def _convert_number(self, node: Any, depth: int) -> dict[str, Any]:
         raw = self._text(node)
@@ -1488,7 +1479,7 @@ class _ESTreeConverter:
         raw = self._text(node)
         slash = raw.rfind("/")
         pattern = raw[1:slash] if slash > 0 else raw
-        flags = raw[slash + 1:] if slash > 0 else ""
+        flags = raw[slash + 1 :] if slash > 0 else ""
         return self._base(
             node,
             "Literal",
@@ -1502,14 +1493,17 @@ class _ESTreeConverter:
         expressions: list[dict[str, Any]] = []
         part_start = node.start_byte + 1
         quasi_start = node.start_byte
-        substitutions = [child for child in self._named(node) if child.type == "template_substitution"]
+        substitutions = [
+            child for child in self._named(node) if child.type == "template_substitution"
+        ]
         for substitution in substitutions:
-            raw = self.source_bytes[part_start:substitution.start_byte].decode("utf-8", "replace")
+            raw = self.source_bytes[part_start : substitution.start_byte].decode("utf-8", "replace")
+            decoded = self._decode_template_element(raw, part_start)
             quasi = self._base_span(
                 quasi_start,
                 min(substitution.end_byte, substitution.start_byte + 2),
                 "TemplateElement",
-                value={"raw": raw, "cooked": self._decode_string(f"`{raw}`")},
+                value={"raw": raw, "cooked": decoded},
                 tail=False,
             )
             quasis.append(quasi)
@@ -1520,17 +1514,34 @@ class _ESTreeConverter:
                     expressions.append(expression)
             part_start = substitution.end_byte
             quasi_start = max(substitution.start_byte, substitution.end_byte - 1)
-        final_raw = self.source_bytes[part_start:max(part_start, node.end_byte - 1)].decode(
+        final_raw = self.source_bytes[part_start : max(part_start, node.end_byte - 1)].decode(
             "utf-8", "replace"
         )
-        quasis.append(self._base_span(
-            quasi_start,
-            node.end_byte,
-            "TemplateElement",
-            value={"raw": final_raw, "cooked": self._decode_string(f"`{final_raw}`")},
-            tail=True,
-        ))
+        final_decoded = self._decode_template_element(final_raw, part_start)
+        quasis.append(
+            self._base_span(
+                quasi_start,
+                node.end_byte,
+                "TemplateElement",
+                value={"raw": final_raw, "cooked": final_decoded},
+                tail=True,
+            )
+        )
         return self._base(node, "TemplateLiteral", quasis=quasis, expressions=expressions)
+
+    def _decode_template_element(self, raw: str, start_byte: int) -> str | None:
+        decoded = decode_js_template_element(
+            raw,
+            source_start=self._char_offset(start_byte),
+            preserve_lone_surrogate_escapes=True,
+        )
+        if decoded.complete and decoded.valid:
+            return decoded.value
+        self._mark_partial(
+            f"Tree-sitter template element could not be decoded completely: {raw[:80]!r}",
+            capability="literal_decode_error",
+        )
+        return None
 
     def _convert_parenthesized_expression(self, node: Any, depth: int) -> dict[str, Any] | None:
         children = self._named(node)
@@ -1602,6 +1613,14 @@ class _ESTreeConverter:
         ]
 
     def _convert_call_expression(self, node: Any, depth: int) -> dict[str, Any]:
+        arguments = self._field(node, "arguments")
+        if arguments is not None and arguments.type == "template_string":
+            return self._base(
+                node,
+                "TaggedTemplateExpression",
+                tag=self._convert_field(node, "function", depth),
+                quasi=self.convert(arguments, depth + 1),
+            )
         return self._base(
             node,
             "CallExpression",
@@ -1644,7 +1663,23 @@ class _ESTreeConverter:
             depth,
             self._token(
                 node,
-                {"+=", "-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "&=", "^=", "|=", "&&=", "||=", "??="},
+                {
+                    "+=",
+                    "-=",
+                    "*=",
+                    "/=",
+                    "%=",
+                    "**=",
+                    "<<=",
+                    ">>=",
+                    ">>>=",
+                    "&=",
+                    "^=",
+                    "|=",
+                    "&&=",
+                    "||=",
+                    "??=",
+                },
                 "=",
             ),
         )
@@ -1662,9 +1697,31 @@ class _ESTreeConverter:
         operator = self._token(
             node,
             {
-                "==", "!=", "===", "!==", "<", "<=", ">", ">=", "<<", ">>", ">>>",
-                "+", "-", "*", "/", "%", "**", "|", "^", "&", "in", "instanceof",
-                "&&", "||", "??",
+                "==",
+                "!=",
+                "===",
+                "!==",
+                "<",
+                "<=",
+                ">",
+                ">=",
+                "<<",
+                ">>",
+                ">>>",
+                "+",
+                "-",
+                "*",
+                "/",
+                "%",
+                "**",
+                "|",
+                "^",
+                "&",
+                "in",
+                "instanceof",
+                "&&",
+                "||",
+                "??",
             },
         )
         node_type = "LogicalExpression" if operator in {"&&", "||", "??"} else "BinaryExpression"
@@ -1838,6 +1895,38 @@ class _ESTreeConverter:
             right=self._convert_field(node, "right", depth),
         )
 
+    def _convert_object_assignment_pattern(
+        self,
+        node: Any,
+        depth: int,
+    ) -> dict[str, Any]:
+        left_node = self._field(node, "left")
+        converted_left = self.convert(left_node, depth + 1)
+        if isinstance(converted_left, dict) and converted_left.get("type") == "Property":
+            key = converted_left.get("key")
+            left = converted_left.get("value")
+            computed = bool(converted_left.get("computed"))
+        else:
+            key = converted_left
+            left = self.convert(left_node, depth + 1)
+            computed = False
+        assignment = self._base(
+            node,
+            "AssignmentPattern",
+            left=left,
+            right=self._convert_field(node, "right", depth),
+        )
+        return self._base(
+            node,
+            "Property",
+            key=key,
+            value=assignment,
+            kind="init",
+            method=False,
+            shorthand=True,
+            computed=computed,
+        )
+
     def _convert_required_parameter(self, node: Any, depth: int) -> dict[str, Any] | None:
         pattern = self._field(node, "pattern")
         return self.convert(pattern, depth + 1) if pattern is not None else None
@@ -1917,7 +2006,9 @@ class _ESTreeConverter:
                 named = self._named(child)
                 if named and named[0].type == "spread_element":
                     spread_children = self._named(named[0])
-                    argument = self.convert(spread_children[0], depth + 2) if spread_children else None
+                    argument = (
+                        self.convert(spread_children[0], depth + 2) if spread_children else None
+                    )
                     attributes.append(self._base(child, "JSXSpreadAttribute", argument=argument))
         return attributes
 
@@ -1934,8 +2025,10 @@ class _ESTreeConverter:
 
     def _convert_jsx_expression(self, node: Any, depth: int) -> dict[str, Any]:
         children = self._named(node)
-        expression = self.convert(children[0], depth + 1) if children else self._base(
-            node, "JSXEmptyExpression"
+        expression = (
+            self.convert(children[0], depth + 1)
+            if children
+            else self._base(node, "JSXEmptyExpression")
         )
         return self._base(node, "JSXExpressionContainer", expression=expression)
 
@@ -1984,7 +2077,8 @@ class _ESTreeConverter:
         open_node = self._field(node, "open_tag")
         close_node = self._field(node, "close_tag")
         children_nodes = [
-            child for child in self._named(node)
+            child
+            for child in self._named(node)
             if child is not open_node and child is not close_node
         ]
         children = [
@@ -2027,9 +2121,11 @@ class _ESTreeConverter:
             name_node = attribute.get("name") or {}
             name = name_node.get("name", "") if isinstance(name_node, dict) else ""
             value = attribute.get("value")
-            expression = value.get("expression") if isinstance(value, dict) and value.get(
-                "type"
-            ) == "JSXExpressionContainer" else value
+            expression = (
+                value.get("expression")
+                if isinstance(value, dict) and value.get("type") == "JSXExpressionContainer"
+                else value
+            )
             if name == "dangerouslySetInnerHTML" and isinstance(expression, dict):
                 html_value: Any = expression
                 if expression.get("type") == "ObjectExpression":
@@ -2042,9 +2138,9 @@ class _ESTreeConverter:
                             html_value = prop.get("value")
                             break
                 if isinstance(html_value, dict):
-                    projections.append(self._synthetic_assignment(
-                        owner_node, "innerHTML", html_value
-                    ))
+                    projections.append(
+                        self._synthetic_assignment(owner_node, "innerHTML", html_value)
+                    )
                 continue
             if name.lower() not in _DANGEROUS_JSX_ATTRIBUTES or not isinstance(expression, dict):
                 continue
@@ -2099,7 +2195,13 @@ class _ESTreeConverter:
             optional=False,
             synthetic=True,
         )
-        literal = self._base(node, "Literal", value=attribute_name, raw=repr(attribute_name))
+        literal = self._base(
+            node,
+            "Literal",
+            value=attribute_name,
+            raw=repr(attribute_name),
+            synthetic=True,
+        )
         return self._base(
             node,
             "CallExpression",

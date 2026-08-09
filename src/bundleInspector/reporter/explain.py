@@ -16,7 +16,17 @@ from __future__ import annotations
 import html as _html
 from typing import Any
 
+from bundleInspector.core.finding_semantics import is_route_inventory_finding
 from bundleInspector.storage.models import Finding
+
+_ROUTE_INVENTORY_EXPLAIN = (
+    "A client-side route declaration or inferred route was discovered in the bundle. "
+    "This is navigation inventory, not a server API or proof that an HTTP request is issued.",
+    "It maps routes shipped in the app, including entries that may never be called or reached. "
+    "Runtime reachability is not assessed.",
+    "Treat the route as inventory and validate server-side authorization for sensitive functionality. "
+    "Do not infer runtime exposure or reachability from the route declaration alone.",
+)
 
 # value_type -> (why, impact, fix). Most specific; falls back to _CATEGORY_EXPLAIN by category.
 _EXPLAIN: dict[str, tuple[str, str, str]] = {
@@ -101,12 +111,7 @@ _EXPLAIN: dict[str, tuple[str, str, str]] = {
         "Real-time surface -- test origin checks and message authorization.",
         "Validate Origin and authorize every message server-side.",
     ),
-    "client_route": (
-        "A client-side route/view was discovered in the SPA router (not a server API).",
-        "Maps the app's navigable surface, incl. possibly privileged/admin views hidden only in JS.",
-        "Gate sensitive routes with SERVER-side authorization -- hiding a route in the client is not "
-        "access control.",
-    ),
+    "client_route": _ROUTE_INVENTORY_EXPLAIN,
 }
 
 # Coarser fallback by category name (finding.category.value).
@@ -125,6 +130,11 @@ _CATEGORY_EXPLAIN: dict[str, tuple[str, str, str]] = {
         "A sensitive credential-shaped value was found in client code.",
         "Client-side secrets are readable by anyone -- treat as exposed.",
         "Move server-side and rotate the value.",
+    ),
+    "config": (
+        "An intentionally client-visible provider identifier or configuration value was found.",
+        "It is not an authenticator alone, but can guide recon or be abused when provider restrictions are weak.",
+        "Verify ownership, allowed origins, quotas, and provider restrictions; do not rotate it as a secret by default.",
     ),
     "endpoint": (
         "A server endpoint/route was discovered in the bundle.",
@@ -186,7 +196,10 @@ def explain_finding(finding: Finding) -> dict[str, str]:
                 vt = "code_eval_sink"
             elif sink.startswith("location.") or sink in ("location=", "window.open()"):
                 vt = "open_redirect"
-        why, impact, fix = _EXPLAIN.get(vt) or _CATEGORY_EXPLAIN.get(cat) or _GENERIC
+        if is_route_inventory_finding(finding):
+            why, impact, fix = _ROUTE_INVENTORY_EXPLAIN
+        else:
+            why, impact, fix = _EXPLAIN.get(vt) or _CATEGORY_EXPLAIN.get(cat) or _GENERIC
         return {"why": why, "impact": impact, "fix": fix}
     except Exception:
         return {"why": _GENERIC[0], "impact": _GENERIC[1], "fix": _GENERIC[2]}

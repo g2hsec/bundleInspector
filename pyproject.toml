@@ -69,6 +69,7 @@ dev = [
     "pre-commit>=3.0.0",
 ]
 mcp = [
+    "jsonschema>=4.20,<5",
     "mcp>=1.28.1,<2",
     "sse-starlette>=1.6.1,<3",
     "starlette>=0.40,<0.42",
@@ -77,6 +78,8 @@ mcp = [
 [project.scripts]
 bundleInspector = "bundleInspector.cli:main"
 bundleInspector-mcp = "bundleInspector.mcp_server.server:main"
+bundleInspector-mcp-config = "bundleInspector.mcp_server.privileged.config_cli:main"
+bundleInspector-mcp-privileged = "bundleInspector.mcp_server.privileged.server:main"
 
 [project.urls]
 Homepage = "https://github.com/g2hsec/bundleInspector"

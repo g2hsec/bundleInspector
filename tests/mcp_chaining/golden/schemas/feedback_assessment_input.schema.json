@@ -1,0 +1,94 @@
+{
+  "$defs": {
+    "FeedbackAssessment": {
+      "enum": [
+        "supports",
+        "refutes",
+        "inconclusive"
+      ],
+      "title": "FeedbackAssessment",
+      "type": "string"
+    },
+    "FeedbackReasonCode": {
+      "enum": [
+        "observation_present",
+        "observation_absent",
+        "metadata_consistent",
+        "metadata_inconsistent",
+        "evidence_incomplete",
+        "source_unverified"
+      ],
+      "title": "FeedbackReasonCode",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A typed assessment over cited observations; no arbitrary rationale/instruction text.",
+  "properties": {
+    "assessment": {
+      "$ref": "#/$defs/FeedbackAssessment"
+    },
+    "cited_evidence_refs": {
+      "items": {
+        "maxLength": 160,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        "type": "string"
+      },
+      "maxItems": 100,
+      "minItems": 1,
+      "title": "Cited Evidence Refs",
+      "type": "array"
+    },
+    "handoff_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+      "title": "Handoff Id",
+      "type": "string"
+    },
+    "reason_codes": {
+      "items": {
+        "$ref": "#/$defs/FeedbackReasonCode"
+      },
+      "maxItems": 10,
+      "minItems": 1,
+      "title": "Reason Codes",
+      "type": "array"
+    },
+    "subject_refs": {
+      "items": {
+        "maxLength": 160,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        "type": "string"
+      },
+      "maxItems": 20,
+      "minItems": 1,
+      "title": "Subject Refs",
+      "type": "array"
+    },
+    "supersedes": {
+      "default": [],
+      "items": {
+        "maxLength": 160,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        "type": "string"
+      },
+      "maxItems": 20,
+      "title": "Supersedes",
+      "type": "array"
+    }
+  },
+  "required": [
+    "handoff_id",
+    "subject_refs",
+    "cited_evidence_refs",
+    "assessment",
+    "reason_codes"
+  ],
+  "title": "FeedbackAssessmentInput",
+  "type": "object"
+}

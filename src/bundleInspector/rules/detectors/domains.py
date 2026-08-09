@@ -55,10 +55,23 @@ class DomainDetector(BaseRule):
         (r"\.(?:compute\.internal|ec2\.internal)", "aws_internal"),
         (r"\.(?:amazonaws\.com/internal|aws\.internal)", "aws_internal"),
         # Internal suffixes (generic, after provider-specific forms)
-        (r"\.(?:internal|local|localhost|corp|intranet|private|lan)\b", "internal_domain"),
+        (r"\.(?:internal|local|localhost|corp|intranet|private|lan)$", "internal_domain"),
         # Docker
         (r"(?:docker|container)[-.](?:host|internal)", "docker_internal"),
     ]
+
+    _NETWORK_CONTEXT = re.compile(
+        r"""(?ix)
+        \b(?:fetch|request|axios(?:\.[a-z_$][\w$]*)?|websocket|eventsource)\s*\(
+        |
+        \bnew\s+(?:url|websocket|eventsource)\s*\(
+        |
+        \b[a-z_$][\w$]*(?:url|uri|host|hostname|domain|origin|endpoint|server|gateway|dsn)
+          [\w$]*\s*[:=]
+        |
+        \b(?:url|uri|host|hostname|domain|origin|endpoint|server|gateway|dsn)\s*:
+        """
+    )
 
     # File extensions that mark a value as a filename/asset, not a hostname (DQ-D03).
     _NON_DOMAIN_EXTS = (
@@ -162,6 +175,27 @@ class DomainDetector(BaseRule):
             seen.add(host)
             yield host, match.start()
 
+    @classmethod
+    def _environment_host_has_provenance(
+        cls,
+        value: str,
+        source_content: str,
+        line: int,
+    ) -> bool:
+        """Require host/network evidence for ambiguous environment-prefix domains."""
+        normalized = value.strip()
+        if re.match(r"^[a-z][a-z0-9+.-]*://", normalized, re.IGNORECASE):
+            return True
+        if normalized.startswith("//"):
+            return True
+
+        source_line = ""
+        if source_content and line > 0:
+            lines = source_content.splitlines()
+            if line <= len(lines):
+                source_line = lines[line - 1]
+        return bool(cls._NETWORK_CONTEXT.search(source_line))
+
     def match(
         self,
         ir: IntermediateRepresentation,
@@ -181,6 +215,12 @@ class DomainDetector(BaseRule):
             for domain, offset in self._iter_hosts(value):
                 for pattern, domain_type in self.INTERNAL_PATTERNS:
                     if not re.search(pattern, domain, re.IGNORECASE):
+                        continue
+                    if domain_type == "staging_domain" and not self._environment_host_has_provenance(
+                        value,
+                        context.source_content or "",
+                        literal.line,
+                    ):
                         continue
                     sig: tuple[object, ...] = ("domain", domain, domain_type, literal.line)
                     if sig in seen_values:

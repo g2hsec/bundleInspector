@@ -7,21 +7,24 @@ must not be treated as live credentials.
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 
 import pytest
 
 from bundleInspector.cli import _build_reporter
-from bundleInspector.config import AuthConfig, Config, RuleConfig
-from bundleInspector.reporter.html_reporter import HTMLReporter
+from bundleInspector.config import AuthConfig, Config, OutputConfig, OutputFormat, RuleConfig
+from bundleInspector.reporter.dashboard_reporter import DashboardReporter
 from bundleInspector.reporter.json_reporter import JSONReporter
 from bundleInspector.reporter.redaction import sanitize_report_copy
 from bundleInspector.reporter.sarif_reporter import SARIFReporter
 from bundleInspector.reporter.wordlist_reporter import WordlistReporter
 from bundleInspector.storage.atomic import UnsafePathError
+from bundleInspector.storage.finding_store import FindingStore
 from bundleInspector.storage.models import (
+    AnalysisCompleteness,
     Category,
+    CompletenessIssue,
+    CompletenessStatus,
     Confidence,
     Evidence,
     Finding,
@@ -29,6 +32,47 @@ from bundleInspector.storage.models import (
     Report,
     Severity,
 )
+
+# The `html` format renders the self-contained dashboard, whose meaning lives in two JSON islands
+# (Island 1 = canonical redacted report; Island 2 = the precomputed view model the thin front end
+# renders). The old document-markup assertions are migrated to assert those island data — the
+# authoritative source the UI renders from — which is stronger and deterministic (no browser needed).
+_REPORT_MARKER = '<script id="bundleInspector-report-data" type="application/json">'
+_MODEL_MARKER = '<script id="bundleInspector-dashboard-model" type="application/json">'
+
+
+def _island(html: str, marker: str) -> dict:
+    """Parse an embedded JSON island (Island-1 escapes every '<' as \\u003c; json.loads restores it)."""
+    return json.loads(html.split(marker, 1)[1].split("</script>", 1)[0])
+
+
+def _finding_index(data: dict, title: str) -> int:
+    for i, finding in enumerate(data["findings"]):
+        if finding.get("title") == title:
+            return i
+    raise AssertionError(f"finding {title!r} not found in island 1")
+
+
+def _released_terminal_report(*, reason: str) -> Report:
+    return Report(
+        id="released-terminal-report",
+        job_id="released-terminal-job",
+        completeness=AnalysisCompleteness(
+            status=CompletenessStatus.PARTIAL,
+            issues=[
+                CompletenessIssue(
+                    code="PRIVATE_RELEASED_TERMINAL_CODE_6E2A",
+                    stage="crawl",
+                    message=(
+                        "Crawl phase 'static' lost coverage because a request was "
+                        "terminally rejected"
+                    ),
+                    affected_count=1,
+                    details={"phase": "static", "reason": reason},
+                )
+            ],
+        ),
+    )
 
 
 async def test_default_report_path_hashes_nonportable_ids_without_traversal(
@@ -167,7 +211,8 @@ def test_json_reporter_masks_secret_metadata_fields():
     finding_data = data["findings"][0]
 
     assert finding_data["extracted_value"] == finding.masked_value
-    assert finding_data["metadata"]["extracted_fields"]["secret_value"] == "Bearer**************************3456"
+    assert finding_data["metadata"]["extracted_fields"]["secret_value"] == "***redacted***"
+    assert finding_data["metadata"]["masked_fields"]["secret_value"] == "***redacted***"
     assert secret not in json.dumps(finding_data)
 
 
@@ -195,7 +240,7 @@ def test_zero_visible_chars_masks_entire_secret_in_all_reporters() -> None:
 
     reporters = (
         JSONReporter(secret_visible_chars=0),
-        HTMLReporter(secret_visible_chars=0),
+        DashboardReporter(secret_visible_chars=0),
         SARIFReporter(secret_visible_chars=0),
     )
     for reporter in reporters:
@@ -209,7 +254,7 @@ def test_zero_visible_chars_masks_entire_secret_in_all_reporters() -> None:
     "reporter",
     (
         JSONReporter(secret_visible_chars=2),
-        HTMLReporter(secret_visible_chars=2),
+        DashboardReporter(secret_visible_chars=2),
         SARIFReporter(secret_visible_chars=2),
     ),
     ids=("json", "html", "sarif"),
@@ -247,7 +292,7 @@ def test_reporters_override_precomputed_mask_without_mutating_input(reporter) ->
     "reporter",
     (
         JSONReporter(mask_secrets=False),
-        HTMLReporter(mask_secrets=False),
+        DashboardReporter(mask_secrets=False),
         SARIFReporter(mask_secrets=False),
     ),
     ids=("json", "html", "sarif"),
@@ -279,8 +324,84 @@ def test_mask_off_reporters_do_not_mutate_input(reporter) -> None:
 @pytest.mark.parametrize(
     "reporter",
     (
+        JSONReporter(mask_secrets=False),
+        DashboardReporter(mask_secrets=False),
+        SARIFReporter(mask_secrets=False),
+    ),
+    ids=("json", "html", "sarif"),
+)
+def test_mask_off_reporters_still_canonicalize_completeness_without_mutation(
+    reporter,
+) -> None:
+    private_reason = "PRIVATE_RELEASED_TERMINAL_REASON_7A4C"
+    report = _released_terminal_report(reason=private_reason)
+    before = report.model_dump(mode="python")
+
+    rendered = reporter.generate(report)
+
+    assert "PRIVATE_RELEASED_TERMINAL_CODE_6E2A" not in rendered
+    assert private_reason not in rendered
+    assert "collector_telemetry" in rendered
+    assert report.model_dump(mode="python") == before
+
+
+@pytest.mark.parametrize(
+    "reporter",
+    (
+        JSONReporter(),
+        DashboardReporter(),
+        SARIFReporter(),
+    ),
+    ids=("json", "html", "sarif"),
+)
+def test_mask_on_reporters_normalize_before_redaction_can_expand_legacy_reason(
+    reporter,
+) -> None:
+    private_reason = ("Bearer x " * 30)[:160]
+    assert len(private_reason) == 160
+    report = _released_terminal_report(reason=private_reason)
+    before = report.model_dump(mode="python")
+
+    rendered = reporter.generate(report)
+
+    assert "PRIVATE_RELEASED_TERMINAL_CODE_6E2A" not in rendered
+    assert private_reason not in rendered
+    assert "collector_telemetry" in rendered
+    assert report.model_dump(mode="python") == before
+
+
+@pytest.mark.asyncio
+async def test_finding_store_normalizes_before_redaction_expands_legacy_reason(
+    tmp_path: Path,
+) -> None:
+    private_reason = ("Bearer x " * 30)[:160]
+    report = _released_terminal_report(reason=private_reason)
+    before = report.model_dump(mode="python")
+    store = FindingStore(tmp_path / report.job_id)
+
+    report_path = await store.store_report(report)
+    persisted = await store.get_report(report.id)
+
+    assert persisted is not None
+    serialized = report_path.read_text(encoding="utf-8")
+    assert "PRIVATE_RELEASED_TERMINAL_CODE_6E2A" not in serialized
+    assert private_reason not in serialized
+    assert [issue.code for issue in persisted.completeness.issues] == [
+        "collector_telemetry"
+    ]
+    assert persisted.completeness.issues[0].details == {
+        "phase": "static",
+        "failure_count": 1,
+        "status_codes": [],
+    }
+    assert report.model_dump(mode="python") == before
+
+
+@pytest.mark.parametrize(
+    "reporter",
+    (
         JSONReporter(secret_visible_chars=0),
-        HTMLReporter(secret_visible_chars=0),
+        DashboardReporter(secret_visible_chars=0),
         SARIFReporter(secret_visible_chars=0),
     ),
     ids=("json", "html", "sarif"),
@@ -336,6 +457,138 @@ def test_storage_sanitization_preserves_existing_mask_by_default() -> None:
     assert sanitized.findings[0].masked_value == stored_mask
 
 
+def test_storage_sanitization_preserves_only_complete_existing_mask_values() -> None:
+    secret = "STORAGE_EXACT_MASK_SECRET_0123456789"
+    prefix_canary = "RAW_PREFIX_CANARY_7f9a_"
+    suffix_canary = "_RAW_SUFFIX_CANARY_7f9a"
+    ordinary = "BI_ORDINARY_VALUE_7f9a"
+    secret_finding = Finding(
+        rule_id="stored-secret",
+        category=Category.SECRET,
+        severity=Severity.HIGH,
+        confidence=Confidence.HIGH,
+        title="Stored secret",
+        evidence=Evidence(file_url="file:///bundle.js", file_hash="h", line=1),
+        extracted_value=secret,
+    )
+    stored_mask = secret_finding.mask_value(4)
+    endpoint_finding = Finding(
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title="Endpoint",
+        evidence=Evidence(
+            file_url="file:///bundle.js",
+            file_hash="h",
+            line=2,
+            snippet=(
+                f'token="{stored_mask}"; '
+                f'accessToken="{stored_mask}{suffix_canary}"; '
+                f"refresh_token={prefix_canary}{stored_mask}; "
+                f'paginationToken="{ordinary}";'
+            ),
+        ),
+        extracted_value="/api/login",
+    )
+
+    sanitized = sanitize_report_copy(
+        Report(findings=[secret_finding, endpoint_finding])
+    )
+    sanitized_again = sanitize_report_copy(sanitized)
+    snippet = sanitized.findings[1].evidence.snippet
+
+    assert f'token="{stored_mask}"' in snippet
+    assert snippet.count("***redacted***") == 2
+    assert prefix_canary not in snippet
+    assert suffix_canary not in snippet
+    assert f'paginationToken="{ordinary}"' in snippet
+    assert sanitized_again.findings[1].evidence.snippet == snippet
+    assert sanitized_again.findings[0].extracted_value == stored_mask
+
+
+def test_storage_sanitization_masks_semantic_credentials_but_keeps_ordinary_body_values() -> None:
+    credential = "BI_CANARY_BODY_SECRET_7f9a2d91"
+    ordinary = "BI_ORDINARY_BODY_VALUE_7f9a2d91"
+    finding = Finding(
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title="Endpoint",
+        evidence=Evidence(
+            file_url="file:///bundle.js",
+            file_hash="h",
+            line=1,
+            snippet=(
+                f'fetch("/api/login",{{body:"token={credential}&note={ordinary}"}});'
+            ),
+        ),
+        extracted_value="/api/login",
+    )
+
+    sanitized = sanitize_report_copy(Report(findings=[finding]))
+    snippet = sanitized.findings[0].evidence.snippet
+    assert credential not in snippet
+    assert "token=***redacted***" in snippet
+    assert ordinary in snippet
+
+
+def test_semantic_token_credentials_cover_variants_without_redacting_token_vocabulary() -> None:
+    credential = "BI_SEMANTIC_TOKEN_CANARY_4d2c8f19"
+    ordinary = "BI_ORDINARY_TOKEN_VALUE_4d2c8f19"
+    snippet = (
+        f'access_token="{credential}"; '
+        f"refreshToken='{credential}'; "
+        f'csrf-token="{credential}"; '
+        f'xsrfToken="{credential}"; '
+        f"idToken={credential}; "
+        f'auth_token="{credential}"; '
+        f'oauth-token="{credential}"; '
+        f'bearerToken="{credential}"; '
+        f'sessionToken="{credential}"; '
+        f'paginationToken="{ordinary}"; '
+        f'pageToken="{ordinary}"; '
+        f'continuationToken="{ordinary}"; '
+        f'token_count="{ordinary}"; '
+        f'tokenizer="{ordinary}"; '
+        f'note="{ordinary}";'
+    )
+    finding = Finding(
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title="Endpoint",
+        evidence=Evidence(
+            file_url="file:///bundle.js",
+            file_hash="h",
+            line=1,
+            snippet=snippet,
+        ),
+        extracted_value="/api/login",
+    )
+
+    sanitized = sanitize_report_copy(Report(findings=[finding]))
+    rendered = sanitized.findings[0].evidence.snippet
+
+    assert credential not in rendered
+    assert rendered.count("***redacted***") == 9
+    assert f'paginationToken="{ordinary}"' in rendered
+    assert f'pageToken="{ordinary}"' in rendered
+    assert f'continuationToken="{ordinary}"' in rendered
+    assert f'token_count="{ordinary}"' in rendered
+    assert f'tokenizer="{ordinary}"' in rendered
+    assert f'note="{ordinary}"' in rendered
+
+    public = sanitize_report_copy(Report(findings=[finding]), public=True)
+    public_rendered = public.findings[0].evidence.snippet
+    assert credential not in public_rendered
+    assert f'paginationToken="{ordinary}"' in public_rendered
+    assert f'pageToken="{ordinary}"' in public_rendered
+    assert f'continuationToken="{ordinary}"' in public_rendered
+
+
 def test_json_reporter_honors_non_default_visible_chars() -> None:
     secret = "CONFIGURED_VISIBLE_SECRET_0123456789"
     finding = Finding(
@@ -365,7 +618,7 @@ def test_json_reporter_honors_non_default_visible_chars() -> None:
     assert secret not in json.dumps(rendered)
 
 
-def test_html_reporter_honors_non_default_visible_chars() -> None:
+def test_dashboard_honors_non_default_visible_chars() -> None:
     secret = "HTML_VISIBLE_SECRET_0123456789"
     finding = Finding(
         rule_id="html-visible-secret",
@@ -385,7 +638,7 @@ def test_html_reporter_honors_non_default_visible_chars() -> None:
     )
     expected = secret[:2] + "*" * (len(secret) - 4) + secret[-2:]
 
-    rendered = HTMLReporter(secret_visible_chars=2).generate(
+    rendered = DashboardReporter(secret_visible_chars=2).generate(
         Report(findings=[finding])
     )
 
@@ -394,7 +647,12 @@ def test_html_reporter_honors_non_default_visible_chars() -> None:
 
 
 def test_cli_json_reporter_receives_secret_visible_chars() -> None:
-    reporter = _build_reporter(Config(rules=RuleConfig(secret_visible_chars=0)))
+    reporter = _build_reporter(
+        Config(
+            output=OutputConfig(format=OutputFormat.JSON),
+            rules=RuleConfig(secret_visible_chars=0),
+        )
+    )
 
     assert isinstance(reporter, JSONReporter)
     assert reporter.secret_visible_chars == 0
@@ -532,6 +790,101 @@ def test_sarif_reporter_ignores_non_positive_original_lines():
     assert flow_location["region"]["startLine"] == 40
 
 
+@pytest.mark.parametrize("reverse_assets", [False, True])
+def test_sarif_artifact_indexes_bind_exact_same_url_content_variant(
+    reverse_assets: bool,
+) -> None:
+    file_url = "https://example.com/static/app.js"
+    assets = [
+        JSAsset(url=file_url, content_hash="body-a", size=10),
+        JSAsset(url=file_url, content_hash="body-b", size=20),
+    ]
+    if reverse_assets:
+        assets.reverse()
+
+    def finding(
+        finding_id: str,
+        file_hash: str,
+        *,
+        original: bool = False,
+    ) -> Finding:
+        return Finding(
+            id=finding_id,
+            rule_id="endpoint-detector",
+            category=Category.ENDPOINT,
+            severity=Severity.MEDIUM,
+            confidence=Confidence.HIGH,
+            title=finding_id,
+            evidence=Evidence(
+                file_url=file_url,
+                file_hash=file_hash,
+                line=10,
+                original_file_url="src/app.ts" if original else None,
+                original_line=3 if original else None,
+            ),
+            extracted_value=f"/api/{finding_id}",
+        )
+
+    report = Report(
+        assets=assets,
+        findings=[
+            finding("matched-primary", "body-b"),
+            finding("matched-related", "body-b", original=True),
+            finding("missing-primary", "missing-body"),
+            finding("missing-related", "missing-body", original=True),
+        ],
+    )
+
+    run = json.loads(SARIFReporter(mask_secrets=False).generate(report))["runs"][0]
+    results = {result["message"]["text"]: result for result in run["results"]}
+    expected_index = next(
+        index
+        for index, artifact in enumerate(run["artifacts"])
+        if artifact["hashes"]["sha-256"] == "body-b"
+    )
+
+    matched_primary = results["matched-primary"]["locations"][0]["physicalLocation"]
+    matched_related = results["matched-related"]["relatedLocations"][0]["physicalLocation"]
+    missing_primary = results["missing-primary"]["locations"][0]["physicalLocation"]
+    missing_related = results["missing-related"]["relatedLocations"][0]["physicalLocation"]
+
+    assert matched_primary["artifactLocation"]["index"] == expected_index
+    assert matched_related["artifactLocation"]["index"] == expected_index
+    assert "index" not in missing_primary["artifactLocation"]
+    assert "index" not in missing_related["artifactLocation"]
+
+
+def test_sarif_omits_ambiguous_duplicate_asset_index() -> None:
+    file_url = "https://example.com/static/duplicate.js"
+    finding = Finding(
+        id="ambiguous-primary",
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.MEDIUM,
+        confidence=Confidence.HIGH,
+        title="ambiguous-primary",
+        evidence=Evidence(
+            file_url=file_url,
+            file_hash="same-body",
+            line=10,
+        ),
+        extracted_value="/api/ambiguous",
+    )
+    report = Report(
+        assets=[
+            JSAsset(url=file_url, content_hash="same-body", size=10),
+            JSAsset(url=file_url, content_hash="same-body", size=10),
+        ],
+        findings=[finding],
+    )
+
+    result = json.loads(SARIFReporter(mask_secrets=False).generate(report))["runs"][0][
+        "results"
+    ][0]
+
+    assert "index" not in result["locations"][0]["physicalLocation"]["artifactLocation"]
+
+
 def test_sarif_reporter_defines_every_mapped_rule_id():
     """Every ruleId that _get_rule_id can emit MUST be defined in tool.driver.rules -- otherwise the
     SARIF references an undefined rule and GitHub Code Scanning drops the result. Guards the whole
@@ -630,7 +983,7 @@ def test_json_reporter_can_include_raw_asset_content():
     assert data["assets"][0]["content"]
 
 
-def test_html_reporter_embeds_machine_readable_json_without_raw_asset_content():
+def test_dashboard_embeds_machine_readable_json_without_raw_asset_content():
     """HTML should embed safe machine-readable JSON without leaking raw asset bytes."""
     report = Report(
         findings=[
@@ -659,7 +1012,7 @@ def test_html_reporter_embeds_machine_readable_json_without_raw_asset_content():
         ],
     )
 
-    html = HTMLReporter().generate(report)
+    html = DashboardReporter().generate(report)
     embedded_json = html.split('<script id="bundleInspector-report-data" type="application/json">', 1)[1].split("</script>", 1)[0]
 
     # All "<" escaped to <: no raw </script> or <script> can break out.
@@ -672,7 +1025,7 @@ def test_html_reporter_embeds_machine_readable_json_without_raw_asset_content():
     assert "content" not in data["assets"][0]
 
 
-def test_html_reporter_escapes_script_end_tag_case_insensitively():
+def test_dashboard_escapes_script_end_tag_case_insensitively():
     """Embedded JSON should escape mixed-case script end tags as well."""
     report = Report(
         findings=[
@@ -694,7 +1047,7 @@ def test_html_reporter_escapes_script_end_tag_case_insensitively():
         ],
     )
 
-    html = HTMLReporter().generate(report)
+    html = DashboardReporter().generate(report)
     embedded_json = html.split('<script id="bundleInspector-report-data" type="application/json">', 1)[1].split("</script>", 1)[0]
 
     # Every "<" is escaped to its JSON unicode escape, so no </script variant (any case,
@@ -704,7 +1057,7 @@ def test_html_reporter_escapes_script_end_tag_case_insensitively():
     assert "\\u003c/SCRIPT>" in embedded_json
 
 
-def test_html_reporter_shows_original_source_location_and_snippet():
+def test_dashboard_shows_original_source_location_and_snippet():
     """HTML should render original source-map-backed location and snippet details."""
     finding = Finding(
         rule_id="endpoint-detector",
@@ -731,17 +1084,18 @@ def test_html_reporter_shows_original_source_location_and_snippet():
     )
     report = Report(findings=[finding])
 
-    html = HTMLReporter().generate(report)
-
-    # both the minified location and the source-mapped original location are shown
-    assert "https://example.com/static/app.js:40" in html
-    assert "src/app.ts:12" in html
-    # the source-mapped original snippet is rendered under its own caption (escaped)
+    html = DashboardReporter().generate(report)
+    data = _island(html, _REPORT_MARKER)
+    ev = data["findings"][0]["evidence"]
+    # both the minified location and the source-mapped original location are carried in island 1
+    assert ev["file_url"] == "https://example.com/static/app.js" and ev["line"] == 40
+    assert ev["original_file_url"] == "src/app.ts" and ev["original_line"] == 12
+    # the original snippet is carried (drawer.js renders it under an ORIGINAL SOURCE caption, escaped)
+    assert data["findings"][0]["metadata"]["original_snippet"] == 'const endpoint = "/api/users";'
     assert "ORIGINAL SOURCE" in html
-    assert 'const endpoint = &#34;/api/users&#34;;' in html
 
 
-def test_html_reporter_demotes_and_labels_noise_findings():
+def test_dashboard_demotes_and_labels_noise_findings():
     """Likely-FP / vendor findings are demoted (sorted last), dimmed, badged, and hideable via the
     noise toggle -- never dropped. A real finding sorts before a noise one."""
     real = Finding(
@@ -758,15 +1112,24 @@ def test_html_reporter_demotes_and_labels_noise_findings():
         metadata={"third_party_file": "jquery", "likely_fp": True,
                   "fp_reason": "third-party library file (jquery)"},
     )
-    html = HTMLReporter().generate(Report(findings=[noise, real]))  # noise passed first...
-    assert 'data-noise="1"' in html and "LIKELY FP" in html
-    assert "toggleNoise" in html and "Hide vendor" in html
-    assert "Demoted, not dropped" in html
-    # ...but the real finding must render BEFORE the noise finding (noise sinks to the bottom)
-    assert html.index("Real sink") < html.index("Vendor secret")
+    html = DashboardReporter().generate(Report(findings=[noise, real]))  # noise passed first...
+    data = _island(html, _REPORT_MARKER)
+    model = _island(html, _MODEL_MARKER)
+    # every finding is kept in the report (demoted, not dropped)
+    assert {"Real sink", "Vendor secret"} <= {f["title"] for f in data["findings"]}
+    ni, ri = _finding_index(data, "Vendor secret"), _finding_index(data, "Real sink")
+    frags = model["fragments"]
+    # the vendor finding is flagged demoted / likely-FP; the real one is not
+    assert frags[str(ni)]["noise"] is True and frags[str(ni)]["likely_fp"] is True
+    assert frags[str(ri)]["noise"] is False
+    # it is indexed under the 'demoted' status facet (drives the sort-last + filter in the UI)
+    assert ni in model["facets"]["status"]["demoted"]
+    assert ri not in model["facets"]["status"].get("demoted", [])
+    # the UI carries the LIKELY FP label (drawer.js, inlined)
+    assert "LIKELY FP" in html
 
 
-def test_html_reporter_shows_download_surface_badge_and_risk():
+def test_dashboard_shows_download_surface_badge_and_risk():
     """A file-download endpoint gets a DOWNLOAD badge, the specific risk, and the dangerous param."""
     from bundleInspector.core.download_surface import annotate_download_surfaces
     ep = Finding(
@@ -777,15 +1140,17 @@ def test_html_reporter_shows_download_surface_badge_and_risk():
     )
     r = Report(findings=[ep])
     assert annotate_download_surfaces(r) == 1
-    html = HTMLReporter().generate(r)
-    assert "badge download" in html and "DOWNLOAD: path-traversal" in html
-    assert "download-note" in html and "fileNm" in html
+    html = DashboardReporter().generate(r)
+    dl = _island(html, _MODEL_MARKER)["fragments"]["0"]["download"]
+    # the download surface is carried with its risk + the dangerous parameter (drawer renders both)
+    assert dl and dl["is_download"] and dl["primary_risk"] == "path_traversal"
+    assert "fileNm" in dl["note"]
+    assert "DOWNLOAD:" in html  # the drawer badge label (drawer.js, inlined)
 
 
-def test_html_severity_split_is_consistent_with_the_noise_demotion():
-    """The severity distribution must MATCH the (noise-hidden) findings view: a demoted vendor
-    CRITICAL must count as demoted, not first-party -- otherwise the summary reports a CRITICAL the
-    default view never shows. Columns must sum to first-party / demoted / total."""
+def test_dashboard_severity_split_is_consistent_with_the_noise_demotion():
+    """The operational severity distribution uses effective priority while preserving demoted
+    membership: a vendor raw-CRITICAL appears as demoted INFO, not actionable CRITICAL."""
     crit_vendor = Finding(
         rule_id="secret-detector", category=Category.SECRET, severity=Severity.CRITICAL,
         confidence=Confidence.HIGH, title="Hardcoded Private Key",
@@ -799,12 +1164,11 @@ def test_html_severity_split_is_consistent_with_the_noise_demotion():
         evidence=Evidence(file_url="https://x/app.js", file_hash="h", line=9),
         extracted_value=".html()", value_type="dom_html_sink",
     )
-    html = HTMLReporter().generate(Report(findings=[crit_vendor, high_fp]))
-    rows = re.findall(
-        r'badge (\w+)">\w+</span></td>\s*<td><strong>(\d+)</strong></td>'
-        r'\s*<td[^>]*>(\d+)</td>\s*<td>(\d+)</td>', html)
-    by = {sv: (int(fp), int(nz), int(tot)) for sv, fp, nz, tot in rows}
-    assert by["critical"] == (0, 1, 1)   # vendor CRITICAL: 0 first-party, 1 demoted, 1 total
+    html = DashboardReporter().generate(Report(findings=[crit_vendor, high_fp]))
+    split = _island(html, _MODEL_MARKER)["rollups"]["severity_split"]
+    by = {row["sev"]: (row["first_party"], row["demoted"], row["total"]) for row in split}
+    assert by["info"] == (0, 1, 1)       # vendor raw-CRITICAL is operationally demoted to INFO
+    assert "critical" not in by
     assert by["high"] == (1, 0, 1)       # real HIGH: 1 first-party
     # columns are internally consistent
     assert sum(v[0] for v in by.values()) == 1   # first-party total
@@ -812,7 +1176,7 @@ def test_html_severity_split_is_consistent_with_the_noise_demotion():
     assert sum(v[2] for v in by.values()) == 2   # grand total
 
 
-def test_html_reporter_hides_noise_by_default_with_banner():
+def test_dashboard_hides_noise_by_default_with_banner():
     """Noise (vendor / likely-FP) is HIDDEN by default so the FP reduction is visible; a banner
     states the counts and the toggle can reveal it (findings stay in the report)."""
     real = Finding(
@@ -828,16 +1192,26 @@ def test_html_reporter_hides_noise_by_default_with_banner():
         extracted_value="regexnoise", value_type="potential_secret",
         metadata={"third_party_file": "jquery", "likely_fp": True, "fp_reason": "vendor"},
     )
-    html = HTMLReporter().generate(Report(findings=[real, noise]))
-    assert "hideNoise = true" in html          # default view hides noise
-    assert "noise-banner" in html and "first-party finding" in html and "to review" in html
-    # honest framing: the banner must NOT call them real vulnerabilities
+    html = DashboardReporter().generate(Report(findings=[real, noise]))
+    data = _island(html, _REPORT_MARKER)
+    model = _island(html, _MODEL_MARKER)
+    ni = _finding_index(data, "Vendor secret")
+    # the noise finding is demoted (flagged), and KEPT in the report (recoverable via the Status facet)
+    assert model["fragments"][str(ni)]["noise"] is True
+    assert ni in model["facets"]["status"]["demoted"]
+    assert data["findings"][ni]["title"] == "Vendor secret"
+    # the demoted-vs-first-party counts the honest-framing note discloses are correct AT THE DATA LAYER
+    # (this is what the note's "N of M findings are demoted" is built from; catches a demotion-count
+    # or is_noise-classification regression that a source-string check could not).
+    assert model["rollups"]["first_party_vs_demoted"] == {"first_party": 1, "demoted": 1}
+    # honest framing: the shipped dashboard uses honest wording and never calls demoted findings
+    # real / "likely-real". (The note's per-section render + base-relative count is asserted by the
+    # standing headless smoke, which pins the rendered "1 of N ... not all ... confirmed vulnerabilities".)
+    assert "not all listed findings are confirmed vulnerabilities" in html
     assert "likely-real" not in html
-    assert "not all vulnerabilities" in html
-    assert 'data-noise="1"' in html            # the noise finding is still present (recoverable)
 
 
-def test_html_reporter_never_demotes_confirmed_flow_even_in_vendor_file():
+def test_dashboard_never_demotes_confirmed_flow_even_in_vendor_file():
     """INVARIANT: a CONFIRMED source->sink taint flow must never be treated as noise, even when it
     lives in a vendor-classified file (third_party_file set)."""
     confirmed = Finding(
@@ -848,13 +1222,16 @@ def test_html_reporter_never_demotes_confirmed_flow_even_in_vendor_file():
         metadata={"confirmed": True, "third_party_file": "jquery",
                   "sink_source": "location.hash", "sink": ".html()"},
     )
-    html = HTMLReporter().generate(Report(findings=[confirmed]))
-    # rendered as a normal finding, not demoted: data-noise=0 and no LIKELY FP badge
-    assert 'data-noise="0"' in html
-    assert "LIKELY FP" not in html
+    html = DashboardReporter().generate(Report(findings=[confirmed]))
+    model = _island(html, _MODEL_MARKER)
+    frag = model["fragments"]["0"]
+    # a confirmed flow is NOT demoted even in a vendor file: noise=false, confirmed=true, no likely-FP
+    assert frag["noise"] is False and frag["confirmed"] is True and frag["likely_fp"] is False
+    assert 0 in model["facets"]["status"].get("confirmed", [])
+    assert 0 not in model["facets"]["status"].get("demoted", [])
 
 
-def test_html_reporter_surfaces_the_dangerous_field():
+def test_dashboard_surfaces_the_dangerous_field():
     """A sink finding names the actual value that reaches the sink (WHERE it is vulnerable)."""
     finding = Finding(
         rule_id="sink-detector", category=Category.SINK, severity=Severity.HIGH,
@@ -863,11 +1240,14 @@ def test_html_reporter_surfaces_the_dangerous_field():
         extracted_value="html src= injection", value_type="dom_attr_injection",
         metadata={"sink_source": "item.image_url", "sink_attr": "src"},
     )
-    html = HTMLReporter().generate(Report(findings=[finding]))
-    assert "DANGEROUS VALUE" in html and "item.image_url" in html
+    html = DashboardReporter().generate(Report(findings=[finding]))
+    frag = _island(html, _MODEL_MARKER)["fragments"]["0"]
+    # the sink's dangerous value (what actually reaches the sink) is surfaced for the drawer
+    assert frag["danger_value"] == "item.image_url"
+    assert "Dangerous value" in html  # the drawer section label (drawer.js, inlined)
 
 
-def test_html_reporter_does_not_leak_raw_secret_via_matched_text():
+def test_dashboard_does_not_leak_raw_secret_via_matched_text():
     """The raw secret must not survive anywhere in the HTML -- including metadata.matched_text,
     which is embedded verbatim in the report JSON. mask_secret_findings sweeps the whole tree."""
     secret = "abcdefghijklmnopqrstuvwxyz123456"
@@ -884,12 +1264,12 @@ def test_html_reporter_does_not_leak_raw_secret_via_matched_text():
         extracted_value=secret,
         metadata={"matched_text": f'authorization = "Bearer {secret}"'},
     )
-    html = HTMLReporter().generate(Report(findings=[finding]))
+    html = DashboardReporter().generate(Report(findings=[finding]))
     assert secret not in html
 
 
-def test_html_reporter_shows_distinct_matched_text_when_value_is_captured():
-    """HTML reports should show the original matched text when it differs from the extracted value."""
+def test_dashboard_shows_distinct_matched_text_when_value_is_captured():
+    """The dashboard highlights matched context while fully redacting mixed credential values."""
     finding = Finding(
         rule_id="secret-detector",
         category=Category.SECRET,
@@ -910,13 +1290,15 @@ def test_html_reporter_shows_distinct_matched_text_when_value_is_captured():
     )
     report = Report(findings=[finding])
 
-    html = HTMLReporter().generate(report)
+    html = DashboardReporter().generate(report)
+    snippet = _island(html, _MODEL_MARKER)["fragments"]["0"]["snippet_html"]
 
-    # The finding is surfaced by highlighting the matched region inside the code snippet, so the
-    # reader sees exactly what in the code triggered it -- and for a secret the value is MASKED
-    # (never shown raw) while the surrounding context (the assigned variable) stays visible.
-    assert "<mark>authorization = &quot;Bearer abcd" in html   # matched region highlighted
-    assert "3456&quot;</mark>" in html                         # ...ending on the masked value
+    # The finding is surfaced by highlighting the matched region inside the code snippet (the drawer
+    # injects this Python-produced, autoescaped + masked snippet_html), so the reader sees exactly what
+    # in the code triggered it. `Bearer <mask>` is a mixed semantic credential value, so the whole
+    # assignment value is redacted while the surrounding variable remains visible.
+    assert '<mark>authorization = &quot;***redacted***&quot;</mark>' in snippet
+    assert "abcdefghijklmnopqrstuvwxyz123456" not in html
 
 
 def test_wordlist_reporter_params_only_uses_endpoint_snippets():
@@ -952,6 +1334,7 @@ def test_wordlist_reporter_params_only_uses_endpoint_snippets():
                     snippet='fetch("/api/users?teamId=1")',
                 ),
                 extracted_value="/api/users?teamId=1",
+                value_type="api_endpoint",
             ),
         ]
     )
@@ -961,6 +1344,29 @@ def test_wordlist_reporter_params_only_uses_endpoint_snippets():
     assert "teamId" in params
     assert "userId" not in params
     assert "accountId" not in params
+
+
+def test_wordlist_reporter_excludes_dynamic_import_inventory() -> None:
+    dynamic_import = Finding(
+        rule_id="chunk-analyzer",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title="Dynamic import",
+        evidence=Evidence(
+            file_url="file:///bundle.js",
+            file_hash="hash-import",
+            line=1,
+            snippet='import("/admin?moduleId=1")',
+        ),
+        extracted_value="/admin?moduleId=1",
+        value_type="dynamic_import",
+    )
+
+    report = Report(findings=[dynamic_import])
+
+    assert WordlistReporter(mode="endpoints").generate(report) == "\n"
+    assert WordlistReporter(mode="params").generate(report) == "\n"
 
 
 def test_json_reporter_masks_secret_in_colocated_nonsecret_finding():
@@ -1012,6 +1418,7 @@ def test_wordlist_reporter_does_not_leak_url_credentials():
         confidence=Confidence.HIGH, title="Endpoint",
         evidence=Evidence(file_url="f", file_hash="h", line=1),
         extracted_value="https://admin:s3cr3tTOKEN@api.internal.example.com/v1/users",
+        value_type="full_url",
     )
     lines = WordlistReporter(mode="domains").generate(Report(findings=[ep])).splitlines()
     assert not any("s3cr3tTOKEN" in ln for ln in lines)

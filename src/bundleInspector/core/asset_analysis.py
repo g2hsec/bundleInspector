@@ -41,6 +41,7 @@ TelemetryWorkerResult: TypeAlias = tuple[
     bool,
     list[str],
     str | None,
+    str | None,
     list[Finding],
     list[dict[str, Any]],
 ]
@@ -69,7 +70,15 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
     """Worker task.
 
     payload = (index, asset, line_mapper, sourcemap, config)
-    returns = (index, parse_success, parse_errors, ast_hash, findings, incomplete_events)
+    returns = (
+        index,
+        parse_success,
+        parse_errors,
+        ast_hash,
+        parser_used,
+        findings,
+        incomplete_events,
+    )
     """
     global _ANALYZER
     index, asset, line_mapper, sourcemap, config = payload
@@ -87,6 +96,7 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         asset.parse_success,
         asset.parse_errors,
         asset.ast_hash,
+        asset.parser_used,
         findings,
         incomplete_events,
     )
@@ -95,7 +105,7 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
 def analyze_asset_task(payload: WorkerPayload) -> LegacyWorkerResult:
     """Compatibility worker contract returning the historical five-tuple."""
     result = _analyze_asset_task_with_telemetry(payload)
-    return result[:5]
+    return result[:4] + (result[5],)
 
 
 def analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorkerResult:

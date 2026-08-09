@@ -62,12 +62,12 @@ SCENARIO_GATES = {
         4,
         1_130,
         1,
-        21,
+        38_511,
         1_000.0,
-        "7a6dcd98c5974c77d712e3d4c1104a58d6d15088fa4b0a804acfe44de9a8cd04",
-        "672f475e4825fa0be7e83d96a972be09700f4d74d85e3c1343a87811c71b505b",
+        "18edcb95a243c1ad3b8c79b09dbdd341a61720d17c86687813edf15d6cb20888",
+        "902e13393b07af9c9864fedf71b063a65fca2b646c223530637a2a47374d4e08",
         "101ab6d34bd5636ec2106efd15f75d3299f29ec43eed5876e1853496df79d6ac",
-        "3b26db3e65a37ec80a01468fcf299044d1307950132584d30a479c9ded0ee084",
+        "3467b5201c8ccf3ba097d60a5b3fc7fd9df07c880a96f4e6e23d8c341e816a1c",
     ),
     200: ScenarioGate(
         200,
@@ -76,12 +76,12 @@ SCENARIO_GATES = {
         4,
         1_250,
         1,
-        21,
+        105_279,
         2_500.0,
-        "35a92df9d614a5f4795d7311db4f0a739840a3c0869bda333b0ccab41568f63d",
-        "267a50eacf1cd4076a8ceb924647c57c70de3762b1189ac058d2cb584c44cc52",
+        "4996b83880d5f280c50c73f9a3ea17ea701403faa69cc406c28d503ceb2a87a8",
+        "52f437d2850b94c4084d2e20d0c076c866eefb569d0b0744b45c4eb262eede20",
         "86e9d628a9c80b8e3bf251facbf5c30bc6dd7c4eb5f3d4bb4983265a69502f15",
-        "a37d18bad2ab343a6a9c0572687d2c31d1ad5bc802ac2f67dbcf57751665c318",
+        "57db5864ff6797f9d1121989a119c0f48a5ae8a31c5b4dbda43329aebc09d98b",
     ),
     500: ScenarioGate(
         500,
@@ -90,12 +90,12 @@ SCENARIO_GATES = {
         4,
         1_550,
         1,
-        21,
+        272_379,
         8_000.0,
-        "861b18e3dab13ff38e7c4176f15a00ea642d0d0d7576a8e532785081a69e196f",
-        "caacdbf8a5b5b7a1826436499fd4fdef2a9e59204c5c1eac852f63e6be53b23c",
+        "9ce8b3b65c1d552b3450c74dcddfea50fe1a07b89a08ff85c18356e4b0838f5c",
+        "e5695d73629eccbc569a8c88f5b0ab75db3532e6d2fbbda1ca16c73d8cdbd703",
         "d237ce25b2669c3320a6ed676c20b09ebf6c64bddc738782fd2a797a30931d69",
-        "7870b81b1cab9c7a5130e40cd4aa2bff8d3a0169061aff7518e6a507eb9b92b7",
+        "aa67d3d6b92d63d9dbc26d2f45a22d4493e4962744e01b70f5c0f4db37705b35",
         1024 * 1024 * 1024,
     ),
 }
@@ -150,6 +150,17 @@ _MEASUREMENT_ORIGINS = frozenset({
     "container",
     "unknown",
 })
+_TIMING_FIELDS = frozenset({
+    "min",
+    "p50",
+    "p95",
+    "max",
+    "mean",
+    "coefficient_of_variation",
+    "p50_bootstrap_95_ci",
+    "p95_bootstrap_95_ci",
+    "samples",
+})
 _EXPECTED_CAPPED_PASSES = {
     "_add_call_graph_edges": 1,
     "_add_dynamic_import_edges": 1,
@@ -177,6 +188,7 @@ _EXPECTED_PASS_NAMES = frozenset({
 def _make_finding(
     finding_id: str,
     file_url: str,
+    file_hash: str,
     category: Category,
     extracted_value: str,
     metadata: dict[str, Any] | None = None,
@@ -191,7 +203,7 @@ def _make_finding(
         description="synthetic benchmark finding",
         evidence=Evidence(
             file_url=file_url,
-            file_hash=f"hash-{finding_id}",
+            file_hash=file_hash,
             line=10,
             column=0,
             snippet="",
@@ -216,6 +228,9 @@ def build_synthetic_findings(modules: int, fanout: int, load_contexts: int) -> l
     findings: list[Finding] = []
     for index in range(modules):
         file_url = f"file:///bench/module{index}.js"
+        file_hash = hashlib.sha256(
+            f"synthetic-benchmark-module:{index}".encode("ascii")
+        ).hexdigest()
         exports = [f"fn{index}"]
         import_bindings: list[dict[str, Any]] = []
         scoped_calls: dict[str, list[str]] = {"function:boot": []}
@@ -258,6 +273,7 @@ def build_synthetic_findings(modules: int, fanout: int, load_contexts: int) -> l
             _make_finding(
                 f"endpoint-{index}",
                 file_url,
+                file_hash,
                 Category.ENDPOINT,
                 f"/api/{index}",
                 metadata=metadata,
@@ -267,6 +283,7 @@ def build_synthetic_findings(modules: int, fanout: int, load_contexts: int) -> l
             _make_finding(
                 f"secret-{index}",
                 file_url,
+                file_hash,
                 Category.SECRET,
                 f"benchmark_secret_{index:04d}_abcdefghijklmnopqrstuvwxyz123456",
                 metadata={
@@ -556,6 +573,17 @@ _PASS_COUNTERS = (
     "truncated_candidates_lower_bound",
     "truncated_candidates_unknown",
 )
+_TRAVERSAL_COUNTERS = (
+    "roots",
+    "work",
+    "cycle_skipped",
+    "depth_cap_hits",
+    "depth_frontier_dropped",
+    "path_cap_hits",
+    "path_candidates_dropped",
+    "work_cap_hits",
+    "work_frontier_dropped_lower_bound",
+)
 
 
 def _nonnegative_int(value: Any, label: str) -> int:
@@ -817,6 +845,114 @@ def _timing_interval(timings: Mapping[str, Any], name: str) -> list[float]:
     return interval
 
 
+def _validate_traversal_telemetry(
+    traversal: object,
+    *,
+    truncated_exact: int,
+    truncated_unknown: int,
+) -> list[str]:
+    if not isinstance(traversal, Mapping):
+        return ["telemetry.traversal is unavailable or malformed"]
+
+    failures: list[str] = []
+    counters: dict[str, int] = {}
+    for name in _TRAVERSAL_COUNTERS:
+        try:
+            counters[name] = _nonnegative_int(
+                traversal.get(name),
+                f"telemetry.traversal.{name}",
+            )
+        except ValueError as exc:
+            failures.append(str(exc))
+    try:
+        work_limit = _nonnegative_int(
+            traversal.get("work_limit_per_root"),
+            "telemetry.traversal.work_limit_per_root",
+        )
+        max_frontier = _nonnegative_int(
+            traversal.get("max_frontier"),
+            "telemetry.traversal.max_frontier",
+        )
+    except ValueError as exc:
+        failures.append(str(exc))
+        work_limit = 0
+        max_frontier = 0
+
+    if len(counters) != len(_TRAVERSAL_COUNTERS):
+        return failures
+    if work_limit < 1:
+        failures.append("telemetry.traversal.work_limit_per_root must be positive")
+    if work_limit and counters["work"] > counters["roots"] * work_limit:
+        failures.append("telemetry.traversal.work exceeds the per-root hard bound")
+    if counters["depth_cap_hits"] > counters["depth_frontier_dropped"]:
+        failures.append("telemetry.traversal depth-cap hits exceed dropped frontier")
+    if counters["path_cap_hits"] > counters["path_candidates_dropped"]:
+        failures.append("telemetry.traversal path-cap hits exceed dropped candidates")
+    if counters["work_cap_hits"] > counters["work_frontier_dropped_lower_bound"]:
+        failures.append("telemetry.traversal work-cap hits exceed dropped frontier lower bound")
+    if (
+        counters["depth_frontier_dropped"] + counters["path_candidates_dropped"]
+        > truncated_exact
+    ):
+        failures.append("telemetry.traversal exact drops exceed global exact truncation")
+    if counters["work_frontier_dropped_lower_bound"] > truncated_unknown:
+        failures.append("telemetry.traversal work drops exceed global unknown truncation")
+
+    by_traversal = traversal.get("by_traversal")
+    if not isinstance(by_traversal, Mapping) or not by_traversal:
+        failures.append("telemetry.traversal.by_traversal is unavailable or malformed")
+        return failures
+
+    totals = dict.fromkeys(_TRAVERSAL_COUNTERS, 0)
+    observed_max_frontier = 0
+    observed_max_limit = 0
+    for traversal_name, raw_stats in by_traversal.items():
+        if (
+            not isinstance(traversal_name, str)
+            or not traversal_name
+            or not isinstance(raw_stats, Mapping)
+        ):
+            failures.append("telemetry.traversal.by_traversal contains a malformed entry")
+            continue
+        for counter_name in _TRAVERSAL_COUNTERS:
+            try:
+                totals[counter_name] += _nonnegative_int(
+                    raw_stats.get(counter_name),
+                    f"telemetry.traversal.by_traversal.{traversal_name}.{counter_name}",
+                )
+            except ValueError as exc:
+                failures.append(str(exc))
+        try:
+            nested_limit = _nonnegative_int(
+                raw_stats.get("work_limit_per_root"),
+                f"telemetry.traversal.by_traversal.{traversal_name}.work_limit_per_root",
+            )
+            nested_frontier = _nonnegative_int(
+                raw_stats.get("max_frontier"),
+                f"telemetry.traversal.by_traversal.{traversal_name}.max_frontier",
+            )
+        except ValueError as exc:
+            failures.append(str(exc))
+            continue
+        if nested_limit < 1:
+            failures.append(
+                f"telemetry.traversal.by_traversal.{traversal_name} work limit must be positive"
+            )
+        observed_max_limit = max(observed_max_limit, nested_limit)
+        observed_max_frontier = max(observed_max_frontier, nested_frontier)
+
+    for counter_name, total in totals.items():
+        if total != counters[counter_name]:
+            failures.append(
+                f"telemetry.traversal {counter_name} total differs from by_traversal"
+            )
+    if observed_max_limit != work_limit:
+        failures.append("telemetry.traversal work limit differs from by_traversal")
+    if observed_max_frontier != max_frontier:
+        failures.append("telemetry.traversal max frontier differs from by_traversal")
+    return failures
+
+
 def _validate_telemetry(
     telemetry: object,
     *,
@@ -851,6 +987,17 @@ def _validate_telemetry(
         failures.append("telemetry exact truncation exceeds its lower bound")
     if counters["truncated_candidates_unknown"] > counters["cap_dropped"]:
         failures.append("telemetry unknown truncation count exceeds cap lower bound")
+    if counters["truncated_candidates_lower_bound"] != (
+        counters["truncated_candidates"] + counters["truncated_candidates_unknown"]
+    ):
+        failures.append("telemetry exact and unknown truncation do not sum to lower bound")
+    failures.extend(
+        _validate_traversal_telemetry(
+            telemetry.get("traversal"),
+            truncated_exact=counters["truncated_candidates"],
+            truncated_unknown=counters["truncated_candidates_unknown"],
+        )
+    )
 
     capped_passes = telemetry.get("capped_passes")
     capped_pass_total: int | None = None
@@ -900,25 +1047,27 @@ def _validate_telemetry(
             "dropped": 0,
             "duplicate_dropped": 0,
             "cap_dropped": expected_cap_dropped,
-            "truncated_candidates": 0,
             "truncated_candidates_lower_bound": expected_cap_dropped,
-            "truncated_candidates_unknown": expected_cap_dropped,
         }
         for name, expected_value in expected.items():
             if expected_value is not None and counters[name] != expected_value:
                 failures.append(
                     f"telemetry.{name} {counters[name]} != expected {expected_value}"
                 )
-        if capped_pass_total is not None and capped_pass_total != expected_cap_dropped:
-            failures.append("telemetry capped-pass count differs from expected cap disclosure")
+        if capped_pass_total is not None and capped_pass_total > expected_cap_dropped:
+            failures.append("telemetry capped-pass events exceed dropped candidate lower bound")
         if (
             isinstance(capped_passes, Mapping)
             and capped_passes_valid
-            and dict(capped_passes) != _EXPECTED_CAPPED_PASSES
+            and any(
+                not isinstance(capped_passes.get(pass_name), int)
+                or int(capped_passes[pass_name]) < minimum
+                for pass_name, minimum in _EXPECTED_CAPPED_PASSES.items()
+            )
         ):
-            failures.append("telemetry capped-pass distribution differs from fixed fixture")
-        if isinstance(passes, Mapping) and set(passes) != _EXPECTED_PASS_NAMES:
-            failures.append("telemetry pass set differs from fixed fixture")
+            failures.append("telemetry capped-pass coverage misses a fixed fixture pass")
+        if isinstance(passes, Mapping) and not _EXPECTED_PASS_NAMES <= set(passes):
+            failures.append("telemetry pass set misses a fixed fixture pass")
         if telemetry.get("ambiguous_imports") != []:
             failures.append("fixed benchmark fixture produced ambiguous import telemetry")
     return failures
@@ -970,6 +1119,8 @@ def evaluate_gates(
     if not isinstance(timings, Mapping):
         failures.append("timings_ms must be an object")
     else:
+        if set(timings) != _TIMING_FIELDS:
+            failures.append("timings_ms has an invalid schema")
         for name in ("min", "p50", "p95", "max", "mean", "coefficient_of_variation"):
             try:
                 timing_metrics[name] = _finite_number(
@@ -1011,7 +1162,7 @@ def evaluate_gates(
         recalculated = _timing_summary(timing_samples)
         for name in ("min", "p50", "p95", "max", "mean", "coefficient_of_variation"):
             reported = timing_metrics.get(name)
-            if reported is not None and abs(float(recalculated[name]) - reported) > 1e-9:
+            if reported is not None and float(recalculated[name]) != reported:
                 failures.append(f"reported {name} differs from timing samples")
         for name in ("p50_bootstrap_95_ci", "p95_bootstrap_95_ci"):
             reported_interval = timing_intervals.get(name)
@@ -1020,7 +1171,11 @@ def evaluate_gates(
                 failures.append(f"reported {name} differs from timing samples")
 
     p95 = timing_metrics.get("p95")
-    variation = timing_metrics.get("coefficient_of_variation")
+    variation = (
+        float(recalculated["coefficient_of_variation"])
+        if timing_samples
+        else timing_metrics.get("coefficient_of_variation")
+    )
 
     if (
         integers.get("actual_load_contexts") is not None
@@ -1270,8 +1425,18 @@ def _load_baseline(
 ) -> dict[str, Any] | None:
     if path is None:
         return None
+
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"baseline contains duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
     raw = json.loads(
         path.read_text(encoding="utf-8"),
+        object_pairs_hook=reject_duplicate_keys,
         parse_constant=lambda value: (_ for _ in ()).throw(
             ValueError(f"baseline contains non-finite constant {value}")
         ),

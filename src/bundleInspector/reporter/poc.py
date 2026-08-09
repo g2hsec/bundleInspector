@@ -13,6 +13,9 @@ import re
 from collections.abc import Iterator
 from typing import Any
 
+from bundleInspector.core.finding_semantics import (
+    replayable_http_request_contract,
+)
 from bundleInspector.storage.models import Finding, Report
 
 _SKELETON = {"string": "<string>", "number": 0, "boolean": False, "null": None,
@@ -48,13 +51,15 @@ def build_curl(contract: dict) -> str:
         parts += ["--data", _shell_q(_skeleton(body.get("shape") or {}))]
     elif kind == "urlencoded":
         pairs = "&".join(f"{k}=<{t}>" for k, t in (body.get("shape") or {}).items() if k != "__truncated__")
-        parts += ["--data", _shell_q(pairs or body.get("raw_preview") or "")]
+        # Never emit the resolved literal body (raw_preview) -- it can carry a hardcoded credential
+        # the secret detector did not flag. Use placeholders the tester fills in (module guarantee).
+        parts += ["--data", _shell_q(pairs or "<body>")]
     elif kind == "form":
         for key in (body.get("shape") or {}):
             if key != "__truncated__":
                 parts += ["-F", _shell_q(f"{key}=<value>")]
     elif kind == "raw":
-        parts += ["--data", _shell_q(body.get("raw_preview") or "<body>")]
+        parts += ["--data", _shell_q("<body>")]
     parts += [_shell_q(_fuzz_url(contract.get("url", "")))]
     return " ".join(parts)
 
@@ -71,8 +76,14 @@ def build_fetch(contract: dict) -> str:
         fields.append("headers: " + json.dumps(headers))
     if body.get("kind") == "json":
         fields.append(f"body: JSON.stringify({_skeleton(body.get('shape') or {})})")
-    elif body.get("kind") in ("urlencoded", "raw") and body.get("raw_preview"):
-        fields.append("body: " + json.dumps(body["raw_preview"]))
+    elif body.get("kind") == "urlencoded":
+        # Placeholders only -- never the resolved literal body (see build_curl note).
+        pairs = "&".join(
+            f"{k}=<{t}>" for k, t in (body.get("shape") or {}).items() if k != "__truncated__"
+        )
+        fields.append("body: " + json.dumps(pairs or "<body>"))
+    elif body.get("kind") in ("raw", "form"):
+        fields.append('body: "<body>"')
     if fields:
         return f'fetch("{url}", {{ {", ".join(fields)} }})'
     return f'fetch("{url}")'
@@ -84,6 +95,6 @@ def build_poc(contract: dict[str, Any]) -> dict[str, str]:
 
 def iter_endpoint_contracts(report: Report) -> Iterator[tuple[Finding, dict[str, Any]]]:
     for finding in report.findings:
-        contract = (getattr(finding, "metadata", None) or {}).get("request_contract")
-        if isinstance(contract, dict):
+        contract = replayable_http_request_contract(finding)
+        if contract is not None:
             yield finding, contract

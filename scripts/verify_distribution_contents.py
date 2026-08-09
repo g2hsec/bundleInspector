@@ -41,6 +41,7 @@ _WINDOWS_RESERVED = {
     *(f"lpt{index}" for index in range(1, 10)),
 }
 _TEXT_SUFFIXES = {
+    ".css",
     ".js",
     ".json",
     ".jsonl",

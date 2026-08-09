@@ -7,16 +7,25 @@ Any token-like literals here are fake sample values, not real secrets.
 from __future__ import annotations
 
 import sqlite3
-from types import SimpleNamespace
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
+from playwright.async_api import WebSocket
 
 from bundleInspector.config import Config
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
-from bundleInspector.storage.models import Category
+from bundleInspector.storage.models import (
+    Category,
+    Confidence,
+    Evidence,
+    Finding,
+    Report,
+    Severity,
+)
 
 
 def _endpoints(src):
@@ -123,10 +132,30 @@ def test_headless_websocket_capture():
     from bundleInspector.collector.headless import HeadlessCollector
     from bundleInspector.config import CrawlerConfig
 
+    class Socket:
+        def __init__(self, url: str | None) -> None:
+            self.url = url
+            self.handlers: dict[str, list[Any]] = {}
+            socket = MagicMock(spec=WebSocket)
+            socket.url = url
+            socket.on.side_effect = self.on
+            self.playwright: WebSocket = socket
+
+        def on(self, event: str, handler: Any) -> None:
+            self.handlers.setdefault(event, []).append(handler)
+
+        def emit(self, event: str) -> None:
+            for handler in self.handlers.get(event, []):
+                handler(b"frame")
+
     c = HeadlessCollector(CrawlerConfig())
-    c._on_websocket(SimpleNamespace(url="wss://app.example.com/live"))
-    c._on_websocket(SimpleNamespace(url=""))            # ignored
-    c._on_websocket(SimpleNamespace(url=None))          # ignored
+    socket = Socket("wss://app.example.com/live")
+    c._on_websocket(socket.playwright)
+    assert c.dispatched_websockets == {"wss://app.example.com/live"}
+    assert c.observed_websockets == set()
+    socket.emit("framereceived")
+    c._on_websocket(Socket("").playwright)
+    c._on_websocket(Socket(None).playwright)
     assert c.observed_websockets == {"wss://app.example.com/live"}
 
 
@@ -197,8 +226,27 @@ def test_analyze_prebuilt_ir_enrichment_failure_preserves_findings(monkeypatch):
 # ------------------------------------------------------------------ Item 6: --fail-on gate
 
 def _report(*severities):
-    return SimpleNamespace(
-        findings=[SimpleNamespace(severity=SimpleNamespace(value=s)) for s in severities]
+    return Report(
+        job_id="fail-on-test",
+        findings=[
+            Finding(
+                rule_id=f"rule-{index}",
+                category=Category.DEBUG,
+                severity=Severity(severity),
+                confidence=Confidence.HIGH,
+                title=f"finding-{index}",
+                evidence=Evidence(
+                    file_url="fixture.js",
+                    file_hash="hash",
+                    line=index + 1,
+                    column=0,
+                    snippet="",
+                    snippet_lines=(index + 1, index + 1),
+                ),
+                extracted_value=f"value-{index}",
+            )
+            for index, severity in enumerate(severities)
+        ],
     )
 
 

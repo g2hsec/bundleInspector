@@ -194,7 +194,7 @@ class ManifestCollector(BaseCollector):
         self._bind_auth_origin(url)
 
         base_url = self._get_base_url(url)
-        seen_urls: set[str] = set()
+        seen_refs: set[tuple[str, str, str, str]] = set()
 
         # Try to fetch manifests
         for manifest_path in self.MANIFEST_PATHS:
@@ -205,15 +205,29 @@ class ManifestCollector(BaseCollector):
             manifest_url = urljoin(base_url, manifest_path)
 
             async for ref in self._parse_manifest(manifest_url, base_url, scope):
-                if ref.url not in seen_urls:
-                    seen_urls.add(ref.url)
-                    yield ref
+                ref_key = (
+                    ref.url,
+                    ref.initiator,
+                    ref.load_context,
+                    ref.method.value,
+                )
+                if ref_key in seen_refs:
+                    continue
+                seen_refs.add(ref_key)
+                yield ref
 
         # Try to discover chunk directories
         async for ref in self._discover_chunk_dirs(base_url, scope):
-            if ref.url not in seen_urls:
-                seen_urls.add(ref.url)
-                yield ref
+            ref_key = (
+                ref.url,
+                ref.initiator,
+                ref.load_context,
+                ref.method.value,
+            )
+            if ref_key in seen_refs:
+                continue
+            seen_refs.add(ref_key)
+            yield ref
 
     def _get_base_url(self, url: str) -> str:
         """Get base URL (scheme + netloc)."""
@@ -233,16 +247,48 @@ class ManifestCollector(BaseCollector):
         try:
             response = await self._request(manifest_url, scope)
             if response.status_code != 200:
-                if self._is_transient_http_status(response.status_code):  # DQ-C06
+                if self._is_redirect_http_status(response.status_code):
+                    self._record_terminal_failure(
+                        manifest_url,
+                        f"HTTP {response.status_code} redirect response was not followed",
+                        "manifest_redirect_not_followed",
+                        response.status_code,
+                    )
+                elif self._is_transient_http_status(response.status_code):  # DQ-C06
                     self._record_retryable_failure(
                         manifest_url, f"HTTP {response.status_code}", response.status_code
+                    )
+                elif response.status_code in {401, 403}:
+                    self._record_terminal_failure(
+                        manifest_url,
+                        f"HTTP {response.status_code}",
+                        "manifest_access_denied",
+                        response.status_code,
                     )
                 return
         except UnsafeRequestTarget as e:
             logger.warning("Blocked unsafe manifest request %s: %s", e.url, e.reason)
+            self._record_terminal_failure(
+                e.url,
+                e.reason,
+                "manifest_request_policy_blocked",
+            )
             return
         except ResponseTooLarge as e:
             logger.warning("Manifest response exceeded body limit for %s", e.url)
+            self._record_terminal_failure(
+                e.url,
+                "response exceeded configured decoded-body limit",
+                "manifest_response_too_large",
+            )
+            return
+        except httpx.TooManyRedirects:
+            logger.warning("Manifest request exceeded redirect limit for %s", manifest_url)
+            self._record_terminal_failure(
+                manifest_url,
+                "redirect limit exceeded",
+                "manifest_redirect_limit_exceeded",
+            )
             return
         except httpx.HTTPError as e:
             self._record_retryable_failure(manifest_url, f"request error: {type(e).__name__}")  # DQ-C06
@@ -436,9 +482,49 @@ class ManifestCollector(BaseCollector):
                                 load_context=response_url,
                                 method=LoadMethod.MANIFEST,
                             )
+                elif self._is_redirect_http_status(response.status_code):
+                    self._record_terminal_failure(
+                        dir_url,
+                        f"HTTP {response.status_code} redirect response was not followed",
+                        "manifest_redirect_not_followed",
+                        response.status_code,
+                    )
+                elif self._is_transient_http_status(response.status_code):
+                    self._record_retryable_failure(
+                        dir_url,
+                        f"HTTP {response.status_code}",
+                        response.status_code,
+                    )
+                elif response.status_code in {401, 403}:
+                    self._record_terminal_failure(
+                        dir_url,
+                        f"HTTP {response.status_code}",
+                        "manifest_access_denied",
+                        response.status_code,
+                    )
             except UnsafeRequestTarget as e:
                 logger.warning("Blocked unsafe chunk-directory request %s: %s", e.url, e.reason)
+                self._record_terminal_failure(
+                    e.url,
+                    e.reason,
+                    "manifest_request_policy_blocked",
+                )
             except ResponseTooLarge as e:
                 logger.warning("Chunk-directory response exceeded body limit for %s", e.url)
-            except httpx.HTTPError:
-                pass
+                self._record_terminal_failure(
+                    e.url,
+                    "response exceeded configured decoded-body limit",
+                    "manifest_response_too_large",
+                )
+            except httpx.TooManyRedirects:
+                logger.warning("Chunk-directory request exceeded redirect limit for %s", dir_url)
+                self._record_terminal_failure(
+                    dir_url,
+                    "redirect limit exceeded",
+                    "manifest_redirect_limit_exceeded",
+                )
+            except httpx.HTTPError as e:
+                self._record_retryable_failure(
+                    dir_url,
+                    f"request error: {type(e).__name__}",
+                )

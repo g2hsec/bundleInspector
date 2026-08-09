@@ -117,7 +117,7 @@
     {
       "f1": 0.99,
       "key": "location",
-      "min_positive_cases": 11,
+      "min_positive_cases": 13,
       "min_positives": 1900,
       "name": "evidence location"
     },
@@ -158,6 +158,126 @@
       "min_positive_cases": 2,
       "min_positives": 50,
       "name": "upload family",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration family",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/auth0_domain",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration auth0_domain",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/firebase_database_url",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration firebase_database_url",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/firebase_storage_url",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration firebase_storage_url",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/google_oauth_client",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration google_oauth_client",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/google_service_account",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration google_service_account",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/newrelic_browser_key",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration newrelic_browser_key",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/sentry_dsn",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration sentry_dsn",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/ssh_public_key",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration ssh_public_key",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/stripe_publishable_key",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration stripe_publishable_key",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/twilio_account_sid",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration twilio_account_sid",
+      "precision": 0.95,
+      "recall": 0.95
+    },
+    {
+      "key": "config/twilio_api_key_sid",
+      "min_negative_cases": 2,
+      "min_negatives": 500,
+      "min_positive_cases": 2,
+      "min_positives": 50,
+      "name": "public configuration twilio_api_key_sid",
       "precision": 0.95,
       "recall": 0.95
     },

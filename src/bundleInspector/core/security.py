@@ -462,8 +462,9 @@ def mask_sensitive_value(
 
     masked_length = length - visible_start - visible_end
     end_part = value[-visible_end:] if visible_end > 0 else ""
-    return (
+    masked = (
         value[:visible_start] +
         mask_char * masked_length +
         end_part
     )
+    return "<REDACTED>" if masked == value else masked

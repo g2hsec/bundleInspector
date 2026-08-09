@@ -1,0 +1,220 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "DisclosurePlanItemView": {
+      "additionalProperties": false,
+      "description": "One reserved, fetchable interval in a disclosure plan.",
+      "properties": {
+        "anchor_refs": {
+          "items": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "title": "Anchor Refs",
+          "type": "array"
+        },
+        "byte_end": {
+          "minimum": 0,
+          "title": "Byte End",
+          "type": "integer"
+        },
+        "byte_length": {
+          "maximum": 16384,
+          "minimum": 0,
+          "title": "Byte Length",
+          "type": "integer"
+        },
+        "byte_start": {
+          "minimum": 0,
+          "title": "Byte Start",
+          "type": "integer"
+        },
+        "item_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "title": "Item Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "item_id",
+        "anchor_refs",
+        "byte_start",
+        "byte_end",
+        "byte_length"
+      ],
+      "title": "DisclosurePlanItemView",
+      "type": "object"
+    },
+    "RejectedAnchorView": {
+      "additionalProperties": false,
+      "properties": {
+        "anchor_ref": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Anchor Ref",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "INVALID_SPAN",
+            "PER_CALL_LIMIT",
+            "BUDGET_EXCEEDED"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "anchor_ref",
+        "reason"
+      ],
+      "title": "RejectedAnchorView",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The result of ``plan_source_disclosure``: reserved spans + per-family budget state.",
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "analysis_revision": {
+      "title": "Analysis Revision",
+      "type": "string"
+    },
+    "budget_bytes": {
+      "description": "Global cumulative disclosure budget for this principal/content family.",
+      "minimum": 0,
+      "title": "Budget Bytes",
+      "type": "integer"
+    },
+    "committed_bytes": {
+      "description": "Global unique bytes durably committed for this principal/content family.",
+      "minimum": 0,
+      "title": "Committed Bytes",
+      "type": "integer"
+    },
+    "expiry_epoch_seconds": {
+      "minimum": 0,
+      "title": "Expiry Epoch Seconds",
+      "type": "integer"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/DisclosurePlanItemView"
+      },
+      "maxItems": 20,
+      "title": "Items",
+      "type": "array"
+    },
+    "plan_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Plan Id",
+      "type": "string"
+    },
+    "projection_revision": {
+      "title": "Projection Revision",
+      "type": "string"
+    },
+    "rejected": {
+      "items": {
+        "$ref": "#/$defs/RejectedAnchorView"
+      },
+      "maxItems": 20,
+      "title": "Rejected",
+      "type": "array"
+    },
+    "remaining_bytes": {
+      "description": "Authoritative global budget remaining after unique committed and all live-reserved intervals are charged.",
+      "minimum": 0,
+      "title": "Remaining Bytes",
+      "type": "integer"
+    },
+    "reserved_bytes": {
+      "description": "Unique union length of this plan's currently uncommitted item intervals; this is plan-local, not the marginal global budget charge.",
+      "minimum": 0,
+      "title": "Reserved Bytes",
+      "type": "integer"
+    },
+    "source_revision": {
+      "title": "Source Revision",
+      "type": "string"
+    },
+    "total_bytes": {
+      "minimum": 0,
+      "title": "Total Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "plan_id",
+    "analysis_revision",
+    "projection_revision",
+    "source_revision",
+    "total_bytes",
+    "budget_bytes",
+    "committed_bytes",
+    "reserved_bytes",
+    "remaining_bytes",
+    "items",
+    "rejected",
+    "expiry_epoch_seconds"
+  ],
+  "title": "DisclosurePlanView",
+  "type": "object"
+}

@@ -19,6 +19,11 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from bundleInspector.config import Config
+from bundleInspector.core.finding_semantics import (
+    REPLAYABLE_HTTP_VALUE_TYPES,
+    is_replayable_http_finding,
+    replayable_http_request_contract,
+)
 from bundleInspector.correlator.graph import CorrelationGraph, Correlator
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
@@ -36,6 +41,19 @@ SUPPORTED_LANGUAGES = frozenset({"javascript", "typescript", "jsx", "tsx", "mini
 SUPPORTED_CATEGORIES = frozenset(category.value for category in Category)
 SUPPORTED_EDGE_TYPES = frozenset(edge_type.value for edge_type in EdgeType)
 SUPPORTED_CORPUS_SUFFIXES = frozenset({".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"})
+PUBLIC_CONFIG_RELEASE_GATE_KEYS = frozenset({
+    "config/auth0_domain",
+    "config/firebase_database_url",
+    "config/firebase_storage_url",
+    "config/google_oauth_client",
+    "config/google_service_account",
+    "config/newrelic_browser_key",
+    "config/sentry_dsn",
+    "config/ssh_public_key",
+    "config/stripe_publishable_key",
+    "config/twilio_account_sid",
+    "config/twilio_api_key_sid",
+})
 RELEASE_GATE_KEYS = frozenset({
     "secret/aws_access_key",
     "secret/potential_secret",
@@ -55,8 +73,9 @@ RELEASE_GATE_KEYS = frozenset({
     "flag",
     "debug",
     "upload",
+    "config",
     "endpoint/webpack_named_chunk",
-})
+}) | PUBLIC_CONFIG_RELEASE_GATE_KEYS
 RELEASE_BASELINE_METRIC_KEYS = RELEASE_GATE_KEYS | frozenset({"secret", "sink"})
 _BASELINE_FIELDS = frozenset({
     "schema_version",
@@ -264,9 +283,9 @@ class Prediction:
     @classmethod
     def from_finding(cls, finding: Finding) -> Prediction:
         metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
-        raw_contract = metadata.get("contract") or metadata.get("request_contract") or {}
-        contract = raw_contract if isinstance(raw_contract, dict) else {}
-        method = str(metadata.get("method") or contract.get("method") or "").upper()
+        raw_contract = replayable_http_request_contract(finding)
+        contract = raw_contract if raw_contract is not None else {}
+        method = str(contract.get("method") or "").upper()
         return cls(
             category=finding.category.value.lower(),
             subtype=(finding.value_type or "").strip().lower(),
@@ -687,6 +706,24 @@ def _parse_item(raw: object, location: str) -> ExpectedItem:
     ) or "kept"
     if expected_state not in {"kept", "confirmed", "probable", "excluded"}:
         raise CorpusError(f"{location}: unsupported expected_state {expected_state!r}")
+    has_request_contract_expectation = bool(method or contract)
+    legacy_method_only_endpoint = (
+        category == Category.ENDPOINT.value
+        and not subtype
+        and bool(method)
+        and not contract
+    )
+    if has_request_contract_expectation and not (
+        (
+            category == Category.ENDPOINT.value
+            and subtype in REPLAYABLE_HTTP_VALUE_TYPES
+        )
+        or legacy_method_only_endpoint
+    ):
+        raise CorpusError(
+            f"{location}: request-contract expectations require a replayable HTTP "
+            "endpoint subtype"
+        )
     return ExpectedItem(
         category=category,
         subtype=subtype,
@@ -1964,6 +2001,7 @@ def _analyze_case(
     str,
     list[str],
     dict[str, Any] | None,
+    bool,
 ]:
     source = case.asset.read_text(encoding="utf-8")
     parsed = parse_js(source, language_hint=_LANGUAGE_HINTS[case.language])
@@ -1974,7 +2012,16 @@ def _analyze_case(
             if case.graph is not None
             else []
         )
-        return [], False, parser_errors, [], parsed.parser_used, unavailable_graph_failures, None
+        return (
+            [],
+            False,
+            parser_errors,
+            [],
+            parsed.parser_used,
+            unavailable_graph_failures,
+            None,
+            False,
+        )
     file_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
     ir = build_ir(parsed.ast, case.asset.as_uri(), file_hash)
     engine = RuleEngine(Config().rules)
@@ -1985,6 +2032,12 @@ def _analyze_case(
         source_content=source,
     )
     findings = engine.analyze(ir, context)
+    has_non_replayable_request_contract = any(
+        type(finding.metadata) is dict
+        and "request_contract" in finding.metadata
+        and not is_replayable_http_finding(finding)
+        for finding in findings
+    )
     raw_incomplete = context.metadata.get("analysis_incomplete", [])
     detector_incomplete: list[Mapping[str, Any]] = []
     if isinstance(raw_incomplete, list):
@@ -2031,6 +2084,7 @@ def _analyze_case(
         parsed.parser_used,
         graph_failures,
         graph_observation,
+        has_non_replayable_request_contract,
     )
 
 
@@ -2082,6 +2136,7 @@ def run_corpus(
             parser_used,
             case_graph_failures,
             case_graph_observation,
+            has_non_replayable_request_contract,
         ) = _analyze_case(case)
         graph_failures.extend(case_graph_failures)
         if case_graph_observation is not None:
@@ -2098,6 +2153,11 @@ def run_corpus(
             completeness_failures.append(
                 f"{case.case_id}: partial={partial}, errors={errors}, "
                 f"analysis_incomplete={detector_incomplete}"
+            )
+        if has_non_replayable_request_contract:
+            forbidden_hits.append(
+                f"{case.case_id}: non-replayable finding carried "
+                "request_contract metadata"
             )
 
         matching = _maximum_matching(case.labels, predictions)
@@ -2317,13 +2377,14 @@ def _validate_regression_baseline(raw: object, location: str) -> dict[str, Any]:
                     f"{metric_location}.{field_name} is inconsistent with metric counts"
                 )
 
+    baseline_category_keys = SUPPORTED_CATEGORIES.intersection(metric_keys)
     category_prediction_count = sum(
         metrics[key]["tp"] + metrics[key]["fp"]
-        for key in SUPPORTED_CATEGORIES
+        for key in baseline_category_keys
     )
     category_label_count = sum(
         metrics[key]["tp"] + metrics[key]["fn"]
-        for key in SUPPORTED_CATEGORIES
+        for key in baseline_category_keys
     )
     if category_prediction_count != top_level_counts["prediction_count"]:
         raise CorpusError(

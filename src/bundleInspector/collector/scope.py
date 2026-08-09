@@ -461,17 +461,21 @@ def normalize_url(
     if scheme and not parsed.netloc:
         return invalid(f"URL has no authority: {url}")
 
-    # Remove fragments
-    normalized = urlunparse((
-        parsed.scheme,
-        parsed.netloc.lower(),
-        parsed.path,
-        parsed.params,
-        parsed.query,
-        ""  # No fragment
-    ))
+    # Normalize only request-equivalent authority components. Userinfo is case-sensitive and
+    # path/query percent spelling is intentionally preserved.
+    from bundleInspector.core.dedup import DedupCache
 
-    return normalized
+    without_fragment = urlunparse(
+        (
+            scheme,
+            parsed.netloc,
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            "",
+        )
+    )
+    return DedupCache.resource_url_identity(without_fragment)
 
 
 def is_js_url(url: str) -> bool:

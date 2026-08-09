@@ -8,6 +8,7 @@ __del__ at interpreter shutdown.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 
 import pytest
@@ -46,6 +47,35 @@ async def test_setup_stops_driver_when_launch_fails(monkeypatch):
         await collector.setup()
     assert stopped["v"] is True            # driver stopped on the failure path
     assert collector._playwright is None    # and reference cleared
+
+
+@pytest.mark.asyncio
+async def test_setup_stops_driver_when_launch_is_cancelled(monkeypatch):
+    stopped = False
+
+    class _Chromium:
+        async def launch(self, **kwargs):
+            raise asyncio.CancelledError
+
+    class _PW:
+        chromium = _Chromium()
+
+        async def stop(self):
+            nonlocal stopped
+            stopped = True
+
+    class _Starter:
+        async def start(self):
+            return _PW()
+
+    monkeypatch.setattr(headless_mod, "async_playwright", lambda: _Starter())
+    collector = HeadlessCollector(CrawlerConfig())
+
+    with pytest.raises(asyncio.CancelledError):
+        await collector.setup()
+
+    assert stopped is True
+    assert collector._playwright is None
 
 
 @pytest.mark.asyncio

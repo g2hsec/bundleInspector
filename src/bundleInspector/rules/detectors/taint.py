@@ -20,10 +20,19 @@ Precision is the whole point. The analysis is:
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterator, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
+from bundleInspector.parser.eval_scope import (
+    DirectEvalVarBindingAnalysis,
+    analyze_sloppy_direct_eval_var_bindings,
+)
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
+from bundleInspector.rules.detectors.public_config import (
+    _static_atob_values_from_analysis,
+    public_static_analysis,
+)
 from bundleInspector.rules.detectors.sinks import (
     _DANGEROUS_ATTRS,
     _expr_source,
@@ -39,10 +48,29 @@ from bundleInspector.storage.models import (
 
 # ---------------------------------------------------------------- source / sink / sanitizer tables
 
-_AJAX_METHODS = {"ajax", "get", "post", "getjson"}  # on $/jQuery/axios ('load' excluded: it
-_AJAX_ROOTS = {"$", "jquery", "axios"}  # injects into an element / event-binds)
+_JQUERY_AJAX_METHODS = {
+    "ajax",
+    "get",
+    "post",
+    "getjson",
+}
+_AXIOS_METHODS = {
+    "delete",
+    "get",
+    "head",
+    "options",
+    "patch",
+    "patchform",
+    "post",
+    "postform",
+    "put",
+    "putform",
+    "request",
+}
+# jQuery `load` is excluded because it injects into an element / event-binds rather than
+# returning the response shape modeled here.
 _FETCH_NAMES = {"fetch"}
-_RESPONSE_MEMBERS = {"responsejson", "responsetext", "responsexml"}
+_RESPONSE_MEMBERS = {"response", "responsejson", "responsetext", "responsexml"}
 _RESP_CALLBACK_METHODS = {"done", "then", "success", "complete"}
 _PROMISE_CALLBACK_METHODS = {"then", "catch", "finally"}
 _ITERATOR_METHODS = {"map", "foreach", "filter", "some", "every", "find", "flatmap", "each"}
@@ -132,11 +160,70 @@ _TRANSFORMS = {
     "flatmap",
     "replace",  # non-numeric .replace() preserves taint (numeric-strip is caught as a sanitizer)
 }
+_GLOBAL_TAINT_TRANSFORMS = {"atob", "decodeuri", "decodeuricomponent"}
 _HTML_CALL_SINKS = {"html", "append", "prepend", "after", "before", "replacewith", "wrap"}
 _ATTR_SINK_CALLS = {"attr", "prop", "setattribute"}
 # jQuery reverse-insertion: the built HTML is the RECEIVER, the target is the arg
 # (`$('<div>'+x).appendTo(t)`) -- the mirror of _HTML_CALL_SINKS.
 _REVERSE_INSERT_METHODS = {"appendto", "prependto", "insertafter", "insertbefore", "replaceall"}
+_GLOBAL_HOSTS = {"window", "self", "globalthis"}
+_DOM_QUERY_METHODS = {
+    "createelement",
+    "getelementbyid",
+    "queryselector",
+}
+_DOM_RECEIVER_NAMES = {
+    "__bundleinspector_jsx_element__",
+    "a",
+    "body",
+    "box",
+    "el",
+    "element",
+    "frame",
+    "iframe",
+    "inner",
+    "input",
+    "node",
+    "out",
+    "output",
+    "outer",
+    "target",
+}
+_REACT_ELEMENT_CALLS = {
+    "createelement",
+    "jsx",
+    "jsxs",
+    "jsxdev",
+    "_jsx",
+    "_jsxs",
+    "_jsxdev",
+}
+_REACT_MEMBER_ROOTS = {
+    "react",
+    "jsxruntime",
+    "_jsxruntime",
+    "jsx_runtime",
+    "reactjsxruntime",
+}
+_WEB_INTRINSIC_CONSTRUCTORS = {
+    "CustomEvent",
+    "Event",
+    "Function",
+    "HTMLIFrameElement",
+    "HTMLElement",
+    "Image",
+    "InputEvent",
+    "KeyboardEvent",
+    "Map",
+    "MessageEvent",
+    "MouseEvent",
+    "PointerEvent",
+    "Range",
+    "URL",
+    "URLSearchParams",
+    "XDomainRequest",
+    "XMLHttpRequest",
+}
 
 _SOURCE_SEVERITY = {
     "ajax_response": (Severity.HIGH, Confidence.HIGH, "server response"),
@@ -151,6 +238,12 @@ _READER_OBJ = "__filereader_object__"  # env marker: a var bound to new FileRead
 _JQUERY_OBJ = "__jquery_object__"  # DQ-T02: env marker: a var bound to $(...) / jQuery(...)
 _OBJECT_REF = "__object_reference__"  # env marker: object/array identity for heap-member state
 _FUNCTION_REF = "__function_reference__"  # env marker: exact callable + captured lexical state
+_EVENT_CONSTRUCTOR_REF = "__event_constructor_reference__"
+_XHR_CONSTRUCTOR_REF = "__xhr_constructor_reference__"
+_XHR_METHOD_REF = "__xhr_method_reference__"
+_BROWSER_GLOBAL_REF = "__browser_global_reference__"
+_DOCUMENT_REF = "__document_reference__"
+_AJAX_CALLABLE_REF = "__ajax_callable_reference__"
 _CONST_VALUE = "__constant_value__"  # env marker: proven literal for a computed member key
 _CLEAN_VALUE = "__clean_value__"  # env marker: explicit clean overwrite/member presence
 _PROMISE_REF = "__promise_reference__"  # env marker: fulfilled/rejected abstract state
@@ -162,16 +255,29 @@ _ITERATOR_RESULT_REF = "__iterator_result_reference__"
 _PATH_CONDITION = "__path_condition__"  # env marker: predicate required to reach this state
 _PATH_INVALIDATED = "__path_invalidated__"  # assigned predicate no longer constrains the path
 _EXCEPTION_VALUE_KEY = ("control", "exception-value")
+_STATIC_EVAL_THROW_KEY = ("control", "static-eval-throw")
+_STATIC_EVAL_NO_NORMAL_KEY = ("control", "static-eval-no-normal")
+_STATIC_EVAL_ABSTAIN_KEY = ("control", "static-eval-abstain")
 _MAX_WORK = 400000
 _MAX_DEPTH = 60
 _MAX_EXCEPTION_STATES = 1024
 _MAX_LOOP_ITERATIONS = 16
+_MAX_DIRECT_EVAL_SOURCE_CHARS = 8_192
+_MAX_DIRECT_EVAL_AST_NODES = 1_024
+_DIRECT_EVAL_SHADOW = "__direct_eval_shadow__"
+_NONREPLACEABLE_BROWSER_GLOBAL_WRITES = {"document", "location"}
 
 _STATE_LABELS = {
     _READER_OBJ,
     _JQUERY_OBJ,
     _OBJECT_REF,
     _FUNCTION_REF,
+    _EVENT_CONSTRUCTOR_REF,
+    _XHR_CONSTRUCTOR_REF,
+    _XHR_METHOD_REF,
+    _BROWSER_GLOBAL_REF,
+    _DOCUMENT_REF,
+    _AJAX_CALLABLE_REF,
     _CONST_VALUE,
     _CLEAN_VALUE,
     _PROMISE_REF,
@@ -183,9 +289,19 @@ _STATE_LABELS = {
     _PATH_CONDITION,
     _PATH_INVALIDATED,
 }
+_EVENT_CONSTRUCTOR_NAMES = {
+    "CustomEvent",
+    "Event",
+    "InputEvent",
+    "KeyboardEvent",
+    "MessageEvent",
+    "MouseEvent",
+    "PointerEvent",
+}
 
 _PathAtom = tuple[Any, ...]
 _AbruptState = tuple[str, dict, dict | None]
+_SourcePosition = tuple[int, int]
 
 
 def _prop_name(node: Any) -> str:
@@ -199,6 +315,19 @@ def _prop_name(node: Any) -> str:
             or ""
         ).lower()
     return ""
+
+
+def _exact_prop_name(node: Any) -> str:
+    if not isinstance(node, dict):
+        return ""
+    prop = node.get("property", node)
+    if not isinstance(prop, dict):
+        return ""
+    value = prop.get("name")
+    if isinstance(value, str):
+        return value
+    value = prop.get("value")
+    return value if isinstance(value, str) else ""
 
 
 def _member_root_name(node: Any) -> str:
@@ -219,24 +348,25 @@ def _member_root_name(node: Any) -> str:
     return ""
 
 
-# `.location` is a URL source only off a window-family global -- NOT off an app object
-# (store.location, router.location, marker.location) which would false-positive.
-_LOCATION_HOSTS = {"window", "self", "top", "parent", "globalthis", "document"}
+# Exact JavaScript identifiers whose real browser objects expose ``location``.  Keep these
+# case-sensitive: ``Window`` and ``Location`` are ordinary lexical identifiers, not aliases for
+# ``window`` and ``location``.
+_LOCATION_GLOBAL_HOSTS = {"window", "self", "top", "parent", "globalThis"}
+_BROWSER_GLOBAL_IDENTIFIERS = {"window", "self", "globalThis"}
 # location components that carry ONLY same-origin data (not attacker-controllable) -- a redirect to
 # location.pathname / .origin is safe, so the navigation sink must ignore them.
 _SAFE_LOC_PROPS = {"origin", "protocol", "host", "hostname", "port", "pathname"}
-
-
-def _is_location_expr(node: Any) -> bool:
-    """True for `location`, `window.location`, `document.location`, `self.location`, ... (the object
-    whose .href/.assign/.replace is a navigation sink)."""
-    if not isinstance(node, dict):
-        return False
-    if node.get("type") == "Identifier":
-        return (node.get("name") or "").lower() == "location"
-    if node.get("type") == "MemberExpression" and _prop_name(node) == "location":
-        return _member_root_name(node.get("object")) in _LOCATION_HOSTS
-    return False
+_LOCATION_DATA_PROPS = {
+    "hash",
+    "host",
+    "hostname",
+    "href",
+    "origin",
+    "pathname",
+    "port",
+    "protocol",
+    "search",
+}
 
 
 def _nav_fp_safe(info: Any) -> bool:
@@ -282,21 +412,61 @@ def _line_of(node: Any) -> int:
     return 0
 
 
-class _Scope:
-    __slots__ = ("id", "parent", "names")
+def _position_of(node: Any) -> _SourcePosition:
+    if not isinstance(node, dict):
+        return (0, 0)
+    start = (node.get("loc") or {}).get("start") or {}
+    line = start.get("line", 0)
+    column = start.get("column", 0)
+    return (
+        line if isinstance(line, int) else 0,
+        column if isinstance(column, int) else 0,
+    )
 
-    def __init__(self, sid: int, parent: _Scope | None):
+
+class _Scope:
+    __slots__ = ("dynamic", "id", "parent", "names")
+
+    def __init__(
+        self,
+        sid: int,
+        parent: _Scope | None,
+        *,
+        dynamic: bool = False,
+    ):
         self.id = sid
         self.parent = parent
         self.names: set[str] = set()
+        self.dynamic = dynamic
 
     def resolve(self, name: str) -> int | None:
         s: _Scope | None = self
         while s is not None:
             if name in s.names:
                 return s.id
+            if s.dynamic:
+                return s.id
             s = s.parent
         return None
+
+
+class _ResolvedWriteTarget(NamedTuple):
+    node: dict[str, Any]
+    member: str
+    property_value: str | int | None
+    owner_value: dict[str, Any] | None
+    owner_marker: dict[str, Any] | None
+    heap_key: tuple[Any, ...] | None
+    global_event_constructor: str
+    ajax_global_name: str
+    ajax_method_root: tuple[int, str] | None
+    ajax_method_members: tuple[str, ...]
+    xhr_global_name: str
+    xhr_method_root: tuple[int, str] | None
+    xhr_method: str
+    owner_is_dom_target: bool
+    owner_is_dom_target_allow_global: bool
+    array_root: tuple[int, str] | None
 
 
 class TaintFlowDetector(BaseRule):
@@ -313,6 +483,9 @@ class TaintFlowDetector(BaseRule):
     ) -> Iterator[RuleResult]:
         ast = ir.raw_ast or {}
         if not isinstance(ast, dict) or not ast:
+            return
+        analysis = public_static_analysis(ir, context)
+        if not analysis.source_binding_valid or context.file_hash != ir.file_hash:
             return
         # A "confirmed" verdict asserts a COMPLETE def-use chain -- every sanitizer/kill on the
         # path was seen in source order. A degraded parse breaks that precondition and can turn a
@@ -336,10 +509,13 @@ class TaintFlowDetector(BaseRule):
         if ast.get("partial") or ast.get("regex_fallback"):
             return
         try:
+            self._static_intrinsic_values = _static_atob_values_from_analysis(analysis)
             self._scopes: list[_Scope] = []
             self._func_scope: dict[int, int] = {}
             self._node_scope: dict[int, int] = {}
             self._function_scope_ids: set[int] = {0}
+            self._var_scope_ids: set[int] = {0}
+            self._strict_scope_ids: set[int] = set()
             self._func_by_name: dict[str, list[dict]] = {}
             self._func_by_binding: dict[tuple[int, str], list[dict]] = {}
             self._all_funcs: list[dict] = []
@@ -351,26 +527,46 @@ class TaintFlowDetector(BaseRule):
             self._static_class_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
             self._static_class_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
             self._prototype_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._function_class_owner: dict[
-                int, tuple[tuple[int, str], bool]
-            ] = {}
-            self._class_owner_by_scope: dict[
-                int, tuple[tuple[int, str], bool]
-            ] = {}
+            self._function_class_owner: dict[int, tuple[tuple[int, str], bool]] = {}
+            self._class_owner_by_scope: dict[int, tuple[tuple[int, str], bool]] = {}
             self._class_supers: dict[tuple[int, str], tuple[int, str]] = {}
             self._instance_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
             self._instance_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
             self._instance_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
+            self._callable_property_names: dict[int, str] = {}
             self._work_cap_hit = False
             self._depth_cap_hit = False
             self._exception_cap_hit = False
             self._loop_cap_hit = False
             self._recursion_hit = False
             self._allocation_seq = 0
+            self._eval_incomplete_reasons: set[str] = set()
+            self._dynamic_with_scope_unresolved = False
             # Bindings destructured from an event-handler param as `target`/`currentTarget`
             # (`({target}) => target.value`) -> keyed (scope_id, local_name); a DOM-input root.
             self._event_param_bindings: set[tuple[int, str]] = set()
+            self._event_object_bindings: set[tuple[int, str]] = set()
+            self._react_direct_factory_bindings: set[tuple[int, str]] = set()
+            self._react_namespace_bindings: set[tuple[int, str]] = set()
+            self._ajax_client_bindings: dict[tuple[int, str], str] = {}
+            self._sanitizer_function_bindings: set[tuple[int, str]] = set()
+            self._sanitizer_namespace_bindings: set[tuple[int, str]] = set()
+            self._provenance_origins: dict[
+                tuple[int, str],
+                dict[int, list[_SourcePosition]],
+            ] = {}
+            self._provenance_reassignments: dict[
+                tuple[int, str],
+                dict[int, list[_SourcePosition]],
+            ] = {}
+            self._global_event_write_scopes: dict[int, set[str]] = {}
             self._build_scopes(ast)
+            # Each direct synchronous local call records the source position at which its caller
+            # entered the callee. Provenance in an enclosing execution scope must be evaluated at
+            # that call position, never at the callee body's lexical line. An empty context is
+            # intentional for independently analyzed/dormant functions: without a known call,
+            # enclosing import/require/global state is not strong enough for a confirmed flow.
+            self._execution_context_stack: list[dict[int, _SourcePosition]] = [{}]
 
             self._findings: list[RuleResult] = []
             self._seen: set[tuple] = set()
@@ -379,22 +575,130 @@ class TaintFlowDetector(BaseRule):
             self._break_frames: list[list[dict]] = []
             self._abrupt_frames: list[list[_AbruptState] | None] = []
             self._path_conditions: list[dict[_PathAtom, bool]] = []
+            self._path_state_seen = False
             self._promise_settlement_frames: list[
                 list[tuple[str, dict | None, dict[_PathAtom, bool]]]
             ] = []
             self._yield_frames: list[list[dict | None]] = []
             self._work = 0
+            self._collect_direct_invocations = True
+            self._direct_invocation_overrides: dict[
+                int,
+                list[frozenset[int]],
+            ] = {}
             # >0 while executing a construct the intra-file evaluator cannot model soundly (loop
             # body: first-iteration order / backedges / multi-iteration are approximated). A sink
             # recorded while this is set is `probable`, never `confirmed` (DQ-C03 / INV-05).
             self._approx = 0
 
-            # Program top-level (empty env) + every function as an entry point (params untainted),
-            # so intra-function source->sink flows are found even for methods/handlers not reached
-            # from top-level. Callees are additionally re-analyzed context-sensitively at call sites.
-            self._run_function(ast, 0, {}, 0)
+            # Program top-level + every function as an entry point, with explicit parameter
+            # defaults evaluated but ordinary parameters untainted. This finds dormant
+            # intra-function flows without turning a plain-object default into event provenance.
+            # Callees are additionally re-analyzed context-sensitively at call sites.
+            program_env: dict = {}
+            self._run_function(
+                ast,
+                0,
+                program_env,
+                0,
+                effect_env=program_env,
+            )
+            stable_event_env = {
+                key: dict(value)
+                for key, value in program_env.items()
+                if isinstance(value, dict)
+                and (
+                    value.get("label") == _EVENT_CONSTRUCTOR_REF
+                    or (
+                        isinstance(key, tuple)
+                        and len(key) == 2
+                        and key[0] == "web-global-event-constructor"
+                    )
+                )
+            }
+            self._collect_direct_invocations = False
             for fnode in self._all_funcs:
-                self._run_function(fnode, self._func_scope[id(fnode)], {}, 0)
+                function_scope = self._scopes[self._func_scope[id(fnode)]]
+                seed: dict = {key: dict(value) for key, value in stable_event_env.items()}
+                enclosing_scope = function_scope.parent
+                while enclosing_scope is not None:
+                    if enclosing_scope.id != 0:
+                        for event_name in self._global_event_write_scopes.get(
+                            enclosing_scope.id,
+                            (),
+                        ):
+                            seed[self._event_constructor_slot(event_name)] = {
+                                "label": _CLEAN_VALUE,
+                                "line": 0,
+                            }
+                    enclosing_scope = enclosing_scope.parent
+                invocation_overrides = self._direct_invocation_overrides.get(
+                    id(fnode),
+                    [],
+                )
+                for parameter_index, param in enumerate(fnode.get("params") or []):
+                    if not isinstance(param, dict):
+                        continue
+                    if invocation_overrides and param.get("type") != "AssignmentPattern":
+                        for parameter_name in self._pattern_names(param):
+                            seed[
+                                self._binding(
+                                    parameter_name,
+                                    function_scope,
+                                )
+                            ] = {
+                                "label": _CLEAN_VALUE,
+                                "line": _line_of(param),
+                            }
+                        continue
+                    definitely_overridden = bool(invocation_overrides) and all(
+                        parameter_index in overrides for overrides in invocation_overrides
+                    )
+                    if definitely_overridden:
+                        for parameter_name in self._pattern_names(param):
+                            seed[
+                                self._binding(
+                                    parameter_name,
+                                    function_scope,
+                                )
+                            ] = {
+                                "label": _CLEAN_VALUE,
+                                "line": _line_of(param),
+                            }
+                        continue
+                    if param.get("type") == "AssignmentPattern":
+                        self._assign_destructure(
+                            param,
+                            None,
+                            function_scope,
+                            seed,
+                            0,
+                        )
+                        default = param.get("right")
+                        if not (
+                            isinstance(default, dict)
+                            and default.get("type") in {"ObjectExpression", "ArrayExpression"}
+                        ):
+                            for parameter_name in self._pattern_names(param.get("left")):
+                                binding = self._binding(
+                                    parameter_name,
+                                    function_scope,
+                                )
+                                marker = seed.get(binding)
+                                if not (
+                                    isinstance(marker, dict)
+                                    and marker.get("label")
+                                    in {
+                                        _OBJECT_REF,
+                                        _CONST_VALUE,
+                                        _CLEAN_VALUE,
+                                    }
+                                ):
+                                    seed[binding] = {
+                                        "label": _CLEAN_VALUE,
+                                        "line": _line_of(default),
+                                    }
+                self._run_function(fnode, function_scope.id, seed, 0)
             budget_incomplete = (
                 self._work_cap_hit
                 or self._depth_cap_hit
@@ -420,6 +724,19 @@ class TaintFlowDetector(BaseRule):
                     context,
                     "taint_recursive_summary_incomplete",
                     max_call_depth=30,
+                )
+            for reason in sorted(self._eval_incomplete_reasons):
+                self._note_incomplete(
+                    context,
+                    reason,
+                    max_source_chars=_MAX_DIRECT_EVAL_SOURCE_CHARS,
+                    max_ast_nodes=_MAX_DIRECT_EVAL_AST_NODES,
+                )
+            if self._dynamic_with_scope_unresolved:
+                self._note_incomplete(
+                    context,
+                    "dynamic_with_scope_unresolved",
+                    max_ast_nodes=_MAX_DIRECT_EVAL_AST_NODES,
                 )
             if budget_incomplete or self._recursion_hit:
                 self._downgrade_incomplete_findings()
@@ -456,9 +773,40 @@ class TaintFlowDetector(BaseRule):
 
     # ------------------------------------------------------------ scope pre-pass
 
-    def _register_class_members(
-        self, node: dict, binding: tuple[int, str]
-    ) -> None:
+    @staticmethod
+    def _exact_with_property_names(node: Any) -> set[str] | None:
+        if not isinstance(node, dict) or node.get("type") != "ObjectExpression":
+            return None
+        names: set[str] = set()
+        for prop in node.get("properties", []) or []:
+            if not isinstance(prop, dict) or prop.get("type") != "Property":
+                return None
+            key = prop.get("key")
+            if not isinstance(key, dict):
+                return None
+            name: str | None
+            if prop.get("computed"):
+                value = key.get("value") if key.get("type") == "Literal" else None
+                if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+                    return None
+                name = str(value)
+            elif key.get("type") == "Identifier":
+                name = key.get("name")
+            elif key.get("type") == "Literal":
+                value = key.get("value")
+                name = (
+                    str(value)
+                    if isinstance(value, (str, int, float)) and not isinstance(value, bool)
+                    else None
+                )
+            else:
+                return None
+            if not isinstance(name, str) or not name or name == "__proto__":
+                return None
+            names.add(name)
+        return names
+
+    def _register_class_members(self, node: dict, binding: tuple[int, str]) -> None:
         tables: dict[str, dict[str, list[dict]]] = {
             "method": {},
             "get": {},
@@ -476,9 +824,8 @@ class TaintFlowDetector(BaseRule):
             value = method.get("value")
             if not isinstance(name, str) or not isinstance(value, dict):
                 continue
-            self._function_class_owner.setdefault(
-                id(value), (binding, bool(method.get("static")))
-            )
+            self._function_class_owner.setdefault(id(value), (binding, bool(method.get("static"))))
+            self._callable_property_names[id(value)] = name
             kind = method.get("kind") or "method"
             if not method.get("static") and kind == "constructor":
                 constructors.append(value)
@@ -503,8 +850,27 @@ class TaintFlowDetector(BaseRule):
 
     def _build_scopes(self, ast: dict) -> None:
         self._scopes.append(_Scope(0, None))
+        program_body = ast.get("body") if isinstance(ast, dict) else None
+        if self._has_use_strict(ast) or bool(
+            isinstance(program_body, list)
+            and any(
+                isinstance(statement, dict)
+                and statement.get("type")
+                in {
+                    "ExportAllDeclaration",
+                    "ExportDefaultDeclaration",
+                    "ExportNamedDeclaration",
+                    "ImportDeclaration",
+                }
+                for statement in program_body
+            )
+        ):
+            self._strict_scope_ids.add(0)
         stack = [(ast, self._scopes[0])]
+        function_body_var_scopes: dict[int, _Scope] = {}
         class_supers: list[tuple[tuple[int, str], int, str]] = []
+        provenance_reassignments: list[dict] = []
+        require_provenance_nodes: list[tuple[dict, int]] = []
         n = 0
         while stack:
             node, scope = stack.pop()
@@ -520,20 +886,72 @@ class TaintFlowDetector(BaseRule):
                 child = _Scope(len(self._scopes), scope)
                 self._scopes.append(child)
                 self._function_scope_ids.add(child.id)
+                self._var_scope_ids.add(child.id)
+                if (
+                    self._scope_is_strict(scope)
+                    or id(node) in self._function_class_owner
+                    or self._has_use_strict(node.get("body"))
+                ):
+                    self._strict_scope_ids.add(child.id)
                 self._func_scope[id(node)] = child.id
                 self._all_funcs.append(node)
+                params = node.get("params", []) or []
+                if any(
+                    not isinstance(param, dict) or param.get("type") != "Identifier"
+                    for param in params
+                ):
+                    body = node.get("body")
+                    if isinstance(body, dict) and body.get("type") == "BlockStatement":
+                        body_var_scope = _Scope(len(self._scopes), child)
+                        self._scopes.append(body_var_scope)
+                        self._var_scope_ids.add(body_var_scope.id)
+                        function_body_var_scopes[id(body)] = body_var_scope
                 for p in node.get("params", []) or []:
                     for nm in self._pattern_names(p):
                         child.names.add(nm)
                     for nm in self._event_target_bindings(p):
                         self._event_param_bindings.add((child.id, nm))
+                    event_param = p
+                    while (
+                        isinstance(event_param, dict)
+                        and event_param.get("type") == "AssignmentPattern"
+                    ):
+                        event_param = event_param.get("left")
+                    if (
+                        isinstance(event_param, dict)
+                        and event_param.get("type") == "Identifier"
+                        and (event_param.get("name") or "").lower() in _EVENT_NAMES
+                    ):
+                        self._event_object_bindings.add((child.id, event_param["name"]))
                 if t != "ArrowFunctionExpression":
                     child.names.add("this")
                 fid = node.get("id")
                 if isinstance(fid, dict) and fid.get("name"):
-                    scope.names.add(fid["name"])
+                    function_name_scope = child if t == "FunctionExpression" else scope
+                    function_name_scope.names.add(fid["name"])
                     self._func_by_name.setdefault(fid["name"].lower(), []).append(node)
-                    self._func_by_binding.setdefault((scope.id, fid["name"]), []).append(node)
+                    self._func_by_binding.setdefault(
+                        (function_name_scope.id, fid["name"]),
+                        [],
+                    ).append(node)
+            elif t == "WithStatement":
+                with_names = self._exact_with_property_names(node.get("object"))
+                child = _Scope(
+                    len(self._scopes),
+                    scope,
+                    dynamic=with_names is None,
+                )
+                if with_names is None:
+                    self._dynamic_with_scope_unresolved = True
+                else:
+                    child.names.update(with_names)
+                self._scopes.append(child)
+            elif t == "StaticBlock":
+                child = _Scope(len(self._scopes), scope)
+                self._scopes.append(child)
+                self._function_scope_ids.add(child.id)
+                self._var_scope_ids.add(child.id)
+                self._strict_scope_ids.add(child.id)
             elif t in (
                 "BlockStatement",
                 "CatchClause",
@@ -542,25 +960,108 @@ class TaintFlowDetector(BaseRule):
                 "ForInStatement",
                 "ForOfStatement",
             ):
-                child = _Scope(len(self._scopes), scope)
-                self._scopes.append(child)
+                precreated_body_scope = function_body_var_scopes.get(id(node))
+                if precreated_body_scope is not None:
+                    child = precreated_body_scope
+                else:
+                    child = _Scope(len(self._scopes), scope)
+                    self._scopes.append(child)
                 if t == "CatchClause":
                     for nm in self._pattern_names(node.get("param")):
                         child.names.add(nm)
+            elif t in {"ClassDeclaration", "ClassExpression"}:
+                child = _Scope(len(self._scopes), scope)
+                self._scopes.append(child)
+                self._strict_scope_ids.add(child.id)
+                class_id = node.get("id") or {}
+                class_name = class_id.get("name")
+                if isinstance(class_name, str) and class_name:
+                    child.names.add(class_name)
 
             self._node_scope[id(node)] = child.id
 
             if t == "VariableDeclaration":
                 target = (
                     child
-                    if node.get("kind") in ("let", "const")
-                    else self._nearest_function_scope(child)
+                    if node.get("kind") in ("let", "const", "using")
+                    else self._nearest_var_scope(child)
                 )
                 for decl in node.get("declarations", []) or []:
                     for nm in self._pattern_names(decl.get("id")):
                         target.names.add(nm)
+            elif t == "ImportDeclaration":
+                source_node = node.get("source") or {}
+                source = (
+                    source_node.get("value")
+                    if isinstance(source_node, dict) and isinstance(source_node.get("value"), str)
+                    else ""
+                )
+                react_source = source in {
+                    "react",
+                    "react/jsx-dev-runtime",
+                    "react/jsx-runtime",
+                }
+                ajax_source = source if source in {"axios", "jquery"} else ""
+                sanitizer_source = source == "dompurify"
+                for specifier in node.get("specifiers", []) or []:
+                    local = specifier.get("local") if isinstance(specifier, dict) else None
+                    name = (
+                        local.get("name")
+                        if isinstance(local, dict) and isinstance(local.get("name"), str)
+                        else ""
+                    )
+                    if not name:
+                        continue
+                    scope.names.add(name)
+                    binding = (scope.id, name)
+                    specifier_type = specifier.get("type")
+                    imported_node = specifier.get("imported") or {}
+                    imported = imported_node.get("name") or imported_node.get("value") or ""
+                    imported_lower = imported.lower() if isinstance(imported, str) else ""
+                    if react_source:
+                        if (
+                            specifier_type
+                            in {
+                                "ImportDefaultSpecifier",
+                                "ImportNamespaceSpecifier",
+                            }
+                            or imported_lower == "default"
+                        ):
+                            self._react_namespace_bindings.add(binding)
+                            self._register_provenance_origin(binding, specifier, scope)
+                        elif (source == "react" and imported_lower == "createelement") or (
+                            source
+                            in {
+                                "react/jsx-dev-runtime",
+                                "react/jsx-runtime",
+                            }
+                            and imported_lower in _REACT_ELEMENT_CALLS
+                        ):
+                            self._react_direct_factory_bindings.add(binding)
+                            self._register_provenance_origin(binding, specifier, scope)
+                    if ajax_source and (
+                        specifier_type in {"ImportDefaultSpecifier", "ImportNamespaceSpecifier"}
+                        or imported_lower == "default"
+                    ):
+                        self._ajax_client_bindings[binding] = ajax_source
+                        self._register_provenance_origin(binding, specifier, scope)
+                    if sanitizer_source:
+                        if (
+                            specifier_type
+                            in {
+                                "ImportDefaultSpecifier",
+                                "ImportNamespaceSpecifier",
+                            }
+                            or imported_lower == "default"
+                        ):
+                            self._sanitizer_namespace_bindings.add(binding)
+                            self._register_provenance_origin(binding, specifier, scope)
+                        elif imported_lower in {"purify", "sanitize"}:
+                            self._sanitizer_function_bindings.add(binding)
+                            self._register_provenance_origin(binding, specifier, scope)
             elif t == "VariableDeclarator":
                 init = node.get("init")
+                require_provenance_nodes.append((node, scope.id))
                 if isinstance(init, dict) and init.get("type") in (
                     "FunctionExpression",
                     "ArrowFunctionExpression",
@@ -585,9 +1086,7 @@ class TaintFlowDetector(BaseRule):
                         self._register_class_members(init, binding)
                         super_class = init.get("superClass") or {}
                         if super_class.get("type") == "Identifier" and super_class.get("name"):
-                            class_supers.append(
-                                (binding, scope.id, super_class["name"])
-                            )
+                            class_supers.append((binding, scope.id, super_class["name"]))
             elif t == "Property":
                 val = node.get("value")
                 key = node.get("key") or {}
@@ -600,7 +1099,7 @@ class TaintFlowDetector(BaseRule):
                     and val.get("type") in ("FunctionExpression", "ArrowFunctionExpression")
                 ):
                     self._func_by_name.setdefault(kn.lower(), []).append(val)
-            elif t in ("ClassDeclaration", "ClassExpression"):
+            elif t == "ClassDeclaration":
                 class_id = node.get("id") or {}
                 class_name = class_id.get("name")
                 if isinstance(class_name, str) and class_name:
@@ -610,15 +1109,259 @@ class TaintFlowDetector(BaseRule):
                     super_class = node.get("superClass") or {}
                     if super_class.get("type") == "Identifier" and super_class.get("name"):
                         class_supers.append((binding, scope.id, super_class["name"]))
+            if t in {"AssignmentExpression", "UpdateExpression"}:
+                provenance_reassignments.append(node)
             for key, value in node.items():
                 if key in ("loc", "range", "raw"):
                     continue
+                descendant_scope = scope if t == "WithStatement" and key == "object" else child
                 if isinstance(value, dict):
-                    stack.append((value, child))
+                    stack.append((value, descendant_scope))
                 elif isinstance(value, list):
                     for item in value:
                         if isinstance(item, dict):
-                            stack.append((item, child))
+                            stack.append((item, descendant_scope))
+
+        for assignment in provenance_reassignments:
+            event_target_node = (
+                assignment.get("left")
+                if assignment.get("type") == "AssignmentExpression"
+                else assignment.get("argument")
+            )
+            assignment_scope_id = self._node_scope.get(id(assignment), 0)
+            assignment_scope = self._scopes[assignment_scope_id]
+            event_name = self._global_event_constructor_name(
+                event_target_node,
+                assignment_scope,
+            )
+            if not event_name:
+                continue
+            function_scope_id = self._nearest_function_scope(assignment_scope).id
+            self._global_event_write_scopes.setdefault(
+                function_scope_id,
+                set(),
+            ).add(event_name)
+
+        for declaration, declaration_scope_id in require_provenance_nodes:
+            declaration_scope = self._scopes[declaration_scope_id]
+            init = declaration.get("init")
+            require_call = (
+                init
+                if isinstance(init, dict) and init.get("type") == "CallExpression"
+                else (
+                    init.get("object")
+                    if isinstance(init, dict) and init.get("type") == "MemberExpression"
+                    else None
+                )
+            )
+            require_callee = (
+                require_call.get("callee")
+                if isinstance(require_call, dict) and require_call.get("type") == "CallExpression"
+                else None
+            )
+            require_args = (
+                require_call.get("arguments") or [] if isinstance(require_call, dict) else []
+            )
+            require_source = (
+                require_args[0].get("value")
+                if isinstance(require_callee, dict)
+                and require_callee.get("type") == "Identifier"
+                and require_callee.get("name") == "require"
+                and declaration_scope.resolve("require") is None
+                and require_args
+                and isinstance(require_args[0], dict)
+                and isinstance(require_args[0].get("value"), str)
+                else ""
+            )
+            required_member = (
+                _prop_name(init)
+                if isinstance(init, dict) and init.get("type") == "MemberExpression"
+                else ""
+            )
+            for name, destructured_export in self._pattern_exports(declaration.get("id")):
+                binding_scope = declaration_scope.resolve(name)
+                binding = (
+                    binding_scope if binding_scope is not None else declaration_scope.id,
+                    name,
+                )
+                exported = (
+                    destructured_export.lower()
+                    if isinstance(destructured_export, str)
+                    else required_member
+                )
+                namespace = not exported or exported == "default"
+                if require_source == "react":
+                    if namespace:
+                        self._react_namespace_bindings.add(binding)
+                        self._register_provenance_origin(
+                            binding,
+                            declaration,
+                            declaration_scope,
+                        )
+                    elif exported == "createelement":
+                        self._react_direct_factory_bindings.add(binding)
+                        self._register_provenance_origin(
+                            binding,
+                            declaration,
+                            declaration_scope,
+                        )
+                elif require_source in {
+                    "react/jsx-dev-runtime",
+                    "react/jsx-runtime",
+                }:
+                    if namespace:
+                        self._react_namespace_bindings.add(binding)
+                        self._register_provenance_origin(
+                            binding,
+                            declaration,
+                            declaration_scope,
+                        )
+                    elif exported in _REACT_ELEMENT_CALLS:
+                        self._react_direct_factory_bindings.add(binding)
+                        self._register_provenance_origin(
+                            binding,
+                            declaration,
+                            declaration_scope,
+                        )
+                if require_source in {"axios", "jquery"} and namespace:
+                    self._ajax_client_bindings[binding] = require_source
+                    self._register_provenance_origin(
+                        binding,
+                        declaration,
+                        declaration_scope,
+                    )
+                if require_source == "dompurify":
+                    if namespace:
+                        self._sanitizer_namespace_bindings.add(binding)
+                        self._register_provenance_origin(
+                            binding,
+                            declaration,
+                            declaration_scope,
+                        )
+                    elif exported in {"purify", "sanitize"}:
+                        self._sanitizer_function_bindings.add(binding)
+                        self._register_provenance_origin(
+                            binding,
+                            declaration,
+                            declaration_scope,
+                        )
+
+        # A declared binding can acquire typed protocol provenance through a later exact
+        # `require(...)` assignment. The assignment remains in the reassignment index below; an
+        # origin at the same source position wins that kill, while a later custom assignment still
+        # invalidates it. This gives kill/reacquire the same temporal semantics as declarations.
+        for assignment in provenance_reassignments:
+            if (
+                assignment.get("type") != "AssignmentExpression"
+                or assignment.get("operator") != "="
+            ):
+                continue
+            assignment_target = assignment.get("left") or {}
+            right = assignment.get("right") or {}
+            if (
+                not isinstance(assignment_target, dict)
+                or assignment_target.get("type")
+                not in {
+                    "Identifier",
+                    "ObjectPattern",
+                }
+                or not isinstance(right, dict)
+            ):
+                continue
+            assignment_scope_id = self._node_scope.get(id(assignment), 0)
+            assignment_scope = self._scopes[assignment_scope_id]
+            require_call = (
+                right
+                if right.get("type") == "CallExpression"
+                else right.get("object")
+                if right.get("type") == "MemberExpression"
+                else None
+            )
+            require_callee = (
+                require_call.get("callee")
+                if isinstance(require_call, dict) and require_call.get("type") == "CallExpression"
+                else None
+            )
+            require_args = (
+                require_call.get("arguments") or [] if isinstance(require_call, dict) else []
+            )
+            require_source = (
+                require_args[0].get("value")
+                if isinstance(require_callee, dict)
+                and require_callee.get("type") == "Identifier"
+                and require_callee.get("name") == "require"
+                and assignment_scope.resolve("require") is None
+                and require_args
+                and isinstance(require_args[0], dict)
+                and isinstance(require_args[0].get("value"), str)
+                else ""
+            )
+            if not require_source:
+                continue
+            required_member = _prop_name(right) if right.get("type") == "MemberExpression" else ""
+            for target_name, destructured_export in self._pattern_exports(assignment_target):
+                exported = (
+                    destructured_export.lower()
+                    if isinstance(destructured_export, str)
+                    else required_member
+                )
+                namespace = not exported or exported == "default"
+                binding = self._binding(target_name, assignment_scope)
+                if require_source == "react":
+                    if namespace:
+                        self._react_namespace_bindings.add(binding)
+                        self._register_provenance_origin(binding, assignment, assignment_scope)
+                    elif exported == "createelement":
+                        self._react_direct_factory_bindings.add(binding)
+                        self._register_provenance_origin(binding, assignment, assignment_scope)
+                elif require_source in {
+                    "react/jsx-dev-runtime",
+                    "react/jsx-runtime",
+                }:
+                    if namespace:
+                        self._react_namespace_bindings.add(binding)
+                        self._register_provenance_origin(binding, assignment, assignment_scope)
+                    elif exported in _REACT_ELEMENT_CALLS:
+                        self._react_direct_factory_bindings.add(binding)
+                        self._register_provenance_origin(binding, assignment, assignment_scope)
+                elif require_source in {"axios", "jquery"} and namespace:
+                    self._ajax_client_bindings[binding] = require_source
+                    self._register_provenance_origin(binding, assignment, assignment_scope)
+                elif require_source == "dompurify":
+                    if namespace:
+                        self._sanitizer_namespace_bindings.add(binding)
+                        self._register_provenance_origin(binding, assignment, assignment_scope)
+                    elif exported in {"purify", "sanitize"}:
+                        self._sanitizer_function_bindings.add(binding)
+                        self._register_provenance_origin(binding, assignment, assignment_scope)
+
+        for reassignment in provenance_reassignments:
+            reassignment_target = (
+                reassignment.get("left")
+                if reassignment.get("type") == "AssignmentExpression"
+                else reassignment.get("argument")
+            )
+            if (
+                not isinstance(reassignment_target, dict)
+                or reassignment_target.get("type") == "MemberExpression"
+            ):
+                continue
+            target_scope_id = self._node_scope.get(id(reassignment), 0)
+            target_scope = self._scopes[target_scope_id]
+            for name in self._pattern_names(reassignment_target):
+                binding = self._binding(name, target_scope)
+                execution_scope = self._nearest_function_scope(target_scope).id
+                self._provenance_reassignments.setdefault(binding, {}).setdefault(
+                    execution_scope,
+                    [],
+                ).append(_position_of(reassignment))
+        for index in (
+            self._provenance_origins,
+            self._provenance_reassignments,
+        ):
+            for scoped_positions in index.values():
+                for positions in scoped_positions.values():
+                    positions.sort()
 
         self._class_owner_by_scope = {
             scope_id: owner
@@ -666,9 +1409,252 @@ class TaintFlowDetector(BaseRule):
             cur = cur.parent
         return cur
 
-    def _current_class_owner(
-        self, scope: _Scope
-    ) -> tuple[tuple[int, str], bool] | None:
+    @staticmethod
+    def _has_use_strict(body: Any) -> bool:
+        statements = (
+            body.get("body")
+            if isinstance(body, dict) and body.get("type") in {"BlockStatement", "Program"}
+            else None
+        )
+        if not isinstance(statements, list):
+            return False
+        for statement in statements:
+            if not isinstance(statement, dict) or statement.get("type") != "ExpressionStatement":
+                break
+            directive = statement.get("directive")
+            if not isinstance(directive, str):
+                expression = statement.get("expression") or {}
+                directive = (
+                    expression.get("value")
+                    if expression.get("type") == "Literal"
+                    and isinstance(expression.get("value"), str)
+                    else None
+                )
+            if directive == "use strict":
+                return True
+            if not isinstance(directive, str):
+                break
+        return False
+
+    def _scope_is_strict(self, scope: _Scope) -> bool:
+        current: _Scope | None = scope
+        while current is not None:
+            if current.id in self._strict_scope_ids:
+                return True
+            current = current.parent
+        return False
+
+    def _nearest_var_scope(self, scope: _Scope) -> _Scope:
+        cur = scope
+        while cur.parent is not None and cur.id not in self._var_scope_ids:
+            cur = cur.parent
+        return cur
+
+    @staticmethod
+    def _direct_eval_shadow_slot(
+        scope_id: int,
+        name: str,
+    ) -> tuple[str, int, str]:
+        return "direct-eval-var", scope_id, name
+
+    def _direct_eval_shadows(
+        self,
+        name: str,
+        scope: _Scope,
+        env: dict,
+        *,
+        include_unresolved: bool = True,
+    ) -> bool:
+        current: _Scope | None = scope
+        while current is not None:
+            if current.id in self._var_scope_ids and (
+                self._direct_eval_shadow_slot(current.id, name) in env
+                or (include_unresolved and self._direct_eval_shadow_slot(current.id, "*") in env)
+            ):
+                return True
+            current = current.parent
+        return False
+
+    @staticmethod
+    def _unwrap_eval_callee(node: Any) -> Any:
+        current = node
+        while isinstance(current, dict) and current.get("type") in {
+            "ChainExpression",
+            "ParenthesizedExpression",
+        }:
+            current = current.get("expression")
+        return current
+
+    def _unshadowed_global_eval(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> bool:
+        return bool(
+            isinstance(node, dict)
+            and node.get("type") == "Identifier"
+            and node.get("name") == "eval"
+            and scope.resolve("eval") is None
+            and env.get(self._binding("eval", scope)) is None
+            and not self._direct_eval_shadows("eval", scope, env)
+        )
+
+    def _eval_call_form(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> tuple[str, int] | None:
+        if not isinstance(node, dict) or node.get("type") != "CallExpression":
+            return None
+        callee = self._unwrap_eval_callee(node.get("callee"))
+        if self._unshadowed_global_eval(callee, scope, env):
+            return ("indirect" if node.get("optional") else "direct", 0)
+        if isinstance(callee, dict) and callee.get("type") == "SequenceExpression":
+            expressions = callee.get("expressions")
+            if (
+                isinstance(expressions, list)
+                and expressions
+                and all(
+                    isinstance(prefix, dict) and prefix.get("type") == "Literal"
+                    for prefix in expressions[:-1]
+                )
+                and self._unshadowed_global_eval(
+                    self._unwrap_eval_callee(expressions[-1]),
+                    scope,
+                    env,
+                )
+            ):
+                return "indirect", 0
+        if (
+            isinstance(callee, dict)
+            and callee.get("type") == "MemberExpression"
+            and _exact_prop_name(callee) == "call"
+            and self._unshadowed_global_eval(
+                self._unwrap_eval_callee(callee.get("object")),
+                scope,
+                env,
+            )
+        ):
+            return "indirect", 1
+        return None
+
+    def _eval_binding_analysis(
+        self,
+        argument: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> DirectEvalVarBindingAnalysis:
+        known, value = self._const_value(argument, scope, env)
+        candidate = value if known else argument
+        return analyze_sloppy_direct_eval_var_bindings(
+            candidate,
+            max_source_chars=_MAX_DIRECT_EVAL_SOURCE_CHARS,
+            max_ast_nodes=_MAX_DIRECT_EVAL_AST_NODES,
+        )
+
+    def _apply_eval_bindings(
+        self,
+        analysis: DirectEvalVarBindingAnalysis,
+        *,
+        form: str,
+        scope: _Scope,
+        env: dict,
+        line: int,
+        node_id: int,
+    ) -> None:
+        if analysis.kind in {"no_eval", "invalid"}:
+            return
+        if analysis.kind == "unresolved":
+            env[_STATIC_EVAL_ABSTAIN_KEY] = {
+                "label": _CLEAN_VALUE,
+                "line": line,
+                "origin_node_id": node_id,
+                "reason": "eval_source_unresolved",
+            }
+            declared_names = set[str]()
+        elif analysis.kind == "limit_exhausted":
+            env[_STATIC_EVAL_ABSTAIN_KEY] = {
+                "label": _CLEAN_VALUE,
+                "line": line,
+                "origin_node_id": node_id,
+                "reason": "eval_scope_limit_exhausted",
+            }
+            declared_names = set[str]()
+        else:
+            declared_names = (
+                set() if form == "direct" and self._scope_is_strict(scope) else set(analysis.names)
+            )
+        declaration_scope = (
+            self._scopes[0] if form == "indirect" else self._nearest_var_scope(scope)
+        )
+        for name in declared_names:
+            if declaration_scope.id == 0 and name in _NONREPLACEABLE_BROWSER_GLOBAL_WRITES:
+                continue
+            env[self._direct_eval_shadow_slot(declaration_scope.id, name)] = {
+                "label": _DIRECT_EVAL_SHADOW,
+                "line": line,
+            }
+        if analysis.kind != "exact":
+            return
+
+        for name in analysis.bare_writes:
+            resolved_scope = scope.resolve(name) if form == "direct" else None
+            if resolved_scope is not None:
+                env[(resolved_scope, name)] = {
+                    "label": _CLEAN_VALUE,
+                    "line": line,
+                }
+            elif name in _NONREPLACEABLE_BROWSER_GLOBAL_WRITES:
+                continue
+            else:
+                env[self._direct_eval_shadow_slot(0, name)] = {
+                    "label": _DIRECT_EVAL_SHADOW,
+                    "line": line,
+                }
+        for _host, member in analysis.global_member_writes:
+            if member in _NONREPLACEABLE_BROWSER_GLOBAL_WRITES:
+                continue
+            env[self._direct_eval_shadow_slot(0, member)] = {
+                "label": _DIRECT_EVAL_SHADOW,
+                "line": line,
+            }
+
+        if (
+            analysis.possible_bare_writes
+            or analysis.possible_global_member_writes
+            or analysis.has_unknown_effects
+            or analysis.completion_outcomes == {"normal", "throw"}
+        ):
+            env[_STATIC_EVAL_ABSTAIN_KEY] = {
+                "label": _CLEAN_VALUE,
+                "line": line,
+                "origin_node_id": node_id,
+            }
+
+    def _capture_static_eval_throw(
+        self,
+        env: dict,
+        *,
+        line: int,
+        approximate: bool,
+    ) -> None:
+        thrown = {
+            "label": _CLEAN_VALUE,
+            "line": line,
+            "step": "eval throw",
+        }
+        throw_env = dict(env)
+        throw_env[_STATIC_EVAL_THROW_KEY] = thrown
+        self._capture_exception_state(
+            throw_env,
+            approximate=approximate,
+            value=thrown,
+        )
+        self._capture_abrupt_state("throw", throw_env, thrown)
+
+    def _current_class_owner(self, scope: _Scope) -> tuple[tuple[int, str], bool] | None:
         current: _Scope | None = scope
         while current is not None:
             owner = self._class_owner_by_scope.get(current.id)
@@ -677,9 +1663,7 @@ class TaintFlowDetector(BaseRule):
             current = current.parent
         return None
 
-    def _current_this_root(
-        self, scope: _Scope, env: dict
-    ) -> tuple[int, str] | None:
+    def _current_this_root(self, scope: _Scope, env: dict) -> tuple[int, str] | None:
         marker = env.get(self._binding("this", scope))
         if not isinstance(marker, dict) or marker.get("label") != _OBJECT_REF:
             return None
@@ -689,6 +1673,109 @@ class TaintFlowDetector(BaseRule):
     def _scope_for_node(self, node: Any, fallback: _Scope) -> _Scope:
         sid = self._node_scope.get(id(node)) if isinstance(node, dict) else None
         return self._scopes[sid] if sid is not None else fallback
+
+    def _register_provenance_origin(
+        self,
+        binding: tuple[int, str],
+        node: Any,
+        scope: _Scope,
+    ) -> None:
+        execution_scope = self._nearest_function_scope(scope).id
+        position = _position_of(node)
+        origins = self._provenance_origins.setdefault(binding, {}).setdefault(
+            execution_scope,
+            [],
+        )
+        origins.append(position)
+
+    def _execution_cutoffs(
+        self,
+        node: Any,
+        scope: _Scope,
+    ) -> list[tuple[int, _SourcePosition]]:
+        """Ordered execution-scope cutoffs for a use on the current direct-call path.
+
+        The current function is observed at the use itself. Enclosing functions are observed at
+        the call that entered their child. Scopes absent from this list have no synchronously
+        interpretable execution position and therefore cannot establish or kill confirmed typed
+        provenance.
+        """
+        current_scope = self._nearest_function_scope(self._scope_for_node(node, scope)).id
+        context = self._execution_context_stack[-1] if self._execution_context_stack else {}
+        cutoffs = [
+            (execution_scope, position)
+            for execution_scope, position in context.items()
+            if execution_scope != current_scope
+        ]
+        cutoffs.append((current_scope, _position_of(node)))
+        return cutoffs
+
+    def _provenance_binding_active(
+        self,
+        binding: tuple[int, str],
+        node: Any,
+        scope: _Scope,
+    ) -> bool:
+        """Whether a typed import/require binding still has provenance at this use site.
+
+        Origins and kills are compared only along the use site's executable function ancestry.
+        This keeps sibling/dormant function assignments isolated while allowing an enclosing
+        assignment to invalidate a captured binding. A later assignment can never alter an
+        earlier use.
+        """
+        cutoffs = self._execution_cutoffs(node, scope)
+        ranks = {execution_scope: rank for rank, (execution_scope, _) in enumerate(cutoffs)}
+        eligible_origins: list[tuple[int, _SourcePosition]] = []
+        origin_index = self._provenance_origins.get(binding, {})
+        for execution_scope, cutoff in cutoffs:
+            positions = origin_index.get(execution_scope, ())
+            position_index = bisect_right(positions, cutoff)
+            if position_index:
+                eligible_origins.append((ranks[execution_scope], positions[position_index - 1]))
+        if not eligible_origins:
+            return False
+        latest_origin = max(eligible_origins)
+        reassignment_index = self._provenance_reassignments.get(binding, {})
+        for execution_scope, cutoff in cutoffs:
+            positions = reassignment_index.get(execution_scope, ())
+            position_index = bisect_right(positions, cutoff)
+            latest_kill = (
+                (ranks[execution_scope], positions[position_index - 1]) if position_index else None
+            )
+            if latest_kill is not None and latest_kill > latest_origin:
+                return False
+        return True
+
+    def _global_provenance_active(
+        self,
+        name: str,
+        node: Any,
+        scope: _Scope,
+    ) -> bool:
+        if not self._global_identifier(name, scope):
+            return False
+        cutoffs = self._execution_cutoffs(node, scope)
+        current_scope = cutoffs[-1][0]
+        binding = (0, name)
+        reassignment_index = self._provenance_reassignments.get(binding, {})
+        # A conventional browser global with no competing assignment is stable across invocation
+        # time and remains a useful legacy/runtime positive (`$`, DOMPurify, React, axios). If an
+        # enclosing scope does rebind it and that scope has no direct-call cutoff, execution order
+        # is unknown and the confirmed detector abstains.
+        if (
+            current_scope != 0
+            and not any(execution_scope == 0 for execution_scope, _ in cutoffs[:-1])
+            and any(
+                positions
+                for execution_scope, positions in reassignment_index.items()
+                if execution_scope != current_scope
+            )
+        ):
+            return False
+        return not any(
+            bisect_right(reassignment_index.get(execution_scope, ()), cutoff)
+            for execution_scope, cutoff in cutoffs
+        )
 
     def _event_target_bindings(self, pat: Any) -> list[str]:
         """Local names a destructured handler param binds to an event's `target`/`currentTarget`,
@@ -746,9 +1833,990 @@ class TaintFlowDetector(BaseRule):
             self._depth_cap_hit = True
         return out
 
+    @staticmethod
+    def _pattern_exports(pat: Any) -> list[tuple[str, str | None]]:
+        """Return `(local binding, imported property)` pairs for a require target."""
+        if not isinstance(pat, dict):
+            return []
+        if pat.get("type") == "Identifier":
+            name = pat.get("name")
+            return [(name, None)] if isinstance(name, str) and name else []
+        if pat.get("type") != "ObjectPattern":
+            return []
+        exports: list[tuple[str, str | None]] = []
+        for prop in pat.get("properties", []) or []:
+            if not isinstance(prop, dict) or prop.get("type") != "Property":
+                continue
+            key = prop.get("key") or {}
+            imported = key.get("name") or key.get("value")
+            value = prop.get("value") or {}
+            while isinstance(value, dict) and value.get("type") == "AssignmentPattern":
+                value = value.get("left") or {}
+            local = value.get("name") if isinstance(value, dict) else None
+            if isinstance(local, str) and local and isinstance(imported, str) and imported:
+                exports.append((local, imported))
+        return exports
+
     def _binding(self, name: str, scope: _Scope) -> tuple[int, str]:
         sid = scope.resolve(name)
         return (sid if sid is not None else 0, name)
+
+    def _resolved_property_name(
+        self,
+        member: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> str:
+        if not isinstance(member, dict) or member.get("type") != "MemberExpression":
+            return ""
+        if not member.get("computed"):
+            return _prop_name(member)
+        known, value = self._const_value(member.get("property"), scope, env)
+        return value.lower() if known and isinstance(value, str) else ""
+
+    def _resolve_write_target(
+        self,
+        target: Any,
+        scope: _Scope,
+        env: dict,
+        depth: int,
+    ) -> _ResolvedWriteTarget:
+        node = target if isinstance(target, dict) else {}
+        node_type = node.get("type")
+        owner = node.get("object") or {}
+        owner_value: dict[str, Any] | None = None
+        property_result: dict[str, Any] | None = None
+        if node_type == "MemberExpression":
+            evaluated_owner = self._eval(owner, scope, env, depth)
+            owner_value = evaluated_owner if isinstance(evaluated_owner, dict) else None
+            if node.get("computed"):
+                evaluated_property = self._eval(node.get("property"), scope, env, depth)
+                property_result = (
+                    evaluated_property if isinstance(evaluated_property, dict) else None
+                )
+
+        property_value: str | int | None = None
+        if node_type == "MemberExpression":
+            if node.get("computed"):
+                if (
+                    isinstance(property_result, dict)
+                    and property_result.get("label") == _CONST_VALUE
+                ):
+                    candidate = property_result.get("value")
+                    known_property = True
+                else:
+                    known_property, candidate = self._const_value(
+                        node.get("property"),
+                        scope,
+                        env,
+                    )
+                if (
+                    known_property
+                    and isinstance(candidate, (str, int))
+                    and not isinstance(candidate, bool)
+                ):
+                    property_value = candidate
+            else:
+                candidate = _exact_prop_name(node)
+                property_value = candidate if candidate else None
+        member = property_value.lower() if isinstance(property_value, str) else ""
+
+        owner_marker: dict[str, Any] | None = None
+        if isinstance(owner_value, dict) and owner_value.get("label") == _OBJECT_REF:
+            owner_marker = owner_value
+        elif node_type == "MemberExpression":
+            marker = self._object_marker(
+                owner,
+                scope,
+                env,
+                depth,
+                evaluate_fallback=False,
+            )
+            if isinstance(marker, dict):
+                owner_marker = marker
+
+        heap_key: tuple[Any, ...] | None = None
+        owner_root = owner_marker.get("root") if isinstance(owner_marker, dict) else None
+        if (
+            node_type == "MemberExpression"
+            and isinstance(owner_root, tuple)
+            and len(owner_root) == 2
+            and property_value is not None
+        ):
+            prefix = owner_marker.get("path") if owner_marker is not None else None
+            path = tuple(str(part) for part in prefix) if isinstance(prefix, tuple) else ()
+            heap_key = ("heap", *owner_root, *path, str(property_value))
+        elif node_type == "MemberExpression":
+            unresolved_heap_key = self._heap_key(node, scope, env)
+            heap_key = unresolved_heap_key if isinstance(unresolved_heap_key, tuple) else None
+
+        browser_global_owner = bool(
+            isinstance(owner_value, dict) and owner_value.get("label") == _BROWSER_GLOBAL_REF
+        )
+        global_event_constructor = ""
+        ajax_global_name = ""
+        ajax_method_root: tuple[int, str] | None = None
+        ajax_method_members: tuple[str, ...] = ()
+        xhr_global_name = ""
+        xhr_method_root: tuple[int, str] | None = None
+        xhr_method = ""
+
+        if node_type == "Identifier":
+            name = str(node.get("name") or "")
+            if name in _EVENT_CONSTRUCTOR_NAMES and self._global_identifier(name, scope):
+                global_event_constructor = name
+            if name.lower() in {"axios", "fetch"} and self._global_identifier(
+                name,
+                scope,
+            ):
+                ajax_global_name = name.lower()
+            if name in {"XDomainRequest", "XMLHttpRequest"} and self._global_identifier(
+                name,
+                scope,
+            ):
+                xhr_global_name = name
+        elif node_type == "MemberExpression":
+            if (
+                browser_global_owner
+                and isinstance(property_value, str)
+                and property_value in _EVENT_CONSTRUCTOR_NAMES
+            ):
+                global_event_constructor = property_value
+            if browser_global_owner and member in {"axios", "fetch"}:
+                ajax_global_name = member
+            elif (
+                isinstance(owner_value, dict)
+                and owner_value.get("label") == _AJAX_CALLABLE_REF
+                and owner_value.get("kind") in {"axios_module", "axios_client"}
+            ):
+                ajax_root = owner_value.get("root")
+                if isinstance(ajax_root, tuple) and len(ajax_root) == 2:
+                    ajax_method_root = ajax_root
+                    ajax_method_members = (
+                        (member,)
+                        if member in _AXIOS_METHODS
+                        else tuple(sorted(_AXIOS_METHODS))
+                        if not member
+                        else ()
+                    )
+            constructor_names = ("XDomainRequest", "XMLHttpRequest")
+            if browser_global_owner:
+                xhr_global_name = next(
+                    (candidate for candidate in constructor_names if candidate.lower() == member),
+                    "",
+                )
+            if (
+                isinstance(owner_root, tuple)
+                and len(owner_root) == 2
+                and self._xhr_instance(owner_root, env)
+                and member in {"open", "send"}
+            ):
+                xhr_method_root = owner_root
+                xhr_method = member
+
+        typed_dom_owner = bool(
+            isinstance(owner_marker, dict) and owner_marker.get("web_api") == "dom_element"
+        )
+        unshadowed_owner = bool(
+            node_type == "MemberExpression"
+            and owner.get("type") == "Identifier"
+            and scope.resolve(owner.get("name", "")) is None
+        )
+        conventional_dom_owner = bool(
+            unshadowed_owner and (owner.get("name") or "").lower() in _DOM_RECEIVER_NAMES
+        )
+        array_root = (
+            owner_root
+            if isinstance(owner_root, tuple)
+            and len(owner_root) == 2
+            and isinstance(owner_marker, dict)
+            and owner_marker.get("container") == "array"
+            else None
+        )
+        return _ResolvedWriteTarget(
+            node=node,
+            member=member,
+            property_value=property_value,
+            owner_value=owner_value,
+            owner_marker=owner_marker,
+            heap_key=heap_key,
+            global_event_constructor=global_event_constructor,
+            ajax_global_name=ajax_global_name,
+            ajax_method_root=ajax_method_root,
+            ajax_method_members=ajax_method_members,
+            xhr_global_name=xhr_global_name,
+            xhr_method_root=xhr_method_root,
+            xhr_method=xhr_method,
+            owner_is_dom_target=typed_dom_owner or conventional_dom_owner,
+            owner_is_dom_target_allow_global=typed_dom_owner or unshadowed_owner,
+            array_root=array_root,
+        )
+
+    @staticmethod
+    def _global_identifier(name: str, scope: _Scope) -> bool:
+        return bool(name) and scope.resolve(name) is None
+
+    def _is_global_browser_host_expr(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> bool:
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return False
+        name = node.get("name") or ""
+        return (
+            name in _LOCATION_GLOBAL_HOSTS
+            and self._global_identifier(name, scope)
+            and not self._direct_eval_shadows(name, scope, env)
+        )
+
+    def _is_global_location_expr(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> bool:
+        """Recognize only the real, unshadowed browser ``Location`` objects."""
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") == "Identifier":
+            name = node.get("name") or ""
+            return (
+                name == "location"
+                and self._global_identifier(name, scope)
+                and not self._direct_eval_shadows(name, scope, env)
+            )
+        if (
+            node.get("type") != "MemberExpression"
+            or _exact_prop_name(node) != "location"
+            or self._direct_eval_shadows("location", scope, env)
+        ):
+            return False
+        owner = node.get("object") or {}
+        return self._is_global_browser_host_expr(
+            owner,
+            scope,
+            env,
+        ) or self._is_global_document_expr(owner, scope, env)
+
+    def _is_location_value_expr(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> bool:
+        """Also preserve a real Location value passed through a lexical binding."""
+        if self._is_global_location_expr(node, scope, env):
+            return True
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return False
+        marker = env.get(self._binding(node.get("name", ""), scope))
+        return isinstance(marker, dict) and marker.get("label") == "location"
+
+    def _is_browser_global_value_expr(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> bool:
+        if self._is_global_browser_host_expr(node, scope, env):
+            return True
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return False
+        marker = env.get(self._binding(node.get("name", ""), scope))
+        return isinstance(marker, dict) and marker.get("label") == _BROWSER_GLOBAL_REF
+
+    @staticmethod
+    def _ajax_global_slot(name: str) -> tuple[str, str]:
+        return "web-global-ajax", name.lower()
+
+    @staticmethod
+    def _ajax_method_slot(
+        root: tuple[int, str],
+        member: str,
+    ) -> tuple[str, int, str, str]:
+        return "web-ajax-method", root[0], root[1], member.lower()
+
+    @staticmethod
+    def _ajax_native_root(name: str) -> tuple[int, str]:
+        return 0, f"\0web-native:{name.lower()}"
+
+    def _ajax_native_marker(self, name: str, line: int) -> dict[str, Any]:
+        normalized = name.lower()
+        return {
+            "label": _AJAX_CALLABLE_REF,
+            "kind": "fetch" if normalized == "fetch" else "axios_module",
+            "root": self._ajax_native_root(normalized),
+            "line": line,
+        }
+
+    def _ajax_global_value(
+        self,
+        name: str,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> dict[str, Any] | None:
+        normalized = name.lower()
+        if normalized not in {"axios", "fetch"}:
+            return None
+        slot = self._ajax_global_slot(normalized)
+        if slot in env:
+            value = env.get(slot)
+            return (
+                dict(value)
+                if isinstance(value, dict) and value.get("label") == _AJAX_CALLABLE_REF
+                else None
+            )
+        if not self._global_provenance_active(name, node, scope):
+            return None
+        return self._ajax_native_marker(normalized, _line_of(node))
+
+    def _ajax_identifier_value(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> dict[str, Any] | None:
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return None
+        name = str(node.get("name") or "")
+        if (
+            name.lower() in {"axios", "fetch"}
+            and self._global_identifier(name, scope)
+            and self._ajax_global_slot(name) in env
+        ):
+            return self._ajax_global_value(name, node, scope, env)
+        binding = self._binding(name, scope)
+        if binding in env:
+            value = env.get(binding)
+            return (
+                dict(value)
+                if isinstance(value, dict) and value.get("label") == _AJAX_CALLABLE_REF
+                else None
+            )
+        client_kind = self._ajax_client_bindings.get(binding)
+        if client_kind and self._provenance_binding_active(binding, node, scope):
+            return {
+                "label": _AJAX_CALLABLE_REF,
+                "kind": ("axios_module" if client_kind == "axios" else "jquery_module"),
+                "root": binding,
+                "line": _line_of(node),
+            }
+        if self._global_identifier(name, scope):
+            return self._ajax_global_value(name, node, scope, env)
+        return None
+
+    def _ajax_member_from_marker(
+        self,
+        marker: dict[str, Any],
+        member: str,
+        env: dict,
+        *,
+        line: int,
+    ) -> dict[str, Any] | None:
+        kind = marker.get("kind")
+        normalized = member.lower()
+        root = marker.get("root")
+        if kind in {"axios_module", "axios_client"}:
+            if normalized == "default" and kind == "axios_module":
+                return dict(marker)
+            if normalized == "create" and kind == "axios_module":
+                return {
+                    "label": _AJAX_CALLABLE_REF,
+                    "kind": "axios_create",
+                    "receiver_root": root,
+                    "line": line,
+                }
+            if normalized not in _AXIOS_METHODS or not isinstance(root, tuple):
+                return None
+            slot = self._ajax_method_slot(root, normalized)
+            if slot in env:
+                value = env.get(slot)
+                return (
+                    dict(value)
+                    if isinstance(value, dict) and value.get("label") == _AJAX_CALLABLE_REF
+                    else None
+                )
+            return {
+                "label": _AJAX_CALLABLE_REF,
+                "kind": "axios_method",
+                "method": normalized,
+                "member": normalized,
+                "receiver_kind": kind,
+                "receiver_root": root,
+                "line": line,
+            }
+        if kind == "jquery_module" and normalized in _JQUERY_AJAX_METHODS:
+            return {
+                "label": _AJAX_CALLABLE_REF,
+                "kind": "jquery_method",
+                "method": normalized,
+                "receiver_root": root,
+                "line": line,
+            }
+        return None
+
+    def _ajax_callable_value(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+        depth: int,
+    ) -> dict[str, Any] | None:
+        if not isinstance(node, dict):
+            return None
+        if node.get("type") == "Identifier":
+            return self._ajax_identifier_value(node, scope, env)
+        if not self._could_be_ajax_callable(node, scope, env):
+            return None
+        value = self._eval(node, scope, env, depth + 1)
+        return (
+            dict(value)
+            if isinstance(value, dict) and value.get("label") == _AJAX_CALLABLE_REF
+            else None
+        )
+
+    def _could_be_ajax_callable(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+        depth: int = 0,
+    ) -> bool:
+        """Recognize the closed callable-producing AJAX grammar without executing it."""
+        if not isinstance(node, dict) or depth > 12:
+            return False
+        node_type = node.get("type")
+        if node_type == "Identifier":
+            return self._ajax_identifier_value(node, scope, env) is not None
+        if node_type == "MemberExpression":
+            member = self._resolved_property_name(node, scope, env)
+            if member not in (
+                _AXIOS_METHODS | _JQUERY_AJAX_METHODS | {"axios", "create", "default", "fetch"}
+            ):
+                return False
+            owner = node.get("object") or {}
+            if member in {"axios", "fetch"} and owner.get("type") == "Identifier":
+                owner_name = str(owner.get("name") or "")
+                owner_marker = env.get(self._binding(owner_name, scope))
+                if (
+                    owner_name.lower() in _GLOBAL_HOSTS
+                    and self._global_identifier(owner_name, scope)
+                ) or (
+                    isinstance(owner_marker, dict)
+                    and owner_marker.get("label") == _BROWSER_GLOBAL_REF
+                ):
+                    return True
+            return self._could_be_ajax_callable(
+                owner,
+                scope,
+                env,
+                depth + 1,
+            )
+        if node_type != "CallExpression":
+            return False
+        callee = node.get("callee") or {}
+        arguments = node.get("arguments") or []
+        if (
+            callee.get("type") == "Identifier"
+            and callee.get("name") == "require"
+            and self._global_identifier("require", scope)
+            and arguments
+            and isinstance(arguments[0], dict)
+            and arguments[0].get("type") == "Literal"
+            and arguments[0].get("value") == "axios"
+        ):
+            return True
+        if callee.get("type") != "MemberExpression":
+            return False
+        if self._resolved_property_name(callee, scope, env) not in {"bind", "create"}:
+            return False
+        return self._could_be_ajax_callable(
+            callee.get("object"),
+            scope,
+            env,
+            depth + 1,
+        )
+
+    def _write_ajax_target(
+        self,
+        target: _ResolvedWriteTarget,
+        value: dict | None,
+        env: dict,
+        *,
+        guaranteed: bool,
+    ) -> None:
+        global_name = target.ajax_global_name
+        root = target.ajax_method_root
+        if root is not None:
+            for method in target.ajax_method_members:
+                exact = bool(
+                    guaranteed
+                    and isinstance(value, dict)
+                    and value.get("label") == _AJAX_CALLABLE_REF
+                    and value.get("kind") == "axios_method"
+                    and value.get("member") == method
+                    and value.get("receiver_root") == root
+                )
+                env[self._ajax_method_slot(root, method)] = (
+                    dict(value)
+                    if exact and isinstance(value, dict)
+                    else {"label": _CLEAN_VALUE, "line": _line_of(target.node)}
+                )
+            return
+        if not global_name:
+            return
+        expected = "fetch" if global_name == "fetch" else "axios_module"
+        exact = bool(
+            guaranteed
+            and isinstance(value, dict)
+            and value.get("label") == _AJAX_CALLABLE_REF
+            and value.get("kind") == expected
+        )
+        env[self._ajax_global_slot(global_name)] = (
+            dict(value)
+            if exact and isinstance(value, dict)
+            else {"label": _CLEAN_VALUE, "line": _line_of(target.node)}
+        )
+
+    def _is_global_call(
+        self,
+        callee: Any,
+        expected: str,
+        scope: _Scope,
+        env: dict | None = None,
+        *,
+        member_hosts: set[str] | frozenset[str] = frozenset(),
+    ) -> bool:
+        if not isinstance(callee, dict):
+            return False
+        if callee.get("type") == "Identifier":
+            name = callee.get("name") or ""
+            return bool(
+                name.lower() == expected
+                and self._global_identifier(name, scope)
+                and (env is None or not self._direct_eval_shadows(name, scope, env))
+            )
+        if callee.get("type") != "MemberExpression" or _prop_name(callee) != expected:
+            return False
+        obj = callee.get("object") or {}
+        if obj.get("type") != "Identifier":
+            return False
+        host = obj.get("name") or ""
+        return bool(
+            host.lower() in member_hosts
+            and self._global_identifier(host, scope)
+            and (
+                env is None
+                or (
+                    not self._direct_eval_shadows(host, scope, env)
+                    and not self._direct_eval_shadows(expected, scope, env)
+                )
+            )
+        )
+
+    def _intrinsic_constructor_name(self, callee: Any, scope: _Scope) -> str:
+        if not isinstance(callee, dict):
+            return ""
+        if callee.get("type") == "Identifier":
+            name = callee.get("name") or ""
+            return name if self._global_identifier(name, scope) else ""
+        if callee.get("type") != "MemberExpression":
+            return ""
+        obj = callee.get("object") or {}
+        prop = callee.get("property") or {}
+        if obj.get("type") != "Identifier" or prop.get("type") != "Identifier":
+            return ""
+        host = obj.get("name") or ""
+        if host.lower() not in _GLOBAL_HOSTS or not self._global_identifier(host, scope):
+            return ""
+        name = prop.get("name") or ""
+        return name if isinstance(name, str) and name in _WEB_INTRINSIC_CONSTRUCTORS else ""
+
+    def _global_event_constructor_name(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict | None = None,
+    ) -> str:
+        if not isinstance(node, dict):
+            return ""
+        if node.get("type") == "Identifier":
+            name = node.get("name") or ""
+            return (
+                str(name)
+                if name in _EVENT_CONSTRUCTOR_NAMES and self._global_identifier(str(name), scope)
+                else ""
+            )
+        if node.get("type") != "MemberExpression":
+            return ""
+        owner = node.get("object") or {}
+        if owner.get("type") != "Identifier":
+            return ""
+        owner_name = owner.get("name") or ""
+        direct_global = str(owner_name).lower() in _GLOBAL_HOSTS and self._global_identifier(
+            str(owner_name), scope
+        )
+        owner_marker = env.get(self._binding(str(owner_name), scope)) if env is not None else None
+        aliased_global = bool(
+            isinstance(owner_marker, dict) and owner_marker.get("label") == _BROWSER_GLOBAL_REF
+        )
+        if not direct_global and not aliased_global:
+            return ""
+        prop = node.get("property") or {}
+        property_name = prop.get("value") if node.get("computed") else prop.get("name")
+        return str(property_name) if property_name in _EVENT_CONSTRUCTOR_NAMES else ""
+
+    @staticmethod
+    def _event_constructor_slot(name: str) -> tuple[str, str]:
+        return "web-global-event-constructor", name
+
+    def _event_constructor_value(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> dict | None:
+        global_name = self._global_event_constructor_name(node, scope, env)
+        if global_name:
+            marker = env.get(self._event_constructor_slot(global_name))
+            if marker is None:
+                return {
+                    "label": _EVENT_CONSTRUCTOR_REF,
+                    "name": global_name,
+                    "line": _line_of(node),
+                }
+            return (
+                marker
+                if isinstance(marker, dict) and marker.get("label") == _EVENT_CONSTRUCTOR_REF
+                else None
+            )
+        if isinstance(node, dict) and node.get("type") == "Identifier":
+            marker = env.get(self._binding(node.get("name", ""), scope))
+            if isinstance(marker, dict) and marker.get("label") == _EVENT_CONSTRUCTOR_REF:
+                return marker
+        return None
+
+    @staticmethod
+    def _xhr_constructor_slot(name: str) -> tuple[str, str]:
+        return "web-global-xhr-constructor", name
+
+    def _xhr_constructor_candidate(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        names = {"XDomainRequest", "XMLHttpRequest"}
+        if not isinstance(node, dict):
+            return False, None
+        if node.get("type") == "Identifier":
+            name = str(node.get("name") or "")
+            binding = self._binding(name, scope)
+            marker = env.get(binding)
+            if isinstance(marker, dict) and marker.get("label") == _XHR_CONSTRUCTOR_REF:
+                return True, dict(marker)
+            if name not in names or not self._global_identifier(name, scope):
+                return False, None
+            slot = self._xhr_constructor_slot(name)
+            if slot in env:
+                value = env.get(slot)
+                return True, (
+                    dict(value)
+                    if isinstance(value, dict) and value.get("label") == _XHR_CONSTRUCTOR_REF
+                    else None
+                )
+            return True, {
+                "label": _XHR_CONSTRUCTOR_REF,
+                "name": name,
+                "line": _line_of(node),
+            }
+        if node.get("type") != "MemberExpression":
+            return False, None
+        name = self._resolved_property_name(node, scope, env)
+        canonical = next((candidate for candidate in names if candidate.lower() == name), "")
+        if not canonical:
+            return False, None
+        owner = node.get("object") or {}
+        if owner.get("type") != "Identifier":
+            return False, None
+        owner_name = str(owner.get("name") or "")
+        direct_global = owner_name.lower() in _GLOBAL_HOSTS and self._global_identifier(
+            owner_name, scope
+        )
+        owner_marker = env.get(self._binding(owner_name, scope))
+        aliased_global = bool(
+            isinstance(owner_marker, dict) and owner_marker.get("label") == _BROWSER_GLOBAL_REF
+        )
+        if not direct_global and not aliased_global:
+            return False, None
+        slot = self._xhr_constructor_slot(canonical)
+        if slot in env:
+            value = env.get(slot)
+            return True, (
+                dict(value)
+                if isinstance(value, dict) and value.get("label") == _XHR_CONSTRUCTOR_REF
+                else None
+            )
+        return True, {
+            "label": _XHR_CONSTRUCTOR_REF,
+            "name": canonical,
+            "line": _line_of(node),
+        }
+
+    @staticmethod
+    def _xhr_method_slot(
+        root: tuple[int, str],
+        method: str,
+    ) -> tuple[str, int, str, str]:
+        return "web-xhr-method", root[0], root[1], method
+
+    @staticmethod
+    def _xhr_instance(root: Any, env: dict) -> bool:
+        return bool(
+            isinstance(root, tuple) and env.get(("heap-meta", *root, "xhr_instance")) is True
+        )
+
+    def _xhr_method_value(
+        self,
+        root: tuple[int, str],
+        method: str,
+        env: dict,
+        *,
+        line: int,
+    ) -> dict[str, Any] | None:
+        if method not in {"open", "send"} or not self._xhr_instance(root, env):
+            return None
+        slot = self._xhr_method_slot(root, method)
+        if slot in env:
+            value = env.get(slot)
+            return (
+                dict(value)
+                if isinstance(value, dict) and value.get("label") == _XHR_METHOD_REF
+                else None
+            )
+        return {
+            "label": _XHR_METHOD_REF,
+            "method": method,
+            "receiver_root": root,
+            "line": line,
+        }
+
+    def _write_xhr_target(
+        self,
+        target: _ResolvedWriteTarget,
+        value: dict | None,
+        env: dict,
+        *,
+        guaranteed: bool,
+    ) -> None:
+        global_name = target.xhr_global_name
+        root = target.xhr_method_root
+        member = target.xhr_method
+        if root is not None and member:
+            exact = bool(
+                guaranteed
+                and isinstance(value, dict)
+                and value.get("label") == _XHR_METHOD_REF
+                and value.get("method") == member
+                and value.get("receiver_root") == root
+            )
+            env[self._xhr_method_slot(root, member)] = (
+                dict(value)
+                if exact and isinstance(value, dict)
+                else {"label": _CLEAN_VALUE, "line": _line_of(target.node)}
+            )
+            return
+        if not global_name:
+            return
+        exact = bool(
+            guaranteed
+            and isinstance(value, dict)
+            and value.get("label") == _XHR_CONSTRUCTOR_REF
+            and value.get("name") == global_name
+        )
+        env[self._xhr_constructor_slot(global_name)] = (
+            dict(value)
+            if exact and isinstance(value, dict)
+            else {"label": _CLEAN_VALUE, "line": _line_of(target.node)}
+        )
+
+    def _is_global_document_expr(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") == "Identifier":
+            name = node.get("name") or ""
+            return (
+                name == "document"
+                and self._global_identifier(name, scope)
+                and not self._direct_eval_shadows(
+                    name,
+                    scope,
+                    env,
+                    include_unresolved=False,
+                )
+            )
+        if (
+            node.get("type") != "MemberExpression"
+            or _exact_prop_name(node) != "document"
+            or self._direct_eval_shadows("document", scope, env)
+        ):
+            return False
+        obj = node.get("object") or {}
+        return self._is_global_browser_host_expr(obj, scope, env)
+
+    def _object_marker(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+        depth: int,
+        *,
+        evaluate_fallback: bool = True,
+    ) -> dict | None:
+        if not isinstance(node, dict):
+            return None
+        if node.get("type") == "Identifier":
+            binding = self._binding(node.get("name", ""), scope)
+            marker = env.get(binding)
+            if binding in self._event_param_bindings and binding not in env:
+                return {
+                    "label": _OBJECT_REF,
+                    "root": binding,
+                    "container": "object",
+                    "web_api": "dom_element",
+                    "line": _line_of(node),
+                }
+            if binding in self._event_object_bindings and binding not in env:
+                return {
+                    "label": _OBJECT_REF,
+                    "root": binding,
+                    "container": "object",
+                    "web_api": "event",
+                    "line": _line_of(node),
+                }
+            return (
+                marker if isinstance(marker, dict) and marker.get("label") == _OBJECT_REF else None
+            )
+        if node.get("type") == "MemberExpression" and _prop_name(node) in {
+            "target",
+            "currenttarget",
+        }:
+            event = node.get("object") or {}
+            if event.get("type") == "Identifier" and (
+                (
+                    self._binding(event.get("name", ""), scope) in self._event_object_bindings
+                    and self._binding(event.get("name", ""), scope) not in env
+                )
+                or (
+                    isinstance(
+                        env.get(self._binding(event.get("name", ""), scope)),
+                        dict,
+                    )
+                    and env[self._binding(event.get("name", ""), scope)].get("web_api") == "event"
+                )
+            ):
+                event_marker = env.get(self._binding(event.get("name", ""), scope))
+                return {
+                    "label": _OBJECT_REF,
+                    "root": (
+                        event_marker.get("root")
+                        if isinstance(event_marker, dict)
+                        and isinstance(event_marker.get("root"), tuple)
+                        else self._binding(event.get("name", ""), scope)
+                    ),
+                    "container": "object",
+                    "web_api": "dom_element",
+                    "line": _line_of(node),
+                }
+        if node.get("type") == "MemberExpression" and _prop_name(node) in _DOM_RECEIVER_NAMES:
+            owner = node.get("object") or {}
+            if owner.get("type") == "ThisExpression" or (
+                owner.get("type") == "Identifier"
+                and (owner.get("name") or "").lower() in _THIS_ALIASES
+            ):
+                return {
+                    "label": _OBJECT_REF,
+                    "root": self._binding("this", scope),
+                    "container": "object",
+                    "web_api": "dom_element",
+                    "line": _line_of(node),
+                }
+        if (
+            node.get("type") == "MemberExpression"
+            and _prop_name(node) in {"body", "documentelement"}
+            and self._is_global_document_expr(node.get("object"), scope, env)
+        ):
+            return {
+                "label": _OBJECT_REF,
+                "root": self._binding("document", scope),
+                "container": "object",
+                "web_api": "dom_element",
+                "line": _line_of(node),
+            }
+        if not evaluate_fallback:
+            return None
+        value = self._expression_value(node, scope, env, depth + 1)
+        return value if isinstance(value, dict) and value.get("label") == _OBJECT_REF else None
+
+    def _is_dom_sink_target(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+        depth: int,
+        *,
+        allow_unshadowed_global: bool = False,
+    ) -> bool:
+        marker = self._object_marker(node, scope, env, depth)
+        if isinstance(marker, dict) and marker.get("web_api") == "dom_element":
+            return True
+        return (
+            isinstance(node, dict)
+            and node.get("type") == "Identifier"
+            and scope.resolve(node.get("name", "")) is None
+            and (allow_unshadowed_global or (node.get("name") or "").lower() in _DOM_RECEIVER_NAMES)
+        )
+
+    def _is_react_factory_call(
+        self,
+        callee: Any,
+        last: str,
+        scope: _Scope,
+    ) -> bool:
+        if not isinstance(callee, dict):
+            return False
+        if callee.get("type") == "Identifier":
+            name = callee.get("name") or ""
+            binding = self._binding(name, scope)
+            return (
+                binding in self._react_direct_factory_bindings
+                and self._provenance_binding_active(binding, callee, scope)
+            ) or (
+                last in _REACT_ELEMENT_CALLS
+                and last != "createelement"
+                and self._global_provenance_active(name, callee, scope)
+            )
+        if callee.get("type") != "MemberExpression" or last not in _REACT_ELEMENT_CALLS:
+            return False
+        obj = callee.get("object") or {}
+        if obj.get("type") != "Identifier":
+            return False
+        root = obj.get("name") or ""
+        binding = self._binding(root, scope)
+        return (
+            binding in self._react_namespace_bindings
+            and self._provenance_binding_active(binding, obj, scope)
+        ) or (
+            root.lower() in _REACT_MEMBER_ROOTS and self._global_provenance_active(root, obj, scope)
+        )
 
     def _const_value(
         self, node: Any, scope: _Scope | None = None, env: dict | None = None
@@ -756,6 +2824,15 @@ class TaintFlowDetector(BaseRule):
         """Return a side-effect-free literal value when it can be proven statically."""
         if not isinstance(node, dict):
             return False, None
+        raw_range = node.get("range")
+        if (
+            isinstance(raw_range, (list, tuple))
+            and len(raw_range) == 2
+            and all(isinstance(offset, int) for offset in raw_range)
+        ):
+            intrinsic_value = self._static_intrinsic_values.get((raw_range[0], raw_range[1]))
+            if intrinsic_value is not None:
+                return True, intrinsic_value
         t = node.get("type")
         if t == "Literal" and "value" in node:
             return True, node.get("value")
@@ -848,7 +2925,7 @@ class TaintFlowDetector(BaseRule):
         t = node.get("type")
         scope = self._scope_for_node(node, scope)
 
-        if t in ("Program", "BlockStatement"):
+        if t in ("Program", "BlockStatement", "StaticBlock"):
             ret = None
             for s in node.get("body", []) or []:
                 r = self._exec(s, scope, env, depth)
@@ -859,7 +2936,7 @@ class TaintFlowDetector(BaseRule):
                 # branches return, or after a try whose paths all diverge) must not be analyzed as a
                 # reachable -- and thus falsely "confirmed" -- flow. `_always_diverges` is conservative
                 # (only stops when every path provably diverges), so it never drops a reachable sink.
-                if self._always_diverges(s):
+                if self._always_diverges_in_env(s, scope, env):
                     break
             return ret
         if t == "VariableDeclaration":
@@ -872,9 +2949,7 @@ class TaintFlowDetector(BaseRule):
         if t == "ReturnStatement":
             arg = node.get("argument")
             result = (
-                self._expression_value(arg, scope, env, depth)
-                if isinstance(arg, dict)
-                else None
+                self._expression_value(arg, scope, env, depth) if isinstance(arg, dict) else None
             )
             self._capture_abrupt_state(
                 "return",
@@ -923,11 +2998,20 @@ class TaintFlowDetector(BaseRule):
             finally:
                 self._approx -= 1
             join_envs = []
-            if then_feasible and not self._always_diverges(node.get("consequent")):
+            if then_feasible and not self._always_diverges_in_env(
+                node.get("consequent"),
+                scope,
+                env_then,
+            ):
                 join_envs.append(env_then)
             alternate = node.get("alternate")
             if else_feasible and (
-                not isinstance(alternate, dict) or not self._always_diverges(alternate)
+                not isinstance(alternate, dict)
+                or not self._always_diverges_in_env(
+                    alternate,
+                    scope,
+                    env_else,
+                )
             ):
                 join_envs.append(env_else)
             if join_envs:
@@ -959,9 +3043,7 @@ class TaintFlowDetector(BaseRule):
                 right = node.get("right")
                 if isinstance(right, dict):
                     if t == "ForOfStatement":
-                        exact_forof_values = self._exact_iterable_values(
-                            right, scope, env, depth
-                        )
+                        exact_forof_values = self._exact_iterable_values(right, scope, env, depth)
                     if exact_forof_values is None:
                         iterable_value = self._eval(right, scope, env, depth)
                 left = node.get("left")
@@ -970,11 +3052,9 @@ class TaintFlowDetector(BaseRule):
                         if not exact_forof_values:
                             return None
                     else:
-                        (
-                            self._exec
-                            if left.get("type") == "VariableDeclaration"
-                            else self._eval
-                        )(left, scope, env, depth)
+                        (self._exec if left.get("type") == "VariableDeclaration" else self._eval)(
+                            left, scope, env, depth
+                        )
                         if (
                             t == "ForOfStatement"
                             and isinstance(iterable_value, dict)
@@ -1013,9 +3093,7 @@ class TaintFlowDetector(BaseRule):
                                     env,
                                     approximate=bool(exact_value.get("fulfilled")),
                                     value=(
-                                        rejected_value
-                                        if isinstance(rejected_value, dict)
-                                        else None
+                                        rejected_value if isinstance(rejected_value, dict) else None
                                     ),
                                 )
                             fulfilled_value = exact_value.get("fulfilled_value")
@@ -1066,7 +3144,11 @@ class TaintFlowDetector(BaseRule):
                     if (
                         t == "ForStatement"
                         and isinstance(node.get("update"), dict)
-                        and not self._always_diverges(node.get("body"))
+                        and not self._always_diverges_in_env(
+                            node.get("body"),
+                            scope,
+                            body_env,
+                        )
                     ):
                         self._eval(node.get("update"), scope, body_env, depth)
                     if t == "DoWhileStatement" and isinstance(node.get("test"), dict):
@@ -1077,7 +3159,11 @@ class TaintFlowDetector(BaseRule):
                 exit_states.extend(break_envs)
                 if condition_can_exit:
                     exit_states.append(body_env)
-                if self._always_diverges(node.get("body")):
+                if self._always_diverges_in_env(
+                    node.get("body"),
+                    scope,
+                    body_env,
+                ):
                     converged = True
                     break
                 next_entry: dict = {}
@@ -1089,9 +3175,7 @@ class TaintFlowDetector(BaseRule):
             if not converged:
                 self._loop_cap_hit = True
             zero_iteration = (
-                t != "DoWhileStatement"
-                and condition_can_exit
-                and exact_forof_values is None
+                t != "DoWhileStatement" and condition_can_exit and exact_forof_values is None
             )
             possible_exits = ([pre_body] if zero_iteration else []) + exit_states
             if possible_exits:
@@ -1133,12 +3217,17 @@ class TaintFlowDetector(BaseRule):
             h = node.get("handler")
             outcomes: list[dict] = []
             handler_abrupt: list[_AbruptState] = []
-            if not self._always_diverges(node.get("block")):
+            if not self._always_diverges_in_env(
+                node.get("block"),
+                scope,
+                normal_env,
+            ):
                 outcomes.append(normal_env)
             if isinstance(h, dict):
                 for exception_env in exception_envs:
                     env_catch = dict(exception_env)
                     caught_value = env_catch.pop(_EXCEPTION_VALUE_KEY, None)
+                    env_catch.pop(_STATIC_EVAL_THROW_KEY, None)
                     catch_scope = self._scope_for_node(h, scope)
                     catch_param = h.get("param") or {}
                     if isinstance(catch_param, dict):
@@ -1189,12 +3278,14 @@ class TaintFlowDetector(BaseRule):
                         )
                         if item not in handler_abrupt:
                             handler_abrupt.append(item)
-                    if not self._always_diverges(h.get("body")):
+                    if not self._always_diverges_in_env(
+                        h.get("body"),
+                        catch_scope,
+                        env_catch,
+                    ):
                         outcomes.append(env_catch)
             abrupt = [
-                item
-                for item in block_abrupt
-                if not (isinstance(h, dict) and item[0] == "throw")
+                item for item in block_abrupt if not (isinstance(h, dict) and item[0] == "throw")
             ]
             abrupt.extend(handler_abrupt)
             if not isinstance(h, dict):
@@ -1212,8 +3303,10 @@ class TaintFlowDetector(BaseRule):
             final_outcomes: list[dict] = []
             resulting_abrupt: list[_AbruptState] = []
             if isinstance(finalizer, dict):
+
                 def apply_finalizer(start_env: dict) -> tuple[dict, list[_AbruptState], bool]:
                     final_env = dict(start_env)
+                    final_env.pop(_STATIC_EVAL_THROW_KEY, None)
                     final_abrupt: list[_AbruptState] = []
                     final_exceptions: list[dict] = []
                     final_breaks: list[dict] = []
@@ -1236,8 +3329,10 @@ class TaintFlowDetector(BaseRule):
                         )
                         if item not in final_abrupt:
                             final_abrupt.append(item)
-                    return final_env, final_abrupt, not self._always_diverges_in_env(
-                        finalizer, scope, start_env
+                    return (
+                        final_env,
+                        final_abrupt,
+                        not self._always_diverges_in_env(finalizer, scope, start_env),
                     )
 
                 for outcome in outcomes:
@@ -1265,9 +3360,7 @@ class TaintFlowDetector(BaseRule):
                     if abrupt_env not in self._break_frames[-1]:
                         self._break_frames[-1].append(abrupt_env)
                 elif kind == "throw":
-                    self._capture_exception_state(
-                        abrupt_env, approximate=False, value=value
-                    )
+                    self._capture_exception_state(abrupt_env, approximate=False, value=value)
             if final_outcomes:
                 self._merge_env(env, *final_outcomes)
             else:
@@ -1319,7 +3412,7 @@ class TaintFlowDetector(BaseRule):
                                 stop = True
                                 break
                             self._exec(s, scope, ce, depth)
-                            if self._always_diverges(s):
+                            if self._always_diverges_in_env(s, scope, ce):
                                 stop = True
                                 completes = False
                                 break
@@ -1337,8 +3430,38 @@ class TaintFlowDetector(BaseRule):
             if case_envs:
                 self._merge_env(env, *case_envs)
             return None
-        if t in ("LabeledStatement", "WithStatement"):
+        if t == "WithStatement":
+            self._eval(node.get("object"), scope, env, depth)
             return self._exec(node.get("body"), scope, env, depth)
+        if t == "LabeledStatement":
+            return self._exec(node.get("body"), scope, env, depth)
+        if t == "ClassDeclaration":
+            identifier = node.get("id") or {}
+            super_class = node.get("superClass")
+            if isinstance(super_class, dict):
+                self._eval(super_class, scope, env, depth + 1)
+            if identifier.get("type") == "Identifier":
+                declaration_scope = scope.parent or scope
+                super_marker = self._event_constructor_value(
+                    super_class,
+                    scope,
+                    env,
+                )
+                self._assign_pattern(
+                    identifier,
+                    (
+                        {
+                            **super_marker,
+                            "line": _line_of(node),
+                        }
+                        if isinstance(super_marker, dict)
+                        else {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                    ),
+                    declaration_scope,
+                    env,
+                )
+            self._exec_class_initializers(node, scope, env, depth + 1)
+            return None
         if t == "FunctionDeclaration":
             return None  # analyzed as its own entry point / at call sites
         if t == "BreakStatement":
@@ -1358,9 +3481,7 @@ class TaintFlowDetector(BaseRule):
             self._capture_abrupt_state("throw", env, thrown)
         return None
 
-    def _capture_abrupt_state(
-        self, kind: str, env: dict, value: dict | None = None
-    ) -> None:
+    def _capture_abrupt_state(self, kind: str, env: dict, value: dict | None = None) -> None:
         if not self._abrupt_frames or self._abrupt_frames[-1] is None:
             return
         frame = self._abrupt_frames[-1]
@@ -1424,7 +3545,7 @@ class TaintFlowDetector(BaseRule):
         t = node.get("type")
         if t in ("ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"):
             return True
-        if t in ("BlockStatement", "Program"):
+        if t in ("BlockStatement", "Program", "StaticBlock"):
             return any(self._always_diverges(s, depth + 1) for s in node.get("body", []) or [])
         if t == "IfStatement":
             alt = node.get("alternate")
@@ -1461,9 +3582,9 @@ class TaintFlowDetector(BaseRule):
             return self._always_diverges(node.get("body"), depth + 1)
         return False
 
-    def _always_diverges_in_env(
-        self, node: Any, scope: _Scope, env: dict, depth: int = 0
-    ) -> bool:
+    def _always_diverges_in_env(self, node: Any, scope: _Scope, env: dict, depth: int = 0) -> bool:
+        if _STATIC_EVAL_THROW_KEY in env or _STATIC_EVAL_NO_NORMAL_KEY in env:
+            return True
         if depth > 50:
             self._depth_cap_hit = True
             return False
@@ -1471,7 +3592,30 @@ class TaintFlowDetector(BaseRule):
             return False
         scope = self._scope_for_node(node, scope)
         t = node.get("type")
-        if t in ("BlockStatement", "Program"):
+        if t == "ExpressionStatement":
+            expression = node.get("expression")
+            eval_call = self._eval_call_form(expression, scope, env)
+            if eval_call is None:
+                return False
+            _, argument_index = eval_call
+            arguments = expression.get("arguments") if isinstance(expression, dict) else None
+            argument = (
+                arguments[argument_index]
+                if isinstance(arguments, list)
+                and len(arguments) > argument_index
+                and isinstance(arguments[argument_index], dict)
+                and arguments[argument_index].get("type") != "SpreadElement"
+                else None
+            )
+            return (
+                self._eval_binding_analysis(
+                    argument,
+                    scope,
+                    env,
+                ).kind
+                == "invalid"
+            )
+        if t in ("BlockStatement", "Program", "StaticBlock"):
             return any(
                 self._always_diverges_in_env(statement, scope, env, depth + 1)
                 for statement in node.get("body", []) or []
@@ -1479,11 +3623,43 @@ class TaintFlowDetector(BaseRule):
         if t == "IfStatement":
             truth = self._const_truth(node.get("test"), scope, env)
             if truth is True:
-                return self._always_diverges_in_env(
-                    node.get("consequent"), scope, env, depth + 1
-                )
+                return self._always_diverges_in_env(node.get("consequent"), scope, env, depth + 1)
             if truth is False:
                 return self._always_diverges_in_env(node.get("alternate"), scope, env, depth + 1)
+        if t == "TryStatement":
+            finalizer = node.get("finalizer")
+            if isinstance(finalizer, dict) and self._always_diverges_in_env(
+                finalizer,
+                scope,
+                env,
+                depth + 1,
+            ):
+                return True
+            handler = node.get("handler")
+            handler_diverges = not isinstance(handler, dict) or (
+                self._always_diverges_in_env(
+                    handler.get("body"),
+                    scope,
+                    env,
+                    depth + 1,
+                )
+            )
+            return (
+                self._always_diverges_in_env(
+                    node.get("block"),
+                    scope,
+                    env,
+                    depth + 1,
+                )
+                and handler_diverges
+            )
+        if t in {"LabeledStatement", "WithStatement"}:
+            return self._always_diverges_in_env(
+                node.get("body"),
+                scope,
+                env,
+                depth + 1,
+            )
         return self._always_diverges(node, depth)
 
     def _has_own_loop_break(self, node: Any, depth: int = 0) -> bool:
@@ -1536,7 +3712,7 @@ class TaintFlowDetector(BaseRule):
         }
         if t in terminal:
             return {terminal[t]}
-        if t in ("Program", "BlockStatement"):
+        if t in ("Program", "BlockStatement", "StaticBlock"):
             outcomes = {"normal"}
             for statement in node.get("body", []) or []:
                 next_outcomes = outcomes - {"normal"}
@@ -1643,6 +3819,34 @@ class TaintFlowDetector(BaseRule):
                         return True
         return False
 
+    def _exec_class_initializers(
+        self,
+        node: dict,
+        scope: _Scope,
+        env: dict,
+        depth: int,
+    ) -> None:
+        """Execute class-definition-time expressions without running instance members."""
+        body = node.get("body") or {}
+        elements = body.get("body") if isinstance(body, dict) else []
+        # Class definition evaluates every computed key before any static initializer.
+        for element in elements or []:
+            if not isinstance(element, dict):
+                continue
+            element_scope = self._scope_for_node(element, scope)
+            key = element.get("key")
+            if element.get("computed") and isinstance(key, dict):
+                self._eval(key, element_scope, env, depth + 1)
+        # Static fields and blocks then execute in element order.
+        for element in elements or []:
+            if not isinstance(element, dict):
+                continue
+            element_scope = self._scope_for_node(element, scope)
+            if element.get("type") == "StaticBlock":
+                self._exec(element, element_scope, env, depth + 1)
+            elif element.get("type") == "PropertyDefinition" and element.get("static"):
+                self._eval(element.get("value"), element_scope, env, depth + 1)
+
     def _exec_declarator(self, d: dict, scope: _Scope, env: dict, depth: int) -> None:
         idn = d.get("id")
         init = d.get("init")
@@ -1707,6 +3911,23 @@ class TaintFlowDetector(BaseRule):
         if (
             idn.get("type") == "Identifier"
             and isinstance(init, dict)
+            and init.get("type") == "ClassExpression"
+        ):
+            class_marker = self._eval(init, scope, env, depth + 1)
+            self._assign_pattern(
+                idn,
+                (
+                    class_marker
+                    if isinstance(class_marker, dict)
+                    else {"label": _CLEAN_VALUE, "line": _line_of(init)}
+                ),
+                scope,
+                env,
+            )
+            return
+        if (
+            idn.get("type") == "Identifier"
+            and isinstance(init, dict)
             and init.get("type") in ("ObjectExpression", "ArrayExpression")
         ):
             binding = self._binding(idn["name"], scope)
@@ -1742,6 +3963,22 @@ class TaintFlowDetector(BaseRule):
                 "line": _line_of(d),
             }
             return
+        if idn.get("type") == "Identifier" and isinstance(init, dict):
+            raw_range = init.get("range")
+            intrinsic_value = (
+                self._static_intrinsic_values.get((raw_range[0], raw_range[1]))
+                if isinstance(raw_range, (list, tuple))
+                and len(raw_range) == 2
+                and all(isinstance(offset, int) for offset in raw_range)
+                else None
+            )
+            if intrinsic_value is not None:
+                env[self._binding(idn["name"], scope)] = {
+                    "label": _CONST_VALUE,
+                    "value": intrinsic_value,
+                    "line": _line_of(d),
+                }
+                return
         rt = self._eval(init, scope, env, depth)
         # DQ-T02: track `x = $(...)` / `jQuery(...)` (non-tainted selector) so a later x.val()/x.data()
         # is recognized as a jQuery form-input source. A tainted-arg $(...) keeps its taint via rt.
@@ -1830,6 +4067,8 @@ class TaintFlowDetector(BaseRule):
         return False
 
     def _current_conditions(self, env: dict | None = None) -> dict[_PathAtom, bool]:
+        if not self._path_state_seen and not self._path_conditions:
+            return {}
         current: dict[_PathAtom, bool] = {}
         invalidated: set[tuple[int, str]] = set()
         if env is not None:
@@ -1909,9 +4148,7 @@ class TaintFlowDetector(BaseRule):
         binding = self._binding(identifier.get("name", ""), scope)
         return ("strict_eq", *binding, *literal_key), required
 
-    def _condition_is_feasible(
-        self, condition: tuple[_PathAtom, bool] | None, env: dict
-    ) -> bool:
+    def _condition_is_feasible(self, condition: tuple[_PathAtom, bool] | None, env: dict) -> bool:
         if condition is None:
             return True
         atom, value = condition
@@ -1926,11 +4163,15 @@ class TaintFlowDetector(BaseRule):
     def _tag_current_conditions(self, info: dict | None, env: dict | None = None) -> dict | None:
         if info is None or info.get("label") in _STATE_LABELS:
             return info
+        if not self._path_state_seen and not self._path_conditions:
+            return info
         conditions = self._info_conditions(info)
         conditions.update(self._current_conditions(env))
         return {**info, "conditions": conditions} if conditions else info
 
     def _invalidate_path_condition(self, binding: tuple[int, str], env: dict) -> None:
+        if not self._path_state_seen and not self._path_conditions:
+            return
         for key, value in list(env.items()):
             if not isinstance(value, dict):
                 continue
@@ -1963,11 +4204,10 @@ class TaintFlowDetector(BaseRule):
                 "binding": binding,
             }
 
-    def _env_for_condition(
-        self, env: dict, condition: tuple[_PathAtom, bool] | None
-    ) -> dict:
+    def _env_for_condition(self, env: dict, condition: tuple[_PathAtom, bool] | None) -> dict:
         if condition is None:
             return dict(env)
+        self._path_state_seen = True
         atom, required = condition
         binding = self._path_atom_binding(atom)
         out = dict(env)
@@ -1999,6 +4239,79 @@ class TaintFlowDetector(BaseRule):
         keys = {key for branch in branch_envs for key in branch}
         merged: dict = {}
         for k in keys:
+            if isinstance(k, tuple) and len(k) == 2 and k[0] == "web-global-event-constructor":
+                event_name = k[1]
+                branch_values = [
+                    branch.get(k)
+                    or {
+                        "label": _EVENT_CONSTRUCTOR_REF,
+                        "name": event_name,
+                        "line": 0,
+                    }
+                    for branch in branch_envs
+                ]
+                if all(
+                    isinstance(value, dict)
+                    and value.get("label") == _EVENT_CONSTRUCTOR_REF
+                    and value.get("name") == event_name
+                    for value in branch_values
+                ):
+                    merged[k] = {
+                        "label": _EVENT_CONSTRUCTOR_REF,
+                        "name": event_name,
+                        "line": 0,
+                    }
+                else:
+                    # A constructor is native after a join only when every reachable branch
+                    # proves the same intrinsic. Divergent or unknown writes must stay killed.
+                    merged[k] = {"label": _CLEAN_VALUE, "line": 0}
+                continue
+            if isinstance(k, tuple) and k:
+                state_family = k[0]
+                native_value: dict[str, Any] | None = None
+                if state_family == "web-global-ajax" and len(k) == 2:
+                    native_value = self._ajax_native_marker(str(k[1]), 0)
+                elif state_family == "web-ajax-method" and len(k) == 4:
+                    root = (k[1], k[2])
+                    member = str(k[3]).lower()
+                    native_value = {
+                        "label": _AJAX_CALLABLE_REF,
+                        "kind": "axios_method",
+                        "method": member,
+                        "member": member,
+                        "receiver_root": root,
+                        "line": 0,
+                    }
+                elif state_family == "web-global-xhr-constructor" and len(k) == 2:
+                    native_value = {
+                        "label": _XHR_CONSTRUCTOR_REF,
+                        "name": str(k[1]),
+                        "line": 0,
+                    }
+                elif state_family == "web-xhr-method" and len(k) == 4:
+                    root = (k[1], k[2])
+                    method = str(k[3])
+                    native_value = {
+                        "label": _XHR_METHOD_REF,
+                        "method": method,
+                        "receiver_root": root,
+                        "line": 0,
+                    }
+                if native_value is not None:
+                    branch_values = [
+                        branch[k] if k in branch else native_value for branch in branch_envs
+                    ]
+                    expected = {key: value for key, value in native_value.items() if key != "line"}
+                    all_native = all(
+                        isinstance(value, dict)
+                        and all(value.get(key) == item for key, item in expected.items())
+                        for value in branch_values
+                    )
+                    # An implicit native on an untouched branch participates in the join. Any
+                    # reachable replacement keeps the slot killed; exact saved-native restores on
+                    # every branch reconstruct one canonical marker without line-number drift.
+                    merged[k] = native_value if all_native else {"label": _CLEAN_VALUE, "line": 0}
+                    continue
             branch_values = [branch.get(k) for branch in branch_envs]
             taints = [
                 value
@@ -2007,7 +4320,11 @@ class TaintFlowDetector(BaseRule):
             ]
             if not taints:
                 candidates = [value for value in branch_values if value is not None]
-                if len(candidates) == n and candidates and all(value == candidates[0] for value in candidates):
+                if (
+                    len(candidates) == n
+                    and candidates
+                    and all(value == candidates[0] for value in candidates)
+                ):
                     merged[k] = candidates[0]
                 continue
             v = taints[0]
@@ -2039,6 +4356,14 @@ class TaintFlowDetector(BaseRule):
         }
 
     def _assign_pattern(self, target: dict, rt: dict | None, scope: _Scope, env: dict) -> None:
+        event_name = self._global_event_constructor_name(target, scope, env)
+        if event_name:
+            env[self._event_constructor_slot(event_name)] = (
+                dict(rt)
+                if isinstance(rt, dict) and rt.get("label") == _EVENT_CONSTRUCTOR_REF
+                else {"label": _CLEAN_VALUE, "line": _line_of(target)}
+            )
+            return
         tt = target.get("type")
         if tt == "Identifier":
             key = self._binding(target["name"], scope)
@@ -2080,8 +4405,24 @@ class TaintFlowDetector(BaseRule):
         root = marker.get("root")
         return root if isinstance(root, tuple) and len(root) == 2 else binding
 
+    @classmethod
+    def _map_heap_key(cls, root: tuple[int, str], value: Any) -> tuple:
+        literal_key = cls._strict_literal_key(value)
+        if literal_key is None:
+            raise ValueError("Map state requires a primitive static key")
+        return ("heap", *root, "[[MapData]]", *literal_key)
+
     @staticmethod
     def _object_marker_for_root(root: tuple[int, str], env: dict) -> dict | None:
+        direct = env.get(root)
+        if (
+            isinstance(direct, dict)
+            and direct.get("label") == _OBJECT_REF
+            and direct.get("root") == root
+        ):
+            return direct
+        if direct is not None:
+            return None
         return next(
             (
                 marker
@@ -2138,9 +4479,7 @@ class TaintFlowDetector(BaseRule):
             values: list[dict | None] = []
             for element in node.get("elements", []) or []:
                 if not isinstance(element, dict):
-                    values.append(
-                        {"label": _CONST_VALUE, "value": None, "line": _line_of(node)}
-                    )
+                    values.append({"label": _CONST_VALUE, "value": None, "line": _line_of(node)})
                     continue
                 if element.get("type") == "SpreadElement":
                     spread = self._exact_iterable_values(
@@ -2285,12 +4624,40 @@ class TaintFlowDetector(BaseRule):
                 isinstance(state, dict)
                 and state.get("label") == _CONST_VALUE
                 and state.get("value") is None
+                and not state.get("null")
             )
             if is_undefined:
                 default = target.get("right")
-                info = self._eval(default, scope, env, depth) if isinstance(default, dict) else None
-                self._assign_pattern(left, info, scope, env)
-                return True
+                assigned = True
+                if isinstance(default, dict) and left.get("type") in {
+                    "ObjectPattern",
+                    "ArrayPattern",
+                }:
+                    assigned = self._assign_destructure(
+                        left,
+                        default,
+                        scope,
+                        env,
+                        depth + 1,
+                    )
+                else:
+                    info = (
+                        self._expression_value(default, scope, env, depth)
+                        if isinstance(default, dict)
+                        else None
+                    )
+                    self._assign_pattern(left, info, scope, env)
+                # An explicit but unresolved default is not evidence that a conventionally
+                # named parameter is a browser Event/DOM object. Keep an exact clean marker so
+                # dormant and direct-call analysis cannot fall back to name-only provenance.
+                for default_binding_name in self._pattern_names(left):
+                    binding = self._binding(default_binding_name, scope)
+                    if binding not in env:
+                        env[binding] = {
+                            "label": _CLEAN_VALUE,
+                            "line": _line_of(default),
+                        }
+                return assigned
             return self._assign_destructure(
                 left,
                 source,
@@ -2300,9 +4667,25 @@ class TaintFlowDetector(BaseRule):
                 heap_root=heap_root,
                 heap_path=heap_path,
             )
-        if tt == "Identifier":
+        if tt in {"Identifier", "MemberExpression"}:
             if heap_root is not None and heap_path:
-                info = env.get(("heap", heap_root[0], heap_root[1], *heap_path))
+                info = self._heap_path_value(
+                    heap_root,
+                    heap_path,
+                    env,
+                    _line_of(target),
+                )
+                if (
+                    info.get("label") == _CONST_VALUE
+                    and info.get("value") is None
+                    and isinstance(source, dict)
+                    and source.get("type")
+                    in {
+                        "ObjectExpression",
+                        "ArrayExpression",
+                    }
+                ):
+                    info = self._allocate_literal(source, scope, env, depth + 1)
             elif isinstance(source, dict) and source.get("label"):
                 info = source
             else:
@@ -2313,12 +4696,115 @@ class TaintFlowDetector(BaseRule):
             self._assign_pattern(target, None, scope, env)
             return False
 
+        special_source: dict[str, Any] | None = None
+        if isinstance(source, dict) and source.get("label") in {
+            _AJAX_CALLABLE_REF,
+            _BROWSER_GLOBAL_REF,
+            _DOCUMENT_REF,
+            "location",
+        }:
+            special_source = source
+        elif (
+            tt == "ObjectPattern"
+            and isinstance(source, dict)
+            and source.get("type") in {"Identifier", "MemberExpression"}
+        ):
+            candidate = self._eval(source, scope, env, depth + 1)
+            if isinstance(candidate, dict) and candidate.get("label") in {
+                _AJAX_CALLABLE_REF,
+                _BROWSER_GLOBAL_REF,
+                _DOCUMENT_REF,
+                "location",
+            }:
+                special_source = candidate
+        if tt == "ObjectPattern" and special_source is not None:
+            recognized = False
+            assignments: list[tuple[dict, dict[str, Any] | None]] = []
+            for prop in target.get("properties", []) or []:
+                if not isinstance(prop, dict) or prop.get("type") == "RestElement":
+                    continue
+                name = self._pattern_property_name(prop)
+                child = prop.get("value") or {}
+                value: dict[str, Any] | None = None
+                if isinstance(name, str):
+                    normalized = name.lower()
+                    if special_source.get("label") == _BROWSER_GLOBAL_REF:
+                        if normalized in {"axios", "fetch"}:
+                            value = self._ajax_global_value(
+                                normalized,
+                                source,
+                                scope,
+                                env,
+                            )
+                            recognized = True
+                        elif normalized == "location":
+                            value = {
+                                "label": "location",
+                                "line": _line_of(prop),
+                                "step": (f"{special_source.get('host')}.location"),
+                            }
+                            recognized = True
+                        elif normalized == "document":
+                            value = {
+                                "label": _DOCUMENT_REF,
+                                "line": _line_of(prop),
+                                "step": (f"{special_source.get('host')}.document"),
+                            }
+                            recognized = True
+                    elif special_source.get("label") == _DOCUMENT_REF:
+                        if normalized in {
+                            "cookie",
+                            "documenturi",
+                            "location",
+                            "referrer",
+                            "url",
+                        }:
+                            value = {
+                                "label": "location",
+                                "line": _line_of(prop),
+                                "step": f"document.{name}",
+                            }
+                            recognized = True
+                    elif special_source.get("label") == "location":
+                        recognized = True
+                        if normalized in _LOCATION_DATA_PROPS:
+                            value = {
+                                **special_source,
+                                "line": _line_of(prop),
+                                "step": f".{normalized}",
+                                "loc_prop": normalized,
+                            }
+                    else:
+                        value = self._ajax_member_from_marker(
+                            special_source,
+                            normalized,
+                            env,
+                            line=_line_of(prop),
+                        )
+                        recognized = recognized or value is not None
+                assignments.append((child, value))
+            if recognized:
+                for child, value in assignments:
+                    self._assign_destructure(
+                        child,
+                        value,
+                        scope,
+                        env,
+                        depth + 1,
+                    )
+                return True
+
         if heap_root is None and isinstance(source, dict) and source.get("label") == _OBJECT_REF:
             candidate = source.get("root")
             heap_root = candidate if isinstance(candidate, tuple) else None
-        if heap_root is None and isinstance(source, dict) and source.get("type") in (
-            "ObjectExpression",
-            "ArrayExpression",
+        if (
+            heap_root is None
+            and isinstance(source, dict)
+            and source.get("type")
+            in (
+                "ObjectExpression",
+                "ArrayExpression",
+            )
         ):
             marker = self._allocate_literal(source, scope, env, depth + 1)
             candidate = marker.get("root")
@@ -2383,6 +4869,26 @@ class TaintFlowDetector(BaseRule):
                     self._assign_pattern(child, None, scope, env)
                     continue
                 excluded.add(name)
+                if (
+                    isinstance(source, dict)
+                    and source.get("label") == _OBJECT_REF
+                    and source.get("web_api") == "event"
+                    and name.lower() in {"target", "currenttarget"}
+                ):
+                    self._assign_destructure(
+                        child,
+                        {
+                            "label": _OBJECT_REF,
+                            "root": self._new_heap_root(),
+                            "container": "object",
+                            "web_api": "dom_element",
+                            "line": _line_of(child),
+                        },
+                        scope,
+                        env,
+                        depth + 1,
+                    )
+                    continue
                 self._assign_destructure(
                     child,
                     literal_values.get(name),
@@ -2444,6 +4950,13 @@ class TaintFlowDetector(BaseRule):
 
     @staticmethod
     def _clear_heap_root(env: dict, root: tuple[int, str]) -> None:
+        direct = env.get(root)
+        if not (
+            isinstance(direct, dict)
+            and direct.get("label") == _OBJECT_REF
+            and direct.get("root") == root
+        ):
+            return
         for key in list(env):
             if isinstance(key, tuple) and len(key) >= 4 and key[0] == "heap" and key[1:3] == root:
                 env.pop(key, None)
@@ -2452,9 +4965,7 @@ class TaintFlowDetector(BaseRule):
         self._allocation_seq += 1
         return -1, f"allocation:{self._allocation_seq}"
 
-    def _allocate_literal(
-        self, node: dict, scope: _Scope, env: dict, depth: int
-    ) -> dict[str, Any]:
+    def _allocate_literal(self, node: dict, scope: _Scope, env: dict, depth: int) -> dict[str, Any]:
         root = self._new_heap_root()
         marker: dict[str, Any] = {
             "label": _OBJECT_REF,
@@ -2470,11 +4981,31 @@ class TaintFlowDetector(BaseRule):
         self, node: dict, scope: _Scope, env: dict, depth: int
     ) -> dict | None:
         callee = node.get("callee") or {}
-        if callee.get("type") != "Identifier":
+        event_constructor = self._event_constructor_value(callee, scope, env)
+        xhr_candidate, xhr_constructor = self._xhr_constructor_candidate(
+            callee,
+            scope,
+            env,
+        )
+        intrinsic_name = (
+            str(event_constructor.get("name") or "Event")
+            if isinstance(event_constructor, dict)
+            else str(xhr_constructor.get("name") or "XMLHttpRequest")
+            if isinstance(xhr_constructor, dict)
+            else ""
+            if xhr_candidate
+            else self._intrinsic_constructor_name(callee, scope)
+        )
+        if event_constructor is None and intrinsic_name in _EVENT_CONSTRUCTOR_NAMES:
+            intrinsic_name = ""
+        if callee.get("type") == "Identifier":
+            class_name = callee.get("name") or ""
+        elif intrinsic_name:
+            class_name = intrinsic_name
+        else:
             for argument in node.get("arguments", []) or []:
                 self._eval(argument, scope, env, depth + 1)
             return None
-        class_name = callee.get("name") or ""
         argument_values: list[dict | None] = []
         for argument in node.get("arguments", []) or []:
             if isinstance(argument, dict) and argument.get("type") == "SpreadElement":
@@ -2489,7 +5020,7 @@ class TaintFlowDetector(BaseRule):
                 if isinstance(argument, dict)
                 else None
             )
-        if class_name == "Function" and scope.resolve("Function") is None:
+        if intrinsic_name == "Function":
             for argument, value in zip(
                 node.get("arguments", []) or [], argument_values, strict=False
             ):
@@ -2501,10 +5032,65 @@ class TaintFlowDetector(BaseRule):
         marker: dict[str, Any] = {
             "label": _OBJECT_REF,
             "root": root,
-            "container": "object",
+            "container": "map" if intrinsic_name == "Map" else "object",
             "class_name": class_name,
             "line": _line_of(node),
         }
+        if intrinsic_name in {
+            "HTMLIFrameElement",
+            "HTMLElement",
+            "Image",
+        }:
+            marker["web_api"] = "dom_element"
+            return marker
+        if intrinsic_name in _EVENT_CONSTRUCTOR_NAMES:
+            marker["web_api"] = "event"
+            return marker
+        if intrinsic_name == "Range":
+            marker["web_api"] = "range"
+            return marker
+        if intrinsic_name in {"XMLHttpRequest", "XDomainRequest"}:
+            marker["web_api"] = "xhr"
+            env[("heap-meta", *root, "xhr_instance")] = True
+            return marker
+        if intrinsic_name in {"URL", "URLSearchParams"}:
+            marker["web_api"] = "url" if intrinsic_name == "URL" else "url_search_params"
+            initial = argument_values[0] if argument_values else None
+            if isinstance(initial, dict):
+                inherited = initial.get("value_taint")
+                if isinstance(inherited, dict):
+                    marker["value_taint"] = dict(inherited)
+                elif initial.get("label") not in _STATE_LABELS:
+                    marker["value_taint"] = dict(initial)
+            return marker
+        if intrinsic_name == "Map":
+            entries = argument_values[0] if argument_values else None
+            entries_root = (
+                entries.get("root")
+                if isinstance(entries, dict)
+                and entries.get("label") == _OBJECT_REF
+                and entries.get("container") == "array"
+                and isinstance(entries.get("root"), tuple)
+                else None
+            )
+            if isinstance(entries_root, tuple):
+                for index in range(self._array_length(entries_root, env)):
+                    key_info = env.get(("heap", *entries_root, str(index), "0"))
+                    if not isinstance(key_info, dict) or key_info.get("label") != _CONST_VALUE:
+                        continue
+                    key = key_info.get("value")
+                    if self._strict_literal_key(key) is None:
+                        continue
+                    value = env.get(("heap", *entries_root, str(index), "1"))
+                    env[self._map_heap_key(root, key)] = dict(
+                        value
+                        if isinstance(value, dict)
+                        else {
+                            "label": _CLEAN_VALUE,
+                            "line": _line_of(node),
+                        }
+                    )
+            return marker
         class_methods = self._class_methods.get(binding, {})
         prototype_methods = self._prototype_methods.get(binding, {})
         methods = {**class_methods, **prototype_methods}
@@ -2566,6 +5152,7 @@ class TaintFlowDetector(BaseRule):
                 and value.get("type")
                 in ("FunctionExpression", "ArrowFunctionExpression", "FunctionDeclaration")
             ):
+                self._callable_property_names[id(value)] = name
                 method_name = name.lower()
                 kind = prop.get("kind") or "init"
                 if kind == "get":
@@ -2696,7 +5283,11 @@ class TaintFlowDetector(BaseRule):
                     name_value = key_node.get("name") or key_node.get("value")
                     known = isinstance(name_value, (str, int)) and not isinstance(name_value, bool)
                 value = prop.get("value")
-                if not known or not isinstance(name_value, (str, int)) or isinstance(name_value, bool):
+                if (
+                    not known
+                    or not isinstance(name_value, (str, int))
+                    or isinstance(name_value, bool)
+                ):
                     self._eval(value, scope, env, depth + 1)
                     continue
                 store((*prefix, str(name_value)), value)
@@ -2757,6 +5348,8 @@ class TaintFlowDetector(BaseRule):
     def _eval(self, node: Any, scope: _Scope, env: dict, depth: int) -> dict | None:
         if not isinstance(node, dict):
             return None
+        if _STATIC_EVAL_THROW_KEY in env:
+            return None
         if depth > _MAX_DEPTH:
             self._depth_cap_hit = True
             return None
@@ -2772,6 +5365,52 @@ class TaintFlowDetector(BaseRule):
         if t == "ThisExpression":
             return env.get(self._binding("this", scope))
         if t == "Identifier":
+            name = node.get("name") or ""
+            if (
+                name == "location"
+                and self._global_identifier(name, scope)
+                and not self._direct_eval_shadows(name, scope, env)
+            ):
+                return {
+                    "label": "location",
+                    "line": _line_of(node),
+                    "step": "location",
+                }
+            if self._global_event_constructor_name(node, scope, env):
+                return self._event_constructor_value(node, scope, env)
+            xhr_candidate, xhr_constructor = self._xhr_constructor_candidate(
+                node,
+                scope,
+                env,
+            )
+            if xhr_candidate:
+                return xhr_constructor
+            if str(name) in _BROWSER_GLOBAL_IDENTIFIERS and self._global_identifier(
+                str(name), scope
+            ):
+                return {
+                    "label": _BROWSER_GLOBAL_REF,
+                    "host": str(name),
+                    "line": _line_of(node),
+                }
+            if (
+                name == "document"
+                and self._global_identifier(name, scope)
+                and not self._direct_eval_shadows(
+                    name,
+                    scope,
+                    env,
+                    include_unresolved=False,
+                )
+            ):
+                return {
+                    "label": _DOCUMENT_REF,
+                    "line": _line_of(node),
+                    "step": "document",
+                }
+            ajax_callable = self._ajax_identifier_value(node, scope, env)
+            if ajax_callable is not None:
+                return ajax_callable
             binding = self._binding(node.get("name", ""), scope)
             info = env.get(binding)
             if info is None:
@@ -2809,7 +5448,8 @@ class TaintFlowDetector(BaseRule):
                 None
                 if (
                     info
-                    and info.get("label") in (
+                    and info.get("label")
+                    in (
                         _READER_OBJ,
                         _JQUERY_OBJ,
                         _CONST_VALUE,
@@ -2822,6 +5462,21 @@ class TaintFlowDetector(BaseRule):
             return self._eval_assign(node, scope, env, depth)
         if t == "MemberExpression":
             return self._eval_member(node, scope, env, depth)
+        if t == "ClassExpression":
+            super_class = node.get("superClass")
+            marker = self._event_constructor_value(
+                super_class,
+                scope,
+                env,
+            )
+            if isinstance(super_class, dict):
+                self._eval(super_class, scope, env, depth + 1)
+            self._exec_class_initializers(node, scope, env, depth + 1)
+            return (
+                {**marker, "line": _line_of(node)}
+                if isinstance(marker, dict)
+                else {"label": _CLEAN_VALUE, "line": _line_of(node)}
+            )
         if t == "AwaitExpression":
             awaited = self._promise_state(
                 node.get("argument"),
@@ -2835,9 +5490,7 @@ class TaintFlowDetector(BaseRule):
             if isinstance(awaited, dict) and awaited.get("label") == _PROMISE_REF:
                 if awaited.get("rejected"):
                     rejected_value = awaited.get("rejected_value")
-                    rejected_info = (
-                        rejected_value if isinstance(rejected_value, dict) else None
-                    )
+                    rejected_info = rejected_value if isinstance(rejected_value, dict) else None
                     self._capture_exception_state(
                         env,
                         approximate=bool(awaited.get("fulfilled")),
@@ -2869,11 +5522,31 @@ class TaintFlowDetector(BaseRule):
             return None
         if t == "UnaryExpression":
             argument = node.get("argument") or {}
-            self._eval(argument, scope, env, depth)
             if node.get("operator") == "delete" and argument.get("type") == "MemberExpression":
-                key = self._heap_key(argument, scope, env)
+                target = self._resolve_write_target(argument, scope, env, depth)
+                self._write_ajax_target(
+                    target,
+                    None,
+                    env,
+                    guaranteed=False,
+                )
+                self._write_xhr_target(
+                    target,
+                    None,
+                    env,
+                    guaranteed=False,
+                )
+                event_name = target.global_event_constructor
+                if event_name:
+                    env[self._event_constructor_slot(event_name)] = {
+                        "label": _CLEAN_VALUE,
+                        "line": _line_of(node),
+                    }
+                key = target.heap_key
                 if key is not None:
                     env.pop(key, None)
+            else:
+                self._eval(argument, scope, env, depth)
             return None
         if t == "BinaryExpression":
             if node.get("operator") == "+":
@@ -2909,9 +5582,7 @@ class TaintFlowDetector(BaseRule):
                         self._path_conditions.append({left_condition[0]: left_condition[1]})
                     try:
                         left = self._tag_current_conditions(
-                            self._expression_value(
-                                node.get("consequent"), scope, env_left, depth
-                            ),
+                            self._expression_value(node.get("consequent"), scope, env_left, depth),
                             env_left,
                         )
                     finally:
@@ -2922,9 +5593,7 @@ class TaintFlowDetector(BaseRule):
                         self._path_conditions.append({right_condition[0]: right_condition[1]})
                     try:
                         right = self._tag_current_conditions(
-                            self._expression_value(
-                                node.get("alternate"), scope, env_right, depth
-                            ),
+                            self._expression_value(node.get("alternate"), scope, env_right, depth),
                             env_right,
                         )
                     finally:
@@ -2946,13 +5615,18 @@ class TaintFlowDetector(BaseRule):
             left = self._expression_value(left_node, scope, env, depth)
             op = node.get("operator")
             known, value = self._const_value(left_node, scope, env)
-            if not known and isinstance(left, dict) and left.get("label") in {
-                _OBJECT_REF,
-                _FUNCTION_REF,
-                _PROMISE_REF,
-                _GENERATOR_REF,
-                _SANITIZER_REF,
-            }:
+            if (
+                not known
+                and isinstance(left, dict)
+                and left.get("label")
+                in {
+                    _OBJECT_REF,
+                    _FUNCTION_REF,
+                    _PROMISE_REF,
+                    _GENERATOR_REF,
+                    _SANITIZER_REF,
+                }
+            ):
                 known, value = True, left
             if op == "??":
                 if known and value is not None:
@@ -2984,9 +5658,7 @@ class TaintFlowDetector(BaseRule):
             self._approx += 1
             try:
                 if execute_condition is not None:
-                    self._path_conditions.append(
-                        {execute_condition[0]: execute_condition[1]}
-                    )
+                    self._path_conditions.append({execute_condition[0]: execute_condition[1]})
                 try:
                     right = self._tag_current_conditions(
                         self._eval(node.get("right"), scope, right_env, depth), right_env
@@ -3055,27 +5727,203 @@ class TaintFlowDetector(BaseRule):
                         self._eval(it, scope, env, depth)
         return None
 
-    def _eval_member(self, node: dict, scope: _Scope, env: dict, depth: int) -> dict | None:
+    def _eval_member(
+        self,
+        node: dict,
+        scope: _Scope,
+        env: dict,
+        depth: int,
+        resolved_target: _ResolvedWriteTarget | None = None,
+    ) -> dict | None:
+        resolved_property = (
+            resolved_target.member
+            if resolved_target is not None
+            else self._resolved_property_name(node, scope, env)
+        )
+        if resolved_target is not None and resolved_target.global_event_constructor:
+            event_name = resolved_target.global_event_constructor
+            event_marker = env.get(self._event_constructor_slot(event_name))
+            event_constructor = (
+                {
+                    "label": _EVENT_CONSTRUCTOR_REF,
+                    "name": event_name,
+                    "line": _line_of(node),
+                }
+                if event_marker is None
+                else event_marker
+                if isinstance(event_marker, dict)
+                and event_marker.get("label") == _EVENT_CONSTRUCTOR_REF
+                else None
+            )
+        else:
+            event_constructor = self._event_constructor_value(node, scope, env)
+        if event_constructor is not None:
+            return event_constructor
+        if resolved_target is not None and resolved_target.xhr_global_name:
+            xhr_name = resolved_target.xhr_global_name
+            xhr_marker = env.get(self._xhr_constructor_slot(xhr_name))
+            xhr_candidate = True
+            xhr_constructor = (
+                {
+                    "label": _XHR_CONSTRUCTOR_REF,
+                    "name": xhr_name,
+                    "line": _line_of(node),
+                }
+                if xhr_marker is None
+                else dict(xhr_marker)
+                if isinstance(xhr_marker, dict) and xhr_marker.get("label") == _XHR_CONSTRUCTOR_REF
+                else None
+            )
+        else:
+            xhr_candidate, xhr_constructor = self._xhr_constructor_candidate(
+                node,
+                scope,
+                env,
+            )
+        if xhr_candidate:
+            return xhr_constructor
         obj = node.get("object")
         base = (
-            None
-            if isinstance(obj, dict) and obj.get("type") in ("ObjectExpression", "ArrayExpression")
-            else self._eval(obj, scope, env, depth)
+            resolved_target.owner_value
+            if resolved_target is not None
+            else (
+                None
+                if isinstance(obj, dict)
+                and obj.get("type") in ("ObjectExpression", "ArrayExpression")
+                else self._eval(obj, scope, env, depth)
+            )
         )
         property_node = node.get("property") or {}
-        if node.get("computed"):
+        if node.get("computed") and resolved_target is None:
             self._eval(property_node, scope, env, depth)
+        object_base = (
+            resolved_target.owner_marker
+            if resolved_target is not None
+            else (
+                base
+                if isinstance(base, dict) and base.get("label") == _OBJECT_REF
+                else (
+                    self._object_marker(obj, scope, env, depth)
+                    if isinstance(obj, dict) and obj.get("type") == "Identifier"
+                    else None
+                )
+            )
+        )
         if (
-            isinstance(obj, dict)
-            and obj.get("type") == "Super"
-            and not node.get("computed")
+            isinstance(base, dict)
+            and base.get("label") == _BROWSER_GLOBAL_REF
+            and resolved_property in {"axios", "fetch"}
         ):
+            return self._ajax_global_value(
+                resolved_property,
+                node,
+                scope,
+                env,
+            )
+        if isinstance(base, dict) and base.get("label") == _AJAX_CALLABLE_REF:
+            ajax_member = self._ajax_member_from_marker(
+                base,
+                resolved_property,
+                env,
+                line=_line_of(node),
+            )
+            if ajax_member is not None:
+                return ajax_member
+            return None
+        if resolved_property in {"body", "documentelement"} and self._is_global_document_expr(
+            obj, scope, env
+        ):
+            return {
+                "label": _OBJECT_REF,
+                "root": self._binding("document", scope),
+                "container": "object",
+                "web_api": "dom_element",
+                "line": _line_of(node),
+            }
+        if isinstance(object_base, dict):
+            web_api = object_base.get("web_api")
+            if web_api in {"event", "xhr_event"} and resolved_property in {
+                "target",
+                "currenttarget",
+            }:
+                event_root = object_base.get("root")
+                xhr_target_root = object_base.get("event_target_root")
+                if web_api == "xhr_event" and isinstance(xhr_target_root, tuple):
+                    return {
+                        "label": _OBJECT_REF,
+                        "root": xhr_target_root,
+                        "container": "object",
+                        "web_api": "xhr",
+                        "line": _line_of(node),
+                    }
+                return {
+                    "label": _OBJECT_REF,
+                    "root": (
+                        event_root if isinstance(event_root, tuple) else self._new_heap_root()
+                    ),
+                    "container": "object",
+                    "web_api": "dom_element",
+                    "line": _line_of(node),
+                }
+            if web_api == "dom_element" and resolved_property in {"value", "files"}:
+                return {
+                    "label": "dom_input",
+                    "line": _line_of(node),
+                    "step": f"DOM element .{resolved_property}",
+                }
+            xhr_root = object_base.get("root")
+            is_xhr = web_api == "xhr" or self._xhr_instance(xhr_root, env)
+            if is_xhr and isinstance(xhr_root, tuple):
+                xhr_method = self._xhr_method_value(
+                    xhr_root,
+                    resolved_property,
+                    env,
+                    line=_line_of(node),
+                )
+                if xhr_method is not None:
+                    return xhr_method
+            if (
+                is_xhr
+                and resolved_property in _RESPONSE_MEMBERS
+                and isinstance(xhr_root, tuple)
+                and (
+                    env.get(("heap-meta", *xhr_root, "xhr_sync_sent")) is True
+                    or env.get(("heap-meta", *xhr_root, "xhr_listener_active")) is True
+                )
+            ):
+                return {
+                    "label": "ajax_response",
+                    "line": _line_of(node),
+                    "step": f"XMLHttpRequest .{resolved_property}",
+                }
+            if web_api in {"url", "url_search_params"}:
+                value_taint = object_base.get("value_taint")
+                if web_api == "url" and resolved_property == "searchparams":
+                    marker = dict(object_base)
+                    marker["web_api"] = "url_search_params"
+                    marker["line"] = _line_of(node)
+                    return marker
+                if isinstance(value_taint, dict) and resolved_property in {
+                    "hash",
+                    "host",
+                    "hostname",
+                    "href",
+                    "origin",
+                    "pathname",
+                    "port",
+                    "protocol",
+                    "search",
+                }:
+                    return {**value_taint, "step": f"URL .{resolved_property}"}
+        if isinstance(obj, dict) and obj.get("type") == "Super" and not node.get("computed"):
             owner = self._current_class_owner(scope)
             parent = self._class_supers.get(owner[0]) if owner is not None else None
             if owner is not None and parent is not None:
                 getters = (
-                    self._static_class_getters if owner[1] else self._class_getters
-                ).get(parent, {}).get(_prop_name(node), [])
+                    (self._static_class_getters if owner[1] else self._class_getters)
+                    .get(parent, {})
+                    .get(resolved_property, [])
+                )
                 if len(getters) == 1:
                     this_root = self._current_this_root(scope, env)
                     if owner[1] or this_root is None:
@@ -3100,18 +5948,16 @@ class TaintFlowDetector(BaseRule):
                     if resolved:
                         return getter_value
                 methods = (
-                    self._static_class_methods if owner[1] else self._class_methods
-                ).get(parent, {}).get(_prop_name(node), [])
+                    (self._static_class_methods if owner[1] else self._class_methods)
+                    .get(parent, {})
+                    .get(resolved_property, [])
+                )
                 if len(methods) == 1:
                     return self._function_value(methods[0], env)
-        if (
-            isinstance(obj, dict)
-            and obj.get("type") == "Identifier"
-            and not node.get("computed")
-        ):
+        if isinstance(obj, dict) and obj.get("type") == "Identifier" and not node.get("computed"):
             static_getters = self._static_class_getters.get(
                 self._binding(obj.get("name", ""), scope), {}
-            ).get(_prop_name(node), [])
+            ).get(resolved_property, [])
             if len(static_getters) == 1:
                 resolved, getter_value = self._run_callback_result(
                     static_getters[0],
@@ -3125,7 +5971,7 @@ class TaintFlowDetector(BaseRule):
                     return getter_value
             static_methods = self._static_class_methods.get(
                 self._binding(obj.get("name", ""), scope), {}
-            ).get(_prop_name(node), [])
+            ).get(resolved_property, [])
             if len(static_methods) == 1:
                 return self._function_value(static_methods[0], env)
         if (
@@ -3134,9 +5980,7 @@ class TaintFlowDetector(BaseRule):
             and isinstance(base.get("root"), tuple)
         ):
             direct_root = base["root"]
-            direct_getters = self._instance_getters.get(direct_root, {}).get(
-                _prop_name(node), []
-            )
+            direct_getters = self._instance_getters.get(direct_root, {}).get(resolved_property, [])
             if len(direct_getters) == 1:
                 resolved, getter_value = self._run_callback_result(
                     direct_getters[0],
@@ -3149,12 +5993,14 @@ class TaintFlowDetector(BaseRule):
                 )
                 if resolved:
                     return getter_value
-            direct_methods = self._instance_methods.get(direct_root, {}).get(
-                _prop_name(node), []
-            )
+            direct_methods = self._instance_methods.get(direct_root, {}).get(resolved_property, [])
             if len(direct_methods) == 1:
                 return self._function_value(direct_methods[0], env)
-        heap_key = self._heap_key(node, scope, env)
+        heap_key = (
+            resolved_target.heap_key
+            if resolved_target is not None
+            else self._heap_key(node, scope, env)
+        )
         if heap_key is not None and len(heap_key) == 4:
             root = (heap_key[1], heap_key[2])
             getters = self._instance_getters.get(root, {}).get(str(heap_key[3]).lower(), [])
@@ -3173,24 +6019,40 @@ class TaintFlowDetector(BaseRule):
         if heap_key is not None and heap_key in env:
             heap_value = env[heap_key]
             return heap_value if isinstance(heap_value, dict) else None
-        if not (isinstance(base, dict) and base.get("label") == _OBJECT_REF) and heap_key is not None:
+        if (
+            not (isinstance(base, dict) and base.get("label") == _OBJECT_REF)
+            and heap_key is not None
+        ):
             root = (heap_key[1], heap_key[2])
-            root_marker = self._object_marker_for_root(root, env)
-            if isinstance(root_marker, dict) and root_marker.get("label") == _OBJECT_REF:
+            # `_heap_key` already follows an identifier's object-reference alias. If evaluating
+            # that base did not produce an object, only its direct root can justify materializing
+            # a descendant; scanning unrelated bindings here makes ordinary global members
+            # (`location.hash`, `document.body`) quadratic.
+            root_marker = env.get(root)
+            if (
+                isinstance(root_marker, dict)
+                and root_marker.get("label") == _OBJECT_REF
+                and root_marker.get("root") == root
+            ):
                 return self._heap_path_value(
                     root,
                     tuple(str(part) for part in heap_key[3:]),
                     env,
                     _line_of(node),
                 )
-        if node.get("computed"):
+        if resolved_target is not None:
+            property_value = resolved_target.property_value
+        elif node.get("computed"):
             known_property, property_value = self._const_value(property_node, scope, env)
             if not known_property:
                 property_value = None
         else:
             property_value = property_node.get("name")
-        if isinstance(obj, dict) and obj.get("type") == "ObjectExpression" and isinstance(
-            property_value, (str, int)
+        exact_property = property_value if isinstance(property_value, str) else ""
+        if (
+            isinstance(obj, dict)
+            and obj.get("type") == "ObjectExpression"
+            and isinstance(property_value, (str, int))
         ):
             for candidate in reversed(obj.get("properties", []) or []):
                 if not isinstance(candidate, dict):
@@ -3218,11 +6080,7 @@ class TaintFlowDetector(BaseRule):
         ):
             root = base["root"]
             prefix = base.get("path")
-            path = (
-                tuple(str(part) for part in prefix)
-                if isinstance(prefix, tuple)
-                else ()
-            )
+            path = tuple(str(part) for part in prefix) if isinstance(prefix, tuple) else ()
             path = (*path, str(property_value))
             value = env.get(("heap", *root, *path))
             if isinstance(value, dict):
@@ -3243,8 +6101,41 @@ class TaintFlowDetector(BaseRule):
                     "line": _line_of(node),
                 }
             return None
-        prop = _prop_name(node)
+        prop = resolved_property
         if base is not None:
+            if (
+                base.get("label") == _BROWSER_GLOBAL_REF
+                and prop == "location"
+                and exact_property == "location"
+            ):
+                host = base.get("host")
+                return {
+                    "label": "location",
+                    "line": _line_of(node),
+                    "step": f"{host}.location",
+                }
+            if (
+                base.get("label") == _BROWSER_GLOBAL_REF
+                and prop == "document"
+                and exact_property == "document"
+            ):
+                host = base.get("host")
+                return {
+                    "label": _DOCUMENT_REF,
+                    "line": _line_of(node),
+                    "step": f"{host}.document",
+                }
+            if base.get("label") == _DOCUMENT_REF:
+                if (
+                    prop in {"cookie", "documenturi", "location", "referrer", "url"}
+                    and exact_property.lower() == prop
+                ):
+                    return {
+                        "label": "location",
+                        "line": _line_of(node),
+                        "step": f"document.{exact_property}",
+                    }
+                return {**base, "step": f".{exact_property or prop}"}
             if base.get("label") == _ITERATOR_RESULT_REF:
                 value = base.get("value")
                 if prop == "value":
@@ -3265,51 +6156,54 @@ class TaintFlowDetector(BaseRule):
             # carry which URL component is read (hash/search/href vs pathname/origin) so the
             # navigation sink can suppress same-origin redirects.
             if base.get("label") == "location":
+                if exact_property != prop:
+                    return None
+                if prop not in _LOCATION_DATA_PROPS:
+                    return None
                 return {**base, "step": f".{prop}", "loc_prop": prop}
             return {**base, "step": f".{prop}"}
         if prop in _RESPONSE_MEMBERS:
             if base is not None:
                 return {**base, "label": "ajax_response", "step": f".{prop}"}
-        member_root = _member_root_name(node)
-        if member_root == "location":
+        if self._is_global_location_expr(node, scope, env):
             return {
                 "label": "location",
                 "line": _line_of(node),
-                "step": "location.*",
-                "loc_prop": prop,
+                "step": "location",
             }
-        # window.location / document.location / self.location ... -- the dominant real-world spelling
-        # that `_member_root_name` (deepest-identifier) otherwise roots at window/document and misses.
-        if prop == "location" and member_root in _LOCATION_HOSTS:
-            return {
-                "label": "location",
-                "line": _line_of(node),
-                "step": f"{member_root}.location",
-            }
-        if member_root == "document" and prop in ("cookie", "url", "documenturi", "referrer"):
+        if exact_property in {
+            "cookie",
+            "URL",
+            "documentURI",
+            "referrer",
+        } and self._is_global_document_expr(obj, scope, env):
             return {"label": "location", "line": _line_of(node), "step": "document.*"}
-        # e.target.value / e.target.files inside an event handler are DOM input -- but only when the
-        # chain roots at an EVENT object (DQ-T02: model.target.value / config.settings.target.value /
-        # a plain `const target = getConfig()` are NOT user input, they were false-positive sources).
-        if (
-            prop in ("value", "files")
-            and isinstance(obj, dict)
-            and _prop_name(obj) == "target"
-            and _member_root_name(obj) in _EVENT_NAMES
-        ):
-            return {"label": "dom_input", "line": _line_of(node), "step": f"e.target.{prop}"}
-        # A destructured handler param -- `({target}) => target.value` -- binds `target` directly to
-        # the event's EventTarget; `.value`/`.files` on that binding is DOM input. Scope-resolved via
-        # `_binding` so an inner shadow does not leak (FU-T02SEED). Declarator/member `target`s (the
-        # DQ-T02 FP locks) are NOT in `_event_param_bindings`, so they stay non-sources.
-        if (
-            prop in ("value", "files")
-            and isinstance(obj, dict)
-            and obj.get("type") == "Identifier"
-            and self._binding(obj.get("name", ""), scope) in self._event_param_bindings
-        ):
-            return {"label": "dom_input", "line": _line_of(node), "step": f"target.{prop}"}
         return None
+
+    def _read_resolved_write_target(
+        self,
+        target: _ResolvedWriteTarget,
+        scope: _Scope,
+        env: dict,
+        depth: int,
+    ) -> dict | None:
+        if target.node.get("type") != "MemberExpression":
+            return self._eval(target.node, scope, env, depth)
+        if depth > _MAX_DEPTH:
+            self._depth_cap_hit = True
+            return None
+        self._work += 1
+        if self._work > _MAX_WORK:
+            self._work_cap_hit = True
+            return None
+        scope = self._scope_for_node(target.node, scope)
+        return self._eval_member(
+            target.node,
+            scope,
+            env,
+            depth,
+            resolved_target=target,
+        )
 
     def _eval_assign(self, node: dict, scope: _Scope, env: dict, depth: int) -> dict | None:
         left = node.get("left") or {}
@@ -3337,24 +6231,49 @@ class TaintFlowDetector(BaseRule):
                     env,
                     depth,
                 )
-            return None
+                return None
         if not isinstance(right, dict):
             return None
-        if left.get("type") == "MemberExpression":
-            self._eval(left.get("object"), scope, env, depth)
-            if left.get("computed"):
-                self._eval(left.get("property"), scope, env, depth)
+        target = self._resolve_write_target(left, scope, env, depth)
         operator = node.get("operator")
+        global_event_constructor = target.global_event_constructor
+        event_slot = (
+            self._event_constructor_slot(global_event_constructor)
+            if global_event_constructor
+            else None
+        )
+        if event_slot is not None and operator in {"||=", "??="}:
+            current_event_constructor = env.get(event_slot)
+            if current_event_constructor is None or (
+                isinstance(current_event_constructor, dict)
+                and current_event_constructor.get("label") == _EVENT_CONSTRUCTOR_REF
+            ):
+                # Native Event constructors are truthy and non-nullish, so neither operator
+                # evaluates its RHS or changes the shared browser-global slot.
+                return (
+                    current_event_constructor
+                    if isinstance(current_event_constructor, dict)
+                    else {
+                        "label": _EVENT_CONSTRUCTOR_REF,
+                        "name": global_event_constructor,
+                        "line": _line_of(node),
+                    }
+                )
+        prior = (
+            self._read_resolved_write_target(target, scope, env, depth) if operator != "=" else None
+        )
         if operator in ("&&=", "||=", "??="):
             known, current_value = self._const_value(left, scope, env)
+            if not known and isinstance(prior, dict) and prior.get("label") == _CONST_VALUE:
+                known = True
+                current_value = prior.get("value")
             executes = (
                 (operator == "&&=" and bool(current_value))
                 or (operator == "||=" and not bool(current_value))
                 or (operator == "??=" and current_value is None)
             )
             if known and not executes:
-                return self._eval(left, scope, env, depth)
-        prior = self._eval(left, scope, env, depth) if operator != "=" else None
+                return prior
         rt = self._eval(right, scope, env, depth)
         write_taint = rt
         if operator == "+=":
@@ -3364,6 +6283,74 @@ class TaintFlowDetector(BaseRule):
             write_taint = {**combined, "approx": True} if combined is not None else None
         elif operator != "=":
             write_taint = None
+        self._write_ajax_target(
+            target,
+            rt,
+            env,
+            guaranteed=operator == "=",
+        )
+        self._write_xhr_target(
+            target,
+            rt,
+            env,
+            guaranteed=operator == "=",
+        )
+        if global_event_constructor:
+            slot = self._event_constructor_slot(global_event_constructor)
+            if operator == "=":
+                env[slot] = (
+                    dict(rt)
+                    if isinstance(rt, dict) and rt.get("label") == _EVENT_CONSTRUCTOR_REF
+                    else {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                )
+            else:
+                env[slot] = {"label": _CLEAN_VALUE, "line": _line_of(node)}
+        event_handler_name = target.property_value if isinstance(target.property_value, str) else ""
+        if (
+            operator == "="
+            and left.get("type") == "MemberExpression"
+            and event_handler_name.startswith("on")
+            and event_handler_name == event_handler_name.lower()
+            and len(event_handler_name) > 2
+        ):
+            receiver = left.get("object") or {}
+            receiver_name = (
+                str(receiver.get("name") or "").lower()
+                if receiver.get("type") == "Identifier"
+                else ""
+            )
+            browser_receiver = target.owner_is_dom_target or (
+                receiver_name
+                in {
+                    "button",
+                    "document",
+                    "form",
+                    "globalthis",
+                    "self",
+                    "window",
+                }
+                and self._global_identifier(
+                    str(receiver.get("name") or ""),
+                    scope,
+                )
+            )
+            callback = rt if isinstance(rt, dict) and rt.get("label") == _FUNCTION_REF else right
+            if browser_receiver and self._resolve_callable(callback, scope, env):
+                self._run_callback_result(
+                    callback,
+                    {
+                        0: {
+                            "label": _OBJECT_REF,
+                            "root": self._new_heap_root(),
+                            "container": "object",
+                            "web_api": "event",
+                            "line": _line_of(node),
+                        }
+                    },
+                    scope,
+                    env,
+                    depth,
+                )
         if operator == "=" and left.get("type") == "MemberExpression":
             prototype = left.get("object") or {}
             constructor = prototype.get("object") or {}
@@ -3377,31 +6364,22 @@ class TaintFlowDetector(BaseRule):
                 prototype_binding = self._binding(constructor.get("name", ""), scope)
                 method_name = _prop_name(left)
                 if right.get("type") in {"FunctionExpression", "FunctionDeclaration"}:
-                    self._prototype_methods.setdefault(prototype_binding, {})[
-                        method_name
-                    ] = [right]
+                    self._prototype_methods.setdefault(prototype_binding, {})[method_name] = [right]
                 else:
-                    self._prototype_methods.get(prototype_binding, {}).pop(
-                        method_name, None
-                    )
+                    self._prototype_methods.get(prototype_binding, {}).pop(method_name, None)
         if operator == "=" and left.get("type") == "MemberExpression":
             static_object = left.get("object") or {}
             if static_object.get("type") == "Super" and not left.get("computed"):
                 owner = self._current_class_owner(scope)
                 parent = self._class_supers.get(owner[0]) if owner is not None else None
                 if owner is not None and parent is not None:
-                    setter_table = (
-                        self._static_class_setters if owner[1] else self._class_setters
-                    )
-                    getter_table = (
-                        self._static_class_getters if owner[1] else self._class_getters
-                    )
+                    setter_table = self._static_class_setters if owner[1] else self._class_setters
+                    getter_table = self._static_class_getters if owner[1] else self._class_getters
                     member_name = _prop_name(left)
                     setters = setter_table.get(parent, {}).get(member_name, [])
                     if len(setters) == 1:
                         parameters = {
-                            0: write_taint
-                            or {"label": _CLEAN_VALUE, "line": _line_of(right)}
+                            0: write_taint or {"label": _CLEAN_VALUE, "line": _line_of(right)}
                         }
                         this_root = self._current_this_root(scope, env)
                         if owner[1] or this_root is None:
@@ -3435,10 +6413,7 @@ class TaintFlowDetector(BaseRule):
                 if len(static_setters) == 1:
                     self._run_callback_result(
                         static_setters[0],
-                        {
-                            0: write_taint
-                            or {"label": _CLEAN_VALUE, "line": _line_of(right)}
-                        },
+                        {0: write_taint or {"label": _CLEAN_VALUE, "line": _line_of(right)}},
                         scope,
                         env,
                         depth + 1,
@@ -3450,7 +6425,7 @@ class TaintFlowDetector(BaseRule):
                 )
                 if len(static_getters) == 1:
                     return write_taint
-            setter_key = self._heap_key(left, scope, env)
+            setter_key = target.heap_key
             if setter_key is not None and len(setter_key) == 4:
                 setter_root = (setter_key[1], setter_key[2])
                 setters = self._instance_setters.get(setter_root, {}).get(
@@ -3459,10 +6434,7 @@ class TaintFlowDetector(BaseRule):
                 if len(setters) == 1:
                     self._run_callback_result(
                         setters[0],
-                        {
-                            0: write_taint
-                            or {"label": _CLEAN_VALUE, "line": _line_of(right)}
-                        },
+                        {0: write_taint or {"label": _CLEAN_VALUE, "line": _line_of(right)}},
                         scope,
                         env,
                         depth + 1,
@@ -3477,13 +6449,11 @@ class TaintFlowDetector(BaseRule):
                     # A getter-only own/class accessor has no writable data slot. Assignment is
                     # ignored in sloppy code and throws in strict code; it never replaces getter.
                     return write_taint
-        if (
-            operator == "="
-            and left.get("type") == "MemberExpression"
-            and _prop_name(left) == "length"
-        ):
-            array_root = self._object_root(left.get("object"), scope, env)
-            marker = self._object_marker_for_root(array_root, env) if array_root is not None else None
+        if operator == "=" and left.get("type") == "MemberExpression" and target.member == "length":
+            array_root = target.array_root
+            marker = (
+                self._object_marker_for_root(array_root, env) if array_root is not None else None
+            )
             known_length, length = self._const_value(right, scope, env)
             if (
                 array_root is not None
@@ -3496,24 +6466,64 @@ class TaintFlowDetector(BaseRule):
             ):
                 self._set_array_length(array_root, env, length)
                 return None
-        # innerHTML / outerHTML assignment sink
-        if left.get("type") == "MemberExpression" and _prop_name(left) in (
+        # HTML-bearing DOM properties are sinks even when the key is a proven static
+        # computed value (`const key = "innerHTML"; element[key] = value`).
+        resolved_left_property = target.member
+        if left.get("type") == "MemberExpression" and resolved_left_property in (
             "innerhtml",
             "outerhtml",
+            "srcdoc",
         ):
             # `=` sets and `+=` APPENDS raw HTML -- both put the tainted value into the DOM as HTML.
-            if write_taint is not None and operator in ("=", "+=", "&&=", "||=", "??="):
-                self._record(node, right, "", f"{_prop_name(left)}=", write_taint, scope, env)
+            if (
+                write_taint is not None
+                and operator in ("=", "+=", "&&=", "||=", "??=")
+                and target.owner_is_dom_target_allow_global
+            ):
+                self._record(
+                    node,
+                    right,
+                    "srcdoc" if resolved_left_property == "srcdoc" else "",
+                    f"{resolved_left_property}=",
+                    write_taint,
+                    scope,
+                    env,
+                )
             return write_taint
         # navigation / open-redirect assignment sink: location.href = X, window.location = X.
         # Only member forms (a bare `location = x` is a common React-router local var -> ambiguous).
         if operator == "=" and left.get("type") == "MemberExpression":
             lp = _prop_name(left)
-            if lp == "href" and _is_location_expr(left.get("object")):
+            exact_lp = _exact_prop_name(left)
+            if (
+                lp == "href"
+                and exact_lp == "href"
+                and self._is_location_value_expr(
+                    left.get("object"),
+                    scope,
+                    env,
+                )
+            ):
                 if rt is not None and not _nav_fp_safe(rt):
                     self._record(node, right, "", "location.href=", rt, scope, env)
                 return rt
-            if lp == "location" and _member_root_name(left.get("object")) in _LOCATION_HOSTS:
+            if (
+                lp == "location"
+                and exact_lp == "location"
+                and (
+                    self._is_global_location_expr(left, scope, env)
+                    or self._is_browser_global_value_expr(
+                        left.get("object"),
+                        scope,
+                        env,
+                    )
+                    or self._is_global_document_expr(
+                        left.get("object"),
+                        scope,
+                        env,
+                    )
+                )
+            ):
                 if rt is not None and not _nav_fp_safe(rt):
                     self._record(node, right, "", "location=", rt, scope, env)
                 return rt
@@ -3568,7 +6578,7 @@ class TaintFlowDetector(BaseRule):
                 if operator == "=":
                     self._assign_destructure(left, right, scope, env, depth)
             elif left.get("type") == "MemberExpression":
-                key = self._heap_key(left, scope, env)
+                key = target.heap_key
                 if key is not None:
                     if write_taint is None:
                         known, constant = self._const_value(right, scope, env)
@@ -3594,7 +6604,18 @@ class TaintFlowDetector(BaseRule):
                             "ArrowFunctionExpression",
                             "FunctionDeclaration",
                         ):
+                            self._callable_property_names[id(right)] = str(key[3])
                             self._instance_methods.setdefault(root, {})[method_name] = [right]
+                        elif (
+                            isinstance(write_taint, dict)
+                            and write_taint.get("label") == _FUNCTION_REF
+                            and isinstance(write_taint.get("node"), dict)
+                        ):
+                            restored_method = write_taint["node"]
+                            self._callable_property_names[id(restored_method)] = str(key[3])
+                            self._instance_methods.setdefault(root, {})[method_name] = [
+                                restored_method
+                            ]
                         elif root in self._instance_methods:
                             self._instance_methods[root].pop(method_name, None)
         return write_taint
@@ -3619,6 +6640,138 @@ class TaintFlowDetector(BaseRule):
             p = _prop_name(obj)  # immediate property, lowercased
             return p == "jquery" or p in _JQUERY_CACHE_PROPS
         return False
+
+    @staticmethod
+    def _xhr_listener_token(value: dict | None) -> int | None:
+        node = value.get("node") if isinstance(value, dict) else None
+        return (
+            id(node)
+            if isinstance(value, dict)
+            and value.get("label") == _FUNCTION_REF
+            and isinstance(node, dict)
+            else None
+        )
+
+    def _run_xhr_callback(
+        self,
+        callback: dict,
+        root: tuple[int, str],
+        scope: _Scope,
+        env: dict,
+        depth: int,
+    ) -> None:
+        active_slot = ("heap-meta", *root, "xhr_listener_active")
+        previous = env.get(active_slot)
+        env[active_slot] = True
+        self._approx += 1
+        try:
+            self._run_callback_result(
+                callback,
+                {
+                    0: {
+                        "label": _OBJECT_REF,
+                        "root": self._new_heap_root(),
+                        "container": "object",
+                        "web_api": "xhr_event",
+                        "event_target_root": root,
+                        "line": callback.get("line", 0),
+                    }
+                },
+                scope,
+                env,
+                depth + 1,
+                this_root=root,
+            )
+        finally:
+            self._approx -= 1
+            if previous is None:
+                env.pop(active_slot, None)
+            else:
+                env[active_slot] = previous
+
+    def _handle_xhr_call(
+        self,
+        receiver: dict,
+        method: str,
+        arguments: list,
+        argument_values: list[dict | None],
+        scope: _Scope,
+        env: dict,
+        depth: int,
+    ) -> bool:
+        root = receiver.get("root")
+        if not isinstance(root, tuple) or not self._xhr_instance(root, env):
+            return False
+        if method in {"open", "send"}:
+            native = self._xhr_method_value(
+                root,
+                method,
+                env,
+                line=receiver.get("line", 0),
+            )
+            if native is None:
+                return True
+        if method == "open":
+            env.pop(("heap-meta", *root, "xhr_sync_sent"), None)
+            env.pop(("heap-meta", *root, "xhr_dispatched"), None)
+            if len(arguments) < 2:
+                env.pop(("heap-meta", *root, "xhr_open"), None)
+                return True
+            async_mode: bool | None = True
+            if len(arguments) >= 3:
+                known, value = self._const_value(arguments[2], scope, env)
+                async_mode = value if known and isinstance(value, bool) else None
+            env[("heap-meta", *root, "xhr_open")] = {
+                "async": async_mode,
+                "line": _line_of(arguments[0]),
+            }
+            return True
+        if method in {"addeventlistener", "removeeventlistener"}:
+            if len(arguments) < 2:
+                return True
+            known, event_name = self._const_value(arguments[0], scope, env)
+            event = str(event_name).lower() if known and isinstance(event_name, str) else ""
+            if event not in {"load", "loadend", "readystatechange"}:
+                return True
+            callback = argument_values[1] if len(argument_values) > 1 else None
+            token = self._xhr_listener_token(callback)
+            if token is None:
+                return True
+            slot = ("xhr-listener", *root, event, token)
+            if method == "removeeventlistener":
+                env.pop(slot, None)
+            elif isinstance(callback, dict):
+                env[slot] = dict(callback)
+            return True
+        if method != "send":
+            return False
+        open_state = env.get(("heap-meta", *root, "xhr_open"))
+        if not isinstance(open_state, dict):
+            return True
+        env[("heap-meta", *root, "xhr_dispatched")] = True
+        if open_state.get("async") is False:
+            env[("heap-meta", *root, "xhr_sync_sent")] = True
+        else:
+            env.pop(("heap-meta", *root, "xhr_sync_sent"), None)
+
+        callbacks: list[dict] = []
+        for handler_name in ("onload", "onloadend", "onreadystatechange"):
+            handler = env.get(("heap", *root, handler_name))
+            if isinstance(handler, dict) and handler.get("label") == _FUNCTION_REF:
+                callbacks.append(handler)
+        callbacks.extend(
+            value
+            for key, value in list(env.items())
+            if isinstance(key, tuple)
+            and len(key) == 5
+            and key[0] == "xhr-listener"
+            and key[1:3] == root
+            and isinstance(value, dict)
+            and value.get("label") == _FUNCTION_REF
+        )
+        for callback in callbacks:
+            self._run_xhr_callback(callback, root, scope, env, depth + 1)
+        return True
 
     def _eval_call(self, node: dict, scope: _Scope, env: dict, depth: int) -> dict | None:
         callee = node.get("callee") or {}
@@ -3654,6 +6807,25 @@ class TaintFlowDetector(BaseRule):
                     self._approx -= 1
                 self._merge_env(env, dict(env), branch_env)
                 return {**result, "approx": True} if result is not None else None
+        callee_receiver_value: dict | None = None
+        if callee.get("type") == "MemberExpression":
+            receiver_node = callee.get("object")
+            if isinstance(receiver_node, dict) and receiver_node.get("type") in {
+                "AssignmentExpression",
+                "AwaitExpression",
+                "CallExpression",
+                "ConditionalExpression",
+                "LogicalExpression",
+                "SequenceExpression",
+                "UpdateExpression",
+                "YieldExpression",
+            }:
+                callee_receiver_value = self._eval(
+                    receiver_node,
+                    scope,
+                    env,
+                    depth + 1,
+                )
         function_adapter = ""
         adapted_callable = None
         if callee.get("type") == "MemberExpression" and last in {"call", "apply", "bind"}:
@@ -3683,8 +6855,10 @@ class TaintFlowDetector(BaseRule):
             and parent is not None
         ):
             methods = (
-                self._static_class_methods if owner[1] else self._class_methods
-            ).get(parent, {}).get(last, [])
+                (self._static_class_methods if owner[1] else self._class_methods)
+                .get(parent, {})
+                .get(last, [])
+            )
             if len(methods) == 1:
                 super_callable = methods[0], dict(env)
                 if not owner[1]:
@@ -3713,6 +6887,7 @@ class TaintFlowDetector(BaseRule):
                     resolved_exact_callable = definitions[0], dict(env)
         arg_values: list[dict | None] = []
         arg_taints: list[dict | None] = []
+        argument_taints: dict[int, dict | None] = {}
         marker_labels = _STATE_LABELS
         for argument in args:
             if isinstance(argument, dict) and argument.get("type") == "SpreadElement":
@@ -3752,13 +6927,164 @@ class TaintFlowDetector(BaseRule):
                             "label": _CONST_VALUE,
                             "value": constant,
                             "line": _line_of(argument),
+                            "null": (
+                                argument.get("type") == "Literal" and argument.get("value") is None
+                            ),
                         }
+                if value is None:
+                    value = {
+                        "label": _CLEAN_VALUE,
+                        "line": _line_of(argument),
+                    }
             arg_values.append(value)
-            arg_taints.append(
-                None
-                if isinstance(value, dict) and value.get("label") in marker_labels
-                else value
+            argument_taint = (
+                None if isinstance(value, dict) and value.get("label") in marker_labels else value
             )
+            arg_taints.append(argument_taint)
+            if isinstance(argument, dict):
+                argument_taints[id(argument)] = argument_taint
+        if _STATIC_EVAL_THROW_KEY in env:
+            return None
+        eval_call = self._eval_call_form(node, scope, env)
+        if eval_call is not None:
+            eval_form, argument_index = eval_call
+            eval_argument = (
+                args[argument_index]
+                if len(args) > argument_index
+                and isinstance(args[argument_index], dict)
+                and args[argument_index].get("type") != "SpreadElement"
+                else None
+            )
+            analysis = self._eval_binding_analysis(
+                eval_argument,
+                scope,
+                env,
+            )
+            if analysis.kind == "invalid":
+                line = _line_of(eval_argument or node)
+                self._capture_static_eval_throw(
+                    env,
+                    line=line,
+                    approximate=False,
+                )
+                env[_STATIC_EVAL_THROW_KEY] = {
+                    "label": _CLEAN_VALUE,
+                    "line": line,
+                    "step": "eval SyntaxError",
+                }
+                return None
+            self._apply_eval_bindings(
+                analysis,
+                form=eval_form,
+                scope=scope,
+                env=env,
+                line=_line_of(eval_argument or node),
+                node_id=id(node),
+            )
+            outcomes = analysis.completion_outcomes
+            if analysis.kind == "exact" and outcomes == {"throw"}:
+                line = _line_of(eval_argument or node)
+                self._capture_static_eval_throw(
+                    env,
+                    line=line,
+                    approximate=False,
+                )
+                env[_STATIC_EVAL_THROW_KEY] = {
+                    "label": _CLEAN_VALUE,
+                    "line": line,
+                    "step": "eval throw",
+                }
+                return None
+            if analysis.kind == "exact" and outcomes == set():
+                env[_STATIC_EVAL_NO_NORMAL_KEY] = {
+                    "label": _CLEAN_VALUE,
+                    "line": _line_of(eval_argument or node),
+                }
+                return None
+            if analysis.kind == "exact" and outcomes == {"normal", "throw"}:
+                self._capture_static_eval_throw(
+                    env,
+                    line=_line_of(eval_argument or node),
+                    approximate=True,
+                )
+            if analysis.kind == "no_eval":
+                return arg_values[argument_index] if len(arg_values) > argument_index else None
+        if (
+            callee.get("type") == "Identifier"
+            and callee.get("name") == "String"
+            and self._global_identifier("String", scope)
+            and not self._direct_eval_shadows("String", scope, env)
+            and arg_taints
+            and isinstance(arg_taints[0], dict)
+            and arg_taints[0].get("label") == "location"
+        ):
+            return {
+                **arg_taints[0],
+                "line": _line_of(node),
+                "step": "String(location)",
+            }
+        if callee.get("type") == "MemberExpression" and last in {"tostring", "valueof"}:
+            receiver = callee_receiver_value
+            if receiver is None:
+                receiver = self._eval(
+                    callee.get("object"),
+                    scope,
+                    env,
+                    depth + 1,
+                )
+            if isinstance(receiver, dict) and receiver.get("label") == "location":
+                return {
+                    **receiver,
+                    "line": _line_of(node),
+                    "step": f"location.{last}()",
+                }
+        if (
+            last == "defineproperty"
+            and callee.get("type") == "MemberExpression"
+            and _member_root_name(callee) == "object"
+            and scope.resolve("Object") is None
+            and len(args) >= 3
+        ):
+            target_host = args[0] if isinstance(args[0], dict) else {}
+            target_host_name = (
+                target_host.get("name") if target_host.get("type") == "Identifier" else ""
+            )
+            known_property, property_name = self._const_value(
+                args[1],
+                scope,
+                env,
+            )
+            if (
+                target_host_name in {"window", "globalThis", "self"}
+                and self._global_identifier(str(target_host_name), scope)
+                and known_property
+                and property_name in _EVENT_CONSTRUCTOR_NAMES
+            ):
+                descriptor = args[2] if isinstance(args[2], dict) else {}
+                descriptor_value = None
+                if descriptor.get("type") == "ObjectExpression":
+                    for descriptor_property in descriptor.get("properties") or []:
+                        if (
+                            isinstance(descriptor_property, dict)
+                            and descriptor_property.get("type") == "Property"
+                            and not descriptor_property.get("computed")
+                            and _prop_name({"property": descriptor_property.get("key")}) == "value"
+                        ):
+                            descriptor_value = descriptor_property.get("value")
+                            break
+                event_value = self._event_constructor_value(
+                    descriptor_value,
+                    scope,
+                    env,
+                )
+                env[self._event_constructor_slot(str(property_name))] = (
+                    dict(event_value)
+                    if isinstance(event_value, dict)
+                    else {
+                        "label": _CLEAN_VALUE,
+                        "line": _line_of(node),
+                    }
+                )
         # Any call may synchronously throw after its argument side effects. A surrounding catch
         # therefore observes this exact reaching-definition state, not the pre-try or post-try
         # state. The bounded exception frontier is merged at the owning TryStatement.
@@ -3766,8 +7092,17 @@ class TaintFlowDetector(BaseRule):
 
         # --- SINK checks (value taint against current env) ---
         if resolved_exact_callable is None:
-            for value_node, attr, sink_label in self._call_sinks(node, callee, args):
-                vt = self._eval(value_node, scope, env, depth)
+            for value_node, attr, sink_label in self._call_sinks(
+                node,
+                callee,
+                args,
+                scope,
+                env,
+                depth,
+            ):
+                vt = argument_taints.get(id(value_node))
+                if id(value_node) not in argument_taints:
+                    vt = self._eval(value_node, scope, env, depth)
                 # navigation sinks ignore same-origin location components (redirect to
                 # location.pathname is not an open redirect); other sinks are unaffected.
                 nav = sink_label.startswith("location.") or sink_label == "window.open()"
@@ -3778,18 +7113,13 @@ class TaintFlowDetector(BaseRule):
             this_root = None
             if arg_values and isinstance(arg_values[0], dict):
                 candidate_root = arg_values[0].get("root")
-                if (
-                    arg_values[0].get("label") == _OBJECT_REF
-                    and isinstance(candidate_root, tuple)
-                ):
+                if arg_values[0].get("label") == _OBJECT_REF and isinstance(candidate_root, tuple):
                     this_root = candidate_root
             if function_adapter == "bind":
                 function, captured_env = adapted_callable
                 closure = dict(captured_env)
                 existing_args = closure.get(("call-meta", "bound-args"))
-                bound_args = (
-                    list(existing_args) if isinstance(existing_args, list) else []
-                )
+                bound_args = list(existing_args) if isinstance(existing_args, list) else []
                 bound_args.extend(arg_values[1:])
                 closure[("call-meta", "bound-args")] = bound_args
                 if ("call-meta", "bound-this") not in closure:
@@ -3812,9 +7142,7 @@ class TaintFlowDetector(BaseRule):
                 ):
                     applied_root = applied["root"]
                     call_values = [
-                        self._heap_path_value(
-                            applied_root, (str(index),), env, _line_of(node)
-                        )
+                        self._heap_path_value(applied_root, (str(index),), env, _line_of(node))
                         for index in range(self._array_length(applied_root, env))
                     ]
                 elif not (
@@ -3847,6 +7175,56 @@ class TaintFlowDetector(BaseRule):
             )
 
         if (
+            callee.get("type") == "Identifier"
+            and callee.get("name") == "require"
+            and self._global_identifier("require", scope)
+            and args
+            and isinstance(args[0], dict)
+            and args[0].get("type") == "Literal"
+            and args[0].get("value") == "axios"
+        ):
+            return {
+                "label": _AJAX_CALLABLE_REF,
+                "kind": "axios_module",
+                "root": self._new_heap_root(),
+                "line": _line_of(node),
+            }
+
+        if callee.get("type") == "MemberExpression" and last == "bind":
+            target = self._ajax_callable_value(
+                callee.get("object"),
+                scope,
+                env,
+                depth + 1,
+            )
+            if target is not None:
+                target_kind = target.get("kind")
+                if target_kind == "axios_method":
+                    receiver = arg_values[0] if arg_values else None
+                    if not (
+                        isinstance(receiver, dict)
+                        and receiver.get("label") == _AJAX_CALLABLE_REF
+                        and receiver.get("root") == target.get("receiver_root")
+                    ):
+                        return None
+                elif target_kind not in {
+                    "axios_module",
+                    "axios_client",
+                    "fetch",
+                }:
+                    return None
+                return {**target, "line": _line_of(node)}
+
+        ajax_callee = self._ajax_callable_value(callee, scope, env, depth + 1)
+        if ajax_callee is not None and ajax_callee.get("kind") == "axios_create":
+            return {
+                "label": _AJAX_CALLABLE_REF,
+                "kind": "axios_client",
+                "root": self._new_heap_root(),
+                "line": _line_of(node),
+            }
+
+        if (
             callee.get("type") == "MemberExpression"
             and last == "apply"
             and _member_root_name(callee) == "reflect"
@@ -3863,9 +7241,7 @@ class TaintFlowDetector(BaseRule):
             ):
                 applied_root = applied["root"]
                 reflected_values: list[dict | None] = [
-                    self._heap_path_value(
-                        applied_root, (str(index),), env, _line_of(node)
-                    )
+                    self._heap_path_value(applied_root, (str(index),), env, _line_of(node))
                     for index in range(self._array_length(applied_root, env))
                 ]
                 reflected_this = arg_values[1] if len(arg_values) > 1 else None
@@ -3888,12 +7264,120 @@ class TaintFlowDetector(BaseRule):
                 )
 
         if callee.get("type") == "MemberExpression":
-            static_object = callee.get("object") or {}
-            static_name = static_object.get("name") if static_object.get("type") == "Identifier" else None
-            if static_name == "Array" and scope.resolve("Array") is None and last in {
-                "from",
-                "of",
+            receiver_node = callee.get("object") or {}
+            if self._is_global_document_expr(receiver_node, scope, env):
+                if last in _DOM_QUERY_METHODS:
+                    return {
+                        "label": _OBJECT_REF,
+                        "root": self._new_heap_root(),
+                        "container": "object",
+                        "web_api": "dom_element",
+                        "line": _line_of(node),
+                    }
+                if last == "createrange":
+                    return {
+                        "label": _OBJECT_REF,
+                        "root": self._new_heap_root(),
+                        "container": "object",
+                        "web_api": "range",
+                        "line": _line_of(node),
+                    }
+
+            receiver_marker = self._object_marker(receiver_node, scope, env, depth)
+            if isinstance(receiver_marker, dict) and self._handle_xhr_call(
+                receiver_marker,
+                last,
+                args,
+                arg_values,
+                scope,
+                env,
+                depth + 1,
+            ):
+                return None
+            if (
+                isinstance(receiver_marker, dict)
+                and receiver_marker.get("container") == "map"
+                and isinstance(receiver_marker.get("root"), tuple)
+            ):
+                map_root = receiver_marker["root"]
+                if last in {"get", "set", "delete"} and args:
+                    known_key, map_key = self._const_value(args[0], scope, env)
+                    if not known_key or self._strict_literal_key(map_key) is None:
+                        return None
+                    state_key = self._map_heap_key(map_root, map_key)
+                    if last == "get":
+                        value = env.get(state_key)
+                        return dict(value) if isinstance(value, dict) else None
+                    if last == "delete":
+                        env.pop(state_key, None)
+                        return {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                    value = arg_values[1] if len(arg_values) > 1 else None
+                    env[state_key] = dict(value or {"label": _CLEAN_VALUE, "line": _line_of(node)})
+                    return dict(receiver_marker)
+                if last == "clear":
+                    for key in list(env):
+                        if (
+                            isinstance(key, tuple)
+                            and len(key) >= 6
+                            and key[:4] == ("heap", *map_root, "[[MapData]]")
+                        ):
+                            env.pop(key, None)
+                    return None
+
+            if isinstance(receiver_marker, dict) and receiver_marker.get("web_api") in {
+                "url",
+                "url_search_params",
             }:
+                value_taint = receiver_marker.get("value_taint")
+                if last in {"get", "getall", "tostring"} and isinstance(value_taint, dict):
+                    return {**value_taint, "step": f"URLSearchParams.{last}()"}
+
+        if (
+            last == "set"
+            and len(args) >= 3
+            and self._is_global_call(
+                callee,
+                "set",
+                scope,
+                env,
+                member_hosts={"reflect"},
+            )
+        ):
+            target = arg_values[0]
+            known_name, property_name = self._const_value(args[1], scope, env)
+            target_root = (
+                target.get("root")
+                if isinstance(target, dict)
+                and target.get("label") == _OBJECT_REF
+                and isinstance(target.get("root"), tuple)
+                else None
+            )
+            if (
+                isinstance(target_root, tuple)
+                and known_name
+                and isinstance(property_name, (str, int))
+                and not isinstance(property_name, bool)
+            ):
+                value = arg_values[2]
+                env[("heap", *target_root, str(property_name))] = dict(
+                    value or {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                )
+            return {"label": _CLEAN_VALUE, "line": _line_of(node)}
+
+        if callee.get("type") == "MemberExpression":
+            static_object = callee.get("object") or {}
+            static_name = (
+                static_object.get("name") if static_object.get("type") == "Identifier" else None
+            )
+            if (
+                static_name == "Array"
+                and scope.resolve("Array") is None
+                and last
+                in {
+                    "from",
+                    "of",
+                }
+            ):
                 collection_values: list[dict | None]
                 if last == "of":
                     collection_values = list(arg_values)
@@ -3908,9 +7392,7 @@ class TaintFlowDetector(BaseRule):
                         return None
                     source_root = source["root"]
                     collection_values = [
-                        self._heap_path_value(
-                            source_root, (str(index),), env, _line_of(node)
-                        )
+                        self._heap_path_value(source_root, (str(index),), env, _line_of(node))
                         for index in range(self._array_length(source_root, env))
                     ]
                     mapper = args[1] if len(args) > 1 else None
@@ -3920,8 +7402,7 @@ class TaintFlowDetector(BaseRule):
                             resolved, mapped = self._run_callback_result(
                                 mapper,
                                 {
-                                    0: value
-                                    or {"label": _CLEAN_VALUE, "line": _line_of(node)},
+                                    0: value or {"label": _CLEAN_VALUE, "line": _line_of(node)},
                                     1: {
                                         "label": _CONST_VALUE,
                                         "value": index,
@@ -3940,8 +7421,7 @@ class TaintFlowDetector(BaseRule):
                 result_root = self._new_heap_root()
                 for index, value in enumerate(collection_values):
                     env[("heap", *result_root, str(index))] = dict(
-                        value
-                        or {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                        value or {"label": _CLEAN_VALUE, "line": _line_of(node)}
                     )
                 env[("heap-meta", *result_root, "length")] = len(collection_values)
                 return {
@@ -4008,8 +7488,7 @@ class TaintFlowDetector(BaseRule):
                 result_root = self._new_heap_root()
                 for index, value in enumerate(result_values):
                     env[("heap", *result_root, str(index))] = dict(
-                        value
-                        or {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                        value or {"label": _CLEAN_VALUE, "line": _line_of(node)}
                     )
                 env[("heap-meta", *result_root, "length")] = len(result_values)
                 return {
@@ -4084,6 +7563,46 @@ class TaintFlowDetector(BaseRule):
             and arg_values
         ):
             target = arg_values[0]
+            if self._is_dom_sink_target(args[0], scope, env, depth):
+                for source_node, source in zip(
+                    args[1:],
+                    arg_values[1:],
+                    strict=False,
+                ):
+                    source_root = (
+                        source.get("root")
+                        if isinstance(source, dict)
+                        and source.get("label") == _OBJECT_REF
+                        and isinstance(source.get("root"), tuple)
+                        else None
+                    )
+                    if not isinstance(source_root, tuple):
+                        continue
+                    for property_name in ("innerHTML", "outerHTML", "srcdoc"):
+                        info = next(
+                            (
+                                value
+                                for key, value in env.items()
+                                if isinstance(key, tuple)
+                                and len(key) == 4
+                                and key[0] == "heap"
+                                and key[1:3] == source_root
+                                and str(key[3]).lower() == property_name.lower()
+                                and isinstance(value, dict)
+                                and value.get("label") not in _STATE_LABELS
+                            ),
+                            None,
+                        )
+                        if isinstance(info, dict):
+                            self._record(
+                                node,
+                                source_node,
+                                "srcdoc" if property_name == "srcdoc" else "",
+                                f"{property_name.lower()}=",
+                                info,
+                                scope,
+                                env,
+                            )
             target_root = (
                 target.get("root")
                 if isinstance(target, dict) and target.get("label") == _OBJECT_REF
@@ -4136,12 +7655,11 @@ class TaintFlowDetector(BaseRule):
         }:
             receiver_root = self._object_root(callee.get("object"), scope, env)
             receiver_marker = None
-            if receiver_root is None and (callee.get("object") or {}).get(
-                "type"
-            ) == "ArrayExpression":
-                receiver_marker = self._allocate_literal(
-                    callee["object"], scope, env, depth + 1
-                )
+            if (
+                receiver_root is None
+                and (callee.get("object") or {}).get("type") == "ArrayExpression"
+            ):
+                receiver_marker = self._allocate_literal(callee["object"], scope, env, depth + 1)
                 candidate_root = receiver_marker.get("root")
                 receiver_root = candidate_root if isinstance(candidate_root, tuple) else None
             receiver_marker = (
@@ -4149,9 +7667,11 @@ class TaintFlowDetector(BaseRule):
                 if receiver_root is not None and receiver_marker is None
                 else receiver_marker
             )
-            if receiver_root is not None and receiver_marker is not None and receiver_marker.get(
-                "container"
-            ) == "array":
+            if (
+                receiver_root is not None
+                and receiver_marker is not None
+                and receiver_marker.get("container") == "array"
+            ):
                 length = self._array_length(receiver_root, env)
 
                 def constant_index(position: int, default: int) -> int | None:
@@ -4169,8 +7689,7 @@ class TaintFlowDetector(BaseRule):
                     result_root = self._new_heap_root()
                     for index, value in enumerate(values):
                         env[("heap", *result_root, str(index))] = dict(
-                            value
-                            or {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                            value or {"label": _CLEAN_VALUE, "line": _line_of(node)}
                         )
                     env[("heap-meta", *result_root, "length")] = len(values)
                     return {
@@ -4187,9 +7706,7 @@ class TaintFlowDetector(BaseRule):
                     index = raw_index if raw_index >= 0 else length + raw_index
                     if not 0 <= index < length:
                         return {"label": _CLEAN_VALUE, "line": _line_of(node)}
-                    return self._heap_path_value(
-                        receiver_root, (str(index),), env, _line_of(node)
-                    )
+                    return self._heap_path_value(receiver_root, (str(index),), env, _line_of(node))
                 if last == "slice":
                     raw_start = constant_index(0, 0)
                     raw_end = constant_index(1, length)
@@ -4198,17 +7715,13 @@ class TaintFlowDetector(BaseRule):
                     start, end = bounded_index(raw_start), bounded_index(raw_end)
                     return new_array(
                         [
-                            self._heap_path_value(
-                                receiver_root, (str(index),), env, _line_of(node)
-                            )
+                            self._heap_path_value(receiver_root, (str(index),), env, _line_of(node))
                             for index in range(start, max(start, end))
                         ]
                     )
                 if last == "concat":
                     values: list[dict | None] = [
-                        self._heap_path_value(
-                            receiver_root, (str(index),), env, _line_of(node)
-                        )
+                        self._heap_path_value(receiver_root, (str(index),), env, _line_of(node))
                         for index in range(length)
                     ]
                     for value in arg_values:
@@ -4271,8 +7784,7 @@ class TaintFlowDetector(BaseRule):
                             env.pop(key, None)
                     for index in range(start, end):
                         env[("heap", *receiver_root, str(index))] = dict(
-                            fill_value
-                            or {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                            fill_value or {"label": _CLEAN_VALUE, "line": _line_of(node)}
                         )
                     return dict(receiver_marker)
                 if last == "copywithin":
@@ -4311,16 +7823,12 @@ class TaintFlowDetector(BaseRule):
                     start = bounded_index(raw_start)
                     delete_count = min(max(0, raw_delete), length - start)
                     existing = [
-                        self._detach_heap_path(
-                            receiver_root, (str(index),), env, _line_of(node)
-                        )
+                        self._detach_heap_path(receiver_root, (str(index),), env, _line_of(node))
                         for index in range(length)
                     ]
                     removed = existing[start : start + delete_count]
                     remaining = (
-                        existing[:start]
-                        + list(arg_values[2:])
-                        + existing[start + delete_count :]
+                        existing[:start] + list(arg_values[2:]) + existing[start + delete_count :]
                     )
                     for key in list(env):
                         if (
@@ -4333,8 +7841,7 @@ class TaintFlowDetector(BaseRule):
                             env.pop(key, None)
                     for index, value in enumerate(remaining):
                         env[("heap", *receiver_root, str(index))] = dict(
-                            value
-                            or {"label": _CLEAN_VALUE, "line": _line_of(node)}
+                            value or {"label": _CLEAN_VALUE, "line": _line_of(node)}
                         )
                     self._set_array_length(receiver_root, env, len(remaining))
                     return new_array(removed)
@@ -4357,9 +7864,7 @@ class TaintFlowDetector(BaseRule):
                     self._set_array_length(receiver_root, env, length - 1)
                     return value
                 if last == "shift":
-                    value = self._detach_heap_path(
-                        receiver_root, ("0",), env, _line_of(node)
-                    )
+                    value = self._detach_heap_path(receiver_root, ("0",), env, _line_of(node))
                     shift_moved: dict[tuple, Any] = {}
                     for key, info in list(env.items()):
                         if not (
@@ -4373,9 +7878,7 @@ class TaintFlowDetector(BaseRule):
                         env.pop(key, None)
                         index = int(key[3])
                         if index > 0:
-                            shift_moved[
-                                ("heap", *receiver_root, str(index - 1), *key[4:])
-                            ] = info
+                            shift_moved[("heap", *receiver_root, str(index - 1), *key[4:])] = info
                     env.update(shift_moved)
                     self._set_array_length(receiver_root, env, max(0, length - 1))
                     return value
@@ -4391,9 +7894,9 @@ class TaintFlowDetector(BaseRule):
                     ):
                         continue
                     env.pop(key, None)
-                    unshift_moved[
-                        ("heap", *receiver_root, str(int(key[3]) + shift), *key[4:])
-                    ] = info
+                    unshift_moved[("heap", *receiver_root, str(int(key[3]) + shift), *key[4:])] = (
+                        info
+                    )
                 env.update(unshift_moved)
                 for index, value in enumerate(arg_values):
                     env[("heap", *receiver_root, str(index))] = dict(
@@ -4437,7 +7940,7 @@ class TaintFlowDetector(BaseRule):
             if promise_state is not None:
                 return promise_state
         # ajax config callbacks: $.ajax({success: fn, done: fn})
-        if self._is_direct_ajax_source_expr(node, scope):
+        if self._is_direct_ajax_source_expr(node, scope, env):
             for a in args:
                 if isinstance(a, dict) and a.get("type") == "ObjectExpression":
                     for prop in a.get("properties", []) or []:
@@ -4458,15 +7961,68 @@ class TaintFlowDetector(BaseRule):
                             )
         # postMessage source: the callback event's `.data` is attacker-controlled unless the app
         # validates origin/content later. Keep the explicit source kind in the evidence path.
-        if last == "addeventlistener" and len(args) >= 2:
+        exact_event_receiver = False
+        if callee.get("type") == "MemberExpression":
+            receiver = callee.get("object") or {}
+            if receiver.get("type") == "Identifier":
+                receiver_name = receiver.get("name") or ""
+                if self._global_identifier(str(receiver_name), scope):
+                    exact_event_receiver = str(receiver_name) in {
+                        *_DOM_RECEIVER_NAMES,
+                        "button",
+                        "document",
+                        "form",
+                        "globalThis",
+                        "self",
+                        "window",
+                    }
+                else:
+                    marker = self._object_marker(
+                        receiver,
+                        scope,
+                        env,
+                        depth + 1,
+                    )
+                    exact_event_receiver = bool(
+                        isinstance(marker, dict) and marker.get("web_api") == "dom_element"
+                    )
+            else:
+                marker = self._object_marker(
+                    receiver,
+                    scope,
+                    env,
+                    depth + 1,
+                )
+                exact_event_receiver = bool(
+                    isinstance(marker, dict) and marker.get("web_api") == "dom_element"
+                )
+        exact_event_listener = bool(
+            (
+                callee.get("type") == "Identifier"
+                and callee.get("name") == "addEventListener"
+                and self._global_identifier("addEventListener", scope)
+            )
+            or (
+                callee.get("type") == "MemberExpression"
+                and _exact_prop_name(callee) == "addEventListener"
+                and exact_event_receiver
+            )
+        )
+        if exact_event_listener and len(args) >= 2:
             event_name = args[0].get("value") if isinstance(args[0], dict) else None
+            callback_value = arg_values[1] if len(arg_values) > 1 else None
+            callback, callback_this = self._listener_callback(
+                args[1],
+                callback_value,
+                env,
+            )
             if (
                 isinstance(event_name, str)
-                and event_name.lower() == "message"
-                and isinstance(args[1], dict)
+                and event_name == "message"
+                and isinstance(callback, dict)
             ):
-                self._run_callback(
-                    args[1],
+                self._run_callback_result(
+                    callback,
                     {
                         0: {
                             "label": "postmessage",
@@ -4477,19 +8033,37 @@ class TaintFlowDetector(BaseRule):
                     scope,
                     env,
                     depth,
+                    this_root=callback_this,
                 )
-            elif isinstance(event_name, str) and isinstance(args[1], dict):
+            elif isinstance(callback, dict):
+                event_root = self._new_heap_root()
                 self._approx += 1
                 try:
-                    self._run_callback(args[1], {}, scope, env, depth)
+                    self._run_callback_result(
+                        callback,
+                        {
+                            0: {
+                                "label": _OBJECT_REF,
+                                "root": event_root,
+                                "container": "object",
+                                "web_api": "event",
+                                "line": _line_of(node),
+                            }
+                        },
+                        scope,
+                        env,
+                        depth,
+                        this_root=callback_this,
+                    )
                 finally:
                     self._approx -= 1
         if last in ("queuemicrotask", "requestanimationframe") and args:
-            callback_root = _member_root_name(callee)
-            if callee.get("type") == "Identifier" or callback_root in (
-                "window",
-                "self",
-                "globalthis",
+            if self._is_global_call(
+                callee,
+                last,
+                scope,
+                env,
+                member_hosts=_GLOBAL_HOSTS,
             ):
                 callback = args[0]
                 if isinstance(callback, dict) and callback.get("type") != "Literal":
@@ -4498,15 +8072,18 @@ class TaintFlowDetector(BaseRule):
                         self._run_callback(callback, {}, scope, env, depth)
                     finally:
                         self._approx -= 1
-        if last in ("settimeout", "setinterval") and args:
-            timer_root = _member_root_name(callee)
-            if callee.get("type") == "Identifier" or timer_root in ("window", "self", "globalthis"):
+        if last in ("settimeout", "setinterval", "setimmediate") and args:
+            if self._is_global_call(
+                callee,
+                last,
+                scope,
+                env,
+                member_hosts=_GLOBAL_HOSTS,
+            ):
                 callback = args[0]
                 if isinstance(callback, dict) and callback.get("type") != "Literal":
                     timer_params = {
-                        index: info
-                        for index, info in enumerate(arg_values[2:])
-                        if info is not None
+                        index: info for index, info in enumerate(arg_values[2:]) if info is not None
                     }
                     self._run_callback(callback, timer_params, scope, env, depth)
         # iterator callback binding: recv.map/forEach(cb) / $.each(recv, cb)
@@ -4531,7 +8108,7 @@ class TaintFlowDetector(BaseRule):
 
         # --- RETURN taint ---
         # SOURCE: ajax/fetch response (jqXHR / resolved value)
-        if self._is_direct_ajax_source_expr(node, scope):
+        if self._is_direct_ajax_source_expr(node, scope, env):
             return {"label": "ajax_response", "line": _line_of(node), "step": "AJAX/fetch response"}
 
         if (
@@ -4563,6 +8140,18 @@ class TaintFlowDetector(BaseRule):
                 return {"label": "dom_input", "line": _line_of(node), "step": f".{last}()"}
             if _jq and last in _DOM_GETTER_1 and len(args) == 1:
                 return {"label": "dom_input", "line": _line_of(node), "step": f".{last}()"}
+
+        if last in _GLOBAL_TAINT_TRANSFORMS and self._is_global_call(
+            callee,
+            last,
+            scope,
+            env,
+            member_hosts=_GLOBAL_HOSTS,
+        ):
+            for info in arg_taints:
+                if info is not None:
+                    return {**info, "step": f"{last}()"}
+            return None
 
         # A sanitizer remains evidence-bearing until the concrete sink context is known. Exact
         # local callables shadow all global/intrinsic names and are evaluated below instead.
@@ -4651,6 +8240,22 @@ class TaintFlowDetector(BaseRule):
         existing_bound_args = captured_env.pop(("call-meta", "bound-args"), None)
         if isinstance(existing_bound_args, list):
             arg_values = [*existing_bound_args, *arg_values]
+        if self._collect_direct_invocations:
+            self._direct_invocation_overrides.setdefault(
+                id(fnode),
+                [],
+            ).append(
+                frozenset(
+                    index
+                    for index, value in enumerate(arg_values)
+                    if isinstance(value, dict)
+                    and not (
+                        value.get("label") == _CONST_VALUE
+                        and value.get("value") is None
+                        and not value.get("null")
+                    )
+                )
+            )
         bound_this = captured_env.pop(("call-meta", "bound-this"), None)
         if receiver_root is None and isinstance(bound_this, tuple):
             receiver_root = bound_this
@@ -4664,9 +8269,7 @@ class TaintFlowDetector(BaseRule):
                     shared_roots.add(root)
         self._seed_parameters(fnode, fsid, arg_values, seed, depth)
         if callee.get("type") == "MemberExpression":
-            receiver_root = receiver_root or self._object_root(
-                callee.get("object"), scope, env
-            )
+            receiver_root = receiver_root or self._object_root(callee.get("object"), scope, env)
         if receiver_root is not None:
             shared_roots.add(receiver_root)
             seed[(fsid, "this")] = {
@@ -4683,14 +8286,21 @@ class TaintFlowDetector(BaseRule):
                 "line": _line_of(node),
             }
         call_abrupt: list[_AbruptState] | None = [] if fnode.get("async") else None
-        result = self._run_function(
-            fnode,
-            fsid,
-            seed,
-            depth + 1,
-            effect_env=seed,
-            abrupt_target=call_abrupt,
-        )
+        caller_scope = self._nearest_function_scope(scope).id
+        execution_context = dict(self._execution_context_stack[-1])
+        execution_context[caller_scope] = _position_of(node)
+        self._execution_context_stack.append(execution_context)
+        try:
+            result = self._run_function(
+                fnode,
+                fsid,
+                seed,
+                depth + 1,
+                effect_env=seed,
+                abrupt_target=call_abrupt,
+            )
+        finally:
+            self._execution_context_stack.pop()
         if isinstance(result, dict) and result.get("label") == _OBJECT_REF:
             returned_root = result.get("root")
             if isinstance(returned_root, tuple) and len(returned_root) == 2:
@@ -4724,6 +8334,17 @@ class TaintFlowDetector(BaseRule):
                 env[key] = seed[key]
             else:
                 env.pop(key, None)
+        global_event_keys = {
+            key
+            for mapping in (env, seed)
+            for key in mapping
+            if isinstance(key, tuple) and len(key) == 2 and key[0] == "web-global-event-constructor"
+        }
+        for key in global_event_keys:
+            if key in seed:
+                env[key] = seed[key]
+            else:
+                env.pop(key, None)
         if fnode.get("async"):
             return self._promise_from_execution(
                 fnode,
@@ -4744,6 +8365,11 @@ class TaintFlowDetector(BaseRule):
     ) -> str | None:
         if callee.get("type") == "Identifier":
             exact_name = callee.get("name") or ""
+            binding = self._binding(exact_name, scope)
+            if binding in self._sanitizer_function_bindings and self._provenance_binding_active(
+                binding, callee, scope
+            ):
+                return "html"
             if scope.resolve(exact_name) is not None:
                 return None
             return {
@@ -4761,10 +8387,20 @@ class TaintFlowDetector(BaseRule):
         if last in {"sanitize", "purify"}:
             if receiver.get("type") == "Identifier":
                 name = receiver.get("name") or ""
+                binding = self._binding(name, scope)
+                if (
+                    binding in self._sanitizer_namespace_bindings
+                    and self._provenance_binding_active(binding, receiver, scope)
+                ):
+                    return "html"
                 marker = env.get(self._binding(name, scope))
                 if isinstance(marker, dict) and marker.get("label") == _SANITIZER_REF:
                     return "html"
-                if name == "DOMPurify" and scope.resolve(name) is None:
+                if name == "DOMPurify" and self._global_provenance_active(
+                    name,
+                    receiver,
+                    scope,
+                ):
                     return "html"
             return None
         if last == "gettime" and receiver.get("type") == "Identifier":
@@ -4806,9 +8442,7 @@ class TaintFlowDetector(BaseRule):
             "line": line,
         }
 
-    def _expression_value(
-        self, node: Any, scope: _Scope, env: dict, depth: int
-    ) -> dict | None:
+    def _expression_value(self, node: Any, scope: _Scope, env: dict, depth: int) -> dict | None:
         if not isinstance(node, dict):
             return None
         if node.get("type") in ("ObjectExpression", "ArrayExpression"):
@@ -4821,11 +8455,7 @@ class TaintFlowDetector(BaseRule):
         if value is not None:
             return value
         known, constant = self._const_value(node, scope, env)
-        return (
-            {"label": _CONST_VALUE, "value": constant, "line": _line_of(node)}
-            if known
-            else None
-        )
+        return {"label": _CONST_VALUE, "value": constant, "line": _line_of(node)} if known else None
 
     def _adopt_promise_value(self, value: dict | None, line: int) -> dict:
         if isinstance(value, dict) and value.get("label") == _PROMISE_REF:
@@ -4871,9 +8501,7 @@ class TaintFlowDetector(BaseRule):
         rejected_values = list(thrown_values)
         if fulfilled_state.get("rejected"):
             rejected_value = fulfilled_state.get("rejected_value")
-            rejected_values.append(
-                rejected_value if isinstance(rejected_value, dict) else None
-            )
+            rejected_values.append(rejected_value if isinstance(rejected_value, dict) else None)
         return self._promise_marker(
             fulfilled=bool(fulfilled_state.get("fulfilled")),
             fulfilled_value=(
@@ -4994,7 +8622,7 @@ class TaintFlowDetector(BaseRule):
         callee = node.get("callee") or {}
         args = node.get("arguments") or []
         last = _callee_last_name(callee)
-        if self._is_direct_ajax_source_expr(node, scope):
+        if self._is_direct_ajax_source_expr(node, scope, env):
             return self._promise_marker(
                 fulfilled=True,
                 fulfilled_value={
@@ -5012,9 +8640,7 @@ class TaintFlowDetector(BaseRule):
             and last in {"all", "race", "any", "allsettled"}
         ):
             collection = args[0] if args and isinstance(args[0], dict) else None
-            elements = self._exact_iterable_values(
-                collection, scope, chain_env, depth + 1
-            )
+            elements = self._exact_iterable_values(collection, scope, chain_env, depth + 1)
             if elements is None:
                 return None
             states = [
@@ -5042,8 +8668,7 @@ class TaintFlowDetector(BaseRule):
             if last in {"race", "any"}:
                 raw_elements = (
                     collection.get("elements", [])
-                    if isinstance(collection, dict)
-                    and collection.get("type") == "ArrayExpression"
+                    if isinstance(collection, dict) and collection.get("type") == "ArrayExpression"
                     else []
                 )
                 direct_settlements = len(raw_elements) == len(states) and all(
@@ -5083,9 +8708,7 @@ class TaintFlowDetector(BaseRule):
                         return self._promise_marker(
                             fulfilled=True,
                             fulfilled_value=(
-                                fulfilled_value
-                                if isinstance(fulfilled_value, dict)
-                                else None
+                                fulfilled_value if isinstance(fulfilled_value, dict) else None
                             ),
                             rejected=False,
                             rejected_value=None,
@@ -5150,9 +8773,7 @@ class TaintFlowDetector(BaseRule):
                 else None,
                 rejected=not settled and bool(rejected_values),
                 rejected_value=(
-                    self._merge_promise_values(rejected_values)
-                    if not settled
-                    else None
+                    self._merge_promise_values(rejected_values) if not settled else None
                 ),
                 line=_line_of(node),
             )
@@ -5238,8 +8859,7 @@ class TaintFlowDetector(BaseRule):
                 fulfilled=callback_fulfills and bool(prior.get("fulfilled")),
                 fulfilled_value=(
                     prior.get("fulfilled_value")
-                    if callback_fulfills
-                    and isinstance(prior.get("fulfilled_value"), dict)
+                    if callback_fulfills and isinstance(prior.get("fulfilled_value"), dict)
                     else None
                 ),
                 rejected=bool(final_rejected_values),
@@ -5424,6 +9044,31 @@ class TaintFlowDetector(BaseRule):
                     effect_target.pop(key, None)
         return True, result
 
+    def _listener_callback(
+        self,
+        candidate: dict,
+        value: dict | None,
+        env: dict,
+    ) -> tuple[dict, tuple[int, str] | None]:
+        if isinstance(value, dict) and value.get("label") == _FUNCTION_REF:
+            return value, None
+        if (
+            isinstance(value, dict)
+            and value.get("label") == _OBJECT_REF
+            and isinstance(value.get("root"), tuple)
+        ):
+            root = value["root"]
+            definitions = self._instance_methods.get(root, {}).get(
+                "handleevent",
+                [],
+            )
+            if (
+                len(definitions) == 1
+                and self._callable_property_names.get(id(definitions[0])) == "handleEvent"
+            ):
+                return definitions[0], root
+        return candidate, None
+
     def _run_callback(
         self, fn: dict, param_taints: dict, scope: _Scope, env: dict, depth: int
     ) -> None:
@@ -5516,9 +9161,7 @@ class TaintFlowDetector(BaseRule):
                 ):
                     nested_root = result["root"]
                     result_values.extend(
-                        self._heap_path_value(
-                            nested_root, (str(index),), env, _line_of(cb)
-                        )
+                        self._heap_path_value(nested_root, (str(index),), env, _line_of(cb))
                         for index in range(self._array_length(nested_root, env))
                     )
                 else:
@@ -5570,10 +9213,8 @@ class TaintFlowDetector(BaseRule):
             resolved, result = self._run_callback_result(
                 callback,
                 {
-                    0: accumulator
-                    or {"label": _CLEAN_VALUE, "line": _line_of(callback)},
-                    1: element
-                    or {"label": _CLEAN_VALUE, "line": _line_of(receiver)},
+                    0: accumulator or {"label": _CLEAN_VALUE, "line": _line_of(callback)},
+                    1: element or {"label": _CLEAN_VALUE, "line": _line_of(receiver)},
                     2: {
                         "label": _CONST_VALUE,
                         "value": index,
@@ -5600,6 +9241,12 @@ class TaintFlowDetector(BaseRule):
     ) -> tuple[dict, dict] | None:
         """Resolve an exact callable value and its lexical snapshot without name-only dispatch."""
         if not isinstance(callee, dict):
+            return None
+        if callee.get("label") == _FUNCTION_REF:
+            node = callee.get("node")
+            closure = callee.get("closure")
+            if isinstance(node, dict):
+                return node, dict(closure) if isinstance(closure, dict) else {}
             return None
         if callee.get("type") in (
             "FunctionExpression",
@@ -5675,24 +9322,104 @@ class TaintFlowDetector(BaseRule):
             return "[^0-9" in pat or "[^\\d" in pat or "\\D" in pat
         return False
 
-    def _is_direct_ajax_source_expr(self, node: Any, scope: _Scope) -> bool:
+    def _is_direct_ajax_source_expr(
+        self,
+        node: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> bool:
         if not isinstance(node, dict) or node.get("type") != "CallExpression":
             return False
         callee = node.get("callee") or {}
+        marker = self._ajax_callable_value(callee, scope, env, 0)
+        if marker is not None and marker.get("kind") in {
+            "axios_client",
+            "axios_method",
+            "axios_module",
+            "fetch",
+            "jquery_method",
+        }:
+            return True
+        if callee.get("type") == "Identifier":
+            callee_name = str(callee.get("name") or "")
+            if (
+                callee_name.lower() in {"axios", "fetch"}
+                and self._global_identifier(callee_name, scope)
+                and self._ajax_global_slot(callee_name) in env
+            ):
+                return False
+        if callee.get("type") == "MemberExpression":
+            receiver = callee.get("object") or {}
+            receiver_marker = self._ajax_callable_value(receiver, scope, env, 0)
+            if receiver_marker is not None and receiver_marker.get("kind") in {
+                "axios_module",
+                "axios_client",
+            }:
+                return False
+            root_name = _member_root_name(callee)
+            if (
+                root_name == "axios"
+                and self._ajax_global_slot("axios") in env
+                and self._ajax_global_value("axios", callee, scope, env) is None
+            ):
+                return False
         last = _callee_last_name(callee)
         if callee.get("type") == "Identifier":
             name = callee.get("name") or ""
-            return last in _FETCH_NAMES and scope.resolve(name) is None
-        if callee.get("type") != "MemberExpression" or last not in _AJAX_METHODS:
+            return last in _FETCH_NAMES and self._global_provenance_active(
+                name,
+                callee,
+                scope,
+            )
+        if callee.get("type") != "MemberExpression":
             return False
+        if last in _FETCH_NAMES:
+            obj = callee.get("object") or {}
+            if obj.get("type") != "Identifier":
+                return False
+            host = obj.get("name") or ""
+            return host.lower() in _GLOBAL_HOSTS and self._global_provenance_active(
+                host,
+                obj,
+                scope,
+            )
         root = _member_root_name(callee)
-        if root not in _AJAX_ROOTS:
-            return False
         root_node = callee.get("object") or {}
         while isinstance(root_node, dict) and root_node.get("type") == "MemberExpression":
             root_node = root_node.get("object") or {}
         exact_root = root_node.get("name") if root_node.get("type") == "Identifier" else None
-        return not isinstance(exact_root, str) or scope.resolve(exact_root) is None
+        if not isinstance(exact_root, str):
+            return False
+        binding = self._binding(exact_root, scope)
+        client_kind = self._ajax_client_bindings.get(binding)
+        if client_kind == "axios" and self._provenance_binding_active(
+            binding,
+            root_node,
+            scope,
+        ):
+            return last in _AXIOS_METHODS
+        if client_kind == "jquery" and self._provenance_binding_active(
+            binding,
+            root_node,
+            scope,
+        ):
+            return last in _JQUERY_AJAX_METHODS
+        if scope.resolve(exact_root) is not None:
+            return False
+        normalized_root = root.lower()
+        if normalized_root == "axios" and self._global_provenance_active(
+            exact_root,
+            root_node,
+            scope,
+        ):
+            return last in _AXIOS_METHODS
+        if normalized_root in {"$", "jquery"} and self._global_provenance_active(
+            exact_root,
+            root_node,
+            scope,
+        ):
+            return last in _JQUERY_AJAX_METHODS
+        return False
 
     @staticmethod
     def _is_global_promise_member(callee: Any, scope: _Scope) -> bool:
@@ -5714,30 +9441,184 @@ class TaintFlowDetector(BaseRule):
         node: dict[str, Any],
         callee: dict[str, Any],
         args: list[dict[str, Any]],
+        scope: _Scope,
+        env: dict,
+        depth: int,
     ) -> Iterator[tuple[dict[str, Any], str, str]]:
         last = _callee_last_name(callee)
-        if last in ("write", "writeln") and _member_root_name(callee) == "document":
+        if (
+            last in ("write", "writeln")
+            and callee.get("type") == "MemberExpression"
+            and self._is_global_document_expr(callee.get("object"), scope, env)
+        ):
             if args:
                 yield (args[0], "", "document.write()")
-        elif last == "insertadjacenthtml" and len(args) >= 2:
-            yield (args[1], "", "insertAdjacentHTML()")
+        elif last in {"insertadjacenthtml", "sethtmlunsafe", "createcontextualfragment"}:
+            receiver = (
+                self._object_marker(callee.get("object"), scope, env, depth)
+                if callee.get("type") == "MemberExpression"
+                else None
+            )
+            receiver_kind = receiver.get("web_api") if isinstance(receiver, dict) else None
+            if last == "insertadjacenthtml" and len(args) >= 2 and receiver_kind == "dom_element":
+                yield (args[1], "", "insertAdjacentHTML()")
+            elif last == "sethtmlunsafe" and args and receiver_kind == "dom_element":
+                yield (args[0], "", "setHTMLUnsafe()")
+            elif last == "createcontextualfragment" and args and receiver_kind == "range":
+                yield (args[0], "", "createContextualFragment()")
+        elif len(args) >= 2 and self._is_react_factory_call(callee, last, scope):
+            props = args[1]
+            if isinstance(props, dict) and props.get("type") == "ObjectExpression":
+                for prop in props.get("properties", []) or []:
+                    if (
+                        not isinstance(prop, dict)
+                        or prop.get("type") != "Property"
+                        or _prop_name({"property": prop.get("key")}) != "dangerouslysetinnerhtml"
+                    ):
+                        continue
+                    value = prop.get("value") or {}
+                    if not isinstance(value, dict) or value.get("type") != "ObjectExpression":
+                        continue
+                    for html_prop in value.get("properties", []) or []:
+                        if (
+                            isinstance(html_prop, dict)
+                            and html_prop.get("type") == "Property"
+                            and _prop_name({"property": html_prop.get("key")}) == "__html"
+                            and isinstance(html_prop.get("value"), dict)
+                        ):
+                            yield (
+                                html_prop["value"],
+                                "",
+                                "dangerouslySetInnerHTML",
+                            )
+        elif (
+            last == "set"
+            and len(args) >= 3
+            and self._is_global_call(
+                callee,
+                "set",
+                scope,
+                env,
+                member_hosts={"reflect"},
+            )
+            and self._is_dom_sink_target(args[0], scope, env, depth)
+        ):
+            known_name, property_name = self._const_value(args[1], scope, env)
+            if known_name and isinstance(property_name, str):
+                normalized = property_name.lower()
+                if normalized in {"innerhtml", "outerhtml", "srcdoc"}:
+                    yield (
+                        args[2],
+                        "srcdoc" if normalized == "srcdoc" else "",
+                        f"{normalized}=",
+                    )
+        elif (
+            last == "assign"
+            and len(args) >= 2
+            and self._is_global_call(
+                callee,
+                "assign",
+                scope,
+                env,
+                member_hosts={"object"},
+            )
+            and self._is_dom_sink_target(args[0], scope, env, depth)
+        ):
+            for source in args[1:]:
+                if not isinstance(source, dict) or source.get("type") != "ObjectExpression":
+                    continue
+                for prop in source.get("properties", []) or []:
+                    if not isinstance(prop, dict) or prop.get("type") != "Property":
+                        continue
+                    if prop.get("computed"):
+                        known_name, property_name = self._const_value(
+                            prop.get("key"),
+                            scope,
+                            env,
+                        )
+                        normalized = (
+                            property_name.lower()
+                            if known_name and isinstance(property_name, str)
+                            else ""
+                        )
+                    else:
+                        normalized = _prop_name({"property": prop.get("key")})
+                    value = prop.get("value")
+                    if normalized in {"innerhtml", "outerhtml", "srcdoc"} and isinstance(
+                        value, dict
+                    ):
+                        yield (
+                            value,
+                            "srcdoc" if normalized == "srcdoc" else "",
+                            f"{normalized}=",
+                        )
         elif last in _HTML_CALL_SINKS and args:
             yield (args[0], "", f".{last}()")
-        elif last == "eval" and args:
+        elif (
+            last == "eval"
+            and args
+            and (
+                (
+                    isinstance(env.get(_STATIC_EVAL_ABSTAIN_KEY), dict)
+                    and env[_STATIC_EVAL_ABSTAIN_KEY].get("origin_node_id") == id(node)
+                )
+                or self._is_global_call(
+                    callee,
+                    "eval",
+                    scope,
+                    env,
+                    member_hosts=_GLOBAL_HOSTS,
+                )
+            )
+        ):
             yield (args[0], "", "eval()")
-        elif last == "function" and callee.get("type") == "Identifier" and args:
+        elif (
+            last == "function"
+            and args
+            and self._is_global_call(
+                callee,
+                "function",
+                scope,
+                env,
+                member_hosts=_GLOBAL_HOSTS,
+            )
+        ):
             yield (args[-1], "", "Function()")
-        elif last in ("settimeout", "setinterval") and args:
+        elif (
+            last in ("settimeout", "setinterval", "setimmediate", "execscript")
+            and args
+            and self._is_global_call(
+                callee,
+                last,
+                scope,
+                env,
+                member_hosts=_GLOBAL_HOSTS,
+            )
+        ):
             yield (args[0], "", f"{last}()")
         # navigation / open-redirect sinks -- location.assign/replace(<tainted>), window.open(<tainted>).
         # Object-rooted at location (excludes str.replace / Object.assign) and window/self (excludes
         # xhr.open / a local open()).
-        elif last in ("assign", "replace") and _is_location_expr(callee.get("object")) and args:
+        elif (
+            last in ("assign", "replace")
+            and _exact_prop_name(callee) == last
+            and self._is_location_value_expr(
+                callee.get("object"),
+                scope,
+                env,
+            )
+            and args
+        ):
             yield (args[0], "", f"location.{last}()")
         elif (
             last == "open"
             and callee.get("type") == "MemberExpression"
-            and _member_root_name(callee) in ("window", "self")
+            and _exact_prop_name(callee) == "open"
+            and self._is_browser_global_value_expr(
+                callee.get("object"),
+                scope,
+                env,
+            )
             and args
         ):
             yield (args[0], "", "window.open()")
@@ -5765,7 +9646,25 @@ class TaintFlowDetector(BaseRule):
         elif last in _ATTR_SINK_CALLS and len(args) >= 2:
             a0 = args[0]
             an = a0.get("value") if isinstance(a0, dict) and a0.get("type") == "Literal" else ""
-            if isinstance(an, str) and an.lower() in _DANGEROUS_ATTRS:
+            receiver = callee.get("object") if callee.get("type") == "MemberExpression" else None
+            receiver_marker = self._object_marker(receiver, scope, env, depth)
+            conventional_dom_receiver = (
+                isinstance(receiver, dict)
+                and receiver.get("type") == "Identifier"
+                and scope.resolve(receiver.get("name", "")) is None
+                and (receiver.get("name") or "").lower() in _DOM_RECEIVER_NAMES
+            )
+            typed_receiver = (
+                last == "setattribute"
+                and (
+                    (
+                        isinstance(receiver_marker, dict)
+                        and receiver_marker.get("web_api") == "dom_element"
+                    )
+                    or conventional_dom_receiver
+                )
+            ) or (last in {"attr", "prop"} and self._jquery_receiver(receiver, scope, env))
+            if typed_receiver and isinstance(an, str) and an.lower() in _DANGEROUS_ATTRS:
                 yield (args[1], an.lower(), f".{last}({an.lower()})")
         # jQuery `$(builtHtml)` / `jQuery(builtHtml)`: passing an HTML *string* to the jQuery
         # factory parses it into elements (running `<img onerror>` etc.), so a tainted value
@@ -5814,6 +9713,8 @@ class TaintFlowDetector(BaseRule):
             "new Function()",
             "settimeout()",
             "setinterval()",
+            "setimmediate()",
+            "execscript()",
         } or attr.startswith("on")
         if code_sink:
             return False
@@ -5839,6 +9740,14 @@ class TaintFlowDetector(BaseRule):
         scope: _Scope,
         env: dict,
     ) -> None:
+        eval_abstention = env.get(_STATIC_EVAL_ABSTAIN_KEY)
+        if isinstance(eval_abstention, dict) and eval_abstention.get("origin_node_id") != id(
+            sink_node
+        ):
+            reason = eval_abstention.get("reason")
+            if isinstance(reason, str):
+                self._eval_incomplete_reasons.add(reason)
+            return
         if info.get("label") in _STATE_LABELS:
             return
         if self._sanitizer_safe_for_sink(info, sink_label, attr):

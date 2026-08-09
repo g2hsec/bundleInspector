@@ -151,6 +151,30 @@ def test_negative_loading_state_stays_ungated():
     assert not _is_gated(f)
 
 
+@pytest.mark.parametrize(
+    "source,value",
+    [
+        ('function h(root){if(root){fetch("/api/v1/tree");}}', "/api/v1/tree"),
+        (
+            'function h(){if(Notification.permission==="granted"){fetch("/api/v1/push");}}',
+            "/api/v1/push",
+        ),
+        (
+            'function h(file){if(file.allowedTypes){fetch("/api/v1/upload-policy");}}',
+            "/api/v1/upload-policy",
+        ),
+        (
+            'function h(el){if(el.accessKey){fetch("/api/v1/keyboard");}}',
+            "/api/v1/keyboard",
+        ),
+    ],
+)
+def test_negative_non_authz_vocabulary_requires_auth_provenance(source, value):
+    f = _one(source, value)
+    assert not _is_gated(f)
+    assert f.severity == Severity.INFO
+
+
 def test_negative_else_branch_not_gated():
     # The public call is in the else branch, not inside the authz-guarded consequent.
     f = _one(
@@ -183,7 +207,9 @@ def test_negative_call_after_guarded_block_multiline():
         (["isAdmin", "user.isAdmin"], "role"),
         (["hasRole", "role"], "role"),
         (["isSuperuser"], "role"),
+        (["isRoot"], "role"),
         (["hasPermission", "permissions"], "permission"),
+        (["user.permission", "permission", "user"], "permission"),
         (["acl", "grants"], "permission"),
         (["entitlements", "entitlementExport"], "entitlement"),
         (["isAuthorized"], "generic-authz"),
@@ -209,6 +235,11 @@ def test_classify_guard_kinds(tokens, expected):
         ["accessibility"],
         ["badminton"],
         ["data"],
+        ["root"],
+        ["Notification.permission", "Notification", "permission"],
+        ["navigator.permissions.query", "navigator.permissions", "permissions"],
+        ["file.allowedTypes", "allowedTypes", "file"],
+        ["element.accessKey", "accessKey", "element"],
         [],
     ],
 )

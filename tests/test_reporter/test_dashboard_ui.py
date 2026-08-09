@@ -1,0 +1,747 @@
+"""Live browser contracts for the generated offline dashboard.
+
+The normal Python matrix does not download a Playwright browser. The dedicated CI job installs
+Chromium and sets ``BUNDLEINSPECTOR_DASHBOARD_BROWSER=1`` so these tests are an enforced lane rather
+than source-string assertions pretending to execute the dashboard.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import Browser, Page, expect, sync_playwright
+
+from bundleInspector.core.report_finalizer import finalize_report
+from bundleInspector.core.runtime_observation import mark_runtime_observation
+from bundleInspector.reporter.dashboard_reporter import DashboardReporter
+from bundleInspector.storage.models import (
+    AnalysisCompleteness,
+    Category,
+    CompletenessIssue,
+    CompletenessStatus,
+    Confidence,
+    Correlation,
+    EdgeType,
+    Evidence,
+    Finding,
+    JSAsset,
+    Report,
+    RiskTier,
+    Severity,
+)
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("BUNDLEINSPECTOR_DASHBOARD_BROWSER") != "1",
+    reason="the dedicated dashboard-browser lane installs Chromium and enables this module",
+)
+
+_REPORT_MARKER = '<script id="bundleInspector-report-data" type="application/json">'
+_MODEL_MARKER = '<script id="bundleInspector-dashboard-model" type="application/json">'
+
+
+@pytest.fixture(scope="module")
+def browser() -> Browser:
+    with sync_playwright() as playwright:
+        instance = playwright.chromium.launch(headless=True)
+        yield instance
+        instance.close()
+
+
+@pytest.fixture(autouse=True)
+def close_browser_contexts(browser: Browser) -> None:
+    """Do not let one failed browser assertion contaminate later timing or network checks."""
+    yield
+    for context in list(browser.contexts):
+        context.close()
+
+
+def _finding(
+    title: str,
+    *,
+    category: Category = Category.ENDPOINT,
+    severity: Severity = Severity.MEDIUM,
+    value_type: str = "api_endpoint",
+    value: str | None = None,
+    file_url: str = "https://target.example/static/app.js",
+    file_hash: str = "fixture-hash",
+    metadata: dict | None = None,
+    tags: list[str] | None = None,
+) -> Finding:
+    return Finding(
+        rule_id="dashboard-browser-fixture",
+        category=category,
+        severity=severity,
+        confidence=Confidence.HIGH,
+        risk_tier=RiskTier.P1 if severity in {Severity.CRITICAL, Severity.HIGH} else RiskTier.P2,
+        risk_score=0.82,
+        title=title,
+        value_type=value_type,
+        extracted_value=value or title,
+        tags=tags or [],
+        metadata=metadata or {},
+        evidence=Evidence(
+            file_url=file_url,
+            file_hash=file_hash,
+            line=12,
+            column=2,
+            snippet=f'const observed = "{value or title}";',
+            snippet_lines=(12, 12),
+        ),
+    )
+
+
+def _rich_report() -> Report:
+    endpoint = _finding(
+        "Create user endpoint",
+        severity=Severity.HIGH,
+        value="https://target.example/api/users/{id}",
+        metadata={
+            "method": "POST",
+            "request_contract": {
+                "method": "POST",
+                "url": "https://target.example/api/users/{id}",
+                "headers": {"Content-Type": "application/json"},
+                "body": {"kind": "json", "shape": {"name": "string"}},
+            },
+            "idor_params": [{"segment": "id", "type": "integer"}],
+        },
+        tags=["idor_candidate"],
+    )
+    secret = _finding(
+        "AWS credential",
+        category=Category.SECRET,
+        severity=Severity.CRITICAL,
+        value_type="aws_access_key",
+        value="AKIAIOSFODNN7EXAMPLE",
+        metadata={"provider": "aws", "entropy": 4.1, "normalized_entropy": 0.86},
+    )
+    generic_secret = _finding(
+        "Contextual credential",
+        category=Category.SECRET,
+        severity=Severity.MEDIUM,
+        value_type="generic_secret",
+        value="contextual-secret-value",
+    )
+    vendor_noise = _finding(
+        "vendor-only-hidden",
+        value="https://vendor.example/noise",
+        file_url="https://cdn.vendor.example/vendor.js",
+        metadata={"third_party_file": "https://cdn.vendor.example/vendor.js", "likely_fp": True},
+    )
+    confirmed_vendor = _finding(
+        "Confirmed vendor taint",
+        category=Category.SINK,
+        severity=Severity.HIGH,
+        value_type="taint_flow",
+        value="location.hash -> innerHTML",
+        file_url="https://cdn.vendor.example/widget.js",
+        metadata={
+            "third_party_file": "https://cdn.vendor.example/widget.js",
+            "confirmed": True,
+            "evidence": "confirmed",
+            "source_kind": "url",
+            "source_line": 4,
+            "sink": "element.innerHTML",
+            "sink_line": 12,
+            "sink_source": "location.hash",
+        },
+    )
+    internal = _finding(
+        "Private service",
+        category=Category.DOMAIN,
+        severity=Severity.HIGH,
+        value_type="internal_domain",
+        value="admin.service.internal",
+    )
+    private_address = _finding(
+        "Private address",
+        category=Category.DOMAIN,
+        severity=Severity.MEDIUM,
+        value_type="private_ip",
+        value="10.0.0.4",
+    )
+    config_endpoint = _finding(
+        "Client config endpoint",
+        category=Category.FLAG,
+        severity=Severity.MEDIUM,
+        value_type="config_endpoint",
+        value="https://config.target.example/client",
+    )
+    route = _finding(
+        "Admin route",
+        value_type="client_route",
+        value="/admin/settings",
+        metadata={"framework": "react-router", "parent_path": "/admin", "chunk": "admin.js"},
+        tags=["hidden-candidate"],
+    )
+    findings = [
+        endpoint,
+        secret,
+        generic_secret,
+        vendor_noise,
+        confirmed_vendor,
+        internal,
+        private_address,
+        config_endpoint,
+        route,
+    ]
+    return Report(
+        id="dashboard-browser-report",
+        job_id="dashboard-browser-job",
+        seed_urls=["https://target.example", "https://target.example/app"],
+        duration_seconds=12.5,
+        findings=findings,
+        assets=[
+            JSAsset(
+                url="https://target.example/static/app.js",
+                content_hash="asset-a",
+                size=2048,
+                parse_success=True,
+                load_context="/app",
+            ),
+            JSAsset(
+                url="https://cdn.vendor.example/vendor.js",
+                content_hash="asset-b",
+                size=4096,
+                parse_success=False,
+                parse_errors=["synthetic parse issue"],
+                is_first_party=False,
+            ),
+        ],
+        correlations=[
+            Correlation(
+                edge_type=EdgeType.IMPORT,
+                source_finding_id=endpoint.id,
+                target_finding_id=route.id,
+                confidence=Confidence.HIGH,
+                reasoning="app imports admin route",
+                metadata={"import_source": "./admin.js"},
+            ),
+            Correlation(
+                edge_type=EdgeType.RUNTIME,
+                source_finding_id=endpoint.id,
+                target_finding_id=confirmed_vendor.id,
+                confidence=Confidence.MEDIUM,
+                reasoning="runtime chain",
+                metadata={"context": "observed execution"},
+            ),
+        ],
+        completeness=AnalysisCompleteness(
+            status=CompletenessStatus.PARTIAL,
+            issues=[
+                CompletenessIssue(
+                    code="BROWSER_FIXTURE_PARTIAL",
+                    stage="collect",
+                    message="One optional runtime path was unavailable.",
+                    retryable=True,
+                    affected_count=1,
+                )
+            ],
+        ),
+    )
+
+
+def _write_dashboard(path: Path, report: Report) -> Path:
+    path.write_text(DashboardReporter().generate(report), encoding="utf-8")
+    return path
+
+
+def _island(html: str, marker: str) -> str:
+    start = html.index(marker) + len(marker)
+    end = html.index("</script>", start)
+    return html[start:end]
+
+
+def _replace_island(html: str, marker: str, replacement: str) -> str:
+    start = html.index(marker) + len(marker)
+    end = html.index("</script>", start)
+    return html[:start] + replacement + html[end:]
+
+
+def _observe_page(page: Page) -> tuple[list[str], list[str]]:
+    errors: list[str] = []
+    requests: list[str] = []
+    page.on("console", lambda message: errors.append(message.text) if message.type == "error" else None)
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("request", lambda request: requests.append(request.url))
+    return errors, requests
+
+
+def test_file_dashboard_live_interactions_accessibility_and_offline_contract(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    report = _rich_report()
+    mark_runtime_observation(
+        report,
+        state="not_collected",
+        observed_request_count=0,
+        reason_code="analysis_mode_local",
+    )
+    artifact = _write_dashboard(tmp_path / "rich-dashboard.html", report)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+
+    expect(page.get_by_test_id("dashboard-main")).to_be_visible()
+    expect(page.locator(".bi-chip")).to_contain_text("partial")
+    expect(page.get_by_test_id("global-search")).to_be_visible()
+    first_party = page.get_by_test_id("first-party-toggle")
+    expect(first_party).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("nav[aria-label] button[aria-current='page']")).to_have_count(1)
+
+    page.get_by_role("button", name="Findings", exact=True).click()
+    expect(page.get_by_test_id("result-count")).to_have_attribute("aria-live", "polite")
+    expect(page.locator(".bi-noise-note")).to_contain_text(
+        "not all listed findings are confirmed vulnerabilities"
+    )
+    expect(page.locator(".bi-vt-row")).to_have_count(8)
+    expect(page.locator(".bi-vt-row", has_text="Confirmed vendor taint")).to_have_count(1)
+    expect(page.locator(".bi-vt-row", has_text="vendor-only-hidden")).to_have_count(0)
+
+    page.get_by_test_id("global-search").fill("vendor-only-hidden")
+    expect(page.get_by_test_id("findings-empty")).to_be_visible()
+    first_party.click()
+    expect(first_party).to_have_attribute("aria-pressed", "false")
+    expect(page.locator(".bi-vt-row", has_text="vendor-only-hidden")).to_have_count(1)
+    page.get_by_test_id("global-search").fill("")
+
+    page.get_by_role("button", name="Secrets", exact=True).click()
+    expect(page.get_by_text("4.1", exact=True)).to_have_count(1)
+    generic_block = page.locator(".bi-data-block", has_text="Generic & contextual")
+    expect(generic_block).to_contain_text("generic_secret")
+    page.get_by_role("button", name="Infrastructure", exact=True).click()
+    expect(page.get_by_text("10.0.0.4", exact=True)).to_have_count(1)
+    expect(page.get_by_text("https://config.target.example/client", exact=True)).to_have_count(1)
+    page.get_by_role("button", name="Attack Surface", exact=True).click()
+    expect(
+        page.get_by_text(
+            "Runtime observation was not collected for this scan.",
+            exact=True,
+        )
+    ).to_be_visible()
+    expect(page.get_by_text("not measured", exact=True)).not_to_have_count(0)
+    page.get_by_role("button", name="Findings", exact=True).click()
+
+    facet = page.locator(".bi-facet-chip").first
+    expect(facet).to_have_attribute("aria-pressed", "false")
+    facet.click()
+    expect(facet).to_have_attribute("aria-pressed", "true")
+
+    sortable = page.locator("[role='columnheader'].sortable").first
+    sortable.focus()
+    expect(sortable).to_be_focused()
+    sortable.press("Enter")
+    expect(sortable).to_have_attribute("aria-sort", "ascending")
+
+    trigger = page.locator(".bi-vt-row").first
+    trigger.focus()
+    trigger.press("Enter")
+    expect(page.get_by_role("dialog")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    assert page.evaluate("document.activeElement.classList.contains('bi-vt-row')")
+
+    page.get_by_role("button", name="Correlation & Graph", exact=True).click()
+    expect(page.get_by_role("tablist")).to_be_visible()
+    expect(page.get_by_role("tab")).to_have_count(2)
+    expect(page.get_by_role("tab").first).to_have_attribute("aria-selected", "true")
+    expect(page.get_by_test_id("graph-panel")).to_be_visible()
+
+    first_tab = page.get_by_role("tab").first
+    first_tab.focus()
+    first_tab.press("ArrowRight")
+    expect(page.get_by_role("tab").nth(1)).to_be_focused()
+    expect(page.get_by_role("tab").nth(1)).to_have_attribute("aria-selected", "true")
+    page.get_by_role("tab").nth(1).press("Home")
+    expect(first_tab).to_be_focused()
+
+    first_party.click()
+    page.get_by_role("button", name="Findings", exact=True).click()
+    expect(page.locator(".bi-vt-row")).to_have_count(8)
+    page.evaluate("window.dispatchEvent(new Event('beforeprint'))")
+    expect(page.locator(".bi-vt-row")).to_have_count(9)
+    page.emulate_media(media="print")
+    assert page.locator(".bi-rail").evaluate("el => getComputedStyle(el).display") == "none"
+    assert page.locator(".bi-topbar").evaluate("el => getComputedStyle(el).display") == "none"
+    page.evaluate("window.dispatchEvent(new Event('afterprint'))")
+    expect(page.locator(".bi-vt-row")).to_have_count(8)
+
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+    page.close()
+
+
+def test_file_graph_click_opens_exact_same_url_content_variant(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    url = "https://target.example/static/app.js"
+    hash_a = "a" * 64
+    hash_b = "b" * 64
+    finding_a = _finding("Body A", file_url=url, file_hash=hash_a)
+    finding_b = _finding("Body B", file_url=url, file_hash=hash_b)
+    report = Report(
+        findings=[finding_b, finding_a],
+        assets=[
+            JSAsset(url=url, content_hash=hash_b, size=22),
+            JSAsset(url=url, content_hash=hash_a, size=11),
+        ],
+        correlations=[
+            Correlation(
+                edge_type=EdgeType.IMPORT,
+                source_finding_id=finding_a.id,
+                target_finding_id=finding_b.id,
+                confidence=Confidence.HIGH,
+                reasoning="variant dependency",
+                metadata={"import_source": "./app.js"},
+            )
+        ],
+    )
+    artifact = _write_dashboard(tmp_path / "variant-dashboard.html", report)
+    page = browser.new_page(viewport={"width": 1280, "height": 900})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    page.get_by_role("button", name="Correlation & Graph", exact=True).click()
+    page.get_by_role("tab", name="File dependencies", exact=True).click()
+    canvas = page.locator("canvas.bi-graph-canvas")
+    expect(canvas).to_be_visible()
+
+    canvas.focus()
+    canvas.press("Home")
+    canvas.press("Enter")
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("pre.bi-code")).to_contain_text(hash_a)
+    page.keyboard.press("Escape")
+
+    canvas.focus()
+    canvas.press("End")
+    canvas.press("Enter")
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_be_visible()
+    expect(dialog.locator("pre.bi-code")).to_contain_text(hash_b)
+
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+    page.close()
+
+
+def test_dashboard_fails_closed_when_an_island_is_invalid(browser: Browser, tmp_path: Path) -> None:
+    html = DashboardReporter().generate(_rich_report())
+    start = html.index(_MODEL_MARKER) + len(_MODEL_MARKER)
+    end = html.index("</script>", start)
+    broken = html[:start] + "{not-valid-json" + html[end:]
+    artifact = tmp_path / "broken-dashboard.html"
+    artifact.write_text(broken, encoding="utf-8")
+
+    page = browser.new_page()
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    expect(page.get_by_test_id("dashboard-error")).to_be_visible()
+    expect(page.get_by_test_id("dashboard-error")).to_have_attribute("role", "alert")
+    expect(page.locator(".bi-chip")).to_have_count(0)
+    expect(page.locator("nav, main, [role='grid']")).to_have_count(0)
+    expect(page.get_by_text("AWS credential", exact=True)).to_have_count(0)
+    assert not any("SyntaxError" in error for error in errors)
+    page.close()
+
+
+def test_dashboard_fails_closed_for_mixed_report_and_model_snapshots(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    report_a = _rich_report()
+    report_a.id = "report-a"
+    report_a.job_id = "job-a"
+    report_b = _rich_report()
+    report_b.id = "report-b"
+    report_b.job_id = "job-b"
+    report_b.findings[0].title = "Report B only title"
+    html_a = DashboardReporter().generate(report_a)
+    html_b = DashboardReporter().generate(report_b)
+    mixed = _replace_island(html_a, _MODEL_MARKER, _island(html_b, _MODEL_MARKER))
+    artifact = tmp_path / "mixed-dashboard.html"
+    artifact.write_text(mixed, encoding="utf-8")
+
+    page = browser.new_page()
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    expect(page.get_by_test_id("dashboard-error")).to_be_visible()
+    expect(page.get_by_test_id("dashboard-main")).to_have_count(0)
+    expect(page.get_by_text("Create user endpoint", exact=True)).to_have_count(0)
+    expect(page.get_by_text("Report B only title", exact=True)).to_have_count(0)
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+    page.close()
+
+
+def test_dashboard_fails_closed_for_mixed_join_context_snapshots(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    report_a = _rich_report()
+    finalize_report(report_a)
+    report_b = Report.model_validate(report_a.model_dump(mode="json"))
+    finalize_report(report_b)
+    html_a = DashboardReporter().generate(report_a)
+    html_b = DashboardReporter().generate(report_b)
+    binding_a = json.loads(_island(html_a, _MODEL_MARKER))["dashboard_binding"]
+    binding_b = json.loads(_island(html_b, _MODEL_MARKER))["dashboard_binding"]
+    assert binding_a["report_id"] == binding_b["report_id"]
+    assert binding_a["job_id"] == binding_b["job_id"]
+    assert binding_a["report_revision"] == binding_b["report_revision"]
+    assert binding_a["join_context_revision"] != binding_b["join_context_revision"]
+    mixed = _replace_island(html_a, _MODEL_MARKER, _island(html_b, _MODEL_MARKER))
+    artifact = tmp_path / "mixed-join-context-dashboard.html"
+    artifact.write_text(mixed, encoding="utf-8")
+
+    page = browser.new_page()
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    expect(page.get_by_test_id("dashboard-error")).to_be_visible()
+    expect(page.get_by_test_id("dashboard-main")).to_have_count(0)
+    expect(page.get_by_text("Create user endpoint", exact=True)).to_have_count(0)
+    assert errors == []
+    page.close()
+
+
+@pytest.mark.parametrize(
+    "tamper_kind",
+    ["report-payload", "model-payload", "binding", "binding-missing"],
+)
+def test_dashboard_fails_closed_for_one_sided_snapshot_tampering(
+    browser: Browser,
+    tmp_path: Path,
+    tamper_kind: str,
+) -> None:
+    html = DashboardReporter().generate(_rich_report())
+    if tamper_kind == "report-payload":
+        payload = json.loads(_island(html, _REPORT_MARKER))
+        payload["findings"][0]["title"] = "TAMPERED REPORT TITLE"
+        html = _replace_island(html, _REPORT_MARKER, json.dumps(payload))
+    elif tamper_kind == "model-payload":
+        payload = json.loads(_island(html, _MODEL_MARKER))
+        payload["meta"]["target"] = "tampered.example"
+        html = _replace_island(html, _MODEL_MARKER, json.dumps(payload))
+    elif tamper_kind == "binding":
+        payload = json.loads(_island(html, _MODEL_MARKER))
+        payload["dashboard_binding"]["finding_count"] += 1
+        html = _replace_island(html, _MODEL_MARKER, json.dumps(payload))
+    else:
+        payload = json.loads(_island(html, _MODEL_MARKER))
+        payload.pop("dashboard_binding")
+        html = _replace_island(html, _MODEL_MARKER, json.dumps(payload))
+    artifact = tmp_path / f"tampered-{tamper_kind}.html"
+    artifact.write_text(html, encoding="utf-8")
+
+    page = browser.new_page()
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    expect(page.get_by_test_id("dashboard-error")).to_be_visible()
+    expect(page.get_by_test_id("dashboard-main")).to_have_count(0)
+    expect(page.get_by_text("TAMPERED REPORT TITLE", exact=True)).to_have_count(0)
+    assert errors == []
+    page.close()
+
+
+def test_dashboard_snapshot_verification_runs_under_offline_csp(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    report = _rich_report()
+    report.id = "report-\u2028-non-ascii-\ud55c"
+    report.job_id = "job-\ud800-surrogate"
+    html = DashboardReporter(mask_secrets=False).generate(report)
+    csp = (
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+        "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; "
+        "connect-src 'none'; font-src 'none'; object-src 'none'; base-uri 'none'; "
+        "form-action 'none'\">\n"
+    )
+    html = html.replace("<head>\n", "<head>\n" + csp, 1)
+    artifact = tmp_path / "csp-dashboard.html"
+    artifact.write_text(html, encoding="utf-8")
+
+    page = browser.new_page()
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    expect(page.get_by_test_id("dashboard-main")).to_be_visible()
+    expect(page.get_by_test_id("dashboard-error")).to_have_count(0)
+    assert page.evaluate("window.BI.report.id") == "report-\u2028-non-ascii-\ud55c"
+    assert page.evaluate("window.BI.report.job_id") == "job-?-surrogate"
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+    page.close()
+
+
+def test_dashboard_mobile_and_reduced_motion_contract(browser: Browser, tmp_path: Path) -> None:
+    artifact = _write_dashboard(tmp_path / "mobile-dashboard.html", _rich_report())
+    context = browser.new_context(
+        viewport={"width": 390, "height": 844},
+        device_scale_factor=2,
+        reduced_motion="reduce",
+    )
+    page = context.new_page()
+    page.add_init_script(
+        """
+        window.__dashboardRafCount = 0;
+        const originalRaf = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = function (callback) {
+          window.__dashboardRafCount += 1;
+          return originalRaf(callback);
+        };
+        """
+    )
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1")
+
+    page.get_by_role("button", name="Findings", exact=True).click()
+    table = page.locator(".bi-vt-x").first
+    assert table.evaluate("el => ['auto', 'scroll'].includes(getComputedStyle(el).overflowX)")
+    assert table.evaluate("el => el.scrollWidth > el.clientWidth")
+    table.evaluate("el => { el.scrollLeft = el.scrollWidth; }")
+    assert table.evaluate("el => el.scrollLeft > 0")
+
+    before = page.evaluate("window.__dashboardRafCount")
+    page.get_by_role("button", name="Correlation & Graph", exact=True).click()
+    page.wait_for_timeout(500)
+    after = page.evaluate("window.__dashboardRafCount")
+    assert after - before <= 5
+
+    canvas = page.locator("canvas.bi-graph-canvas").first
+    expect(canvas).to_be_visible()
+    sizes = canvas.evaluate(
+        "el => ({width: el.width, height: el.height, cssWidth: el.clientWidth, cssHeight: el.clientHeight})"
+    )
+    assert sizes["cssWidth"] > 0 and sizes["cssHeight"] > 0
+    assert abs(sizes["width"] / sizes["cssWidth"] - 2) <= 0.05
+    assert abs(sizes["height"] / sizes["cssHeight"] - 2) <= 0.05
+    expect(page.get_by_test_id("graph-status")).to_have_attribute("data-settled", "true")
+    assert errors == []
+    context.close()
+
+
+def test_large_dashboard_budget_and_virtualized_dom(browser: Browser, tmp_path: Path) -> None:
+    findings = [
+        _finding(
+            f"Endpoint {index}",
+            value=f"https://target.example/api/items/{index}?view=summary",
+            metadata={"method": "GET", "parameter_names": ["view"]},
+        )
+        for index in range(10_000)
+    ]
+    report = Report(seed_urls=["https://target.example"], findings=findings)
+    started = time.perf_counter()
+    html = DashboardReporter().generate(report)
+    generated_seconds = time.perf_counter() - started
+    artifact_bytes = len(html.encode("utf-8"))
+    assert artifact_bytes <= 25 * 1024 * 1024, artifact_bytes
+    assert generated_seconds <= 10.0, generated_seconds
+
+    artifact = tmp_path / "large-dashboard.html"
+    artifact.write_text(html, encoding="utf-8")
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    errors, requests = _observe_page(page)
+    opened = time.perf_counter()
+    page.goto(artifact.as_uri(), wait_until="load", timeout=15_000)
+    expect(page.get_by_test_id("dashboard-main")).to_be_visible(timeout=5_000)
+    assert time.perf_counter() - opened <= 5.0
+    page.get_by_role("button", name="Findings", exact=True).click()
+    row_count = page.locator(".bi-vt-row").count()
+    assert 1 <= row_count <= 50
+    expect(page.get_by_test_id("result-count")).to_contain_text("Showing 10,000 of 10,000")
+    table = page.locator(".bi-vt").first
+    table.evaluate("el => { el.scrollTop = el.scrollHeight; }")
+    expect(page.locator(".bi-vt-row", has_text="Endpoint 9999")).to_have_count(1)
+    assert page.locator(".bi-vt-row").count() <= 50
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+    page.close()
+
+
+def test_supported_graph_envelope_has_no_raw_force_gate(browser: Browser, tmp_path: Path) -> None:
+    findings = [
+        _finding(
+            f"Connected endpoint {index}",
+            value=f"https://target.example/api/graph/{index}",
+            file_url=f"https://target.example/static/chunk-{index // 40}.js",
+        )
+        for index in range(1_200)
+    ]
+    correlations = [
+        Correlation(
+            edge_type=EdgeType.RUNTIME,
+            source_finding_id=findings[index].id,
+            target_finding_id=findings[(index + 1) % len(findings)].id,
+            confidence=Confidence.MEDIUM,
+            reasoning="synthetic sparse runtime ring",
+            metadata={"context": "browser performance fixture"},
+        )
+        for index in range(len(findings))
+    ]
+    artifact = _write_dashboard(
+        tmp_path / "graph-dashboard.html",
+        Report(seed_urls=["https://target.example"], findings=findings, correlations=correlations),
+    )
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page.add_init_script(
+        """
+        window.__dashboardLongTasks = [];
+        if (window.PerformanceObserver) {
+          try {
+            const observer = new PerformanceObserver(function (list) {
+              list.getEntries().forEach(function (entry) {
+                window.__dashboardLongTasks.push(entry.duration);
+              });
+            });
+            observer.observe({entryTypes: ["longtask"]});
+          } catch (ignore) {}
+        }
+        """
+    )
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load", timeout=15_000)
+    assert page.evaluate(
+        "typeof PerformanceObserver === 'function' && "
+        "PerformanceObserver.supportedEntryTypes.indexOf('longtask') >= 0"
+    )
+    page.evaluate("window.__dashboardLongTasks = []")
+    page.get_by_role("button", name="Correlation & Graph", exact=True).click()
+    expect(page.get_by_test_id("graph-panel")).to_be_visible()
+    expect(page.locator("canvas.bi-graph-canvas")).to_be_visible()
+    expect(page.get_by_role("button", name="Render graph", exact=False)).to_have_count(0)
+    status = page.get_by_test_id("graph-status")
+    expect(status).to_have_attribute("data-node-count", "1200")
+    expect(status).to_have_attribute("data-edge-count", "1200")
+    edge_filters = page.locator(".bi-edge-filter")
+    expect(edge_filters).not_to_have_count(0)
+    expect(edge_filters.first).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("canvas.bi-graph-canvas")).to_have_attribute("tabindex", "0")
+    before_status = status.text_content()
+    edge_filters.first.click()
+    expect(edge_filters.first).to_have_attribute("aria-pressed", "false")
+    expect(status).not_to_have_text(before_status or "")
+    expect(status).to_have_attribute("data-settled", "true", timeout=5_000)
+    canvas = page.locator("canvas.bi-graph-canvas")
+    nonblank = canvas.evaluate(
+        """el => {
+          const data = el.getContext('2d').getImageData(0, 0, el.width, el.height).data;
+          for (let i = 3; i < data.length; i += 64) { if (data[i] !== 0) return true; }
+          return false;
+        }"""
+    )
+    assert nonblank is True
+    canvas.focus()
+    canvas.press("ArrowRight")
+    canvas.press("Enter")
+    expect(page.get_by_role("dialog")).to_be_visible()
+    long_tasks = page.evaluate("window.__dashboardLongTasks || []")
+    assert max(long_tasks, default=0) <= 55
+    assert errors == []
+    page.close()

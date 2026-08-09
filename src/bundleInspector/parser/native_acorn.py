@@ -25,6 +25,10 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from bundleInspector.parser.js_string_codec import (
+    attach_ast_source_coordinate_metadata,
+)
+
 _SCRIPT = Path(__file__).with_name("acorn_parse.js")
 _TIMEOUT_SECONDS = 30
 _PROBE_TIMEOUT_SECONDS = 5
@@ -132,7 +136,10 @@ def parse_source(source: str, *, temp_dir: Path | None = None) -> dict[str, Any]
         if proc.returncode != 0 or not proc.stdout:
             return None
         ast = json.loads(proc.stdout)
-        return ast if isinstance(ast, dict) else None
+        if not isinstance(ast, dict):
+            return None
+        attach_ast_source_coordinate_metadata(ast, source, "utf16_code_unit")
+        return ast
     except Exception:
         # Any failure (missing node/acorn, parse error, timeout, bad JSON) -> fall back.
         return None

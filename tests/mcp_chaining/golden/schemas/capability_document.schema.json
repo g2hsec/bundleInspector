@@ -1,0 +1,493 @@
+{
+  "$defs": {
+    "ActivePolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "state": {
+          "title": "State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "description"
+      ],
+      "title": "ActivePolicy",
+      "type": "object"
+    },
+    "AnalysisModeDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "enum": [
+            "remote",
+            "local"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/TierState"
+        }
+      },
+      "required": [
+        "mode",
+        "state"
+      ],
+      "title": "AnalysisModeDescriptor",
+      "type": "object"
+    },
+    "BeforeAfterLimit": {
+      "additionalProperties": false,
+      "description": "Symmetric source-context window around a server-issued anchor.",
+      "properties": {
+        "after": {
+          "minimum": 0,
+          "title": "After",
+          "type": "integer"
+        },
+        "before": {
+          "minimum": 0,
+          "title": "Before",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "before",
+        "after"
+      ],
+      "title": "BeforeAfterLimit",
+      "type": "object"
+    },
+    "CapabilityTier": {
+      "description": "The four isolated privilege namespaces (doc 09 sec. 6).",
+      "enum": [
+        "public",
+        "passive-privileged",
+        "collaboration-privileged",
+        "active-privileged"
+      ],
+      "title": "CapabilityTier",
+      "type": "string"
+    },
+    "EffectiveLimits": {
+      "additionalProperties": false,
+      "description": "Machine-readable effective limits for public/future or privileged profiles.",
+      "properties": {
+        "combined_context_token_estimate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LimitRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "combined_read_payload_bytes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LimitRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "completeness_issues": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "cursor_length_bytes_max": {
+          "minimum": 0,
+          "title": "Cursor Length Bytes Max",
+          "type": "integer"
+        },
+        "filter_literal_scalars_max": {
+          "minimum": 0,
+          "title": "Filter Literal Scalars Max",
+          "type": "integer"
+        },
+        "finding_ids_per_batch": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "flow_depth": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "flow_edges": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "flow_nodes": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "normalized_source_lines_max": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Normalized Source Lines Max"
+        },
+        "page_items": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "passive_server_execution_seconds_max": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Passive Server Execution Seconds Max"
+        },
+        "provenance_records": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "source_artifact_plaintext_bytes_max": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Artifact Plaintext Bytes Max"
+        },
+        "source_authority_aggregate_scan_bytes_max": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Source Authority Aggregate Scan Bytes Max"
+        },
+        "source_disclosure_candidates": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "source_disclosure_outstanding_plans": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "source_disclosure_plan_ttl_seconds": {
+          "$ref": "#/$defs/LimitRange"
+        },
+        "source_disclosure_unique_budget": {
+          "$ref": "#/$defs/SourceDisclosureBudgetLimits"
+        },
+        "source_lines_before_after_default": {
+          "$ref": "#/$defs/BeforeAfterLimit"
+        },
+        "source_lines_before_after_max": {
+          "$ref": "#/$defs/BeforeAfterLimit"
+        },
+        "source_slice_text_bytes": {
+          "$ref": "#/$defs/LimitRange"
+        }
+      },
+      "required": [
+        "page_items",
+        "cursor_length_bytes_max",
+        "filter_literal_scalars_max",
+        "finding_ids_per_batch",
+        "source_lines_before_after_default",
+        "source_lines_before_after_max",
+        "source_slice_text_bytes",
+        "flow_depth",
+        "flow_nodes",
+        "flow_edges",
+        "provenance_records",
+        "completeness_issues",
+        "combined_read_payload_bytes",
+        "combined_context_token_estimate",
+        "passive_server_execution_seconds_max",
+        "source_artifact_plaintext_bytes_max",
+        "source_authority_aggregate_scan_bytes_max",
+        "normalized_source_lines_max",
+        "source_disclosure_candidates",
+        "source_disclosure_unique_budget",
+        "source_disclosure_outstanding_plans",
+        "source_disclosure_plan_ttl_seconds"
+      ],
+      "title": "EffectiveLimits",
+      "type": "object"
+    },
+    "LimitRange": {
+      "additionalProperties": false,
+      "description": "A default value and its inclusive hard maximum.",
+      "properties": {
+        "default": {
+          "minimum": 0,
+          "title": "Default",
+          "type": "integer"
+        },
+        "hard_max": {
+          "minimum": 0,
+          "title": "Hard Max",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "default",
+        "hard_max"
+      ],
+      "title": "LimitRange",
+      "type": "object"
+    },
+    "ResourceDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": {
+          "title": "Mime Type",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/TierState"
+        },
+        "tier": {
+          "$ref": "#/$defs/CapabilityTier"
+        },
+        "uri_template": {
+          "title": "Uri Template",
+          "type": "string"
+        }
+      },
+      "required": [
+        "uri_template",
+        "tier",
+        "state",
+        "mime_type"
+      ],
+      "title": "ResourceDescriptor",
+      "type": "object"
+    },
+    "SourceDisclosureBudgetLimits": {
+      "additionalProperties": false,
+      "description": "Default and hard unique-disclosure profiles.",
+      "properties": {
+        "default": {
+          "$ref": "#/$defs/SourceDisclosureBudgetProfile"
+        },
+        "hard_max": {
+          "$ref": "#/$defs/SourceDisclosureBudgetProfile"
+        }
+      },
+      "required": [
+        "default",
+        "hard_max"
+      ],
+      "title": "SourceDisclosureBudgetLimits",
+      "type": "object"
+    },
+    "SourceDisclosureBudgetProfile": {
+      "additionalProperties": false,
+      "description": "One floor-percentage plus absolute-cap unique-disclosure profile.",
+      "properties": {
+        "absolute_cap_bytes": {
+          "minimum": 0,
+          "title": "Absolute Cap Bytes",
+          "type": "integer"
+        },
+        "combination": {
+          "const": "minimum",
+          "default": "minimum",
+          "title": "Combination",
+          "type": "string"
+        },
+        "never_full": {
+          "const": true,
+          "default": true,
+          "title": "Never Full",
+          "type": "boolean"
+        },
+        "percentage": {
+          "maximum": 100,
+          "minimum": 0,
+          "title": "Percentage",
+          "type": "integer"
+        },
+        "percentage_rounding": {
+          "const": "floor",
+          "default": "floor",
+          "title": "Percentage Rounding",
+          "type": "string"
+        }
+      },
+      "required": [
+        "percentage",
+        "absolute_cap_bytes"
+      ],
+      "title": "SourceDisclosureBudgetProfile",
+      "type": "object"
+    },
+    "TaskSupport": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/TierState"
+        },
+        "supported": {
+          "title": "Supported",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "state",
+        "supported",
+        "description"
+      ],
+      "title": "TaskSupport",
+      "type": "object"
+    },
+    "TierDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "$ref": "#/$defs/TierState"
+        },
+        "tier": {
+          "$ref": "#/$defs/CapabilityTier"
+        }
+      },
+      "required": [
+        "tier",
+        "state"
+      ],
+      "title": "TierDescriptor",
+      "type": "object"
+    },
+    "TierState": {
+      "description": "The four distinct implementation states of a capability (``VAL-002``).",
+      "enum": [
+        "shipped",
+        "disabled_until_grant",
+        "experimental",
+        "future"
+      ],
+      "title": "TierState",
+      "type": "string"
+    },
+    "ToolDescriptor": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/TierState"
+        },
+        "summary": {
+          "title": "Summary",
+          "type": "string"
+        },
+        "tier": {
+          "$ref": "#/$defs/CapabilityTier"
+        }
+      },
+      "required": [
+        "name",
+        "tier",
+        "state",
+        "summary"
+      ],
+      "title": "ToolDescriptor",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The machine-readable capability document returned by ``get_capabilities``.",
+  "properties": {
+    "active_policy": {
+      "$ref": "#/$defs/ActivePolicy"
+    },
+    "analysis_modes": {
+      "items": {
+        "$ref": "#/$defs/AnalysisModeDescriptor"
+      },
+      "title": "Analysis Modes",
+      "type": "array"
+    },
+    "envelope_schema_versions": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "title": "Envelope Schema Versions",
+      "type": "object"
+    },
+    "limits": {
+      "$ref": "#/$defs/EffectiveLimits"
+    },
+    "protocol_baseline": {
+      "default": "2025-11-25",
+      "title": "Protocol Baseline",
+      "type": "string"
+    },
+    "resources": {
+      "items": {
+        "$ref": "#/$defs/ResourceDescriptor"
+      },
+      "title": "Resources",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": "mcp-ai-capabilities-2",
+      "default": "mcp-ai-capabilities-2",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "server_name": {
+      "default": "BundleInspector",
+      "title": "Server Name",
+      "type": "string"
+    },
+    "task_support": {
+      "$ref": "#/$defs/TaskSupport"
+    },
+    "tiers": {
+      "items": {
+        "$ref": "#/$defs/TierDescriptor"
+      },
+      "title": "Tiers",
+      "type": "array"
+    },
+    "tools": {
+      "items": {
+        "$ref": "#/$defs/ToolDescriptor"
+      },
+      "title": "Tools",
+      "type": "array"
+    }
+  },
+  "required": [
+    "envelope_schema_versions",
+    "tiers",
+    "tools",
+    "resources",
+    "analysis_modes",
+    "limits",
+    "task_support",
+    "active_policy"
+  ],
+  "title": "CapabilityDocument",
+  "type": "object"
+}

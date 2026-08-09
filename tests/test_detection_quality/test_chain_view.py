@@ -16,14 +16,23 @@ from bundleInspector.storage.models import (
 )
 
 
-def _f(cat, vt, line, sev=Severity.HIGH, meta=None, val="", file="app.js"):
+def _f(
+    cat,
+    vt,
+    line,
+    sev=Severity.HIGH,
+    meta=None,
+    val="",
+    file="app.js",
+    file_hash="h",
+):
     return Finding(
         rule_id="r",
         category=cat,
         severity=sev,
         confidence=Confidence.HIGH,
         title=vt,
-        evidence=Evidence(file_url=f"https://x/{file}", file_hash="h", line=line),
+        evidence=Evidence(file_url=f"https://x/{file}", file_hash=file_hash, line=line),
         value_type=vt,
         extracted_value=val,
         metadata=meta or {},
@@ -214,3 +223,140 @@ def test_no_crash_on_empty_and_malformed():
         ],
     )
     render_chains(build_chains(bad))  # must not raise
+
+
+def test_confirmed_chain_never_borrows_same_url_cross_hash_siblings() -> None:
+    taint = _f(
+        Category.SINK,
+        "taint_flow",
+        50,
+        file_hash="body-a",
+        meta={
+            "source_kind": "url",
+            "source_line": 49,
+            "sink": "innerHTML=",
+            "sink_line": 50,
+            "sink_source": "location.hash",
+            "flow_path": ["source", "value", "sink"],
+        },
+    )
+    indicator = _f(Category.SINK, "dom_html_sink", 50, file_hash="body-b")
+    upload = _f(
+        Category.UPLOAD,
+        "file_upload",
+        10,
+        file_hash="body-b",
+        val="cross-body-upload",
+    )
+    endpoint = _f(
+        Category.ENDPOINT,
+        "api_path",
+        20,
+        file_hash="body-b",
+        val="/cross-body-endpoint",
+    )
+
+    expected = None
+    for findings in (
+        [taint, indicator, upload, endpoint],
+        [endpoint, upload, indicator, taint],
+    ):
+        chains = build_chains(Report(findings=findings, correlations=[]))
+        confirmed = next(chain for chain in chains if chain["kind"] == "confirmed")
+        assert confirmed["file_hash"] == "body-a"
+        assert confirmed["indicator"] is None
+        assert confirmed["uploads"] == []
+        assert confirmed["endpoints"] == []
+        if expected is None:
+            expected = chains
+        else:
+            assert chains == expected
+
+
+def test_confirmed_chain_keeps_same_hash_siblings() -> None:
+    taint = _f(
+        Category.SINK,
+        "taint_flow",
+        50,
+        file_hash="body-a",
+        meta={
+            "source_kind": "url",
+            "source_line": 49,
+            "sink": "innerHTML=",
+            "sink_line": 50,
+            "sink_source": "location.hash",
+            "flow_path": ["source", "value", "sink"],
+        },
+    )
+    indicator = _f(Category.SINK, "dom_html_sink", 50, file_hash="body-a")
+    upload = _f(
+        Category.UPLOAD,
+        "file_upload",
+        10,
+        file_hash="body-a",
+        val="same-body-upload",
+    )
+    endpoint = _f(
+        Category.ENDPOINT,
+        "api_path",
+        20,
+        file_hash="body-a",
+        val="/same-body-endpoint",
+    )
+
+    confirmed = build_chains(
+        Report(findings=[taint, indicator, upload, endpoint], correlations=[])
+    )[0]
+    assert confirmed["file_hash"] == "body-a"
+    assert confirmed["indicator"] == "dom_html_sink"
+    assert confirmed["uploads"] == [("file_upload", "same-body-upload", 10)]
+    assert confirmed["endpoints"] == ["/same-body-endpoint"]
+
+
+def test_confirmed_sink_does_not_suppress_candidate_in_other_body_hash() -> None:
+    confirmed = _f(
+        Category.SINK,
+        "taint_flow",
+        50,
+        file_hash="body-a",
+        meta={
+            "source_kind": "url",
+            "source_line": 49,
+            "sink": "innerHTML=",
+            "sink_line": 50,
+            "sink_source": "location.hash",
+            "flow_path": ["source", "value", "sink"],
+        },
+    )
+    upload = _f(
+        Category.UPLOAD,
+        "file_upload",
+        10,
+        file_hash="body-b",
+        val="body-b-upload",
+    )
+    candidate_sink = _f(
+        Category.SINK,
+        "dom_html_sink",
+        50,
+        file_hash="body-b",
+        meta={"sink_source": "file.name"},
+    )
+    correlation = Correlation(
+        edge_type=EdgeType.TAINT,
+        source_finding_id=upload.id,
+        target_finding_id=candidate_sink.id,
+        confidence=Confidence.MEDIUM,
+        reasoning="upload -> sink",
+    )
+
+    chains = build_chains(
+        Report(
+            findings=[candidate_sink, confirmed, upload],
+            correlations=[correlation],
+        )
+    )
+    assert [(chain["kind"], chain["file_hash"]) for chain in chains] == [
+        ("confirmed", "body-a"),
+        ("candidate", "body-b"),
+    ]

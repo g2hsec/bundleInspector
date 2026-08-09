@@ -173,15 +173,17 @@ def test_runtime_type_exports_and_abstract_class_are_projected_precisely():
         ("./runtime-default", ["default as type"]),
     ]
     assert [item.name for item in ir.exports] == ["RuntimeBar", "Api"]
-    assert build_re_export_bindings(ir) == [{
-        "source": "./mixed",
-        "imported": "Bar",
-        "local": "RuntimeBar",
-        "kind": "named",
-        "scope": "global",
-        "is_dynamic": False,
-        "is_reexport": True,
-    }]
+    assert build_re_export_bindings(ir) == [
+        {
+            "source": "./mixed",
+            "imported": "Bar",
+            "local": "RuntimeBar",
+            "kind": "named",
+            "scope": "global",
+            "is_dynamic": False,
+            "is_reexport": True,
+        }
+    ]
     assert build_named_object_export_members(ir) == {"Api": ["load"]}
 
 
@@ -210,8 +212,7 @@ def test_exported_class_members_exclude_private_and_dynamic_computed_names():
 
 def test_interpolated_dynamic_import_is_not_an_exact_dependency():
     source = (
-        "const dynamic=import(`https://example.test/${name}.js`);"
-        "const exact=import(`./static.js`);"
+        "const dynamic=import(`https://example.test/${name}.js`);const exact=import(`./static.js`);"
     )
     result = parse_js(source, language_hint="javascript")
     assert result.ast is not None and result.partial is False

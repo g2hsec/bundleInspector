@@ -6,9 +6,17 @@ Transforms AST into analysis-friendly structures.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
+from bundleInspector.parser.js_string_codec import (
+    AST_SOURCE_COORDINATE_METADATA_KEY,
+    SourceOffsetKind,
+    authoritative_ast_source_coordinate_space,
+    decode_js_string_literal,
+    decode_js_template_element,
+)
 from bundleInspector.storage.models import (
+    DecodedSourceSpan,
     ExportDecl,
     FunctionCall,
     FunctionDef,
@@ -50,6 +58,11 @@ class IRBuilder:
         self._build_call_graph = build_call_graph
         self._current_ir: IntermediateRepresentation | None = None
         self._current_scope: str = "global"
+        self._source_coordinate_space: Literal[
+            "unicode_code_point",
+            "utf16_code_unit",
+            "estree_range",
+        ] = "estree_range"
 
     @classmethod
     def from_parser_config(cls, parser_config: Any) -> IRBuilder:
@@ -82,6 +95,12 @@ class IRBuilder:
             file_url=file_url,
             file_hash=file_hash,
             raw_ast=ast,
+        )
+        authoritative_coordinates = authoritative_ast_source_coordinate_space(ast)
+        self._source_coordinate_space = (
+            authoritative_coordinates
+            if authoritative_coordinates is not None
+            else "estree_range"
         )
 
         self._current_scope = "global"
@@ -159,7 +178,10 @@ class IRBuilder:
 
             # Visit children (skip keys already handled by the specific visitor)
             for key, value in node.items():
-                if key in ("loc", "range", "raw") or key in handled_keys:
+                if (
+                    key in ("loc", "range", "raw", AST_SOURCE_COORDINATE_METADATA_KEY)
+                    or key in handled_keys
+                ):
                     continue
 
                 if isinstance(value, dict):
@@ -178,13 +200,52 @@ class IRBuilder:
         if isinstance(value, str) and self._extract_strings:
             loc = node.get("loc", {})
             start = loc.get("start", {})
+            end = loc.get("end", {})
+            source_start, source_end = self._literal_source_range(node)
+            raw = node.get("raw")
+            decoded_spans: tuple[DecodedSourceSpan, ...] = ()
+            provenance_version: Literal[1] | None = None
+            if (
+                isinstance(raw, str)
+                and source_start is not None
+                and source_end is not None
+                and self._source_coordinate_space != "estree_range"
+            ):
+                offset_kind: SourceOffsetKind = (
+                    "utf16"
+                    if self._source_coordinate_space == "utf16_code_unit"
+                    else "codepoint"
+                )
+                decoded = decode_js_string_literal(
+                    raw,
+                    source_start=source_start,
+                    source_offset_kind=offset_kind,
+                )
+                if (
+                    decoded.complete
+                    and decoded.valid
+                    and decoded.provenance_complete
+                    and decoded.value == value
+                ):
+                    decoded_spans = decoded.source_spans
+                    provenance_version = 1
 
             self._ir.string_literals.append(StringLiteral(
                 value=value,
-                raw=node.get("raw"),
+                raw=raw,
                 line=start.get("line", 0),
                 column=start.get("column", 0),
+                end_line=end.get("line"),
+                end_column=end.get("column"),
                 context=self._get_parent_context(node),
+                source_start=source_start,
+                source_end=source_end,
+                source_coordinate_space=(
+                    self._source_coordinate_space if source_start is not None else None
+                ),
+                source_file_hash=self._ir.file_hash if provenance_version is not None else None,
+                decoded_source_provenance_version=provenance_version,
+                decoded_source_spans=decoded_spans,
             ))
 
     def _visit_TemplateLiteral(self, node: dict) -> None:
@@ -199,14 +260,131 @@ class IRBuilder:
             if cooked:
                 loc = quasi.get("loc", {})
                 start = loc.get("start", {})
+                end = loc.get("end", {})
+                source_start, source_end = self._literal_source_range(quasi)
+                raw = value.get("raw")
+                decoded_spans: tuple[DecodedSourceSpan, ...] = ()
+                provenance_version: Literal[1] | None = None
+                if (
+                    isinstance(raw, str)
+                    and source_start is not None
+                    and source_end is not None
+                    and self._source_coordinate_space != "estree_range"
+                ):
+                    offset_kind: SourceOffsetKind = (
+                        "utf16"
+                        if self._source_coordinate_space == "utf16_code_unit"
+                        else "codepoint"
+                    )
+                    decoded = decode_js_template_element(
+                        raw,
+                        source_start=source_start + 1,
+                        source_offset_kind=offset_kind,
+                    )
+                    if (
+                        decoded.complete
+                        and decoded.valid
+                        and decoded.provenance_complete
+                        and decoded.value == cooked
+                    ):
+                        decoded_spans = decoded.source_spans
+                        provenance_version = 1
 
                 self._ir.string_literals.append(StringLiteral(
                     value=cooked,
-                    raw=value.get("raw"),
+                    raw=raw,
                     line=start.get("line", 0),
                     column=start.get("column", 0),
+                    end_line=end.get("line"),
+                    end_column=end.get("column"),
                     context="TemplateLiteral",
+                    source_start=source_start,
+                    source_end=source_end,
+                    source_coordinate_space=(
+                        self._source_coordinate_space if source_start is not None else None
+                    ),
+                    source_file_hash=(
+                        self._ir.file_hash if provenance_version is not None else None
+                    ),
+                    decoded_source_provenance_version=provenance_version,
+                    decoded_source_spans=decoded_spans,
                 ))
+
+    def _visit_TaggedTemplateExpression(self, node: dict) -> set[str]:
+        """Do not treat ``String.raw`` template text as a cooked runtime string."""
+
+        if self._is_string_raw_tag(node.get("tag")):
+            return {"quasi"}
+        return set()
+
+    @staticmethod
+    def _is_string_raw_tag(node: Any) -> bool:
+        path = IRBuilder._static_member_path(node)
+        return path in {
+            ("String", "raw"),
+            ("globalThis", "String", "raw"),
+            ("window", "String", "raw"),
+            ("self", "String", "raw"),
+            ("global", "String", "raw"),
+        }
+
+    @staticmethod
+    def _static_member_path(
+        node: Any,
+        *,
+        depth: int = 0,
+    ) -> tuple[str, ...] | None:
+        if not isinstance(node, dict) or depth > 8:
+            return None
+        node_type = node.get("type")
+        if node_type == "ChainExpression":
+            return IRBuilder._static_member_path(
+                node.get("expression"),
+                depth=depth + 1,
+            )
+        if node_type == "Identifier":
+            name = node.get("name")
+            return (name,) if isinstance(name, str) and name else None
+        if node_type != "MemberExpression":
+            return None
+        object_path = IRBuilder._static_member_path(
+            node.get("object"),
+            depth=depth + 1,
+        )
+        property_node = node.get("property")
+        if object_path is None or not isinstance(property_node, dict):
+            return None
+        if node.get("computed"):
+            property_name = (
+                property_node.get("value")
+                if property_node.get("type") == "Literal"
+                else None
+            )
+        else:
+            property_name = (
+                property_node.get("name")
+                if property_node.get("type") == "Identifier"
+                else None
+            )
+        if not isinstance(property_name, str) or not property_name:
+            return None
+        return (*object_path, property_name)
+
+    @staticmethod
+    def _literal_source_range(node: dict[str, Any]) -> tuple[int | None, int | None]:
+        source_range = node.get("range")
+        if (
+            isinstance(source_range, (list, tuple))
+            and len(source_range) == 2
+            and isinstance(source_range[0], int)
+            and not isinstance(source_range[0], bool)
+            and isinstance(source_range[1], int)
+            and not isinstance(source_range[1], bool)
+            and source_range[0] >= 0
+            and source_range[1] > source_range[0]
+        ):
+            return source_range[0], source_range[1]
+        return None, None
 
     def _visit_CallExpression(self, node: dict) -> None:
         """Handle function calls."""

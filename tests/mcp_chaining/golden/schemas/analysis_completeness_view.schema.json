@@ -1,0 +1,885 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "AnalysisStage": {
+      "description": "Closed, privacy-safe stage names shared by local and remote analysis.",
+      "enum": [
+        "analyze",
+        "classify",
+        "collect",
+        "correlate",
+        "crawl",
+        "download",
+        "normalize",
+        "parse",
+        "report",
+        "unknown"
+      ],
+      "title": "AnalysisStage",
+      "type": "string"
+    },
+    "AvailabilityState": {
+      "description": "Discriminated availability of an optional evidence component (doc 09 sec. 5.2).",
+      "enum": [
+        "available",
+        "not_collected",
+        "unavailable",
+        "redacted",
+        "truncated",
+        "failed"
+      ],
+      "title": "AvailabilityState",
+      "type": "string"
+    },
+    "CappedPassName": {
+      "description": "Closed correlation-pass identities that may cross the privileged boundary.",
+      "enum": [
+        "_add_call_graph_edges",
+        "_add_config_edges",
+        "_add_dynamic_import_edges",
+        "_add_execution_call_chain_edges",
+        "_add_execution_chain_edges",
+        "_add_execution_scope_call_chain_edges",
+        "_add_import_call_chain_edges",
+        "_add_import_chain_edges",
+        "_add_import_edges",
+        "_add_import_scope_call_chain_edges",
+        "_add_initiator_chain_edges",
+        "_add_initiator_execution_call_chain_edges",
+        "_add_initiator_execution_scope_call_chain_edges",
+        "_add_inter_module_call_edges",
+        "_add_load_context_call_chain_edges",
+        "_add_load_context_chain_edges",
+        "_add_load_context_downstream_call_chain_edges",
+        "_add_load_context_execution_call_chain_edges",
+        "_add_load_context_execution_chain_edges",
+        "_add_load_context_execution_scope_call_chain_edges",
+        "_add_load_context_import_call_chain_edges",
+        "_add_load_context_import_chain_edges",
+        "_add_load_context_import_scope_call_chain_edges",
+        "_add_load_context_initiator_call_chain_edges",
+        "_add_load_context_initiator_scope_call_chain_edges",
+        "_add_load_context_runtime_execution_call_graph_edges",
+        "_add_load_context_runtime_execution_graph_edges",
+        "_add_load_context_runtime_execution_scope_call_graph_edges",
+        "_add_load_context_scope_call_chain_edges",
+        "_add_runtime_downstream_call_chain_edges",
+        "_add_runtime_edges",
+        "_add_runtime_execution_call_graph_edges",
+        "_add_runtime_execution_graph_edges",
+        "_add_runtime_execution_scope_call_graph_edges",
+        "_add_runtime_scope_call_chain_edges",
+        "_add_same_file_edges",
+        "_add_secret_endpoint_edges",
+        "_add_taint_chain_edges",
+        "_add_transitive_import_edges"
+      ],
+      "title": "CappedPassName",
+      "type": "string"
+    },
+    "CappedPassTelemetry": {
+      "additionalProperties": false,
+      "description": "One allowlisted correlation pass and its dropped-candidate lower bound.",
+      "properties": {
+        "dropped_lower_bound": {
+          "minimum": 0,
+          "title": "Dropped Lower Bound",
+          "type": "integer"
+        },
+        "pass_name": {
+          "$ref": "#/$defs/CappedPassName"
+        }
+      },
+      "required": [
+        "pass_name",
+        "dropped_lower_bound"
+      ],
+      "title": "CappedPassTelemetry",
+      "type": "object"
+    },
+    "CompletenessIssueCode": {
+      "description": "Safe issue identities retained by privileged completeness projection.",
+      "enum": [
+        "analysis_issue",
+        "external_collector_cap",
+        "collector_telemetry",
+        "collector_telemetry_invalid",
+        "collector_cap_invalid",
+        "collector_retryable_failures_truncated",
+        "collector_terminal_failures_truncated",
+        "collector_cap_events_truncated",
+        "crawl_cap_reached",
+        "crawl_terminal_failure",
+        "crawl_transient_failure",
+        "crawl_url_blocked",
+        "static_max_pages_reached",
+        "static_page_link_limit",
+        "static_redirect_not_followed",
+        "static_request_policy_blocked",
+        "static_response_too_large",
+        "static_redirect_limit_exceeded",
+        "static_http_terminal",
+        "headless_route_discovery_limit",
+        "headless_route_exploration_limit",
+        "headless_interactive_element_limit",
+        "headless_max_pages_reached",
+        "headless_page_link_limit",
+        "headless_browser_link_limit",
+        "headless_runtime_observation_limit",
+        "headless_crawl_failed",
+        "headless_navigation_http_terminal",
+        "headless_link_navigation_http_terminal",
+        "headless_link_navigation_policy_blocked",
+        "navigation_policy_blocked",
+        "browser_response_too_large",
+        "manifest_access_denied",
+        "manifest_redirect_not_followed",
+        "manifest_request_policy_blocked",
+        "manifest_response_too_large",
+        "manifest_redirect_limit_exceeded",
+        "max_js_files_reached",
+        "download_policy_skip",
+        "download_http_rejected",
+        "download_transient_failure",
+        "sourcemap_provenance_bases_truncated",
+        "sourcemap_supplemental_sources_truncated",
+        "sourcemap_mapping_truncated",
+        "sourcemap_provenance_resolution_failed",
+        "sourcemap_resolution_failed",
+        "resume_parse_source_missing",
+        "resume_cap_loss_ledger_invalid",
+        "dependency_frontier_ir_failed",
+        "dependency_frontier_truncated",
+        "dependency_frontier_guard",
+        "parse_incomplete",
+        "degraded_parse",
+        "parse_failed",
+        "parse_exception",
+        "parallel_worker_timeout",
+        "analysis_parse_result_missing",
+        "asset_analysis_failed",
+        "asset_analysis_incomplete",
+        "finding_enrichment_failed",
+        "ir_truncated",
+        "rule_analysis_incomplete",
+        "semantic_occurrence_classification_budget_exhausted",
+        "route_static_resolution_budget_exhausted",
+        "route_ast_node_budget_exhausted",
+        "route_static_resolution_depth_exhausted",
+        "route_static_value_length_exhausted",
+        "route_catalog_depth_exhausted",
+        "route_catalog_dynamic_mutation",
+        "route_catalog_item_budget_exhausted",
+        "route_finding_budget_exhausted",
+        "route_collection_depth_exhausted",
+        "custom_rule_analysis_incomplete",
+        "virtual_source_analysis_incomplete",
+        "report_persistence_failed",
+        "report_mcp_publication_unavailable",
+        "normalization_failed",
+        "normalization_exception",
+        "analysis_exception",
+        "local_sourcemap_blocked",
+        "local_sourcemap_missing",
+        "local_sourcemap_oversized",
+        "local_sourcemap_unreadable",
+        "local_component_malformed",
+        "local_component_truncated",
+        "local_component_unsupported",
+        "local_path_blocked",
+        "local_file_oversized",
+        "local_file_unreadable",
+        "local_diagnostic_cap",
+        "correlation_graph_truncated"
+      ],
+      "title": "CompletenessIssueCode",
+      "type": "string"
+    },
+    "CompletenessIssueView": {
+      "additionalProperties": false,
+      "properties": {
+        "affected_count": {
+          "minimum": 0,
+          "title": "Affected Count",
+          "type": "integer"
+        },
+        "code": {
+          "$ref": "#/$defs/CompletenessIssueCode"
+        },
+        "reason_code": {
+          "$ref": "#/$defs/ReasonCode"
+        },
+        "stage": {
+          "$ref": "#/$defs/AnalysisStage"
+        },
+        "state": {
+          "$ref": "#/$defs/AvailabilityState"
+        },
+        "telemetry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompletenessTelemetry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "code",
+        "stage",
+        "state",
+        "reason_code",
+        "affected_count"
+      ],
+      "title": "CompletenessIssueView",
+      "type": "object"
+    },
+    "CompletenessTelemetry": {
+      "additionalProperties": false,
+      "description": "Closed, non-sensitive loss counters for one completeness issue.",
+      "properties": {
+        "capped_passes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CappedPassTelemetry"
+          },
+          "title": "Capped Passes",
+          "type": "array"
+        },
+        "discovered": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Discovered"
+        },
+        "dropped": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Dropped"
+        },
+        "event_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Count"
+        },
+        "failure_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Count"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Limit"
+        },
+        "max_depth": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Depth"
+        },
+        "max_value_length": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Value Length"
+        },
+        "max_work": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Work"
+        },
+        "partial_results": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Partial Results"
+        },
+        "processed": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Processed"
+        },
+        "produced": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Produced"
+        },
+        "request_limit": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Limit"
+        },
+        "resumable_frontier": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Resumable Frontier"
+        },
+        "retained": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retained"
+        },
+        "status_codes": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4096,
+          "title": "Status Codes",
+          "type": "array"
+        },
+        "status_codes_truncated": {
+          "default": false,
+          "title": "Status Codes Truncated",
+          "type": "boolean"
+        },
+        "truncated": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated"
+        },
+        "truncated_candidates": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated Candidates"
+        },
+        "truncated_candidates_lower_bound": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated Candidates Lower Bound"
+        },
+        "truncated_candidates_unknown": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Truncated Candidates Unknown"
+        },
+        "value_length": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value Length"
+        },
+        "websocket_limit": {
+          "anyOf": [
+            {
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Websocket Limit"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Work"
+        }
+      },
+      "title": "CompletenessTelemetry",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Revision-bound anchor a material claim resolves to (doc 09 sec. 5.1, MCP-AI-016).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "asset_ref": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "coordinate_space": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coordinate Space"
+        },
+        "finding_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding Id"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        },
+        "scoped_evidence_digest": {
+          "maxLength": 64,
+          "minLength": 32,
+          "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$",
+          "title": "Scoped Evidence Digest",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "scoped_evidence_digest"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "ReasonCode": {
+      "description": "Closed privacy-safe reasons emitted by passive DTOs and their wire envelopes.",
+      "enum": [
+        "analysis_mode_local",
+        "collector_evidence_complete",
+        "collector_evidence_incomplete",
+        "collector_evidence_unavailable",
+        "legacy_resume_runtime_observation_unknown",
+        "runtime_observation_marker_missing",
+        "runtime_observation_reason_unspecified",
+        "source_not_collected",
+        "request_contract_not_detected",
+        "flow_path_not_detected",
+        "correlations_not_detected",
+        "collaboration_tier_not_enabled",
+        "collaboration_evidence_not_collected",
+        "source_disclosure_not_provisioned",
+        "source_artifact_unavailable",
+        "provenance_not_available",
+        "provenance_incomplete",
+        "completeness_not_available",
+        "correlation_analysis_complete",
+        "correlation_graph_truncated",
+        "correlation_quality_marker_missing",
+        "correlation_quality_invalid",
+        "legacy_resume_correlation_quality_unknown",
+        "analysis_issue",
+        "retryable",
+        "no_sourcemap",
+        "PAGE_LIMIT",
+        "COMPLETENESS_ISSUE_LIMIT",
+        "HANDOFF_HISTORY_LIMIT",
+        "SOURCE_SLICE_LIMIT",
+        "GRAPH_LIMIT",
+        "REQUEST_CONTRACT_LIMIT",
+        "REQUEST_CONTRACT_NAME_LIMIT",
+        "REQUEST_CONTRACT_SOURCE_LIMIT",
+        "REQUEST_CONTRACT_NOTE_LIMIT",
+        "FLOW_DEPTH_LIMIT",
+        "TOTAL_NOT_COMPUTED",
+        "SOURCE_EXTENT_NOT_DISCLOSED",
+        "REQUEST_CONTRACT_SOURCE_EXTENT_NOT_COMPUTED",
+        "COMPLETENESS_NOT_REPORTED"
+      ],
+      "title": "ReasonCode",
+      "type": "string"
+    },
+    "StageCompleteness": {
+      "additionalProperties": false,
+      "description": "Per-stage completeness with a stable reason and affected count.",
+      "properties": {
+        "affected_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Affected Count"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "stage": {
+          "$ref": "#/$defs/AnalysisStage"
+        },
+        "state": {
+          "$ref": "#/$defs/AvailabilityState"
+        }
+      },
+      "required": [
+        "stage",
+        "state"
+      ],
+      "title": "StageCompleteness",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Queryable completeness (doc 09 sec. 9.2 MCP-AI-017).",
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "evidence_ref": {
+      "$ref": "#/$defs/EvidenceRef"
+    },
+    "issues": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/CompletenessIssueView"
+      },
+      "maxItems": 100,
+      "title": "Issues",
+      "type": "array"
+    },
+    "issues_truncated": {
+      "default": false,
+      "title": "Issues Truncated",
+      "type": "boolean"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Cursor"
+    },
+    "returned": {
+      "minimum": 0,
+      "title": "Returned",
+      "type": "integer"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "stage_completeness": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/StageCompleteness"
+      },
+      "title": "Stage Completeness",
+      "type": "array"
+    },
+    "status": {
+      "enum": [
+        "complete",
+        "partial",
+        "failed",
+        "cancelled"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "total": {
+      "minimum": 0,
+      "title": "Total",
+      "type": "integer"
+    },
+    "truncated": {
+      "default": false,
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "evidence_ref",
+    "status",
+    "total",
+    "returned"
+  ],
+  "title": "AnalysisCompletenessView",
+  "type": "object"
+}

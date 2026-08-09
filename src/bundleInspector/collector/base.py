@@ -7,12 +7,40 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from types import TracebackType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from bundleInspector.storage.models import JSReference
 
 if TYPE_CHECKING:
     from bundleInspector.collector.scope import ScopePolicy
+
+
+class CollectorTerminalFailure(TypedDict):
+    """One terminal request loss that reduced collector coverage."""
+
+    url: str
+    reason: str
+    status: int | None
+    code: str
+    phase: str
+
+
+class _CollectorCapEventRequired(TypedDict):
+    """One deterministic collector boundary that omitted discovered work."""
+
+    code: str
+    url: str
+    discovered: int
+    retained: int
+    dropped: int
+    resumable: bool
+    phase: str
+
+
+class CollectorCapEvent(_CollectorCapEventRequired, total=False):
+    """Cap telemetry with an optional stable unit for otherwise identical boundaries."""
+
+    unit: str
 
 
 class BaseCollector(ABC):
@@ -79,11 +107,90 @@ class BaseCollector(ABC):
         self, url: str, reason: str, status: int | None = None
     ) -> None:
         """Record a swallowed transient failure so the phase is not frozen as complete."""
-        self.retryable_failures.append(
-            {"url": url, "reason": reason, "status": status, "phase": getattr(self, "name", "")}
-        )
+        record = {
+            "url": url,
+            "reason": reason[:160],
+            "status": status,
+            "phase": getattr(self, "name", ""),
+        }
+        if record not in self.retryable_failures:
+            self.retryable_failures.append(record)
+
+    @property
+    def terminal_failures(self) -> list[CollectorTerminalFailure]:
+        """Terminal request losses that must be reported but must not be retried."""
+        failures = getattr(self, "_terminal_failures", None)
+        if failures is None:
+            failures = []
+            self._terminal_failures = failures
+        return failures
+
+    def _record_terminal_failure(
+        self,
+        url: str,
+        reason: str,
+        code: str,
+        status: int | None = None,
+    ) -> None:
+        """Record terminal coverage loss with a stable machine-readable reason."""
+        record: CollectorTerminalFailure = {
+            "url": url,
+            "reason": reason[:160],
+            "status": status,
+            "code": code,
+            "phase": getattr(self, "name", ""),
+        }
+        if record not in self.terminal_failures:
+            self.terminal_failures.append(record)
+
+    @property
+    def cap_events(self) -> list[CollectorCapEvent]:
+        """Deterministic work caps reached during collection."""
+        events = getattr(self, "_cap_events", None)
+        if events is None:
+            events = []
+            self._cap_events = events
+        return events
+
+    def _record_cap_event(
+        self,
+        *,
+        code: str,
+        url: str,
+        discovered: int,
+        retained: int,
+        dropped: int,
+        resumable: bool,
+        unit: str = "",
+    ) -> None:
+        """Record a cap only when it omitted at least one discovered work item."""
+        discovered_count = max(0, int(discovered))
+        retained_count = max(0, min(int(retained), discovered_count))
+        dropped_count = max(0, int(dropped))
+        if dropped_count == 0:
+            return
+        event: CollectorCapEvent = {
+            "code": code,
+            "url": url,
+            "discovered": discovered_count,
+            "retained": retained_count,
+            "dropped": dropped_count,
+            "resumable": bool(resumable),
+            "phase": getattr(self, "name", ""),
+        }
+        if unit:
+            # Keep the complete private unit identity. The orchestrator applies its hard input
+            # bound before length-framed hashing and never persists or projects this raw value.
+            event["unit"] = unit
+        if event not in self.cap_events:
+            self.cap_events.append(event)
 
     @staticmethod
     def _is_transient_http_status(status: int) -> bool:
         """429 and 5xx are retryable; other 4xx are terminal (page genuinely absent/forbidden)."""
         return status == 429 or status >= 500
+
+    @staticmethod
+    def _is_redirect_http_status(status: int) -> bool:
+        """3xx responses do not contain the requested evidence body for a fresh collector."""
+        return 300 <= status < 400

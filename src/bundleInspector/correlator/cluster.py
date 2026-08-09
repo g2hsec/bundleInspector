@@ -9,6 +9,7 @@ from collections import defaultdict
 from ipaddress import AddressValueError, IPv6Address
 from urllib.parse import unquote
 
+from bundleInspector.core.finding_semantics import is_replayable_http_finding
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 from bundleInspector.storage.models import Category, Cluster, Finding
 
@@ -107,7 +108,7 @@ class ClusterBuilder:
         url_groups: dict[str, list[Finding]] = defaultdict(list)
 
         for finding in findings:
-            if finding.category == Category.ENDPOINT:
+            if is_replayable_http_finding(finding):
                 base_url = self._extract_base_url(finding.extracted_value)
                 if base_url:
                     url_groups[base_url].append(finding)
@@ -129,7 +130,7 @@ class ClusterBuilder:
         prefix_groups: dict[str, list[Finding]] = defaultdict(list)
 
         for finding in findings:
-            if finding.category == Category.ENDPOINT:
+            if is_replayable_http_finding(finding):
                 prefix = self._extract_prefix(finding.extracted_value)
                 if prefix:
                     prefix_groups[prefix].append(finding)

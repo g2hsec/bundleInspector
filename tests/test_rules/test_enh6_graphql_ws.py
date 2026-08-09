@@ -67,7 +67,12 @@ def test_graphql_alias_and_fragment_ignored():
 
 
 def test_graphql_apollo_query_prop_plain():
-    f = _find("client.query({ query: 'query Feed { feed { id } }' });", "graphql_operation")[0]
+    f = _find(
+        "const {ApolloClient}=require('@apollo/client');"
+        "const client=new ApolloClient({uri:'/graphql'});"
+        "client.query({ query: 'query Feed { feed { id } }' });",
+        "graphql_operation",
+    )[0]
     assert f.extracted_value == "query Feed" and "feed" in f.metadata["fields"]
 
 

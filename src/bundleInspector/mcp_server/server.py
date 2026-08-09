@@ -1,16 +1,20 @@
-"""FastMCP v1 adapter for BundleInspector public report access."""
+"""FastMCP adapter for BundleInspector public report access."""
 
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
+
+from pydantic import Field
 
 from bundleInspector.config import Config
 from bundleInspector.mcp_server.service import MCPService
 from bundleInspector.reporter.public_view import PublicPageKind
 from bundleInspector.storage.job_repository import JobRepository
+
+PublicPageLimit = Annotated[int, Field(strict=True, ge=1, le=100)]
 
 
 def create_server(service: MCPService | None = None) -> Any:
@@ -25,7 +29,10 @@ def create_server(service: MCPService | None = None) -> Any:
     mcp = FastMCP("BundleInspector")
 
     @mcp.tool()
-    async def list_jobs(limit: int = 50, cursor: str | None = None) -> dict[str, Any]:
+    async def list_jobs(
+        limit: PublicPageLimit = 50,
+        cursor: str | None = None,
+    ) -> dict[str, Any]:
         """List accessible analysis jobs using a revision-bound opaque cursor."""
         return await service.list_jobs(limit=limit, cursor=cursor)
 
@@ -33,7 +40,7 @@ def create_server(service: MCPService | None = None) -> Any:
     async def get_report_page(
         job_id: str,
         page_kind: PublicPageKind = "findings",
-        limit: int = 50,
+        limit: PublicPageLimit = 50,
         cursor: str | None = None,
         report_id: str | None = None,
     ) -> dict[str, Any]:

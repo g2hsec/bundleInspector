@@ -11,7 +11,12 @@ from bundleInspector.config import Config
 from bundleInspector.parser import tree_sitter_backend
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import JSParser, parse_js
+from bundleInspector.parser.js_string_codec import (
+    AST_STRUCTURAL_SHA256_METADATA_KEY,
+    canonical_ast_structural_digest,
+)
 from bundleInspector.rules.base import AnalysisContext
+from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.rules.engine import RuleEngine
 
 
@@ -49,8 +54,7 @@ def test_unavailable_binding_is_not_advertised(monkeypatch: pytest.MonkeyPatch) 
 
     assert tree_sitter_backend.tree_sitter_available() is False
     assert (
-        tree_sitter_backend.tree_sitter_availability_reason()
-        == "tree_sitter_binding_unavailable"
+        tree_sitter_backend.tree_sitter_availability_reason() == "tree_sitter_binding_unavailable"
     )
 
 
@@ -65,24 +69,114 @@ def test_parser_api_preserves_positional_compatibility_and_adds_keyword_hint() -
 
 
 @pytest.mark.parametrize(
+    ("hint", "source"),
+    [
+        ("javascript", 'const endpoint = "/api/js";'),
+        ("typescript", 'const endpoint: string = "/api/ts";'),
+        ("tsx", 'const view = <div data-endpoint="/api/tsx" />;'),
+    ],
+)
+def test_direct_tree_sitter_result_has_final_canonical_structural_seal(
+    hint: tree_sitter_backend.LanguageHint,
+    source: str,
+) -> None:
+    result = tree_sitter_backend.parse_tree_sitter(source, language_hint=hint)
+
+    assert result is not None
+    assert result.success is True
+    assert result.partial is False
+    assert result.ast is not None
+    structural_digest = canonical_ast_structural_digest(result.ast)
+    assert structural_digest.reason is None
+    assert structural_digest.sha256 == result.ast[AST_STRUCTURAL_SHA256_METADATA_KEY]
+
+
+def test_tsx_synthetic_security_projection_is_non_source_but_structurally_sealed() -> None:
+    source = (
+        "const q = location.hash; const C = () => <div dangerouslySetInnerHTML={{__html:q}} />;"
+    )
+    parsed = parse_js(source, language_hint="tsx")
+    assert parsed.ast is not None
+    ir = build_ir(parsed.ast, "f.tsx", "h")
+    context = AnalysisContext(file_url="f.tsx", file_hash="h", source_content=source)
+
+    analysis = public_static_analysis(ir, context)
+
+    assert analysis.authority_valid is True
+    assert context.metadata == {}
+
+    mutated_ir = build_ir(parsed.ast, "f.tsx", "h")
+    synthetic_identifier = next(
+        node
+        for node in _iter_nodes(mutated_ir.raw_ast or {})
+        if node.get("type") == "Identifier" and node.get("synthetic") is True
+    )
+    synthetic_identifier["name"] = "forged"
+    mutated_context = AnalysisContext(file_url="f.tsx", file_hash="h", source_content=source)
+
+    mutated_analysis = public_static_analysis(mutated_ir, mutated_context)
+
+    assert mutated_analysis.authority_valid is False
+    assert [event.get("reason") for event in mutated_context.metadata["analysis_incomplete"]] == [
+        "coordinate_ast_structure_invalid"
+    ]
+
+
+def test_tsx_synthetic_attribute_literal_retains_endpoint_authority() -> None:
+    source = (
+        'const q = location.hash; const C = () => <div onClick={q} data-api="/api/tsx-click" />;'
+    )
+    parsed = parse_js(source, language_hint="tsx")
+    assert parsed.ast is not None
+    synthetic_literal = next(
+        node
+        for node in _iter_nodes(parsed.ast)
+        if node.get("type") == "Literal" and node.get("value") == "onClick"
+    )
+    assert synthetic_literal.get("synthetic") is True
+    ir = build_ir(parsed.ast, "f.tsx", "h")
+    context = AnalysisContext(file_url="f.tsx", file_hash="h", source_content=source)
+    engine = RuleEngine(Config().rules)
+    engine.register_defaults()
+
+    findings = engine.analyze(ir, context)
+
+    assert any(
+        finding.category.value == "endpoint" and finding.extracted_value == "/api/tsx-click"
+        for finding in findings
+    )
+    assert not [
+        event
+        for event in context.metadata.get("analysis_incomplete", [])
+        if event.get("phase") == "static_atob_authority"
+    ]
+
+
+@pytest.mark.parametrize(
     "hint,source,required_types",
     [
         (
             "javascript",
             '@sealed class C { #x = "/private"; static { log("/static") } } '
             'const data = await import("./lazy.js");',
-            {"Decorator", "PrivateIdentifier", "PropertyDefinition", "StaticBlock", "AwaitExpression"},
+            {
+                "Decorator",
+                "PrivateIdentifier",
+                "PropertyDefinition",
+                "StaticBlock",
+                "AwaitExpression",
+            },
         ),
         (
             "jsx",
             'const C = ({q, ...rest}) => <><div data-url="/api/jsx" {...rest} />'
-            '<button onClick={() => eval(q)}>Go</button></>;',
+            "<button onClick={() => eval(q)}>Go</button></>;",
             {"JSXFragment", "JSXElement", "JSXSpreadAttribute", "ArrowFunctionExpression"},
         ),
         (
             "typescript",
-            '@sealed export class C<T> { #x!: string; m(v: unknown) { '
-            'const q = v as string; if (q satisfies string) this.#x = q!; } } '
+            "@sealed export class C<T> { #x!: string; m(v: unknown) { "
+            "const q = v as string; if (q satisfies string) this.#x = q!; } } "
             'interface I { x: string }; enum E { A = "/enum" }; '
             'namespace N { export const p = "/ns" }',
             {
@@ -96,8 +190,8 @@ def test_parser_api_preserves_positional_compatibility_and_adds_keyword_hint() -
         ),
         (
             "tsx",
-            'interface P { q: string }; const C: React.FC<P> = ({q}) => '
-            '<div dangerouslySetInnerHTML={{__html:q}} />;',
+            "interface P { q: string }; const C: React.FC<P> = ({q}) => "
+            "<div dangerouslySetInnerHTML={{__html:q}} />;",
             {"TSTypeMetadata", "JSXElement", "JSXAttribute", "AssignmentExpression"},
         ),
     ],
@@ -118,9 +212,103 @@ def test_modern_syntax_matrix_is_complete(
     assert result.ast["parse_completeness"]["unsupported_runtime_nodes"] == []
 
 
+@pytest.mark.parametrize(
+    ("source", "class_type", "expected_type", "expected_source", "expected_names"),
+    [
+        (
+            "class Derived extends Base { field = 1 }",
+            "ClassDeclaration",
+            "Identifier",
+            "Base",
+            ("Base",),
+        ),
+        (
+            "class Derived extends ns.Base { field = 1 }",
+            "ClassDeclaration",
+            "MemberExpression",
+            "ns.Base",
+            ("ns", "Base"),
+        ),
+        (
+            "class Derived extends mixin(Base) { field = 1 }",
+            "ClassDeclaration",
+            "CallExpression",
+            "mixin(Base)",
+            ("mixin", "Base"),
+        ),
+        (
+            "const Derived = class Named extends (flag ? A : B) { field = 1 }",
+            "ClassExpression",
+            "ConditionalExpression",
+            "flag ? A : B",
+            ("flag", "A", "B"),
+        ),
+    ],
+)
+def test_javascript_class_heritage_preserves_runtime_expression(
+    source: str,
+    class_type: str,
+    expected_type: str,
+    expected_source: str,
+    expected_names: tuple[str, ...],
+) -> None:
+    result = parse_js(source, language_hint="javascript")
+
+    assert result.parser_used == "tree-sitter-javascript"
+    assert result.partial is False
+    assert result.ast is not None
+    class_node = _first_node(result.ast, class_type)
+    super_class = class_node["superClass"]
+    assert super_class["type"] == expected_type
+    start, end = super_class["range"]
+    assert source[start:end] == expected_source
+    assert super_class["loc"]["start"]["column"] == source.index(expected_source)
+    assert {
+        node["name"] for node in _iter_nodes(super_class) if node.get("type") == "Identifier"
+    } == set(expected_names)
+
+
+def test_unhinted_modern_javascript_class_heritage_uses_structural_backend() -> None:
+    source = "class Derived extends mixin(Base) { field = 1 }"
+
+    result = parse_js(source)
+
+    assert result.parser_used == "tree-sitter-javascript"
+    assert result.partial is False
+    assert result.ast is not None
+    super_class = _first_node(result.ast, "ClassDeclaration")["superClass"]
+    assert super_class["type"] == "CallExpression"
+    assert source[slice(*super_class["range"])] == "mixin(Base)"
+
+
+def test_typescript_generic_class_heritage_keeps_runtime_value_only() -> None:
+    source = "class Derived extends Base<string> { field = 1 }"
+
+    result = parse_js(source, language_hint="typescript")
+
+    assert result.parser_used == "tree-sitter-typescript"
+    assert result.partial is False
+    assert result.ast is not None
+    super_class = _first_node(result.ast, "ClassDeclaration")["superClass"]
+    assert super_class["type"] == "Identifier"
+    assert super_class["name"] == "Base"
+    assert source[slice(*super_class["range"])] == "Base"
+
+
+def test_javascript_class_without_heritage_retains_null_superclass() -> None:
+    result = parse_js(
+        "class Derived { field = 1 }",
+        language_hint="javascript",
+    )
+
+    assert result.partial is False
+    assert result.ast is not None
+    assert _first_node(result.ast, "ClassDeclaration")["superClass"] is None
+
+
 def test_unhinted_valid_tsx_auto_selects_complete_structural_backend() -> None:
     source = (
-        'interface P { q: string }; const C = ({q}: P) => '
+        "interface P { q: string }; const C = ({q}: P) => "
         '<div data-url="/api/auto" dangerouslySetInnerHTML={{__html:q}} />;'
     )
 
@@ -145,7 +333,7 @@ def test_import_assertions_attributes_namespace_export_and_dynamic_import_are_pr
     assert declaration["source"]["value"] == "./api.json"
     assert declaration["attributes"][0]["key"]["name"] == "type"
     assert declaration["attributes"][0]["value"]["value"] == "json"
-    assert source[declaration["range"][0]:declaration["range"][1]].startswith("import data")
+    assert source[declaration["range"][0] : declaration["range"][1]].startswith("import data")
 
     export_all = _first_node(result.ast, "ExportAllDeclaration")
     assert export_all["source"]["value"] == "./module.js"
@@ -164,10 +352,7 @@ def test_unicode_ranges_and_columns_use_python_characters_not_utf8_bytes() -> No
     source = 'const 이름 = "값"; fetch("/api/사용자");'
     result = parse_js(source, language_hint="javascript")
     assert result.ast is not None
-    call = next(
-        node for node in _iter_nodes(result.ast)
-        if node.get("type") == "CallExpression"
-    )
+    call = next(node for node in _iter_nodes(result.ast) if node.get("type") == "CallExpression")
     literal = call["arguments"][0]
     start, end = literal["range"]
 
@@ -194,7 +379,7 @@ def test_unicode_ranges_and_columns_use_python_characters_not_utf8_bytes() -> No
             ],
         ),
         (
-            "a\uD55C\n\U0001F642b",
+            "a\ud55c\n\U0001f642b",
             [0, 1, 4, 5, 9, 10],
             [0, 1, 2, 3, 4, 5],
             [
@@ -316,9 +501,7 @@ def test_parser_caps_force_explicit_truncation(
     assert result.truncation_reasons
     assert any(expected in reason for reason in result.truncation_reasons)
     assert result.ast is not None
-    assert result.ast["parse_completeness"]["truncation_reasons"] == list(
-        result.truncation_reasons
-    )
+    assert result.ast["parse_completeness"]["truncation_reasons"] == list(result.truncation_reasons)
 
 
 def test_unknown_runtime_node_is_retained_and_never_claims_complete() -> None:
@@ -347,7 +530,7 @@ def test_plain_js_tree_sitter_differential_preserves_ir_evidence() -> None:
     source = (
         'import d, {x as y} from "pkg"; export function f(a) { '
         'if (a && y) { const o = {url:"/api/x", run(v) { return fetch(v) }}; '
-        'return o.run(`/v1/${a}`); } } const g = q => eval(q);'
+        "return o.run(`/v1/${a}`); } } const g = q => eval(q);"
     )
     legacy = parse_js(source)
     structural = parse_js(source, language_hint="javascript")
@@ -361,9 +544,7 @@ def test_plain_js_tree_sitter_differential_preserves_ir_evidence() -> None:
     assert [call.full_name for call in structural_ir.function_calls] == [
         call.full_name for call in legacy_ir.function_calls
     ]
-    assert [
-        (item.source, item.specifiers, item.is_dynamic) for item in structural_ir.imports
-    ] == [
+    assert [(item.source, item.specifiers, item.is_dynamic) for item in structural_ir.imports] == [
         (item.source, item.specifiers, item.is_dynamic) for item in legacy_ir.imports
     ]
     assert [(guard.node_kind, guard.tokens) for guard in structural_ir.guard_conditions] == [
@@ -482,8 +663,7 @@ def test_import_assertion_rewrite_resumes_after_all_javascript_line_terminators(
         assert tree_sitter_backend._normalize_import_assertions(source) == expected
 
         unterminated_regex = (
-            f'if(ok) /unterminated{separator}'
-            'import data from "./real.json" assert {type:"json"};'
+            f'if(ok) /unterminated{separator}import data from "./real.json" assert {{type:"json"}};'
         )
         assert tree_sitter_backend._normalize_import_assertions(
             unterminated_regex
@@ -493,7 +673,7 @@ def test_import_assertion_rewrite_resumes_after_all_javascript_line_terminators(
         )
 
         escaped_terminator = (
-            f'if(ok) /unterminated\\{separator}'
+            f"if(ok) /unterminated\\{separator}"
             'import data from "./real.json" assert {type:"json"};'
         )
         assert tree_sitter_backend._normalize_import_assertions(
@@ -508,19 +688,21 @@ def test_import_assertion_rewrite_uses_only_declaration_level_module_source() ->
     sources = [
         'import {"a-b" as imported} from "./m.json" assert {type:"json"};',
         'import from from "./m.json" assert {type:"json"};',
-        (
-            'export {from as x, "a-b" as y} from "./m.json" '
-            'assert {type:"json"};'
-        ),
+        ('export {from as x, "a-b" as y} from "./m.json" assert {type:"json"};'),
     ]
 
     for source in sources:
         normalized = tree_sitter_backend._normalize_import_assertions(source)
         assert normalized.count("with  ") == 1
-        assert normalized == source.rsplit("assert", 1)[0] + "with  " + source.rsplit(
-            "assert",
-            1,
-        )[1]
+        assert (
+            normalized
+            == source.rsplit("assert", 1)[0]
+            + "with  "
+            + source.rsplit(
+                "assert",
+                1,
+            )[1]
+        )
 
 
 def test_static_modifier_ignores_comment_text() -> None:
@@ -539,16 +721,14 @@ def test_static_modifier_ignores_comment_text() -> None:
     getter = next(
         node
         for node in _iter_nodes(parsed.ast)
-        if node.get("type") == "MethodDefinition"
-        and (node.get("key") or {}).get("name") == "z"
+        if node.get("type") == "MethodDefinition" and (node.get("key") or {}).get("name") == "z"
     )
     assert getter["kind"] == "get"
 
 
 def test_custom_jsx_components_do_not_become_intrinsic_dom_sinks() -> None:
     custom_source = (
-        "const q=location.hash; const C=()=>"
-        "<Safe dangerouslySetInnerHTML={{__html:q}}/>;"
+        "const q=location.hash; const C=()=><Safe dangerouslySetInnerHTML={{__html:q}}/>;"
     )
     intrinsic_source = custom_source.replace("<Safe", "<div")
     engine = RuleEngine(Config().rules)
@@ -569,9 +749,9 @@ def test_custom_jsx_components_do_not_become_intrinsic_dom_sinks() -> None:
 
 def test_tsx_endpoint_dom_sink_and_confirmed_taint_survive_end_to_end() -> None:
     source = (
-        'interface P { q: string }; const q: string = location.hash; '
+        "interface P { q: string }; const q: string = location.hash; "
         'const C = () => <div data-api="/api/tsx-modern" '
-        'dangerouslySetInnerHTML={{__html:q}} />;'
+        "dangerouslySetInnerHTML={{__html:q}} />;"
     )
     parsed = parse_js(source, language_hint="tsx")
     assert parsed.ast is not None
@@ -591,8 +771,7 @@ def test_tsx_endpoint_dom_sink_and_confirmed_taint_survive_end_to_end() -> None:
     )
 
     assert any(
-        finding.category.value == "endpoint"
-        and finding.extracted_value == "/api/tsx-modern"
+        finding.category.value == "endpoint" and finding.extracted_value == "/api/tsx-modern"
         for finding in findings
     )
     assert any(
@@ -602,7 +781,8 @@ def test_tsx_endpoint_dom_sink_and_confirmed_taint_survive_end_to_end() -> None:
         for finding in findings
     )
     taint = next(
-        finding for finding in findings
+        finding
+        for finding in findings
         if finding.category.value == "sink" and finding.value_type == "taint_flow"
     )
     assert taint.metadata["confirmed"] is True

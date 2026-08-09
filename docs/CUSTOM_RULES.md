@@ -125,7 +125,7 @@ Shipped declarative support currently covers:
 - `enabled`: whether the rule runs (default `true`); set `false` to keep a rule in the file but skip it
 - `title`: finding title
 - `description`: optional finding description
-- `category`: canonical values are `endpoint`, `secret`, `domain`, `flag`, `debug`, `sink`, `upload`; the loader also normalizes `endpoints`, `secrets`, `domains`, `flags`, `feature_flag`, `feature_flags`, `feature-flags`, and `featureflags`
+- `category`: canonical values are `endpoint`, `secret`, `config`, `domain`, `flag`, `debug`, `sink`, `upload`; the loader also normalizes `endpoints`, `secrets`, `configuration`, `public_config`, `public-config`, `domains`, `flags`, `feature_flag`, `feature_flags`, `feature-flags`, and `featureflags`
 - `severity`: `info`, `low`, `medium`, `high`, `critical`
 - `confidence`: `low`, `medium`, `high`
 - `value_type`: stored on the finding
@@ -376,6 +376,36 @@ unknown fields. Some AST/semantic nested matcher models intentionally accept
 or ignore compatibility keys, so an unlisted nested key must not be assumed
 to work merely because a pack loads. In particular, `matcher.language` and
 `evidence.snippet_from` are the reserved no-op fields described above.
+
+## Custom secret findings and source disclosure
+
+Custom-rule detection and privileged raw-source disclosure have different
+trust contracts. A custom finding can remain in the canonical report and its
+sanitized public/privileged projections even when privileged source access is
+unavailable. Source access must never be used as the test for whether the
+custom finding itself exists.
+
+Generation-aware persisted source disclosure requires authenticated
+`SourceRedactionAuthorityV2`. Its raw-free, ordered,
+multiplicity-preserving recipe is derived from verified decoded JavaScript
+provenance and exact normalized artifact bytes; a custom rule cannot mint,
+override, or repair that authority through finding metadata. The authority
+stores neither a raw credential nor SHA-256(raw), and recovery yields only
+request-local replacements plus protected intervals for the exact normalized
+content family. Missing, malformed, ambiguous, unsupported, or unrecoverable
+recipe evidence makes source unavailable before provider or ledger effects.
+
+A generationless direct/custom service has no authenticated recipe plane. It
+denies source before anchor resolution, provider read, reservation, or commit
+when a secret is marked `static_composed=true`, when a present
+`static_composed` value is not an exact boolean, or when an exact/subclass v2
+authority cannot be recovered in that path. Missing/`false` is retained only
+as legacy compatibility for a contiguous raw secret or a verified single
+cooked literal. Do not set `false` for a composed value to force source access.
+For concatenated, templated, repeated, reversed, noncontiguous, or otherwise
+ambiguous custom evidence, fail closed and use the sanitized finding,
+request-contract, flow, provenance-availability, and correlation views
+instead.
 
 ## FP/FN guidance
 

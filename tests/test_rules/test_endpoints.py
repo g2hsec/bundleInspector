@@ -70,8 +70,7 @@ class TestEndpointDetector:
 
         incomplete = context.metadata.get("analysis_incomplete", [])
         assert not any(
-            event.get("component") == "rule_engine"
-            and event.get("rule_id") == "endpoint-detector"
+            event.get("component") == "rule_engine" and event.get("rule_id") == "endpoint-detector"
             for event in incomplete
             if isinstance(event, dict)
         )
@@ -103,6 +102,127 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
 
         assert len(findings) == 1
         assert findings[0].metadata["call_sites"] == [(1, 0), (2, 0)]
+
+    def test_dynamic_sentinel_preserves_distinct_call_sites(self, detector, context):
+        source = "fetch(globalThis.runtimeOne);fetch(globalThis.runtimeTwo);"
+
+        findings = [
+            finding
+            for finding in self._analyze(source, detector, context)
+            if finding.value_type == "api_endpoint" and finding.extracted_value == "${dynamic}"
+        ]
+
+        expected_sites = [(1, source.index("fetch(")), (1, source.rindex("fetch("))]
+        assert [(finding.line, finding.column) for finding in findings] == expected_sites
+        assert [finding.metadata["call_sites"] for finding in findings] == [
+            [site] for site in expected_sites
+        ]
+
+    def test_dynamic_same_location_preserves_distinct_header_contracts(self, detector, context):
+        source = (
+            'function send(url,mode){fetch(url,{headers:{"X-Mode":mode}})}'
+            'send(globalThis.one,"one");send(globalThis.two,"two");'
+        )
+
+        findings = [
+            finding
+            for finding in self._analyze(source, detector, context)
+            if finding.value_type == "api_endpoint" and finding.extracted_value == "${dynamic}"
+        ]
+
+        assert len(findings) == 2
+        assert len({(finding.line, finding.column) for finding in findings}) == 1
+        assert {
+            finding.metadata["request_contract"]["headers"]["X-Mode"] for finding in findings
+        } == {"one", "two"}
+        assert all(
+            {
+                variant["headers"]["X-Mode"]
+                for variant in finding.metadata["request_contract_variants"]
+            }
+            == {"one", "two"}
+            for finding in findings
+        )
+        persisted = [detector.to_finding(finding, context) for finding in findings]
+        assert {
+            finding.metadata["request_contract"]["headers"]["X-Mode"] for finding in persisted
+        } == {"one", "two"}
+        assert all("request_contract_variants" not in finding.metadata for finding in persisted)
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            (
+                'const a=["/api/original"];a[globalThis.i]="/api/replaced";fetch(a[0]);',
+                ["${dynamic}"],
+            ),
+            (
+                'const a=["/api/original"];delete a[globalThis.i];fetch(a[0]);',
+                ["${dynamic}"],
+            ),
+            (
+                'const a=["/api/original"];a.length=globalThis.n;fetch(a[0]);',
+                ["${dynamic}"],
+            ),
+            (
+                'const a=["/api/original"];Object.defineProperty('
+                'a,globalThis.i,{value:"/api/replaced"});fetch(a[0]);',
+                ["${dynamic}"],
+            ),
+            (
+                'const a=["/api/original"];fetch(a[0]);a[globalThis.i]="/api/replaced";',
+                ["/api/original"],
+            ),
+            (
+                'const a=["/api/original"];a[0]="/api/replaced";fetch(a[0]);',
+                ["/api/replaced"],
+            ),
+            (
+                'const a=Object.freeze(["/api/original"]);'
+                'a[globalThis.i]="/api/replaced";fetch(a[0]);',
+                ["/api/original"],
+            ),
+            (
+                'const a=["/api/original"];a[(()=>{throw Error()})()]="/api/replaced";fetch(a[0]);',
+                [],
+            ),
+            (
+                'const a=["/api/original"];a[globalThis.i]="/api/replaced";axios.get(a[0]);',
+                ["${dynamic}"],
+            ),
+            (
+                'const a=["/api/original"];a[globalThis.i]="/api/replaced";'
+                "fetch(new Request(a[0]));",
+                ["${dynamic}"],
+            ),
+        ],
+        ids=[
+            "dynamic-write-before-fetch",
+            "dynamic-delete-before-fetch",
+            "dynamic-length-before-fetch",
+            "dynamic-descriptor-before-fetch",
+            "dynamic-write-after-fetch",
+            "exact-write-before-fetch",
+            "frozen-dynamic-write",
+            "abrupt-computed-key",
+            "dynamic-write-before-axios",
+            "dynamic-write-before-request",
+        ],
+    )
+    def test_uncertain_array_element_keeps_reachable_http_dispatch(
+        self,
+        detector,
+        context,
+        source,
+        expected,
+    ):
+        findings = [
+            finding.extracted_value
+            for finding in self._analyze(source, detector, context)
+            if finding.value_type == "api_endpoint"
+        ]
+
+        assert findings == expected
 
     def test_detect_axios(self, detector, context):
         """Test detection of axios calls."""

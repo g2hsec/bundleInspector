@@ -18,6 +18,8 @@ def _make_finding(
     category: Category,
     extracted_value: str,
     metadata: dict | None = None,
+    *,
+    file_hash: str | None = None,
 ) -> Finding:
     """Create a minimal finding for correlator tests."""
     return Finding(
@@ -30,7 +32,7 @@ def _make_finding(
         description="",
         evidence=Evidence(
             file_url=file_url,
-            file_hash=f"hash-{finding_id}",
+            file_hash=file_hash or f"hash:{file_url}",
             line=10,
             column=0,
             snippet="",
@@ -5001,6 +5003,58 @@ def test_correlator_caches_intra_module_target_resolution_within_correlation_pas
 
     assert first == second
     assert call_count == calls_after_first
+
+
+def test_intra_module_target_cache_does_not_alias_reused_list_identity(monkeypatch):
+    """Ephemeral per-asset lists may reuse an object ID during one correlation run."""
+    from bundleInspector.correlator import graph as graph_module
+
+    def asset_findings(prefix: str) -> list[Finding]:
+        source_scope = "function:boot"
+        target_scope = f"function:{prefix}Target"
+        return [
+            _make_finding(
+                f"{prefix}-source",
+                f"file:///src/{prefix}.js",
+                Category.ENDPOINT,
+                f"/api/{prefix}",
+                metadata={
+                    "enclosing_scope": source_scope,
+                    "call_graph": {source_scope: [target_scope]},
+                },
+            ),
+            _make_finding(
+                f"{prefix}-target",
+                f"file:///src/{prefix}.js",
+                Category.SECRET,
+                FAKE_STRIPE_LIVE,
+                metadata={"enclosing_scope": target_scope},
+            ),
+        ]
+
+    real_id = id
+    monkeypatch.setattr(
+        graph_module,
+        "id",
+        lambda value: 1 if isinstance(value, list) else real_id(value),
+        raising=False,
+    )
+    correlator = Correlator()
+    correlator._correlation_cache = {}
+    try:
+        first = correlator._resolve_intra_module_call_targets(
+            asset_findings("first"),
+            "function:boot",
+        )
+        second = correlator._resolve_intra_module_call_targets(
+            asset_findings("second"),
+            "function:boot",
+        )
+    finally:
+        correlator._correlation_cache = None
+
+    assert [finding.id for finding, _chain in first] == ["first-target"]
+    assert [finding.id for finding, _chain in second] == ["second-target"]
 
 
 def test_import_edge_cap_is_per_file_not_global():

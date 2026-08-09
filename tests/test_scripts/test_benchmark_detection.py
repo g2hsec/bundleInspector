@@ -15,6 +15,12 @@ import pytest
 from scripts import benchmark_detection
 from scripts.benchmark_detection import (
     CUSTOM_REGEX_WALL_MS,
+    DETECTOR_SCALING_OUTPUT_SHA256,
+    DETECTOR_SCALING_P95_MS,
+    DETECTOR_SCALING_PEAK_RSS_BYTES,
+    DETECTOR_SCALING_SIZES,
+    DETECTOR_SCALING_SOURCE_SHA256,
+    DETECTOR_SCALING_TAINT_WORK,
     LEXICAL_P95_MS,
     LEXICAL_PEAK_RSS_BYTES,
     MIB,
@@ -22,6 +28,7 @@ from scripts.benchmark_detection import (
     MODERN_PARSE_PEAK_RSS_BYTES,
     RELEASE_RUNS,
     RELEASE_WARMUPS,
+    build_detector_scaling_source,
     build_lexical_fixture,
     build_modern_source,
     create_baseline_payload,
@@ -49,6 +56,15 @@ def _as_release_result(scenarios: dict[str, Any]) -> dict[str, Any]:
     result["custom_regex"]["prior_result_preserved_runs"] = RELEASE_RUNS
     result["lexical_candidates"]["successful_runs"] = RELEASE_RUNS
     result["lexical_candidates"]["partial_disclosures"] = RELEASE_RUNS
+    for by_size in result["detector_scaling"]["detector_timings_ms"].values():
+        for summary in by_size.values():
+            wrapper = {
+                "runs": RELEASE_RUNS,
+                "timings_ms": summary,
+            }
+            _set_constant_timing(wrapper, 1.0)
+            summary.clear()
+            summary.update(wrapper["timings_ms"])
     return result
 
 
@@ -142,6 +158,30 @@ def test_release_result_rejects_cross_environment_and_misrouted_role(
     with pytest.raises(ValueError, match="benchmark profile is incompatible"):
         benchmark_detection.validate_result_document(
             misrouted,
+            require_runtime_compatibility=False,
+        )
+
+
+def test_release_result_rejects_rehashed_unknown_scenario(
+    executed_scenarios: dict[str, Any],
+) -> None:
+    payload = benchmark_detection.create_result_payload(
+        _as_release_result(executed_scenarios),
+        _baseline_environment(),
+        runs=RELEASE_RUNS,
+        warmups=RELEASE_WARMUPS,
+        gate_failures=[],
+    )
+    payload["scenarios"]["unknown_extension"] = copy.deepcopy(
+        payload["scenarios"]["modern_parse"]
+    )
+    payload["result_sha256"] = benchmark_detection._canonical_sha256(
+        payload["scenarios"]
+    )
+
+    with pytest.raises(ValueError, match="scenarios are malformed"):
+        benchmark_detection.validate_result_document(
+            payload,
             require_runtime_compatibility=False,
         )
 
@@ -297,6 +337,181 @@ def test_lexical_flood_preserves_independent_quote_budgets_and_discloses_partial
     assert result["peak_rss_bytes"] > 0
 
 
+def test_detector_scaling_fixture_locks_counts_output_and_linear_work(
+    executed_scenarios: dict[str, Any],
+) -> None:
+    result = executed_scenarios["detector_scaling"]
+    expected_counts = {
+        str(size): {"taint": size, "sink": size}
+        for size in DETECTOR_SCALING_SIZES
+    }
+    expected_work = {
+        str(size): DETECTOR_SCALING_TAINT_WORK[size]
+        for size in DETECTOR_SCALING_SIZES
+    }
+
+    assert result["sizes"] == list(DETECTOR_SCALING_SIZES)
+    assert result["source_sha256_by_size"] == {
+        str(size): DETECTOR_SCALING_SOURCE_SHA256[size]
+        for size in DETECTOR_SCALING_SIZES
+    }
+    assert result["parser_variants"] == ["tree-sitter-javascript"]
+    assert all(
+        benchmark_detection._sha256_text(build_detector_scaling_source(size))
+        == DETECTOR_SCALING_SOURCE_SHA256[size]
+        for size in DETECTOR_SCALING_SIZES
+    )
+    for size in DETECTOR_SCALING_SIZES:
+        lines = build_detector_scaling_source(size).splitlines()
+        assert len(lines) == size
+        assert lines[0] == (
+            "const v0=location.hash; document.body.innerHTML=v0;"
+        )
+        assert lines[-1] == (
+            f"const v{size - 1}=location.hash; "
+            f"document.body.innerHTML=v{size - 1};"
+        )
+    assert result["finding_count_variants"] == [expected_counts]
+    assert result["output_sha256_variants"] == [
+        DETECTOR_SCALING_OUTPUT_SHA256
+    ]
+    assert result["taint_work_variants"] == [expected_work]
+    assert result["incomplete_runs"] == 0
+    assert result["signature_variants"] == 1
+    assert all(
+        result["detector_timings_ms"][detector][str(size)]["samples"][0]
+        > 0
+        for detector in ("taint", "sink")
+        for size in DETECTOR_SCALING_SIZES
+    )
+    assert result["timings_ms"]["samples"][0] > 0
+    assert result["peak_rss_bytes"] > 0
+
+
+def test_detector_scaling_gate_rejects_semantic_and_work_drift(
+    executed_scenarios: dict[str, Any],
+) -> None:
+    scenarios = _as_release_result(executed_scenarios)
+
+    count_drift = copy.deepcopy(scenarios)
+    count_drift["detector_scaling"]["finding_count_variants"][0]["640"][
+        "sink"
+    ] -= 1
+    assert (
+        "detector_scaling: finding counts differ from the exact fixture"
+        in evaluate_gates(count_drift)
+    )
+
+    output_drift = copy.deepcopy(scenarios)
+    output_drift["detector_scaling"]["output_sha256_variants"] = ["0" * 64]
+    assert (
+        "detector_scaling: detector output digest drifted"
+        in evaluate_gates(output_drift)
+    )
+
+    work_drift = copy.deepcopy(scenarios)
+    work_drift["detector_scaling"]["taint_work_variants"][0]["1280"] += 1
+    assert (
+        "detector_scaling: deterministic taint work count drifted"
+        in evaluate_gates(work_drift)
+    )
+
+    incomplete = copy.deepcopy(scenarios)
+    incomplete["detector_scaling"]["incomplete_runs"] = RELEASE_RUNS
+    assert (
+        "detector_scaling: one or more detector runs were incomplete"
+        in evaluate_gates(incomplete)
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "min",
+        "p50",
+        "p95",
+        "max",
+        "mean",
+        "coefficient_of_variation",
+    ],
+)
+def test_detector_scaling_gate_rejects_nested_scalar_timing_tamper(
+    executed_scenarios: dict[str, Any],
+    field: str,
+) -> None:
+    scenarios = _as_release_result(executed_scenarios)
+    scenarios["detector_scaling"]["detector_timings_ms"]["taint"]["160"][
+        field
+    ] += 0.1
+
+    failures = evaluate_gates(scenarios)
+
+    assert any(
+        item.startswith("detector_scaling taint[160]:")
+        for item in failures
+    )
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["p50_bootstrap_95_ci", "p95_bootstrap_95_ci"],
+)
+def test_detector_scaling_gate_rejects_nested_interval_timing_tamper(
+    executed_scenarios: dict[str, Any],
+    field: str,
+) -> None:
+    scenarios = _as_release_result(executed_scenarios)
+    scenarios["detector_scaling"]["detector_timings_ms"]["sink"]["320"][
+        field
+    ][1] += 0.1
+
+    failures = evaluate_gates(scenarios)
+
+    assert (
+        f"detector_scaling sink[320]: reported {field} differs from timing samples"
+        in failures
+    )
+
+
+def test_release_gate_rejects_unknown_outer_and_nested_timing_fields(
+    executed_scenarios: dict[str, Any],
+) -> None:
+    outer = _as_release_result(executed_scenarios)
+    outer["modern_parse"]["timings_ms"]["unknown_timing_field"] = 1
+    assert (
+        "modern_parse: timings_ms has an invalid schema"
+        in evaluate_gates(outer)
+    )
+
+    nested = _as_release_result(executed_scenarios)
+    nested["detector_scaling"]["detector_timings_ms"]["taint"]["160"][
+        "unknown_timing_field"
+    ] = 1
+    assert (
+        "detector_scaling taint[160]: timings_ms has an invalid schema"
+        in evaluate_gates(nested)
+    )
+
+
+def test_release_gate_uses_recalculated_cv_for_stability_threshold(
+    executed_scenarios: dict[str, Any],
+) -> None:
+    scenarios = _as_release_result(executed_scenarios)
+    samples = [1.0] * (RELEASE_RUNS - 1) + [3.0]
+    summary = benchmark_detection._timing_summary(samples)
+    assert summary["coefficient_of_variation"] > 0.25
+    scenarios["modern_parse"]["timings_ms"] = summary
+    scenarios["modern_parse"]["timings_ms"]["coefficient_of_variation"] = 0.2495
+
+    failures = evaluate_gates(scenarios)
+
+    assert "modern_parse: reported timing variation differs from timing samples" in failures
+    assert (
+        "modern_parse: invalid measurement; timing coefficient of variation exceeds 0.25"
+        in failures
+    )
+
+
 @pytest.mark.parametrize("initially_enabled", [True, False])
 def test_timed_lexical_parse_restores_callers_gc_state(
     monkeypatch: pytest.MonkeyPatch,
@@ -370,7 +585,12 @@ def test_release_gate_requires_two_warmups_for_every_scenario(
 
     assert all(
         f"{name}: release gate requires at least {RELEASE_WARMUPS} warm-up runs" in failures
-        for name in ("modern_parse", "custom_regex", "lexical_candidates")
+        for name in (
+            "modern_parse",
+            "custom_regex",
+            "lexical_candidates",
+            "detector_scaling",
+        )
     )
 
 
@@ -391,6 +611,11 @@ def test_release_gate_requires_two_warmups_for_every_scenario(
             "lexical_candidates",
             LEXICAL_P95_MS,
             "lexical_candidates: p95 exceeds 2,000 ms",
+        ),
+        (
+            "detector_scaling",
+            DETECTOR_SCALING_P95_MS,
+            "detector_scaling: p95 exceeds 2,000 ms",
         ),
     ],
 )
@@ -418,6 +643,11 @@ def test_release_gate_rejects_absolute_timing_limit_overrun(
             "lexical_candidates",
             LEXICAL_PEAK_RSS_BYTES,
             "lexical_candidates: peak RSS exceeds 1 GiB",
+        ),
+        (
+            "detector_scaling",
+            DETECTOR_SCALING_PEAK_RSS_BYTES,
+            "detector_scaling: peak RSS exceeds 1 GiB",
         ),
     ],
 )
@@ -459,7 +689,15 @@ def test_release_gate_rejects_non_object_suite_without_exception() -> None:
     ]
 
 
-@pytest.mark.parametrize("scenario_name", ["modern_parse", "custom_regex", "lexical_candidates"])
+@pytest.mark.parametrize(
+    "scenario_name",
+    [
+        "modern_parse",
+        "custom_regex",
+        "lexical_candidates",
+        "detector_scaling",
+    ],
+)
 def test_release_gate_rejects_nondeterministic_signatures(
     executed_scenarios: dict[str, Any],
     scenario_name: str,
@@ -543,7 +781,17 @@ def test_baseline_rejects_more_than_twenty_five_percent_memory_regression(
         {},
         {"scenarios": []},
         {"scenarios": {"modern_parse": {}}},
-        {"scenarios": {name: {} for name in ("modern_parse", "custom_regex", "lexical_candidates")}},
+        {
+            "scenarios": {
+                name: {}
+                for name in (
+                    "modern_parse",
+                    "custom_regex",
+                    "lexical_candidates",
+                    "detector_scaling",
+                )
+            }
+        },
     ],
 )
 def test_malformed_baseline_fails_closed_without_exception(
@@ -626,7 +874,12 @@ def test_release_gate_rejects_counter_only_run_forgery(
 
     assert all(
         f"{name}: timing sample count differs from measured runs" in failures
-        for name in ("modern_parse", "custom_regex", "lexical_candidates")
+        for name in (
+            "modern_parse",
+            "custom_regex",
+            "lexical_candidates",
+            "detector_scaling",
+        )
     )
 
 
@@ -700,6 +953,12 @@ def test_release_gate_rejects_bootstrap_interval_mutation(
             "source_sha256",
             "0" * 64,
             "modern_parse: fixture content digest drifted",
+        ),
+        (
+            "detector_scaling",
+            "source_sha256",
+            "0" * 64,
+            "detector_scaling: fixture content digest drifted",
         ),
     ],
 )
@@ -792,6 +1051,23 @@ def test_cli_rejects_malformed_baseline_before_running_suite(tmp_path: Path) -> 
     assert completed.returncode == 2
     assert "baseline root must be a JSON object" in combined
     assert "Traceback" not in combined
+
+
+def test_baseline_loader_rejects_duplicate_json_keys(
+    tmp_path: Path,
+    executed_scenarios: dict[str, Any],
+) -> None:
+    baseline = tmp_path / "baseline.json"
+    payload = json.dumps(_baseline_payload(_as_release_result(executed_scenarios)))
+    duplicate = payload.replace(
+        f'"runs": {RELEASE_RUNS}',
+        f'"runs": {RELEASE_RUNS - 1}, "runs": {RELEASE_RUNS}',
+        1,
+    )
+    baseline.write_text(duplicate, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="duplicate JSON key 'runs'"):
+        benchmark_detection._load_baseline(baseline)
 
 
 def test_cli_returns_one_and_machine_readable_json_when_a_gate_fails(

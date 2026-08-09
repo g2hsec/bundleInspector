@@ -175,6 +175,137 @@ class TestSecretDetector:
         # High entropy string should be flagged
         assert len(findings) >= 1
 
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "fetch('/inside-after-yield');",
+            "const route = '/inside-after-yield';",
+            "const credentialLabel = 'public'; fetch('/inside-after-yield');",
+        ],
+    )
+    def test_root_absolute_single_segment_path_is_not_an_entropy_secret(
+        self, source, detector, context
+    ):
+        findings = self._analyze(source, detector, context)
+
+        assert not any(
+            finding.value_type == "potential_secret"
+            and finding.extracted_value == "/inside-after-yield"
+            for finding in findings
+        )
+
+    @pytest.mark.parametrize(
+        ("property_name", "expected_type"),
+        [
+            ("api_key", "potential_secret"),
+            ("token", "generic_secret"),
+            ("credential", "potential_secret"),
+            ("password", "generic_secret"),
+        ],
+    )
+    def test_slash_prefixed_entropy_secret_requires_exact_property_context(
+        self, property_name, expected_type, detector, context
+    ):
+        secret = "/Ab3dEf5hIj7lMn9pQr2tUv4x"
+        findings = self._analyze(
+            f'const {property_name} = "{secret}";',
+            detector,
+            context,
+        )
+
+        assert any(
+            finding.value_type == expected_type and finding.extracted_value == secret
+            for finding in findings
+        )
+
+    def test_generic_assignment_retains_slash_prefixed_secret(self, detector, context):
+        secret = "/opaque/value/Ab3dEf5hIj7lMn9pQr2tUv4x"
+        findings = self._analyze(f'const password = "{secret}";', detector, context)
+
+        assert any(
+            finding.value_type == "generic_secret" and finding.extracted_value == secret
+            for finding in findings
+        )
+
+    def test_path_context_preserves_multisegment_and_credential_url_semantics(self, detector):
+        assert detector._is_excluded("/assets/build-Ab3dEf5hIj7l/chunk.js") is True
+        assert (
+            detector._is_excluded(
+                "https://api.example.test/export?access_token=Ab3dEf5hIj7lMn9pQr2t"
+            )
+            is False
+        )
+
+    def test_slash_prefixed_named_provider_remains_detectable(self, detector, context):
+        findings = self._analyze(f'const route = "/{FAKE_GITHUB_PAT}";', detector, context)
+
+        assert any(
+            finding.value_type == "github_pat" and finding.extracted_value == FAKE_GITHUB_PAT
+            for finding in findings
+        )
+
+    @pytest.mark.parametrize("credential_word", ["secret", "key", "token", "pass"])
+    def test_slash_prefixed_credential_vocabulary_remains_entropy_eligible(
+        self, credential_word, detector, context
+    ):
+        secret = f"/{credential_word}-Ab3dEf5hIj7lMn9pQr2tUv4x"
+        findings = self._analyze(f'const route = "{secret}";', detector, context)
+
+        assert any(
+            finding.value_type == "potential_secret" and finding.extracted_value == secret
+            for finding in findings
+        )
+
+    @pytest.mark.parametrize("path_word", ["monkey", "passenger", "secretary", "tokenizer"])
+    def test_slash_prefixed_path_credential_words_require_semantic_boundaries(
+        self, path_word, detector, context
+    ):
+        path = f"/{path_word}-Ab3dEf5hIj7lMn9pQr2tUv4x"
+        findings = self._analyze(f'const route = "{path}";', detector, context)
+
+        assert not any(
+            finding.value_type == "potential_secret" and finding.extracted_value == path
+            for finding in findings
+        )
+
+    @pytest.mark.parametrize(
+        "property_name",
+        ["authorization", "bearer", "signingKey", "encryptionKey"],
+    )
+    def test_slash_prefixed_entropy_secret_accepts_exact_credential_properties(
+        self, property_name, detector, context
+    ):
+        secret = "/Ab3dEf5hIj7lMn9pQr2tUv4x"
+        findings = self._analyze(
+            f'const {property_name} = "{secret}";',
+            detector,
+            context,
+        )
+
+        assert any(
+            finding.value_type == "potential_secret" and finding.extracted_value == secret
+            for finding in findings
+        )
+
+    @pytest.mark.parametrize(
+        "property_name",
+        ["publicKey", "pageToken", "tokenizer", "signatureAlgorithm"],
+    )
+    def test_slash_prefixed_entropy_path_rejects_public_and_ordinary_properties(
+        self, property_name, detector, context
+    ):
+        path = "/Ab3dEf5hIj7lMn9pQr2tUv4x"
+        findings = self._analyze(
+            f'const {property_name} = "{path}";',
+            detector,
+            context,
+        )
+
+        assert not any(
+            finding.value_type == "potential_secret" and finding.extracted_value == path
+            for finding in findings
+        )
+
     def test_context_filter_excludes_non_secret_version_hash(self, context):
         """Version/hash values should not survive the engine context filter."""
         source = """
@@ -343,6 +474,72 @@ class TestSecretDetector:
             == 'authorization = "Bearer abcdefghijklmnopqrstuvwxyz123456"'
         )
         assert auth_finding.metadata["match_uses_capture_group"] is True
+
+    @pytest.mark.parametrize(
+        ("source", "value_type", "secret"),
+        [
+            pytest.param(
+                'const api_key = "Ab3dEf5hIj7lMn9pQr2tUv4x";',
+                "api_key",
+                "Ab3dEf5hIj7lMn9pQr2tUv4x",
+                id="api-key",
+            ),
+            pytest.param(
+                'const secret_key = "Bc4eFg6iJk8mNo2qRs3uVw5y";',
+                "secret_key",
+                "Bc4eFg6iJk8mNo2qRs3uVw5y",
+                id="secret-key",
+            ),
+            pytest.param(
+                'const session_token = "Cd5fGh7jKl9nOp3rSt4vWx6z";',
+                "session_token",
+                "Cd5fGh7jKl9nOp3rSt4vWx6z",
+                id="session-token",
+            ),
+            pytest.param(
+                'const access_token = "De6gHi8kLm2oPq4sTu5wXy7a";',
+                "access_token",
+                "De6gHi8kLm2oPq4sTu5wXy7a",
+                id="access-token",
+            ),
+            pytest.param(
+                'const auth_token = "Ef7hIj9lMn3pQr5tUv6xYz8b";',
+                "auth_token",
+                "Ef7hIj9lMn3pQr5tUv6xYz8b",
+                id="auth-token",
+            ),
+            pytest.param(
+                'const password = "Fg8iJk2mNo4qRs6uVw7yZa9c";',
+                "generic_secret",
+                "Fg8iJk2mNo4qRs6uVw7yZa9c",
+                id="generic-secret",
+            ),
+            pytest.param(
+                'const authorization = "Bearer Gh9jKl3nOp5rSt7vWx8zAb2d";',
+                "auth_header",
+                "Gh9jKl3nOp5rSt7vWx8zAb2d",
+                id="auth-header",
+            ),
+        ],
+    )
+    def test_generic_assignment_patterns_emit_exact_source_proof_metadata(
+        self,
+        source: str,
+        value_type: str,
+        secret: str,
+        detector: SecretDetector,
+        context: AnalysisContext,
+    ) -> None:
+        findings = self._analyze(source, detector, context)
+        finding = next(
+            result
+            for result in findings
+            if result.value_type == value_type and result.extracted_value == secret
+        )
+
+        assert finding.metadata["source_assignment_match"] is True
+        assert finding.metadata["resolved_match_start"] == 0
+        assert finding.metadata["resolved_match_end"] == len(secret)
 
     def test_detect_session_jwt_downgrades_to_session_context(self, detector, context):
         """JWTs stored in explicit session context should not be escalated as generic high-risk auth tokens."""

@@ -1,0 +1,513 @@
+{
+  "$defs": {
+    "AssetBinding": {
+      "additionalProperties": false,
+      "description": "Atomic immutable asset/entity/source/transform tuple carried by every subject.",
+      "properties": {
+        "asset_ref": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Asset Ref",
+          "type": "string"
+        },
+        "entity_byte_domain": {
+          "$ref": "#/$defs/EntityByteDomain"
+        },
+        "entity_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Entity Revision",
+          "type": "string"
+        },
+        "source_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Source Revision",
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/$defs/TargetDescriptor"
+        },
+        "target_mapping": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TargetMappingBindingProjection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "transform_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Transform Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "asset_ref",
+        "entity_revision",
+        "source_revision",
+        "transform_revision",
+        "entity_byte_domain",
+        "target"
+      ],
+      "title": "AssetBinding",
+      "type": "object"
+    },
+    "CompletenessState": {
+      "enum": [
+        "complete",
+        "partial",
+        "not_collected",
+        "failed"
+      ],
+      "title": "CompletenessState",
+      "type": "string"
+    },
+    "ContentTypeClass": {
+      "enum": [
+        "javascript",
+        "json",
+        "html",
+        "text",
+        "other",
+        "unknown"
+      ],
+      "title": "ContentTypeClass",
+      "type": "string"
+    },
+    "EntityByteDomain": {
+      "description": "The one comparable HTTP entity-byte domain admitted by the I3 baseline.",
+      "enum": [
+        "http_entity_after_transfer_and_content_decoding"
+      ],
+      "title": "EntityByteDomain",
+      "type": "string"
+    },
+    "ObservationKind": {
+      "description": "Closed, body-free observation categories.",
+      "enum": [
+        "asset_capture_metadata",
+        "endpoint_presence",
+        "request_shape_metadata",
+        "response_metadata"
+      ],
+      "title": "ObservationKind",
+      "type": "string"
+    },
+    "ObservationReasonCode": {
+      "enum": [
+        "capture_present",
+        "capture_not_found",
+        "history_unavailable",
+        "metadata_incomplete",
+        "observation_timeout",
+        "response_truncated",
+        "user_confirmed_manual_action"
+      ],
+      "title": "ObservationReasonCode",
+      "type": "string"
+    },
+    "ObservationState": {
+      "enum": [
+        "present",
+        "absent",
+        "inconclusive",
+        "unavailable"
+      ],
+      "title": "ObservationState",
+      "type": "string"
+    },
+    "ProducerMode": {
+      "description": "External lanes whose results remain caller-asserted and unverified.",
+      "enum": [
+        "passive_observation",
+        "a1_manual"
+      ],
+      "title": "ProducerMode",
+      "type": "string"
+    },
+    "TargetDescriptor": {
+      "additionalProperties": false,
+      "description": "Host-routable target without a raw URL, userinfo, fragment, or query value.",
+      "properties": {
+        "ascii_host": {
+          "maxLength": 253,
+          "minLength": 1,
+          "title": "Ascii Host",
+          "type": "string"
+        },
+        "effective_port": {
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Effective Port",
+          "type": "integer"
+        },
+        "normalized_path": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "title": "Normalized Path",
+          "type": "string"
+        },
+        "query": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/TargetQueryComponent"
+          },
+          "maxItems": 50,
+          "title": "Query",
+          "type": "array"
+        },
+        "scheme": {
+          "$ref": "#/$defs/TargetScheme"
+        },
+        "target_revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Target Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scheme",
+        "ascii_host",
+        "effective_port",
+        "normalized_path",
+        "target_revision"
+      ],
+      "title": "TargetDescriptor",
+      "type": "object"
+    },
+    "TargetMappingBindingProjection": {
+      "additionalProperties": false,
+      "description": "Safe projection of a protected, signed local-source-to-live-target binding.\n\nSignature bytes, signer/key/trust metadata, raw material, filesystem paths, raw URLs, userinfo,\nfragments, and query values are deliberately absent.  ``target`` is the bounded structured routing\nprojection. ``verification_state`` records a trusted server-side decision; the projection remains\nexplicitly non-authorizing and cannot itself permit an external action.",
+      "properties": {
+        "asset_ref": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Asset Ref",
+          "type": "string"
+        },
+        "authority": {
+          "const": "non_authorizing",
+          "default": "non_authorizing",
+          "title": "Authority",
+          "type": "string"
+        },
+        "canonical_target_ref": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Canonical Target Ref",
+          "type": "string"
+        },
+        "entity_byte_domain": {
+          "$ref": "#/$defs/EntityByteDomain"
+        },
+        "expected_entity_material_commitment": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Expected Entity Material Commitment",
+          "type": "string"
+        },
+        "expected_entity_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Expected Entity Revision",
+          "type": "string"
+        },
+        "expires_at": {
+          "minimum": 0,
+          "title": "Expires At",
+          "type": "integer"
+        },
+        "issued_at": {
+          "minimum": 0,
+          "title": "Issued At",
+          "type": "integer"
+        },
+        "local_analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Local Analysis Revision",
+          "type": "string"
+        },
+        "mapping_ref": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Mapping Ref",
+          "type": "string"
+        },
+        "mapping_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Mapping Revision",
+          "type": "string"
+        },
+        "observation_mode": {
+          "$ref": "#/$defs/ProducerMode"
+        },
+        "scope_claim_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Scope Claim Revision",
+          "type": "string"
+        },
+        "source_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Source Revision",
+          "type": "string"
+        },
+        "target": {
+          "$ref": "#/$defs/TargetDescriptor"
+        },
+        "transform_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Transform Revision",
+          "type": "string"
+        },
+        "verification_state": {
+          "const": "server_verified_signed",
+          "default": "server_verified_signed",
+          "title": "Verification State",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mapping_ref",
+        "mapping_revision",
+        "local_analysis_revision",
+        "asset_ref",
+        "expected_entity_revision",
+        "source_revision",
+        "transform_revision",
+        "entity_byte_domain",
+        "expected_entity_material_commitment",
+        "canonical_target_ref",
+        "target",
+        "observation_mode",
+        "scope_claim_revision",
+        "issued_at",
+        "expires_at"
+      ],
+      "title": "TargetMappingBindingProjection",
+      "type": "object"
+    },
+    "TargetQueryComponent": {
+      "additionalProperties": false,
+      "description": "One non-sensitive query name with no literal value.",
+      "properties": {
+        "name": {
+          "maxLength": 100,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "presence": {
+          "const": "present_without_value",
+          "default": "present_without_value",
+          "title": "Presence",
+          "type": "string"
+        },
+        "scoped_value_revision": {
+          "anyOf": [
+            {
+              "pattern": "^[0-9a-f]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scoped Value Revision"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "TargetQueryComponent",
+      "type": "object"
+    },
+    "TargetScheme": {
+      "enum": [
+        "http",
+        "https"
+      ],
+      "title": "TargetScheme",
+      "type": "string"
+    },
+    "ValidationSubject": {
+      "additionalProperties": false,
+      "description": "One finding and its complete immutable asset binding.",
+      "properties": {
+        "asset_binding": {
+          "$ref": "#/$defs/AssetBinding"
+        },
+        "finding_ref": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Finding Ref",
+          "type": "string"
+        },
+        "finding_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Finding Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding_ref",
+        "finding_revision",
+        "asset_binding"
+      ],
+      "title": "ValidationSubject",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Bounded body-free input accepted from a stock host.\n\nAssurance and comparison are intentionally absent.  The journal derives the only admissible values\nafter it verifies the handoff and subject binding.",
+  "properties": {
+    "completeness": {
+      "$ref": "#/$defs/CompletenessState"
+    },
+    "content_length_bytes": {
+      "anyOf": [
+        {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Content Length Bytes"
+    },
+    "content_type_class": {
+      "$ref": "#/$defs/ContentTypeClass",
+      "default": "unknown"
+    },
+    "handoff_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+      "title": "Handoff Id",
+      "type": "string"
+    },
+    "observation_kind": {
+      "$ref": "#/$defs/ObservationKind"
+    },
+    "observation_state": {
+      "$ref": "#/$defs/ObservationState"
+    },
+    "observed_at": {
+      "minimum": 0,
+      "title": "Observed At",
+      "type": "integer"
+    },
+    "producer_mode": {
+      "$ref": "#/$defs/ProducerMode"
+    },
+    "producer_observation_ref": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+      "title": "Producer Observation Ref",
+      "type": "string"
+    },
+    "reason_codes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ObservationReasonCode"
+      },
+      "maxItems": 10,
+      "title": "Reason Codes",
+      "type": "array"
+    },
+    "request_revision": {
+      "anyOf": [
+        {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Request Revision"
+    },
+    "response_revision": {
+      "anyOf": [
+        {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Response Revision"
+    },
+    "status_code": {
+      "anyOf": [
+        {
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Status Code"
+    },
+    "subject": {
+      "$ref": "#/$defs/ValidationSubject"
+    },
+    "truncated": {
+      "default": false,
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "handoff_id",
+    "subject",
+    "producer_mode",
+    "observation_kind",
+    "observation_state",
+    "producer_observation_ref",
+    "observed_at",
+    "completeness"
+  ],
+  "title": "ExternalObservationInput",
+  "type": "object"
+}

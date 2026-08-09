@@ -40,11 +40,36 @@ def test_dqh01_declared_delete_not_exercised_by_observed_get():
 
 def test_dqh02_static_get_does_not_suppress_runtime_delete():
     from bundleInspector.correlator.runtime_surface import surface_runtime_endpoints
-    findings = [_ep("/api/users/5", "GET")]
-    added = surface_runtime_endpoints(findings, [("DELETE", "/api/users/5")], primary_hosts=None)
-    assert added >= 1                               # distinct verb -> surfaced
-    findings2 = [_ep("/api/users/5", "GET")]
-    assert surface_runtime_endpoints(findings2, [("GET", "/api/users/5")], primary_hosts=None) == 0
+
+    runtime_url = "https://app.example/api/users/5"
+    static_get = _ep("/api/users/5", "GET")
+    static_get.evidence.file_url = "https://app.example/app.js"
+    findings = [static_get]
+
+    added = surface_runtime_endpoints(
+        findings,
+        [("DELETE", runtime_url)],
+        primary_hosts={"https://app.example"},
+    )
+
+    assert added == 1
+    assert len(findings) == 2
+    runtime_finding = findings[1]
+    assert runtime_finding.rule_id == "runtime_observed_endpoint"
+    assert runtime_finding.metadata["method"] == "DELETE"
+    assert runtime_finding.extracted_value == runtime_url
+
+    same_method_static = _ep("/api/users/5", "GET")
+    same_method_static.evidence.file_url = "https://app.example/app.js"
+    same_method_findings = [same_method_static]
+    original_findings = list(same_method_findings)
+
+    assert surface_runtime_endpoints(
+        same_method_findings,
+        [("GET", runtime_url)],
+        primary_hosts={"https://app.example"},
+    ) == 0
+    assert same_method_findings == original_findings
 
 
 # ---------------------------------------------------------------- DQ-H03/H04 scoring not neighbor-inflated

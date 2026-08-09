@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -12,6 +13,8 @@ import bundleInspector.storage.atomic as atomic_module
 import bundleInspector.storage.finding_store as finding_store_module
 import bundleInspector.storage.identifiers as identifier_module
 from bundleInspector.config import Config
+from bundleInspector.core.report_context import dashboard_analysis_ref, dashboard_finding_ref
+from bundleInspector.core.report_finalizer import finalize_report
 from bundleInspector.storage.atomic import UnsafePathError
 from bundleInspector.storage.finding_store import FindingStore
 from bundleInspector.storage.identifiers import (
@@ -20,6 +23,7 @@ from bundleInspector.storage.identifiers import (
     is_reparse_path,
     validate_portable_component,
 )
+from bundleInspector.storage.job_repository import JobRepository
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -175,6 +179,47 @@ async def test_finding_store_round_trips_portable_ids_and_rejects_unsafe_ids(
 
 
 @pytest.mark.asyncio
+async def test_join_context_uses_trusted_storage_only_and_survives_repository_reload(
+    tmp_path: Path,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    repository = JobRepository(cache_dir)
+    repository.register_owner("join-job", "alice")
+    job_path = repository.assert_access("join-job", "alice")
+    store = FindingStore(job_path)
+    report = Report(
+        id="join-report",
+        job_id="join-job",
+        findings=[_finding("join-finding")],
+    )
+    finalize_report(report)
+    analysis_ref = dashboard_analysis_ref(report)
+    finding_ref = dashboard_finding_ref(report, report.findings[0])
+
+    assert analysis_ref is not None and finding_ref is not None
+    ordinary = report.model_dump_json()
+    assert analysis_ref not in ordinary
+    assert finding_ref not in ordinary
+    assert "dashboard_join_context" not in ordinary
+
+    report_path = await store.store_report(report)
+    trusted_payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert trusted_payload["dashboard_join_context"]["analysis_ref"] == analysis_ref
+    assert (
+        trusted_payload["findings"][0]["dashboard_join_context"]["finding_ref"]
+        == finding_ref
+    )
+
+    direct = await store.get_report(report.id)
+    repository_loaded = await repository.get_report("join-job", "alice", report.id)
+    assert direct is not None and repository_loaded is not None
+    for restored in (direct, repository_loaded):
+        assert dashboard_analysis_ref(restored) == analysis_ref
+        assert dashboard_finding_ref(restored, restored.findings[0]) == finding_ref
+        assert "dashboard_join_context" not in restored.model_dump_json()
+
+
+@pytest.mark.asyncio
 async def test_finding_store_rejects_payload_identity_mismatches(tmp_path: Path) -> None:
     store = FindingStore(tmp_path)
     finding_path = store.base_path / "findings" / "expected.json"
@@ -308,8 +353,8 @@ async def test_checkpoint_and_key_hard_links_fail_closed(tmp_path: Path) -> None
 
     (store.base_path / "checkpoint.json").unlink()
     (store.base_path / ".checkpoint-key").unlink(missing_ok=True)
-    checkpoint_payload = _checkpoint().model_dump_json().encode("utf-8")
-    (store.base_path / "checkpoint.json").write_bytes(checkpoint_payload)
+    await store.store_checkpoint(_checkpoint())
+    (store.base_path / ".checkpoint-key").unlink()
     outside_key = tmp_path / "outside-key"
     outside_key.write_bytes(os.urandom(32))
     os.link(outside_key, store.base_path / ".checkpoint-key")
@@ -322,9 +367,8 @@ async def test_checkpoint_and_key_hard_links_fail_closed(tmp_path: Path) -> None
 @pytest.mark.asyncio
 async def test_checkpoint_key_symbolic_link_fails_closed(tmp_path: Path) -> None:
     store = FindingStore(tmp_path / "store")
-    (store.base_path / "checkpoint.json").write_bytes(
-        _checkpoint().model_dump_json().encode("utf-8")
-    )
+    await store.store_checkpoint(_checkpoint())
+    (store.base_path / ".checkpoint-key").unlink()
     outside_key = tmp_path / "outside-key"
     outside_key.write_bytes(os.urandom(32))
     _make_symlink(store.base_path / ".checkpoint-key", outside_key)

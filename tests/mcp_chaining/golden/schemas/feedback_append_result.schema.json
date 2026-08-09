@@ -1,0 +1,231 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "EvidenceHead": {
+      "additionalProperties": false,
+      "properties": {
+        "revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Revision",
+          "type": "string"
+        },
+        "sequence": {
+          "minimum": 0,
+          "title": "Sequence",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "sequence",
+        "revision"
+      ],
+      "title": "EvidenceHead",
+      "type": "object"
+    },
+    "FeedbackAssessment": {
+      "enum": [
+        "supports",
+        "refutes",
+        "inconclusive"
+      ],
+      "title": "FeedbackAssessment",
+      "type": "string"
+    },
+    "FeedbackEvent": {
+      "additionalProperties": false,
+      "description": "Append-only feedback event; supersession never mutates an earlier event.",
+      "properties": {
+        "assessment": {
+          "$ref": "#/$defs/FeedbackAssessment"
+        },
+        "assurance": {
+          "const": "caller_asserted_unverified",
+          "default": "caller_asserted_unverified",
+          "title": "Assurance",
+          "type": "string"
+        },
+        "cited_evidence_refs": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            "type": "string"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "title": "Cited Evidence Refs",
+          "type": "array"
+        },
+        "evidence_revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Evidence Revision",
+          "type": "string"
+        },
+        "feedback_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Feedback Digest",
+          "type": "string"
+        },
+        "feedback_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Feedback Id",
+          "type": "string"
+        },
+        "handoff_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Handoff Id",
+          "type": "string"
+        },
+        "head_sequence": {
+          "minimum": 0,
+          "title": "Head Sequence",
+          "type": "integer"
+        },
+        "parent_evidence_revision": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Parent Evidence Revision",
+          "type": "string"
+        },
+        "reason_codes": {
+          "items": {
+            "$ref": "#/$defs/FeedbackReasonCode"
+          },
+          "maxItems": 10,
+          "minItems": 1,
+          "title": "Reason Codes",
+          "type": "array"
+        },
+        "recorded_at": {
+          "minimum": 0,
+          "title": "Recorded At",
+          "type": "integer"
+        },
+        "subject_refs": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "title": "Subject Refs",
+          "type": "array"
+        },
+        "supersedes": {
+          "default": [],
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Supersedes",
+          "type": "array"
+        }
+      },
+      "required": [
+        "handoff_id",
+        "subject_refs",
+        "cited_evidence_refs",
+        "assessment",
+        "reason_codes",
+        "feedback_id",
+        "feedback_digest",
+        "head_sequence",
+        "parent_evidence_revision",
+        "evidence_revision",
+        "recorded_at"
+      ],
+      "title": "FeedbackEvent",
+      "type": "object"
+    },
+    "FeedbackReasonCode": {
+      "enum": [
+        "observation_present",
+        "observation_absent",
+        "metadata_consistent",
+        "metadata_inconsistent",
+        "evidence_incomplete",
+        "source_unverified"
+      ],
+      "title": "FeedbackReasonCode",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "current_head": {
+      "$ref": "#/$defs/EvidenceHead"
+    },
+    "event": {
+      "$ref": "#/$defs/FeedbackEvent"
+    },
+    "previous_head": {
+      "$ref": "#/$defs/EvidenceHead"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "previous_head",
+    "current_head",
+    "event"
+  ],
+  "title": "FeedbackAppendResult",
+  "type": "object"
+}

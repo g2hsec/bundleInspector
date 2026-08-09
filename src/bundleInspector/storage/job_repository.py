@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from bundleInspector.storage.atomic import (
     atomic_create_or_validate_bytes,
     atomic_read_text,
     ensure_safe_directory,
-    is_safe_regular_file,
     load_or_create_key,
+)
+from bundleInspector.storage.finding_store import (
+    ReportCommitHead,
+    list_visible_report_ids,
+    read_authenticated_report_head,
+    read_authenticated_report_snapshot,
+    read_visible_report_snapshot,
 )
 from bundleInspector.storage.identifiers import (
     is_portable_component,
@@ -19,6 +28,9 @@ from bundleInspector.storage.identifiers import (
     validate_portable_component,
 )
 from bundleInspector.storage.models import Report
+from bundleInspector.storage.source_redaction_authority import (
+    decode_report_with_source_redaction_authority,
+)
 
 _PRINCIPAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _REGISTRATION_INTENT_PREFIX = ".job-owner-intent."
@@ -33,6 +45,14 @@ _LEGACY_MARKERS: dict[str, str] = {
 
 class JobAccessError(PermissionError):
     """Raised when a principal does not own the requested job."""
+
+
+@dataclass(frozen=True, slots=True)
+class ReportStorageGeneration:
+    """Opaque authenticated identity of one exact stored report file generation."""
+
+    token: str
+    size_bytes: int
 
 
 class JobRepository:
@@ -178,30 +198,88 @@ class JobRepository:
         principal_id: str,
         report_id: str | None = None,
     ) -> Report | None:
-        path = self.assert_access(job_id, principal_id)
-        reports_path = path / "reports"
-        self._assert_plain_child(reports_path, parent=path, allow_missing=True)
-        if not reports_path.exists():
+        if report_id is not None:
+            validate_portable_component(report_id, label="report_id")
+        job_path, reports_path = self._authorized_reports_path(job_id, principal_id)
+        if reports_path is None:
             return None
-        self._assert_plain_child(reports_path, parent=path)
-        if report_id is None:
-            candidates = self._report_files(reports_path)
-            if not candidates:
-                return None
-            report_id = max(candidates, key=lambda item: item.stat().st_mtime).stem
-        validate_portable_component(report_id, label="report_id")
-        report_path = reports_path / f"{report_id}.json"
-        self._assert_plain_child(report_path, parent=reports_path, allow_missing=True)
-        if not report_path.is_file():
+        snapshot = await asyncio.to_thread(
+            read_visible_report_snapshot,
+            job_path,
+            report_id,
+            expected_job_id=job_id,
+        )
+        if snapshot is None:
             return None
-        try:
-            payload = await asyncio.to_thread(atomic_read_text, report_path)
-        except FileNotFoundError:
-            return None
-        report = Report.model_validate_json(payload)
-        if report.id != report_id or report.job_id != job_id:
+        parsed = decode_report_with_source_redaction_authority(
+            snapshot.payload,
+            report_head_key=snapshot.report_head_key,
+            authenticated=snapshot.head is not None,
+        )
+        if parsed.id != snapshot.report_id or parsed.job_id != job_id:
             raise ValueError("stored report identity does not match its repository path")
-        return report
+        return parsed
+
+    async def get_report_snapshot(
+        self,
+        job_id: str,
+        principal_id: str,
+        report_id: str | None = None,
+    ) -> tuple[Report, ReportStorageGeneration] | None:
+        """Read one bounded report payload authenticated by its immutable commit HEAD."""
+        if report_id is not None:
+            validate_portable_component(report_id, label="report_id")
+        job_path, reports_path = self._authorized_reports_path(job_id, principal_id)
+        if reports_path is None:
+            return None
+        snapshot = await asyncio.to_thread(
+            read_authenticated_report_snapshot,
+            job_path,
+            report_id,
+            expected_job_id=job_id,
+        )
+        if snapshot is None:
+            return None
+        parsed = decode_report_with_source_redaction_authority(
+            snapshot.payload,
+            report_head_key=snapshot.report_head_key,
+            authenticated=True,
+        )
+        if parsed.id != snapshot.head.report_id or parsed.job_id != job_id:
+            raise ValueError("stored report identity does not match its commit HEAD")
+        return parsed, self._report_generation(
+            job_id=job_id,
+            principal_id=principal_id,
+            head=snapshot.head,
+            latest=report_id is None,
+        )
+
+    async def get_report_generation(
+        self,
+        job_id: str,
+        principal_id: str,
+        report_id: str | None = None,
+    ) -> ReportStorageGeneration | None:
+        """Return a cheap generation from authenticated commit HEAD state only."""
+        if report_id is not None:
+            validate_portable_component(report_id, label="report_id")
+        job_path, reports_path = self._authorized_reports_path(job_id, principal_id)
+        if reports_path is None:
+            return None
+        head = await asyncio.to_thread(
+            read_authenticated_report_head,
+            job_path,
+            report_id,
+            expected_job_id=job_id,
+        )
+        if head is None:
+            return None
+        return self._report_generation(
+            job_id=job_id,
+            principal_id=principal_id,
+            head=head,
+            latest=report_id is None,
+        )
 
     async def list_report_ids(self, job_id: str, principal_id: str) -> list[str]:
         """List safe report IDs without following report-directory or file links."""
@@ -211,7 +289,11 @@ class JobRepository:
         if not reports_path.exists():
             return []
         self._assert_plain_child(reports_path, parent=path)
-        return sorted(item.stem for item in self._report_files(reports_path))
+        return await asyncio.to_thread(
+            list_visible_report_ids,
+            path,
+            expected_job_id=job_id,
+        )
 
     def _job_path(self, job_id: str) -> Path:
         validate_portable_component(job_id, label="job_id")
@@ -270,18 +352,51 @@ class JobRepository:
     def _path_entry_exists(path: Path) -> bool:
         return path.exists() or is_reparse_path(path)
 
-    def _report_files(self, reports_path: Path) -> list[Path]:
-        files: list[Path] = []
-        for item in reports_path.iterdir():
-            if item.suffix != ".json" or not is_portable_component(item.stem):
-                continue
-            try:
-                self._assert_plain_child(item, parent=reports_path)
-            except ValueError:
-                continue
-            if is_safe_regular_file(item):
-                files.append(item)
-        return files
+    def _authorized_reports_path(
+        self,
+        job_id: str,
+        principal_id: str,
+    ) -> tuple[Path, Path | None]:
+        job_path = self.assert_access(job_id, principal_id)
+        reports_path = job_path / "reports"
+        self._assert_plain_child(reports_path, parent=job_path, allow_missing=True)
+        if not reports_path.exists():
+            return job_path, None
+        self._assert_plain_child(reports_path, parent=job_path)
+        return job_path, reports_path
+
+    def _report_generation(
+        self,
+        *,
+        job_id: str,
+        principal_id: str,
+        head: ReportCommitHead,
+        latest: bool,
+    ) -> ReportStorageGeneration:
+        digest = hmac.new(
+            self.public_signing_key,
+            b"bundle-inspector-report-storage-generation-v2\0",
+            hashlib.sha256,
+        )
+
+        def add(label: str, value: str | int) -> None:
+            encoded_label = label.encode("ascii")
+            encoded_value = str(value).encode("utf-8")
+            digest.update(len(encoded_label).to_bytes(2, "big"))
+            digest.update(encoded_label)
+            digest.update(len(encoded_value).to_bytes(8, "big"))
+            digest.update(encoded_value)
+
+        add("principal", principal_id)
+        add("job", job_id)
+        add("report", head.report_id)
+        add("selector", "latest" if latest else "exact")
+        add("sequence", head.sequence)
+        add("commit-nonce", head.commit_nonce)
+        add("size", head.size_bytes)
+        add("content-sha256", head.content_sha256)
+        add("head-authentication", head.authentication)
+        return ReportStorageGeneration(token=digest.hexdigest(), size_bytes=head.size_bytes)
 
     def _assert_plain_child(
         self,

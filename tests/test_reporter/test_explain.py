@@ -3,6 +3,9 @@ Pure presentation over a Finding -- must be accurate per category and never rais
 
 from __future__ import annotations
 
+import pytest
+
+from bundleInspector.reporter.dashboard_viewmodel import build_view_model
 from bundleInspector.reporter.explain import (
     explain_finding,
     flow_steps,
@@ -13,6 +16,7 @@ from bundleInspector.storage.models import (
     Confidence,
     Evidence,
     Finding,
+    Report,
     Severity,
 )
 
@@ -64,6 +68,31 @@ class TestExplainFinding:
         # over-fit fix: client_route (value_type) wins over the endpoint category fallback
         e = explain_finding(_f(Category.ENDPOINT, "client_route"))
         assert "route" in e["why"].lower() and "server" in e["fix"].lower()
+
+    @pytest.mark.parametrize(
+        "value_type",
+        ("client_route", "route_path", "chunk_route", "nextjs_page"),
+    )
+    def test_route_inventory_explanation_denies_server_and_reachability_claims(
+        self,
+        value_type,
+    ):
+        finding = _f(Category.ENDPOINT, value_type)
+        explanation = explain_finding(finding)
+        baseline = explain_finding(_f(Category.ENDPOINT, "client_route"))
+        encoded = " ".join(explanation.values()).lower()
+        report = Report(findings=[finding])
+        report.compute_summary()
+        fragment = build_view_model(report)["fragments"]["0"]
+
+        assert explanation == baseline
+        assert {
+            field: fragment[field]
+            for field in ("why", "impact", "fix")
+        } == explanation
+        assert "not a server api" in encoded
+        assert "reachability" in encoded
+        assert "not assessed" in encoded
 
     def test_unknown_value_type_falls_back_to_category(self):
         # a value_type with no specific entry still gets a sensible sink-level explanation

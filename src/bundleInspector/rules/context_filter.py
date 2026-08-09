@@ -8,9 +8,17 @@ in secret and other detection rules.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 from bundleInspector.core.url_utils import safe_urlsplit as urlsplit
+from bundleInspector.rules.base import AnalysisContext
+from bundleInspector.rules.semantic_evidence import (
+    TrustedEndpointFindingAuthority,
+    TrustedRouteFindingAuthority,
+    semantic_context_filter_decisions,
+)
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -69,6 +77,8 @@ _DOC_MASK_RE = re.compile(r"""(["\'`])(?:\\.|(?!\1)[^\\])*\1""")
 _EXAMPLE_LINE_RE = re.compile(r"@example\b|\b(example|sample|demo)\s*:", re.IGNORECASE)
 _CONSOLE_CALL_RE = re.compile(r"console\.\w+\s*\(")
 _UNSET = object()  # sentinel: distinguishes "not cached" from a cached None result
+_MAX_TRANSFORMED_DECODED_LENGTH = 16_384
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class ContextFilter:
@@ -257,12 +267,9 @@ class ContextFilter:
                 if value.startswith(("http://", "https://", "ws://", "wss://", "//")):
                     parsed = urlsplit("https:" + value if value.startswith("//") else value)
                     base_url = str((finding.metadata or {}).get("base_url") or "").rstrip("/")
-                    derived_from_client_base = bool(
-                        base_url and value.startswith(base_url + "/")
-                    )
-                    if (
-                        not derived_from_client_base
-                        and (not file_host or parsed.netloc.lower() != file_host)
+                    derived_from_client_base = bool(base_url and value.startswith(base_url + "/"))
+                    if not derived_from_client_base and (
+                        not file_host or parsed.netloc.lower() != file_host
                     ):
                         continue
                 paths.add(self._normalize_endpoint_path(finding.extracted_value))
@@ -364,6 +371,14 @@ class ContextFilter:
         ir: IntermediateRepresentation | None = None,
         source_content: str = "",
         file_url: str = "",
+        analysis_metadata: dict[str, Any] | None = None,
+        analysis_file_hash: str | None = None,
+        trusted_endpoint_finding_authorities: Mapping[
+            int, TrustedEndpointFindingAuthority
+        ]
+        | None = None,
+        trusted_route_finding_authorities: Mapping[int, TrustedRouteFindingAuthority] | None = None,
+        analysis_context: AnalysisContext | None = None,
     ) -> list[Finding]:
         """
         Filter findings to reduce false positives.
@@ -373,18 +388,37 @@ class ContextFilter:
             ir: Optional IR for context analysis
             source_content: Source code content
             file_url: File URL for test file detection
+            analysis_metadata: Optional bounded incompleteness telemetry sink
+            analysis_file_hash: AnalysisContext file hash used for occurrence authority
+            trusted_endpoint_finding_authorities: Ephemeral snapshots of actual endpoint results
+            trusted_route_finding_authorities: Ephemeral engine snapshots of actual route results
+            analysis_context: Original rule context used to reuse static-authority analysis
 
         Returns:
             Filtered list of findings
         """
         filtered = []
-        seen_values: dict[tuple[str, str, str, int, int], Finding] = {}
+        seen_values: dict[tuple[object, ...], Finding] = {}
 
         # Check if this is a test/mock file
         is_test_file = self._is_test_file(file_url)
 
         # FP-reduction pre-pass: resolved endpoint paths, used to drop redundant api_path fragments.
         endpoint_paths = self._endpoint_paths(findings, file_url=file_url)
+        semantic_filter_decisions = semantic_context_filter_decisions(
+            findings,
+            ir=ir,
+            source_content=source_content,
+            analysis_file_hash=analysis_file_hash,
+            analysis_metadata=analysis_metadata,
+            trusted_endpoint_finding_authorities=trusted_endpoint_finding_authorities,
+            trusted_route_finding_authorities=trusted_route_finding_authorities,
+            analysis_context=analysis_context,
+        )
+        route_inventory_component_config_ids = (
+            semantic_filter_decisions.route_component_config_finding_ids
+        )
+        semantic_decisions = semantic_filter_decisions.secret_occurrence_decisions
 
         for finding in findings:
             category = finding.category
@@ -404,10 +438,21 @@ class ContextFilter:
                 filtered.append(finding)
                 continue
 
+            if (
+                category is Category.FLAG
+                and finding.value_type == "config_endpoint"
+                and finding.id in route_inventory_component_config_ids
+            ):
+                continue
+
             # FLAG / other non-secret categories: unchanged.
             if category != Category.SECRET:
                 filtered.append(finding)
                 continue
+
+            if finding.id in semantic_decisions.suppressed_finding_ids:
+                continue
+            semantic_secret_protected = finding.id in semantic_decisions.protected_finding_ids
 
             signals = self._analyze_context(finding, ir, source_content, is_test_file)
 
@@ -422,19 +467,13 @@ class ContextFilter:
                     # (occurrence + context preserved) instead of dropping. Only unvalidated
                     # generic-entropy candidates remain eligible for the hard drop.
                     self._suppress_but_keep(finding, signals)
-                else:
+                elif not semantic_secret_protected:
                     continue
 
             # Deduplicate only competing classifications of the SAME occurrence.  Value-only
             # deduplication erased repeated exposures on later lines and let the first occurrence's
             # context decide the entire file.
-            value_key = (
-                finding.extracted_value,
-                finding.rule_id,
-                finding.evidence.file_url,
-                finding.evidence.line,
-                finding.evidence.column,
-            )
+            value_key = self._secret_occurrence_key(finding)
             if value_key in seen_values:
                 existing = seen_values[value_key]
                 # Keep the more severe finding (higher order = more severe)
@@ -459,6 +498,53 @@ class ContextFilter:
             filtered.append(finding)
 
         return filtered
+
+    @staticmethod
+    def _secret_occurrence_key(finding: Finding) -> tuple[object, ...]:
+        base: tuple[object, ...] = (
+            finding.extracted_value,
+            finding.rule_id,
+            finding.evidence.file_url,
+            finding.evidence.line,
+            finding.evidence.column,
+        )
+        metadata = finding.metadata or {}
+        tags = set(finding.tags)
+        if (
+            metadata.get("static_transform") != "atob"
+            or "encoded-source" not in tags
+            or "static-transform-atob" not in tags
+        ):
+            return base
+        start = metadata.get("transformed_match_start")
+        end = metadata.get("transformed_match_end")
+        decoded_length = metadata.get("decoded_value_length")
+        if (
+            type(start) is not int
+            or type(end) is not int
+            or type(decoded_length) is not int
+            or not (0 <= start < end <= decoded_length <= _MAX_TRANSFORMED_DECODED_LENGTH)
+        ):
+            return base
+        if "matched_pattern_type" in metadata:
+            match_type = metadata["matched_pattern_type"]
+            if isinstance(match_type, str) and match_type and len(match_type) <= 128:
+                return (*base, "atob-provider-span-v1", match_type, start, end)
+            return base
+        match_length = metadata.get("decoded_match_length")
+        match_sha256 = metadata.get("decoded_match_sha256")
+        if (
+            finding.rule_id != "secret-detector"
+            or finding.category is not Category.SECRET
+            or finding.value_type != "potential_secret"
+            or "entropy" not in tags
+            or type(match_length) is not int
+            or match_length != end - start
+            or not isinstance(match_sha256, str)
+            or _SHA256_HEX.fullmatch(match_sha256) is None
+        ):
+            return base
+        return (*base, "atob-entropy-span-v1", finding.value_type, start, end)
 
     def _analyze_context(
         self,
@@ -520,9 +606,7 @@ class ContextFilter:
         if match:
             var_name = match.group(1)
             # Check against non-secret variable names
-            var_parts = {
-                p.lower() for p in re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", var_name) if p
-            }
+            var_parts = {p.lower() for p in re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", var_name) if p}
             for ns_name in self.NON_SECRET_VAR_NAMES:
                 if ns_name in var_parts:
                     return ContextSignal(
@@ -540,9 +624,7 @@ class ContextFilter:
         match = key_pattern.search(snippet)
         if match:
             key_name = match.group(1)
-            key_parts = {
-                p.lower() for p in re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", key_name) if p
-            }
+            key_parts = {p.lower() for p in re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", key_name) if p}
             for ns_name in self.NON_SECRET_VAR_NAMES:
                 if ns_name in key_parts:
                     return ContextSignal(

@@ -25,8 +25,13 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from bundleInspector.core.finding_semantics import (
+    REPLAYABLE_HTTP_VALUE_TYPES,
+    is_replayable_http_finding,
+)
+from bundleInspector.core.runtime_observation import canonical_origin_identity
 from bundleInspector.core.url_utils import safe_urlsplit as urlsplit
-from bundleInspector.storage.models import Category, Finding, Severity
+from bundleInspector.storage.models import Finding, Severity
 
 _SEVERITY_RANK = {
     Severity.INFO: 0,
@@ -38,7 +43,7 @@ _SEVERITY_RANK = {
 
 # Endpoint value_types that represent a replayable HTTP request (dormancy applies). GraphQL
 # operations, WebSocket messages and client routes are handled by their own enhancements.
-_HTTP_VALUE_TYPES = {"api_endpoint", "api_path", "url", "endpoint", "relative_url"}
+_HTTP_VALUE_TYPES = REPLAYABLE_HTTP_VALUE_TYPES
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 _HEXID_RE = re.compile(r"^[0-9a-f]{24,}$", re.I)
@@ -64,7 +69,7 @@ def _norm_segment(seg: str) -> str:
 
 
 def _split(value: str) -> tuple[str, str]:
-    """Return (host, normalized_path) for an endpoint value or observed URL; host='' if relative."""
+    """Return (canonical origin, normalized path); origin is empty for relative values."""
     value = (value or "").strip()
     # Collapse a template expression to a NON-slash placeholder so it stays within its path segment.
     # A slash-wrapped `/{id}/` would split a PARTIAL-segment template (`${API_BASE}/x` -> `/{id}//x`,
@@ -75,11 +80,11 @@ def _split(value: str) -> tuple[str, str]:
     value = re.sub(r"\$\{[^}]{0,1024}\}", "{id}", value)
     if value.startswith(("http://", "https://", "ws://", "wss://")):
         parts = urlsplit(value)
-        host = parts.netloc.lower()
+        host = canonical_origin_identity(value) or "<invalid-origin>"
         path = parts.path or "/"
     elif value.startswith("//"):
         parts = urlsplit("https:" + value)
-        host = parts.netloc.lower()
+        host = canonical_origin_identity("https:" + value) or "<invalid-origin>"
         path = parts.path or "/"
     else:
         host = ""
@@ -88,6 +93,48 @@ def _split(value: str) -> tuple[str, str]:
             path = "/" + path
     norm = "/" + "/".join(_norm_segment(s) for s in path.split("/") if s)
     return host, norm
+
+
+def _primary_origin_contract(
+    values: Iterable[str] | None,
+) -> tuple[set[str], set[str]]:
+    origins: set[str] = set()
+    legacy_hosts: set[str] = set()
+    for value in values or ():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        origin = canonical_origin_identity(value)
+        if origin is not None:
+            origins.add(origin)
+            continue
+        candidate = value.strip().lower().rstrip(".")
+        if "://" not in candidate and "/" not in candidate:
+            try:
+                legacy_hosts.add(candidate.encode("idna").decode("ascii"))
+            except UnicodeError:
+                continue
+    return origins, legacy_hosts
+
+
+def _origin_host(origin: str) -> str:
+    if not origin or origin == "<invalid-origin>":
+        return ""
+    try:
+        return (urlsplit(origin).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _finding_runtime_origin(finding: Finding) -> str:
+    """Prefer the page execution context; fall back to the asset's own origin."""
+    metadata = finding.metadata or {}
+    for candidate in (metadata.get("load_context"), finding.evidence.file_url):
+        if not isinstance(candidate, str):
+            continue
+        origin = canonical_origin_identity(candidate)
+        if origin is not None:
+            return origin
+    return ""
 
 
 def build_observed_index(
@@ -107,7 +154,8 @@ def build_observed_index(
     exercised just because an unrelated third-party host hit the same path. When omitted,
     every observed path contributes (backward-compatible, host-agnostic).
     """
-    primary = {h.lower() for h in primary_hosts} if primary_hosts else None
+    primary_origins, primary_legacy_hosts = _primary_origin_contract(primary_hosts)
+    primary_known = bool(primary_origins or primary_legacy_hosts)
     hosts: set[str] = set()
     rel_paths: set[str] = set()
     host_paths: set[tuple[str, str]] = set()
@@ -128,7 +176,12 @@ def build_observed_index(
         if not isinstance(url, str) or not url.strip():
             continue
         host, path = _split(url)
-        first_party = primary is None or not host or host in primary
+        first_party = (
+            not primary_known
+            or not host
+            or host in primary_origins
+            or _origin_host(host) in primary_legacy_hosts
+        )
         if host:
             hosts.add(host)
             host_paths.add((host, path))
@@ -160,6 +213,7 @@ def _is_exercised(
     path: str,
     index: dict[str, Any],
     method: str = "",
+    relative_origin: str = "",
 ) -> tuple[bool, bool]:
     """
     Returns (exercised, in_scope).
@@ -177,6 +231,14 @@ def _is_exercised(
     """
     confident = method if method and method != "GET" else ""
     if not host:
+        if relative_origin:
+            if not confident:
+                return ((relative_origin, path) in index["host_paths"], True)
+            exercised = (
+                (relative_origin, confident, path) in index["host_method_paths"]
+                or (relative_origin, path) in index["verbless_host_paths"]
+            )
+            return exercised, True
         if not confident:
             return (path in index["rel_paths"], True)
         exercised = (confident, path) in index["rel_method_paths"] or path in index[
@@ -198,13 +260,18 @@ def annotate_dormant_endpoints(
     observed: Iterable[Any] | None,
     config: Any | None = None,
     primary_hosts: Iterable[str] | None = None,
+    *,
+    baseline_complete: bool = True,
+    inconclusive: Iterable[Any] | None = None,
 ) -> int:
     """
     Tag endpoint findings that were declared in JS but never called during the crawl.
 
     Returns the number of findings newly tagged as dormant. No-op (returns 0) when the
     feature is disabled or there is no observation baseline. ``primary_hosts`` (the app's
-    first-party origins) scopes relative-path matching -- see ``build_observed_index``.
+    first-party origins) scopes relative-path matching -- see ``build_observed_index``. A partial
+    baseline can annotate positive observations but never proves that an unobserved endpoint is
+    dormant.
     """
     enabled = (
         getattr(config, "dormant_endpoint_detection_enabled", True) if config is not None else True
@@ -212,12 +279,21 @@ def annotate_dormant_endpoints(
     if not enabled or not findings:
         return 0
     index = build_observed_index(observed, primary_hosts=primary_hosts)
-    if not index["rel_paths"] and not index["host_paths"]:
+    inconclusive_index = build_observed_index(
+        inconclusive,
+        primary_hosts=primary_hosts,
+    )
+    primary_origins, primary_legacy_hosts = _primary_origin_contract(primary_hosts)
+    if (
+        not index["rel_paths"]
+        and not index["host_paths"]
+        and not (baseline_complete and (primary_origins or primary_legacy_hosts))
+    ):
         return 0  # no crawl baseline -> cannot distinguish hidden from un-crawled
 
     tagged = 0
     for finding in findings:
-        if finding.category != Category.ENDPOINT:
+        if not is_replayable_http_finding(finding):
             continue
         if "dormant_endpoint" in finding.tags:
             continue
@@ -225,20 +301,54 @@ def annotate_dormant_endpoints(
         # Only replayable HTTP endpoints; skip graphql/ws/route surfaces (own enhancements).
         if md.get("transport") in ("graphql", "websocket") or md.get("operation_type"):
             continue
-        if finding.value_type not in _HTTP_VALUE_TYPES:
-            continue
         value = finding.extracted_value or ""
         if not value or value.startswith(("ws://", "wss://")):
             continue
 
         host, path = _split(value)
+        if host == "<invalid-origin>":
+            continue
         if path in ("", "/"):
             continue
         # DQ-H01: match on the declared HTTP verb when known, so a runtime GET does not clear a
         # declared DELETE on the same path.
         method = str(md.get("method") or "").upper()
-        exercised, in_scope = _is_exercised(host, path, index, method)
-        if exercised or not in_scope:
+        relative_origin = ""
+        if not host:
+            relative_origin = _finding_runtime_origin(finding)
+            if not relative_origin and len(primary_origins) == 1:
+                relative_origin = next(iter(primary_origins))
+            elif not relative_origin and (
+                len(primary_origins) + len(primary_legacy_hosts) > 1
+            ):
+                # Ambiguous source provenance across multiple seed origins cannot prove absence.
+                continue
+        exercised, in_scope = _is_exercised(
+            host,
+            path,
+            index,
+            method,
+            relative_origin=relative_origin,
+        )
+        if not in_scope:
+            continue
+        if exercised:
+            # Preserve the static finding and annotate the comparison result instead of creating a
+            # duplicate runtime finding. The dashboard can then distinguish "both" from scans where
+            # no runtime baseline existed at all. This key remains internal to Finding.metadata.
+            finding.metadata["observed_at_runtime"] = True
+            continue
+        inconclusive_match, inconclusive_in_scope = _is_exercised(
+            host,
+            path,
+            inconclusive_index,
+            method,
+            relative_origin=relative_origin,
+        )
+        if inconclusive_in_scope and inconclusive_match:
+            finding.metadata["runtime_observation_inconclusive"] = True
+            continue
+        if not baseline_complete:
             continue
 
         finding.tags.append("dormant_endpoint")

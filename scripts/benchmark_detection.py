@@ -1,4 +1,4 @@
-"""Deterministic parser, custom-regex, and lexical-fallback resource gates."""
+"""Deterministic parser, regex, lexical-recovery, and detector-scaling resource gates."""
 
 from __future__ import annotations
 
@@ -44,6 +44,9 @@ MODERN_PARSE_PEAK_RSS_BYTES = 1024 * MIB
 CUSTOM_REGEX_WALL_MS = 750.0
 LEXICAL_P95_MS = 2_000.0
 LEXICAL_PEAK_RSS_BYTES = 1024 * MIB
+DETECTOR_SCALING_P95_MS = 2_000.0
+DETECTOR_SCALING_PEAK_RSS_BYTES = 1024 * MIB
+DETECTOR_SCALING_SIZES = (160, 320, 640, 1280)
 RELEASE_RUNS = 30
 RELEASE_WARMUPS = 2
 BASELINE_SCHEMA_VERSION = 1
@@ -64,6 +67,21 @@ CUSTOM_REGEX_SOURCE_BYTES = len(_CUSTOM_REGEX_SOURCE.encode("utf-8"))
 MODERN_SOURCE_SHA256 = "680367a475b6c3996dd075cc1a06e6be0e7933c7e147494c2d26882314283a34"
 CUSTOM_REGEX_SOURCE_SHA256 = "6fcd68e3c4309fde481a00829306b184118a5c1d9b6c98474a3db57fb410b81e"
 LEXICAL_SOURCE_SHA256 = "9b5b91469f32046800c5f57e452df21393188b765f5f19db30b6d4a92ba4e826"
+DETECTOR_SCALING_SOURCE_SHA256 = {
+    160: "d017099c642e64a9fc583a38dd29c6af59e738597a5e3e30de9b758146aa6b55",
+    320: "db034185f800fb3118e6ea41160f08ae5e7e6b36e805b442db54b2ecc6b0386c",
+    640: "479e28ae768db59e8e8ae1cfa4cae39e5187a635c473524c203d651bc3a6aa1c",
+    1280: "c41324beab195457a3db77dab7c2dd3ae088565f6a6c18332120de8b64a7c534",
+}
+DETECTOR_SCALING_OUTPUT_SHA256 = (
+    "66936ed4362517162c3bc69f3654eb5347a97675519c7d16611ce8e682d72a79"
+)
+DETECTOR_SCALING_TAINT_WORK = {
+    160: 1281,
+    320: 2561,
+    640: 5121,
+    1280: 10241,
+}
 _BASELINE_FIELDS = frozenset({
     "schema_version",
     "benchmark",
@@ -106,6 +124,17 @@ _MEASUREMENT_ORIGINS = frozenset({
     "local-windows",
     "container",
     "unknown",
+})
+_TIMING_FIELDS = frozenset({
+    "min",
+    "p50",
+    "p95",
+    "max",
+    "mean",
+    "coefficient_of_variation",
+    "p50_bootstrap_95_ci",
+    "p95_bootstrap_95_ci",
+    "samples",
 })
 
 
@@ -506,6 +535,183 @@ def benchmark_lexical_candidates(
     }
 
 
+def build_detector_scaling_source(size: int) -> str:
+    if size not in DETECTOR_SCALING_SIZES:
+        raise ValueError(
+            f"detector scaling size must be one of {DETECTOR_SCALING_SIZES}"
+        )
+    return "\n".join(
+        f"const v{index}=location.hash; document.body.innerHTML=v{index};"
+        for index in range(size)
+    )
+
+
+def _detector_finding_signature(finding: Any) -> dict[str, Any]:
+    return {
+        "rule_id": finding.rule_id,
+        "category": finding.category.value,
+        "severity": finding.severity.value,
+        "confidence": finding.confidence.value,
+        "title": finding.title,
+        "description": finding.description,
+        "extracted_value": finding.extracted_value,
+        "value_type": finding.value_type,
+        "line": finding.line,
+        "column": finding.column,
+        "ast_node_type": finding.ast_node_type,
+        "tags": finding.tags,
+        "metadata": finding.metadata,
+        "snippet_line": finding.snippet_line,
+    }
+
+
+def benchmark_detector_scaling(runs: int, warmups: int) -> dict[str, Any]:
+    from bundleInspector.rules.detectors.sinks import DomSinkDetector
+    from bundleInspector.rules.detectors.taint import TaintFlowDetector
+
+    fixtures: dict[int, tuple[str, IntermediateRepresentation]] = {}
+    parser_variants: set[str] = set()
+    for size in DETECTOR_SCALING_SIZES:
+        source = build_detector_scaling_source(size)
+        parsed = parse_js(source, language_hint="javascript")
+        if not parsed.success or parsed.ast is None or parsed.partial:
+            raise RuntimeError(
+                f"detector scaling fixture parse failed at size {size}: "
+                f"{parsed.errors}"
+            )
+        parser_variants.add(parsed.parser_used)
+        fixtures[size] = (
+            source,
+            build_ir(
+                parsed.ast,
+                f"file:///benchmark/detector-scaling-{size}.js",
+                f"benchmark-detector-scaling-{size}",
+            ),
+        )
+
+    def run_once() -> tuple[
+        float,
+        dict[str, dict[str, float]],
+        dict[str, dict[str, int]],
+        str,
+        dict[str, int],
+        bool,
+    ]:
+        detector_timings: dict[str, dict[str, float]] = {
+            "taint": {},
+            "sink": {},
+        }
+        finding_counts: dict[str, dict[str, int]] = {}
+        signatures: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        taint_work: dict[str, int] = {}
+        incomplete = False
+        total_elapsed_ms = 0.0
+        for size, (source, ir) in fixtures.items():
+            size_key = str(size)
+            finding_counts[size_key] = {}
+            signatures[size_key] = {}
+            for detector_name, detector_type in (
+                ("taint", TaintFlowDetector),
+                ("sink", DomSinkDetector),
+            ):
+                context = AnalysisContext(
+                    file_url=f"file:///benchmark/detector-scaling-{size}.js",
+                    file_hash=f"benchmark-detector-scaling-{size}",
+                    source_content=source,
+                )
+                detector = detector_type()
+                started = time.perf_counter()
+                findings = list(detector.match(ir, context))
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                total_elapsed_ms += elapsed_ms
+                detector_timings[detector_name][size_key] = elapsed_ms
+                finding_counts[size_key][detector_name] = len(findings)
+                signatures[size_key][detector_name] = [
+                    _detector_finding_signature(finding)
+                    for finding in findings
+                ]
+                incomplete = incomplete or bool(
+                    context.metadata.get("analysis_incomplete")
+                )
+                if isinstance(detector, TaintFlowDetector):
+                    taint_work[size_key] = int(detector._work)
+        return (
+            total_elapsed_ms,
+            detector_timings,
+            finding_counts,
+            _canonical_sha256(signatures),
+            taint_work,
+            incomplete,
+        )
+
+    for _ in range(warmups):
+        gc.collect()
+        run_once()
+    samples = []
+    for _ in range(runs):
+        gc.collect()
+        samples.append(run_once())
+
+    detector_timing_summaries = {
+        detector_name: {
+            str(size): _timing_summary(
+                [
+                    sample[1][detector_name][str(size)]
+                    for sample in samples
+                ]
+            )
+            for size in DETECTOR_SCALING_SIZES
+        }
+        for detector_name in ("taint", "sink")
+    }
+    count_variants = {
+        _canonical_sha256(sample[2]): sample[2]
+        for sample in samples
+    }
+    work_variants = {
+        _canonical_sha256(sample[4]): sample[4]
+        for sample in samples
+    }
+    source_hashes = {
+        str(size): _sha256_text(fixtures[size][0])
+        for size in DETECTOR_SCALING_SIZES
+    }
+    return {
+        "name": "detector_scaling",
+        "runs": runs,
+        "warmups": warmups,
+        "sizes": list(DETECTOR_SCALING_SIZES),
+        "source_bytes": sum(
+            len(fixtures[size][0].encode("utf-8"))
+            for size in DETECTOR_SCALING_SIZES
+        ),
+        "source_bytes_by_size": {
+            str(size): len(fixtures[size][0].encode("utf-8"))
+            for size in DETECTOR_SCALING_SIZES
+        },
+        "source_sha256": _canonical_sha256(source_hashes),
+        "source_sha256_by_size": source_hashes,
+        "parser_variants": sorted(parser_variants),
+        "expected_findings_per_detector_by_size": {
+            str(size): size
+            for size in DETECTOR_SCALING_SIZES
+        },
+        "expected_output_sha256": DETECTOR_SCALING_OUTPUT_SHA256,
+        "expected_taint_work_by_size": {
+            str(size): DETECTOR_SCALING_TAINT_WORK[size]
+            for size in DETECTOR_SCALING_SIZES
+        },
+        "finding_count_variants": list(count_variants.values()),
+        "output_sha256_variants": sorted({sample[3] for sample in samples}),
+        "taint_work_variants": list(work_variants.values()),
+        "incomplete_runs": sum(int(sample[5]) for sample in samples),
+        "signature_variants": len({sample[3] for sample in samples}),
+        "detector_timings_ms": detector_timing_summaries,
+        "peak_rss_bytes": _current_peak_rss_bytes(),
+        "timings_ms": _timing_summary([sample[0] for sample in samples]),
+    }
+
+
 def run_suite(runs: int, warmups: int) -> dict[str, Any]:
     if runs < 1:
         raise ValueError("runs must be at least 1")
@@ -515,10 +721,16 @@ def run_suite(runs: int, warmups: int) -> dict[str, Any]:
         "modern_parse": benchmark_modern_parse(runs, warmups),
         "custom_regex": benchmark_custom_regex(runs, warmups),
         "lexical_candidates": benchmark_lexical_candidates(runs, warmups),
+        "detector_scaling": benchmark_detector_scaling(runs, warmups),
     }
 
 
-_SCENARIO_NAMES = ("modern_parse", "custom_regex", "lexical_candidates")
+_SCENARIO_NAMES = (
+    "modern_parse",
+    "custom_regex",
+    "lexical_candidates",
+    "detector_scaling",
+)
 
 
 def _nonnegative_int(value: Any, label: str) -> int:
@@ -569,12 +781,78 @@ def _timing_interval(result: dict[str, Any], name: str) -> list[float]:
     return [_finite_number(value, f"timings_ms.{name}[{index}]") for index, value in enumerate(raw)]
 
 
+def _timing_integrity_failures(
+    result: dict[str, Any],
+    runs: int,
+    label: str,
+    *,
+    enforce_variation_limit: bool = True,
+) -> list[str]:
+    timings = result.get("timings_ms")
+    if not isinstance(timings, dict) or set(timings) != _TIMING_FIELDS:
+        return [f"{label}: timings_ms has an invalid schema"]
+    try:
+        samples = _timing_samples(result, runs)
+        if not all(sample > 0 for sample in samples):
+            raise ValueError("timing samples must be positive")
+        reported = {
+            name: _timing_metric(result, name)
+            for name in (
+                "min",
+                "p50",
+                "p95",
+                "max",
+                "mean",
+                "coefficient_of_variation",
+            )
+        }
+        intervals = {
+            name: _timing_interval(result, name)
+            for name in ("p50_bootstrap_95_ci", "p95_bootstrap_95_ci")
+        }
+    except ValueError as exc:
+        return [f"{label}: {exc}"]
+
+    recalculated = _timing_summary(samples)
+    failures: list[str] = []
+    for name in ("min", "p50", "p95", "max", "mean"):
+        if float(recalculated[name]) != reported[name]:
+            failures.append(f"{label}: reported {name} differs from timing samples")
+    if (
+        float(recalculated["coefficient_of_variation"])
+        != reported["coefficient_of_variation"]
+    ):
+        failures.append(
+            f"{label}: reported timing variation differs from timing samples"
+        )
+    for interval_name, actual in intervals.items():
+        expected = recalculated[interval_name]
+        if [float(value) for value in expected] != actual:
+            failures.append(
+                f"{label}: reported {interval_name} differs from timing samples"
+            )
+    if (
+        enforce_variation_limit
+        and float(recalculated["coefficient_of_variation"]) > 0.25
+    ):
+        failures.append(
+            f"{label}: invalid measurement; timing coefficient of variation exceeds 0.25"
+        )
+    return failures
+
+
 def _detection_contract(scenarios: dict[str, Any]) -> dict[str, Any]:
     try:
+        if set(scenarios) != set(_SCENARIO_NAMES):
+            raise ValueError("detection scenario set is unavailable or malformed")
         modern = scenarios["modern_parse"]
         custom = scenarios["custom_regex"]
         lexical = scenarios["lexical_candidates"]
-        if not all(isinstance(value, dict) for value in (modern, custom, lexical)):
+        scaling = scenarios["detector_scaling"]
+        if not all(
+            isinstance(value, dict)
+            for value in (modern, custom, lexical, scaling)
+        ):
             raise TypeError
         return {
             "modern_parse": {
@@ -597,6 +875,24 @@ def _detection_contract(scenarios: dict[str, Any]) -> dict[str, Any]:
                 "input_double_candidates": lexical.get("input_double_candidates"),
                 "expected_retained_candidates": lexical.get("expected_retained_candidates"),
                 "expected_retained_by_quote": lexical.get("expected_retained_by_quote"),
+            },
+            "detector_scaling": {
+                "name": scaling.get("name"),
+                "sizes": scaling.get("sizes"),
+                "source_bytes": scaling.get("source_bytes"),
+                "source_bytes_by_size": scaling.get("source_bytes_by_size"),
+                "source_sha256": scaling.get("source_sha256"),
+                "source_sha256_by_size": scaling.get("source_sha256_by_size"),
+                "parser_variants": scaling.get("parser_variants"),
+                "expected_findings_per_detector_by_size": scaling.get(
+                    "expected_findings_per_detector_by_size"
+                ),
+                "expected_output_sha256": scaling.get(
+                    "expected_output_sha256"
+                ),
+                "expected_taint_work_by_size": scaling.get(
+                    "expected_taint_work_by_size"
+                ),
             },
         }
     except (KeyError, TypeError, AttributeError) as exc:
@@ -628,6 +924,40 @@ def _expected_detection_contract() -> dict[str, Any]:
                 "double": JSParser.MAX_STRINGS_EXTRACTED,
                 "single": 1,
                 "template": 1,
+            },
+        },
+        "detector_scaling": {
+            "name": "detector_scaling",
+            "sizes": list(DETECTOR_SCALING_SIZES),
+            "source_bytes": sum(
+                len(build_detector_scaling_source(size).encode("utf-8"))
+                for size in DETECTOR_SCALING_SIZES
+            ),
+            "source_bytes_by_size": {
+                str(size): len(
+                    build_detector_scaling_source(size).encode("utf-8")
+                )
+                for size in DETECTOR_SCALING_SIZES
+            },
+            "source_sha256": _canonical_sha256(
+                {
+                    str(size): DETECTOR_SCALING_SOURCE_SHA256[size]
+                    for size in DETECTOR_SCALING_SIZES
+                }
+            ),
+            "source_sha256_by_size": {
+                str(size): DETECTOR_SCALING_SOURCE_SHA256[size]
+                for size in DETECTOR_SCALING_SIZES
+            },
+            "parser_variants": ["tree-sitter-javascript"],
+            "expected_findings_per_detector_by_size": {
+                str(size): size
+                for size in DETECTOR_SCALING_SIZES
+            },
+            "expected_output_sha256": DETECTOR_SCALING_OUTPUT_SHA256,
+            "expected_taint_work_by_size": {
+                str(size): DETECTOR_SCALING_TAINT_WORK[size]
+                for size in DETECTOR_SCALING_SIZES
             },
         },
     }
@@ -797,6 +1127,8 @@ def evaluate_gates(
     if cross_hardware_baseline and baseline is None:
         return ["suite: cross-hardware comparison requires a baseline"]
     failures: list[str] = []
+    if set(scenarios) != set(_SCENARIO_NAMES):
+        failures.append("suite: scenario set is unavailable or malformed")
     available: dict[str, dict[str, Any]] = {}
     observed_runs: set[int] = set()
     observed_warmups: set[int] = set()
@@ -838,52 +1170,7 @@ def evaluate_gates(
             )
         if signature_variants != 1:
             failures.append(f"{name}: output signature changed across identical runs")
-        try:
-            samples = _timing_samples(result, runs)
-            if not all(sample > 0 for sample in samples):
-                raise ValueError("timing samples must be positive")
-            reported_min = _timing_metric(result, "min")
-            reported_p50 = _timing_metric(result, "p50")
-            reported_p95 = _timing_metric(result, "p95")
-            reported_max = _timing_metric(result, "max")
-            reported_mean = _timing_metric(result, "mean")
-            variation = _timing_metric(result, "coefficient_of_variation")
-            reported_p50_ci = _timing_interval(result, "p50_bootstrap_95_ci")
-            reported_p95_ci = _timing_interval(result, "p95_bootstrap_95_ci")
-        except ValueError as exc:
-            failures.append(f"{name}: {exc}")
-        else:
-            recalculated = _timing_summary(samples)
-            if abs(float(recalculated["min"]) - reported_min) > 0.002:
-                failures.append(f"{name}: reported min differs from timing samples")
-            if abs(float(recalculated["p50"]) - reported_p50) > 0.002:
-                failures.append(f"{name}: reported p50 differs from timing samples")
-            if abs(float(recalculated["p95"]) - reported_p95) > 0.002:
-                failures.append(f"{name}: reported p95 differs from timing samples")
-            if abs(float(recalculated["max"]) - reported_max) > 0.002:
-                failures.append(f"{name}: reported max differs from timing samples")
-            if abs(float(recalculated["mean"]) - reported_mean) > 0.002:
-                failures.append(f"{name}: reported mean differs from timing samples")
-            if abs(float(recalculated["coefficient_of_variation"]) - variation) > 0.001:
-                failures.append(
-                    f"{name}: reported timing variation differs from timing samples"
-                )
-            for interval_name, reported in (
-                ("p50_bootstrap_95_ci", reported_p50_ci),
-                ("p95_bootstrap_95_ci", reported_p95_ci),
-            ):
-                expected_interval = recalculated[interval_name]
-                if any(
-                    abs(float(expected) - actual) > 0.002
-                    for expected, actual in zip(expected_interval, reported, strict=True)
-                ):
-                    failures.append(
-                        f"{name}: reported {interval_name} differs from timing samples"
-                    )
-            if variation > 0.25:
-                failures.append(
-                    f"{name}: invalid measurement; timing coefficient of variation exceeds 0.25"
-                )
+        failures.extend(_timing_integrity_failures(result, runs, name))
 
     if len(observed_runs) > 1:
         failures.append("suite: measured run counts differ across scenarios")
@@ -1036,6 +1323,133 @@ def evaluate_gates(
         except ValueError:
             failures.append("lexical_candidates: benchmark result is unavailable or malformed")
 
+    scaling = available.get("detector_scaling")
+    if scaling is not None:
+        try:
+            scaling_runs = _nonnegative_int(
+                scaling.get("runs"),
+                "detector_scaling.runs",
+            )
+            expected_source_bytes = {
+                str(size): len(
+                    build_detector_scaling_source(size).encode("utf-8")
+                )
+                for size in DETECTOR_SCALING_SIZES
+            }
+            expected_source_hashes = {
+                str(size): DETECTOR_SCALING_SOURCE_SHA256[size]
+                for size in DETECTOR_SCALING_SIZES
+            }
+            expected_counts = {
+                str(size): {
+                    "taint": size,
+                    "sink": size,
+                }
+                for size in DETECTOR_SCALING_SIZES
+            }
+            expected_work = {
+                str(size): DETECTOR_SCALING_TAINT_WORK[size]
+                for size in DETECTOR_SCALING_SIZES
+            }
+            if scaling.get("sizes") != list(DETECTOR_SCALING_SIZES):
+                failures.append("detector_scaling: fixture sizes drifted")
+            if scaling.get("source_bytes_by_size") != expected_source_bytes or (
+                _nonnegative_int(
+                    scaling.get("source_bytes"),
+                    "detector_scaling.source_bytes",
+                )
+                != sum(expected_source_bytes.values())
+            ):
+                failures.append("detector_scaling: fixture source size drifted")
+            if scaling.get("source_sha256_by_size") != expected_source_hashes or (
+                scaling.get("source_sha256")
+                != _canonical_sha256(expected_source_hashes)
+            ):
+                failures.append("detector_scaling: fixture content digest drifted")
+            if scaling.get("parser_variants") != ["tree-sitter-javascript"]:
+                failures.append(
+                    "detector_scaling: official JavaScript structural backend "
+                    "was not used exclusively"
+                )
+            if (
+                scaling.get("expected_findings_per_detector_by_size")
+                != {
+                    str(size): size
+                    for size in DETECTOR_SCALING_SIZES
+                }
+                or scaling.get("finding_count_variants") != [expected_counts]
+            ):
+                failures.append(
+                    "detector_scaling: finding counts differ from the exact fixture"
+                )
+            if (
+                scaling.get("expected_output_sha256")
+                != DETECTOR_SCALING_OUTPUT_SHA256
+                or scaling.get("output_sha256_variants")
+                != [DETECTOR_SCALING_OUTPUT_SHA256]
+            ):
+                failures.append(
+                    "detector_scaling: detector output digest drifted"
+                )
+            if (
+                scaling.get("expected_taint_work_by_size") != expected_work
+                or scaling.get("taint_work_variants") != [expected_work]
+            ):
+                failures.append(
+                    "detector_scaling: deterministic taint work count drifted"
+                )
+            if _nonnegative_int(
+                scaling.get("incomplete_runs"),
+                "detector_scaling.incomplete_runs",
+            ):
+                failures.append(
+                    "detector_scaling: one or more detector runs were incomplete"
+                )
+            detector_timings = scaling.get("detector_timings_ms")
+            if not isinstance(detector_timings, dict):
+                raise ValueError(
+                    "detector_scaling.detector_timings_ms must be an object"
+                )
+            for detector_name in ("taint", "sink"):
+                by_size = detector_timings.get(detector_name)
+                if (
+                    not isinstance(by_size, dict)
+                    or set(by_size) != {
+                        str(size) for size in DETECTOR_SCALING_SIZES
+                    }
+                ):
+                    raise ValueError(
+                        "detector_scaling detector timing sizes are malformed"
+                    )
+                for size in DETECTOR_SCALING_SIZES:
+                    summary = by_size[str(size)]
+                    if not isinstance(summary, dict):
+                        raise ValueError(
+                            "detector_scaling detector timing summary is malformed"
+                        )
+                    failures.extend(
+                        _timing_integrity_failures(
+                            {"timings_ms": summary},
+                            scaling_runs,
+                            f"detector_scaling {detector_name}[{size}]",
+                            enforce_variation_limit=False,
+                        )
+                    )
+            if _timing_metric(scaling, "p95") > DETECTOR_SCALING_P95_MS:
+                failures.append("detector_scaling: p95 exceeds 2,000 ms")
+            if (
+                _nonnegative_int(
+                    scaling.get("peak_rss_bytes"),
+                    "detector_scaling.peak_rss_bytes",
+                )
+                > DETECTOR_SCALING_PEAK_RSS_BYTES
+            ):
+                failures.append("detector_scaling: peak RSS exceeds 1 GiB")
+        except ValueError:
+            failures.append(
+                "detector_scaling: benchmark result is unavailable or malformed"
+            )
+
     if baseline is not None:
         try:
             validated_baseline = validate_baseline_document(baseline)
@@ -1171,7 +1585,10 @@ def validate_result_document(result: Any, *, require_runtime_compatibility: bool
     if result.get("relative_baseline_comparison") != "not_requested":
         raise ValueError("detection baseline source must be measured without a prior baseline")
     scenarios = result.get("scenarios")
-    if not isinstance(scenarios, dict):
+    if (
+        not isinstance(scenarios, dict)
+        or set(scenarios) != set(_SCENARIO_NAMES)
+    ):
         raise ValueError("detection result scenarios are malformed")
     contract = _detection_contract(scenarios)
     if contract != _expected_detection_contract():
@@ -1197,8 +1614,18 @@ def _load_baseline(
 ) -> dict[str, Any] | None:
     if path is None:
         return None
+
+    def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"baseline contains duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
     raw = json.loads(
         path.read_text(encoding="utf-8"),
+        object_pairs_hook=reject_duplicate_keys,
         parse_constant=lambda value: (_ for _ in ()).throw(
             ValueError(f"baseline contains non-finite constant {value}")
         ),

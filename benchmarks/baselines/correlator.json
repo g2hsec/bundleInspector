@@ -15,34 +15,35 @@
     "python": "3.13.7"
   },
   "profile": "linux-x86_64-python3.13-release",
-  "result_sha256": "d5c39bdbb52653dfdf9dfa14b41432f6b80556feb5f9e0d6710437293e41086e",
+  "result_sha256": "bbd8b4d5ee02a07a0c9fbbf4e5dcfe8e0c2bd93cb0e6e2ec0ceca1d10aa3ba53",
   "runs": 30,
-  "scenario_contract_sha256": "6952c77a2c1e61241f42fcecd1b8d28cd0c0acd26da275db30f3ebc7e73c8ea6",
+  "scenario_contract_sha256": "72760b36bf1e13fb31cef551a5f9a11fcafcac542ead037bd5e8f5384637f1b9",
   "scenarios": [
     {
       "actual_load_contexts": 4,
       "cluster_signature_sha256": "101ab6d34bd5636ec2106efd15f75d3299f29ec43eed5876e1853496df79d6ac",
       "cluster_signature_variants": 1,
       "clusters": 1,
-      "edge_signature_sha256": "672f475e4825fa0be7e83d96a972be09700f4d74d85e3c1343a87811c71b505b",
+      "edge_signature_sha256": "902e13393b07af9c9864fedf71b063a65fca2b646c223530637a2a47374d4e08",
       "edge_signature_variants": 1,
       "edges": 1130,
       "fanout": 3,
       "findings": 160,
-      "fixture_sha256": "7a6dcd98c5974c77d712e3d4c1104a58d6d15088fa4b0a804acfe44de9a8cd04",
+      "fixture_sha256": "18edcb95a243c1ad3b8c79b09dbdd341a61720d17c86687813edf15d6cb20888",
       "modules": 80,
-      "peak_rss_bytes": 72667136,
-      "python_tracemalloc_peak_bytes": 6694707,
+      "peak_rss_bytes": 181248000,
+      "python_tracemalloc_peak_bytes": 7629095,
       "requested_load_contexts": 4,
       "runs": 30,
       "telemetry": {
         "ambiguous_imports": [],
         "candidate_attempts": 1130,
         "candidates": 1130,
-        "cap_dropped": 21,
+        "cap_dropped": 38511,
         "capped_passes": {
           "_add_call_graph_edges": 1,
           "_add_dynamic_import_edges": 1,
+          "_add_execution_chain_edges": 77,
           "_add_import_chain_edges": 1,
           "_add_import_edges": 1,
           "_add_inter_module_call_edges": 1,
@@ -53,10 +54,10 @@
           "_add_load_context_scope_call_chain_edges": 1,
           "_add_runtime_downstream_call_chain_edges": 2,
           "_add_runtime_edges": 1,
-          "_add_runtime_execution_graph_edges": 1,
+          "_add_runtime_execution_graph_edges": 78,
           "_add_runtime_scope_call_chain_edges": 4,
           "_add_secret_endpoint_edges": 1,
-          "_add_transitive_import_edges": 1
+          "_add_transitive_import_edges": 78
         },
         "dropped": 0,
         "duplicate_dropped": 0,
@@ -64,129 +65,138 @@
         "passes": {
           "_add_call_graph_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 30,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 30,
+            "truncated_candidates_unknown": 30
           },
           "_add_dynamic_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 78,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 78,
+            "truncated_candidates_unknown": 78
+          },
+          "_add_execution_chain_edges": {
+            "candidate_attempts": 0,
+            "cap_dropped": 12360,
+            "duplicate_dropped": 0,
+            "emitted": 0,
+            "truncated_candidates": 12360,
+            "truncated_candidates_lower_bound": 12360,
+            "truncated_candidates_unknown": 0
           },
           "_add_import_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 79,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 79,
+            "truncated_candidates_unknown": 79
           },
           "_add_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 79,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 79,
+            "truncated_candidates_unknown": 79
           },
           "_add_inter_module_call_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 79,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 79,
+            "truncated_candidates_unknown": 79
           },
           "_add_load_context_call_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 79,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 79,
+            "truncated_candidates_unknown": 79
           },
           "_add_load_context_downstream_call_chain_edges": {
             "candidate_attempts": 100,
-            "cap_dropped": 2,
+            "cap_dropped": 156,
             "duplicate_dropped": 0,
             "emitted": 100,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 2,
-            "truncated_candidates_unknown": 2
+            "truncated_candidates_lower_bound": 156,
+            "truncated_candidates_unknown": 156
           },
           "_add_load_context_import_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 79,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 79,
+            "truncated_candidates_unknown": 79
           },
           "_add_load_context_runtime_execution_graph_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 79,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 79,
+            "truncated_candidates_unknown": 79
           },
           "_add_load_context_scope_call_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 30,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 30,
+            "truncated_candidates_unknown": 30
           },
           "_add_runtime_downstream_call_chain_edges": {
             "candidate_attempts": 100,
-            "cap_dropped": 2,
+            "cap_dropped": 156,
             "duplicate_dropped": 0,
             "emitted": 100,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 2,
-            "truncated_candidates_unknown": 2
+            "truncated_candidates_lower_bound": 156,
+            "truncated_candidates_unknown": 156
           },
           "_add_runtime_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
-            "duplicate_dropped": 0,
-            "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
-          },
-          "_add_runtime_execution_graph_edges": {
-            "candidate_attempts": 50,
-            "cap_dropped": 1,
-            "duplicate_dropped": 0,
-            "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
-          },
-          "_add_runtime_scope_call_chain_edges": {
-            "candidate_attempts": 200,
             "cap_dropped": 4,
             "duplicate_dropped": 0,
-            "emitted": 200,
+            "emitted": 50,
             "truncated_candidates": 0,
             "truncated_candidates_lower_bound": 4,
             "truncated_candidates_unknown": 4
+          },
+          "_add_runtime_execution_graph_edges": {
+            "candidate_attempts": 50,
+            "cap_dropped": 12439,
+            "duplicate_dropped": 0,
+            "emitted": 50,
+            "truncated_candidates": 12360,
+            "truncated_candidates_lower_bound": 12439,
+            "truncated_candidates_unknown": 79
+          },
+          "_add_runtime_scope_call_chain_edges": {
+            "candidate_attempts": 200,
+            "cap_dropped": 316,
+            "duplicate_dropped": 0,
+            "emitted": 200,
+            "truncated_candidates": 0,
+            "truncated_candidates_lower_bound": 316,
+            "truncated_candidates_unknown": 316
           },
           "_add_same_file_edges": {
             "candidate_attempts": 80,
@@ -199,75 +209,194 @@
           },
           "_add_secret_endpoint_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 30,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 30,
+            "truncated_candidates_unknown": 30
           },
           "_add_transitive_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 12438,
             "duplicate_dropped": 0,
             "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates": 12360,
+            "truncated_candidates_lower_bound": 12438,
+            "truncated_candidates_unknown": 78
           }
         },
-        "truncated_candidates": 0,
-        "truncated_candidates_lower_bound": 21,
-        "truncated_candidates_unknown": 21
+        "traversal": {
+          "by_traversal": {
+            "dependency_graph": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 854,
+              "depth_frontier_dropped": 3364,
+              "max_frontier": 64,
+              "path_candidates_dropped": 8996,
+              "path_cap_hits": 8996,
+              "roots": 80,
+              "work": 11948,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "direct_dependency": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 0,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 80,
+              "work": 19032,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "initiator_ancestor": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 80,
+              "work": 0,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "initiator_descendant": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 80,
+              "work": 0,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "inter_module_call": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 0,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 450,
+              "work": 5076,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "mixed_runtime_execution": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 854,
+              "depth_frontier_dropped": 3364,
+              "max_frontier": 16,
+              "path_candidates_dropped": 8996,
+              "path_cap_hits": 8996,
+              "roots": 80,
+              "work": 11948,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "runtime_execution": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 854,
+              "depth_frontier_dropped": 3364,
+              "max_frontier": 16,
+              "path_candidates_dropped": 8996,
+              "path_cap_hits": 8996,
+              "roots": 80,
+              "work": 11948,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "transitive_scope": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 159,
+              "work": 80,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            }
+          },
+          "cycle_skipped": 0,
+          "depth_cap_hits": 2562,
+          "depth_frontier_dropped": 10092,
+          "max_frontier": 64,
+          "path_candidates_dropped": 26988,
+          "path_cap_hits": 26988,
+          "roots": 1089,
+          "work": 60032,
+          "work_cap_hits": 0,
+          "work_frontier_dropped_lower_bound": 0,
+          "work_limit_per_root": 4096
+        },
+        "truncated_candidates": 37080,
+        "truncated_candidates_lower_bound": 38511,
+        "truncated_candidates_unknown": 1431
       },
-      "telemetry_sha256": "3b26db3e65a37ec80a01468fcf299044d1307950132584d30a479c9ded0ee084",
+      "telemetry_sha256": "3467b5201c8ccf3ba097d60a5b3fc7fd9df07c880a96f4e6e23d8c341e816a1c",
       "telemetry_stable": true,
       "timings_ms": {
-        "coefficient_of_variation": 0.034117,
-        "max": 342.076,
-        "mean": 312.473,
-        "min": 294.033,
-        "p50": 311.577,
+        "coefficient_of_variation": 0.051375,
+        "max": 570.135,
+        "mean": 513.851,
+        "min": 470.658,
+        "p50": 503.812,
         "p50_bootstrap_95_ci": [
-          307.073,
-          315.62
+          499.854,
+          526.78
         ],
-        "p95": 330.026,
+        "p95": 555.457,
         "p95_bootstrap_95_ci": [
-          320.358,
-          342.076
+          544.152,
+          570.135
         ],
         "samples": [
-          294.4,
-          301.721,
-          303.773,
-          306.169,
-          314.845,
-          311.053,
-          294.033,
-          307.852,
-          314.911,
-          309.897,
-          302.546,
-          311.413,
-          307.073,
-          300.865,
-          301.219,
-          304.082,
-          307.239,
-          342.076,
-          317.188,
-          311.741,
-          316.589,
-          314.646,
-          329.18,
-          320.358,
-          324.687,
-          325.061,
-          321.187,
-          330.718,
-          313.824,
-          313.844
+          472.698,
+          474.413,
+          470.658,
+          484.219,
+          548.962,
+          502.312,
+          495.851,
+          502.103,
+          510.31,
+          509.229,
+          503.508,
+          493.792,
+          531.264,
+          495.522,
+          493.753,
+          526.828,
+          555.352,
+          501.664,
+          500.877,
+          504.115,
+          555.543,
+          544.152,
+          526.732,
+          498.831,
+          532.651,
+          555.194,
+          570.135,
+          498.393,
+          539.786,
+          516.67
         ]
       },
       "warmups": 2
@@ -277,25 +406,26 @@
       "cluster_signature_sha256": "86e9d628a9c80b8e3bf251facbf5c30bc6dd7c4eb5f3d4bb4983265a69502f15",
       "cluster_signature_variants": 1,
       "clusters": 1,
-      "edge_signature_sha256": "267a50eacf1cd4076a8ceb924647c57c70de3762b1189ac058d2cb584c44cc52",
+      "edge_signature_sha256": "52f437d2850b94c4084d2e20d0c076c866eefb569d0b0744b45c4eb262eede20",
       "edge_signature_variants": 1,
       "edges": 1250,
       "fanout": 3,
       "findings": 400,
-      "fixture_sha256": "35a92df9d614a5f4795d7311db4f0a739840a3c0869bda333b0ccab41568f63d",
+      "fixture_sha256": "4996b83880d5f280c50c73f9a3ea17ea701403faa69cc406c28d503ceb2a87a8",
       "modules": 200,
-      "peak_rss_bytes": 86319104,
-      "python_tracemalloc_peak_bytes": 13081622,
+      "peak_rss_bytes": 203223040,
+      "python_tracemalloc_peak_bytes": 15995083,
       "requested_load_contexts": 4,
       "runs": 30,
       "telemetry": {
         "ambiguous_imports": [],
         "candidate_attempts": 1250,
         "candidates": 1250,
-        "cap_dropped": 21,
+        "cap_dropped": 105279,
         "capped_passes": {
           "_add_call_graph_edges": 1,
           "_add_dynamic_import_edges": 1,
+          "_add_execution_chain_edges": 197,
           "_add_import_chain_edges": 1,
           "_add_import_edges": 1,
           "_add_inter_module_call_edges": 1,
@@ -306,10 +436,10 @@
           "_add_load_context_scope_call_chain_edges": 1,
           "_add_runtime_downstream_call_chain_edges": 2,
           "_add_runtime_edges": 1,
-          "_add_runtime_execution_graph_edges": 1,
+          "_add_runtime_execution_graph_edges": 198,
           "_add_runtime_scope_call_chain_edges": 4,
           "_add_secret_endpoint_edges": 1,
-          "_add_transitive_import_edges": 1
+          "_add_transitive_import_edges": 198
         },
         "dropped": 0,
         "duplicate_dropped": 0,
@@ -317,129 +447,138 @@
         "passes": {
           "_add_call_graph_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 150,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 150,
+            "truncated_candidates_unknown": 150
           },
           "_add_dynamic_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 198,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 198,
+            "truncated_candidates_unknown": 198
+          },
+          "_add_execution_chain_edges": {
+            "candidate_attempts": 0,
+            "cap_dropped": 33816,
+            "duplicate_dropped": 0,
+            "emitted": 0,
+            "truncated_candidates": 33816,
+            "truncated_candidates_lower_bound": 33816,
+            "truncated_candidates_unknown": 0
           },
           "_add_import_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 199,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 199,
+            "truncated_candidates_unknown": 199
           },
           "_add_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 199,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 199,
+            "truncated_candidates_unknown": 199
           },
           "_add_inter_module_call_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 199,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 199,
+            "truncated_candidates_unknown": 199
           },
           "_add_load_context_call_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 199,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 199,
+            "truncated_candidates_unknown": 199
           },
           "_add_load_context_downstream_call_chain_edges": {
             "candidate_attempts": 100,
-            "cap_dropped": 2,
+            "cap_dropped": 396,
             "duplicate_dropped": 0,
             "emitted": 100,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 2,
-            "truncated_candidates_unknown": 2
+            "truncated_candidates_lower_bound": 396,
+            "truncated_candidates_unknown": 396
           },
           "_add_load_context_import_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 199,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 199,
+            "truncated_candidates_unknown": 199
           },
           "_add_load_context_runtime_execution_graph_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 199,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 199,
+            "truncated_candidates_unknown": 199
           },
           "_add_load_context_scope_call_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 150,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 150,
+            "truncated_candidates_unknown": 150
           },
           "_add_runtime_downstream_call_chain_edges": {
             "candidate_attempts": 100,
-            "cap_dropped": 2,
+            "cap_dropped": 396,
             "duplicate_dropped": 0,
             "emitted": 100,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 2,
-            "truncated_candidates_unknown": 2
+            "truncated_candidates_lower_bound": 396,
+            "truncated_candidates_unknown": 396
           },
           "_add_runtime_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
-            "duplicate_dropped": 0,
-            "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
-          },
-          "_add_runtime_execution_graph_edges": {
-            "candidate_attempts": 50,
-            "cap_dropped": 1,
-            "duplicate_dropped": 0,
-            "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
-          },
-          "_add_runtime_scope_call_chain_edges": {
-            "candidate_attempts": 200,
             "cap_dropped": 4,
             "duplicate_dropped": 0,
-            "emitted": 200,
+            "emitted": 50,
             "truncated_candidates": 0,
             "truncated_candidates_lower_bound": 4,
             "truncated_candidates_unknown": 4
+          },
+          "_add_runtime_execution_graph_edges": {
+            "candidate_attempts": 50,
+            "cap_dropped": 34015,
+            "duplicate_dropped": 0,
+            "emitted": 50,
+            "truncated_candidates": 33816,
+            "truncated_candidates_lower_bound": 34015,
+            "truncated_candidates_unknown": 199
+          },
+          "_add_runtime_scope_call_chain_edges": {
+            "candidate_attempts": 200,
+            "cap_dropped": 796,
+            "duplicate_dropped": 0,
+            "emitted": 200,
+            "truncated_candidates": 0,
+            "truncated_candidates_lower_bound": 796,
+            "truncated_candidates_unknown": 796
           },
           "_add_same_file_edges": {
             "candidate_attempts": 200,
@@ -452,75 +591,194 @@
           },
           "_add_secret_endpoint_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 150,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 150,
+            "truncated_candidates_unknown": 150
           },
           "_add_transitive_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 34014,
             "duplicate_dropped": 0,
             "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates": 33816,
+            "truncated_candidates_lower_bound": 34014,
+            "truncated_candidates_unknown": 198
           }
         },
-        "truncated_candidates": 0,
-        "truncated_candidates_lower_bound": 21,
-        "truncated_candidates_unknown": 21
+        "traversal": {
+          "by_traversal": {
+            "dependency_graph": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 2414,
+              "depth_frontier_dropped": 9604,
+              "max_frontier": 64,
+              "path_candidates_dropped": 24212,
+              "path_cap_hits": 24212,
+              "roots": 200,
+              "work": 32084,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "direct_dependency": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 0,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 200,
+              "work": 119592,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "initiator_ancestor": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 200,
+              "work": 0,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "initiator_descendant": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 200,
+              "work": 0,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "inter_module_call": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 0,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 1114,
+              "work": 13044,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "mixed_runtime_execution": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 2414,
+              "depth_frontier_dropped": 9604,
+              "max_frontier": 16,
+              "path_candidates_dropped": 24212,
+              "path_cap_hits": 24212,
+              "roots": 200,
+              "work": 32084,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "runtime_execution": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 2414,
+              "depth_frontier_dropped": 9604,
+              "max_frontier": 16,
+              "path_candidates_dropped": 24212,
+              "path_cap_hits": 24212,
+              "roots": 200,
+              "work": 32084,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "transitive_scope": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 399,
+              "work": 200,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            }
+          },
+          "cycle_skipped": 0,
+          "depth_cap_hits": 7242,
+          "depth_frontier_dropped": 28812,
+          "max_frontier": 64,
+          "path_candidates_dropped": 72636,
+          "path_cap_hits": 72636,
+          "roots": 2713,
+          "work": 229088,
+          "work_cap_hits": 0,
+          "work_frontier_dropped_lower_bound": 0,
+          "work_limit_per_root": 4096
+        },
+        "truncated_candidates": 101448,
+        "truncated_candidates_lower_bound": 105279,
+        "truncated_candidates_unknown": 3831
       },
-      "telemetry_sha256": "a37d18bad2ab343a6a9c0572687d2c31d1ad5bc802ac2f67dbcf57751665c318",
+      "telemetry_sha256": "57db5864ff6797f9d1121989a119c0f48a5ae8a31c5b4dbda43329aebc09d98b",
       "telemetry_stable": true,
       "timings_ms": {
-        "coefficient_of_variation": 0.022666,
-        "max": 918.252,
-        "mean": 882.238,
-        "min": 840.498,
-        "p50": 880.845,
+        "coefficient_of_variation": 0.034267,
+        "max": 1465.805,
+        "mean": 1363.295,
+        "min": 1241.75,
+        "p50": 1358.582,
         "p50_bootstrap_95_ci": [
-          872.16,
-          896.192
+          1341.868,
+          1374.867
         ],
-        "p95": 913.658,
+        "p95": 1443.69,
         "p95_bootstrap_95_ci": [
-          901.1,
-          918.252
+          1399.741,
+          1465.805
         ],
         "samples": [
-          840.861,
-          880.522,
-          862.391,
-          866.709,
-          857.067,
-          840.498,
-          897.752,
-          867.819,
-          862.008,
-          892.039,
-          906.406,
-          917.825,
-          918.252,
-          898.671,
-          898.364,
-          873.292,
-          871.203,
-          884.46,
-          879.661,
-          903.088,
-          871.527,
-          872.794,
-          908.565,
-          896.192,
-          881.167,
-          895.274,
-          863.414,
-          899.962,
-          884.486,
-          874.882
+          1241.75,
+          1307.328,
+          1349.782,
+          1436.074,
+          1359.688,
+          1369.982,
+          1398.137,
+          1347.81,
+          1359.866,
+          1449.922,
+          1354.081,
+          1333.816,
+          1399.741,
+          1331.96,
+          1312.214,
+          1370.597,
+          1333.958,
+          1328.714,
+          1396.771,
+          1331.5,
+          1465.805,
+          1376.376,
+          1406.007,
+          1357.475,
+          1373.359,
+          1325.442,
+          1306.406,
+          1352.823,
+          1433.396,
+          1388.069
         ]
       },
       "warmups": 2
@@ -530,25 +788,26 @@
       "cluster_signature_sha256": "d237ce25b2669c3320a6ed676c20b09ebf6c64bddc738782fd2a797a30931d69",
       "cluster_signature_variants": 1,
       "clusters": 1,
-      "edge_signature_sha256": "caacdbf8a5b5b7a1826436499fd4fdef2a9e59204c5c1eac852f63e6be53b23c",
+      "edge_signature_sha256": "e5695d73629eccbc569a8c88f5b0ab75db3532e6d2fbbda1ca16c73d8cdbd703",
       "edge_signature_variants": 1,
       "edges": 1550,
       "fanout": 3,
       "findings": 1000,
-      "fixture_sha256": "861b18e3dab13ff38e7c4176f15a00ea642d0d0d7576a8e532785081a69e196f",
+      "fixture_sha256": "9ce8b3b65c1d552b3450c74dcddfea50fe1a07b89a08ff85c18356e4b0838f5c",
       "modules": 500,
-      "peak_rss_bytes": 116260864,
-      "python_tracemalloc_peak_bytes": 24606174,
+      "peak_rss_bytes": 248573952,
+      "python_tracemalloc_peak_bytes": 32566962,
       "requested_load_contexts": 4,
       "runs": 30,
       "telemetry": {
         "ambiguous_imports": [],
         "candidate_attempts": 1550,
         "candidates": 1550,
-        "cap_dropped": 21,
+        "cap_dropped": 272379,
         "capped_passes": {
           "_add_call_graph_edges": 1,
           "_add_dynamic_import_edges": 1,
+          "_add_execution_chain_edges": 497,
           "_add_import_chain_edges": 1,
           "_add_import_edges": 1,
           "_add_inter_module_call_edges": 1,
@@ -559,10 +818,10 @@
           "_add_load_context_scope_call_chain_edges": 1,
           "_add_runtime_downstream_call_chain_edges": 2,
           "_add_runtime_edges": 1,
-          "_add_runtime_execution_graph_edges": 1,
+          "_add_runtime_execution_graph_edges": 498,
           "_add_runtime_scope_call_chain_edges": 4,
           "_add_secret_endpoint_edges": 1,
-          "_add_transitive_import_edges": 1
+          "_add_transitive_import_edges": 498
         },
         "dropped": 0,
         "duplicate_dropped": 0,
@@ -570,129 +829,138 @@
         "passes": {
           "_add_call_graph_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 450,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 450,
+            "truncated_candidates_unknown": 450
           },
           "_add_dynamic_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 498,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 498,
+            "truncated_candidates_unknown": 498
+          },
+          "_add_execution_chain_edges": {
+            "candidate_attempts": 0,
+            "cap_dropped": 87516,
+            "duplicate_dropped": 0,
+            "emitted": 0,
+            "truncated_candidates": 87516,
+            "truncated_candidates_lower_bound": 87516,
+            "truncated_candidates_unknown": 0
           },
           "_add_import_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 499,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 499,
+            "truncated_candidates_unknown": 499
           },
           "_add_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 499,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 499,
+            "truncated_candidates_unknown": 499
           },
           "_add_inter_module_call_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 499,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 499,
+            "truncated_candidates_unknown": 499
           },
           "_add_load_context_call_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 499,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 499,
+            "truncated_candidates_unknown": 499
           },
           "_add_load_context_downstream_call_chain_edges": {
             "candidate_attempts": 100,
-            "cap_dropped": 2,
+            "cap_dropped": 996,
             "duplicate_dropped": 0,
             "emitted": 100,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 2,
-            "truncated_candidates_unknown": 2
+            "truncated_candidates_lower_bound": 996,
+            "truncated_candidates_unknown": 996
           },
           "_add_load_context_import_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 499,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 499,
+            "truncated_candidates_unknown": 499
           },
           "_add_load_context_runtime_execution_graph_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 499,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 499,
+            "truncated_candidates_unknown": 499
           },
           "_add_load_context_scope_call_chain_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 450,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 450,
+            "truncated_candidates_unknown": 450
           },
           "_add_runtime_downstream_call_chain_edges": {
             "candidate_attempts": 100,
-            "cap_dropped": 2,
+            "cap_dropped": 996,
             "duplicate_dropped": 0,
             "emitted": 100,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 2,
-            "truncated_candidates_unknown": 2
+            "truncated_candidates_lower_bound": 996,
+            "truncated_candidates_unknown": 996
           },
           "_add_runtime_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
-            "duplicate_dropped": 0,
-            "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
-          },
-          "_add_runtime_execution_graph_edges": {
-            "candidate_attempts": 50,
-            "cap_dropped": 1,
-            "duplicate_dropped": 0,
-            "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
-          },
-          "_add_runtime_scope_call_chain_edges": {
-            "candidate_attempts": 200,
             "cap_dropped": 4,
             "duplicate_dropped": 0,
-            "emitted": 200,
+            "emitted": 50,
             "truncated_candidates": 0,
             "truncated_candidates_lower_bound": 4,
             "truncated_candidates_unknown": 4
+          },
+          "_add_runtime_execution_graph_edges": {
+            "candidate_attempts": 50,
+            "cap_dropped": 88015,
+            "duplicate_dropped": 0,
+            "emitted": 50,
+            "truncated_candidates": 87516,
+            "truncated_candidates_lower_bound": 88015,
+            "truncated_candidates_unknown": 499
+          },
+          "_add_runtime_scope_call_chain_edges": {
+            "candidate_attempts": 200,
+            "cap_dropped": 1996,
+            "duplicate_dropped": 0,
+            "emitted": 200,
+            "truncated_candidates": 0,
+            "truncated_candidates_lower_bound": 1996,
+            "truncated_candidates_unknown": 1996
           },
           "_add_same_file_edges": {
             "candidate_attempts": 500,
@@ -705,75 +973,194 @@
           },
           "_add_secret_endpoint_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 450,
             "duplicate_dropped": 0,
             "emitted": 50,
             "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates_lower_bound": 450,
+            "truncated_candidates_unknown": 450
           },
           "_add_transitive_import_edges": {
             "candidate_attempts": 50,
-            "cap_dropped": 1,
+            "cap_dropped": 88014,
             "duplicate_dropped": 0,
             "emitted": 50,
-            "truncated_candidates": 0,
-            "truncated_candidates_lower_bound": 1,
-            "truncated_candidates_unknown": 1
+            "truncated_candidates": 87516,
+            "truncated_candidates_lower_bound": 88014,
+            "truncated_candidates_unknown": 498
           }
         },
-        "truncated_candidates": 0,
-        "truncated_candidates_lower_bound": 21,
-        "truncated_candidates_unknown": 21
+        "traversal": {
+          "by_traversal": {
+            "dependency_graph": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 6314,
+              "depth_frontier_dropped": 25204,
+              "max_frontier": 64,
+              "path_candidates_dropped": 62312,
+              "path_cap_hits": 62312,
+              "roots": 500,
+              "work": 82484,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "direct_dependency": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 0,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 500,
+              "work": 748992,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "initiator_ancestor": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 500,
+              "work": 0,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "initiator_descendant": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 500,
+              "work": 0,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "inter_module_call": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 0,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 2914,
+              "work": 34644,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "mixed_runtime_execution": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 6314,
+              "depth_frontier_dropped": 25204,
+              "max_frontier": 16,
+              "path_candidates_dropped": 62312,
+              "path_cap_hits": 62312,
+              "roots": 500,
+              "work": 82484,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "runtime_execution": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 6314,
+              "depth_frontier_dropped": 25204,
+              "max_frontier": 16,
+              "path_candidates_dropped": 62312,
+              "path_cap_hits": 62312,
+              "roots": 500,
+              "work": 82484,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            },
+            "transitive_scope": {
+              "cycle_skipped": 0,
+              "depth_cap_hits": 0,
+              "depth_frontier_dropped": 0,
+              "max_frontier": 1,
+              "path_candidates_dropped": 0,
+              "path_cap_hits": 0,
+              "roots": 999,
+              "work": 500,
+              "work_cap_hits": 0,
+              "work_frontier_dropped_lower_bound": 0,
+              "work_limit_per_root": 4096
+            }
+          },
+          "cycle_skipped": 0,
+          "depth_cap_hits": 18942,
+          "depth_frontier_dropped": 75612,
+          "max_frontier": 64,
+          "path_candidates_dropped": 186936,
+          "path_cap_hits": 186936,
+          "roots": 6913,
+          "work": 1031588,
+          "work_cap_hits": 0,
+          "work_frontier_dropped_lower_bound": 0,
+          "work_limit_per_root": 4096
+        },
+        "truncated_candidates": 262548,
+        "truncated_candidates_lower_bound": 272379,
+        "truncated_candidates_unknown": 9831
       },
-      "telemetry_sha256": "7870b81b1cab9c7a5130e40cd4aa2bff8d3a0169061aff7518e6a507eb9b92b7",
+      "telemetry_sha256": "aa67d3d6b92d63d9dbc26d2f45a22d4493e4962744e01b70f5c0f4db37705b35",
       "telemetry_stable": true,
       "timings_ms": {
-        "coefficient_of_variation": 0.015093,
-        "max": 4173.599,
-        "mean": 4053.379,
-        "min": 3829.48,
-        "p50": 4062.641,
+        "coefficient_of_variation": 0.028095,
+        "max": 3872.17,
+        "mean": 3631.863,
+        "min": 3474.458,
+        "p50": 3619.876,
         "p50_bootstrap_95_ci": [
-          4030.593,
-          4077.786
+          3566.211,
+          3654.176
         ],
-        "p95": 4131.418,
+        "p95": 3831.504,
         "p95_bootstrap_95_ci": [
-          4103.741,
-          4173.599
+          3711.081,
+          3872.17
         ],
         "samples": [
-          3829.48,
-          4066.511,
-          3986.208,
-          4090.192,
-          4024.707,
-          4005.561,
-          4077.786,
-          4043.635,
-          4013.408,
-          4073.516,
-          4049.524,
-          4043.936,
-          4090.299,
-          4118.615,
-          4173.599,
-          4029.826,
-          4015.112,
-          4089.865,
-          4064.017,
-          4062.472,
-          4141.893,
-          4031.361,
-          4113.449,
-          3999.058,
-          4017.592,
-          4111.157,
-          3997.551,
-          4062.81,
-          4063.4,
-          4114.827
+          3536.233,
+          3474.458,
+          3712.675,
+          3709.132,
+          3607.652,
+          3552.0,
+          3642.067,
+          3526.131,
+          3528.849,
+          3560.978,
+          3646.245,
+          3811.957,
+          3828.563,
+          3833.911,
+          3549.947,
+          3571.444,
+          3630.145,
+          3511.78,
+          3583.908,
+          3740.758,
+          3872.17,
+          3668.687,
+          3538.477,
+          3654.176,
+          3663.406,
+          3578.003,
+          3612.072,
+          3641.176,
+          3541.2,
+          3627.68
         ]
       },
       "warmups": 2

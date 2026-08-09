@@ -234,7 +234,7 @@ def _meaningful_tokens(tokens: frozenset) -> frozenset:
 
 
 _VENDOR_PATH = re.compile(
-    r"/(?:vendor|vendors|lib|libs|node_modules|bower_components|"
+    r"/(?:vendor|vendors|node_modules|bower_components|"
     r"third[_-]?party|externals?|dist/vendor|assets/vendor)/",
     re.IGNORECASE,
 )

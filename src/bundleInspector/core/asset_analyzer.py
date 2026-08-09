@@ -478,6 +478,7 @@ class AssetAnalyzer:
         content = decode_js_bytes(asset.content)
         result = self.parser.parse(content, language_hint=asset.language_hint)
         asset.parse_success = result.success
+        asset.parser_used = result.parser_used
         asset.parse_errors = list(result.errors)
         virtual_events = incomplete_events if incomplete_events is not None else []
         initial_event_count = len(virtual_events)

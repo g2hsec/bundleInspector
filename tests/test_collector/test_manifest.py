@@ -109,7 +109,7 @@ async def test_parse_js_manifest_extracts_chunk_paths_relative_to_manifest():
 
 
 @pytest.mark.asyncio
-async def test_collect_deduplicates_refs_across_manifest_sources_and_chunk_dirs():
+async def test_collect_preserves_refs_across_manifest_sources_and_chunk_dirs():
     collector = ManifestCollector(CrawlerConfig())
     collector._client = _FakeClient({
         "https://example.com/asset-manifest.json": _FakeResponse(
@@ -129,8 +129,56 @@ async def test_collect_deduplicates_refs_across_manifest_sources_and_chunk_dirs(
 
     refs = [ref async for ref in collector.collect("https://example.com/app", scope)]
 
-    assert [ref.url for ref in refs] == ["https://example.com/static/js/app.js"]
+    assert [ref.url for ref in refs] == [
+        "https://example.com/static/js/app.js",
+        "https://example.com/static/js/app.js",
+        "https://example.com/static/js/app.js",
+    ]
+    assert {ref.initiator for ref in refs} == {
+        "https://example.com/asset-manifest.json",
+        "https://example.com/manifest.json",
+        "https://example.com/static/js/",
+    }
     assert all(ref.method == LoadMethod.MANIFEST for ref in refs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse_order", [False, True])
+async def test_collect_preserves_shared_chunk_from_each_manifest(
+    reverse_order: bool,
+):
+    collector = ManifestCollector(CrawlerConfig())
+    paths = ["/a.json", "/b.json"]
+    if reverse_order:
+        paths.reverse()
+    collector.MANIFEST_PATHS = paths
+    collector.CHUNK_DIRS = []
+    collector._client = _FakeClient(
+        {
+            f"https://example.com{path}": _FakeResponse(
+                text='{"entry":"/static/js/shared.js"}',
+                content_type="application/json",
+            )
+            for path in paths
+        }
+    )
+
+    refs = [
+        ref
+        async for ref in collector.collect(
+            "https://example.com/app",
+            _build_scope(),
+        )
+    ]
+
+    assert [ref.url for ref in refs] == [
+        "https://example.com/static/js/shared.js",
+        "https://example.com/static/js/shared.js",
+    ]
+    assert {ref.initiator for ref in refs} == {
+        "https://example.com/a.json",
+        "https://example.com/b.json",
+    }
 
 
 @pytest.mark.asyncio

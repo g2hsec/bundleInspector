@@ -6,17 +6,32 @@ Detects hardcoded secrets, API keys, tokens, and credentials.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
+from bisect import bisect_right
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import TypedDict
 
+from bundleInspector.reporter.redaction import credential_slot_for_name
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
+from bundleInspector.rules.detectors.flags import match_feature_flag_key
+from bundleInspector.rules.detectors.public_config import (
+    PublicConfigurationMatch,
+    decoded_source_provenance_payload,
+    iter_public_configuration_matches,
+    public_static_analysis,
+    residuals_after_spans,
+    source_bound_ir_view,
+)
 from bundleInspector.storage.models import (
     Category,
     Confidence,
+    DecodedSourceSpan,
     IntermediateRepresentation,
     Severity,
+    StringLiteral,
 )
 
 
@@ -63,6 +78,35 @@ class _SessionOverride(TypedDict):
     confidence: Confidence
 
 
+@dataclass(frozen=True)
+class _ProviderCandidate:
+    start: int
+    end: int
+    value: str
+    matched_text: str
+    value_type: str
+    severity: Severity
+    uses_capture_group: bool
+
+
+@dataclass(frozen=True)
+class _SecretStringCandidate:
+    value: str
+    line: int
+    column: int
+    ast_node_type: str
+    composed: bool
+    public_matches: tuple[PublicConfigurationMatch, ...]
+    source_start: int | None
+    source_end: int | None
+    decoded_source_spans: tuple[DecodedSourceSpan, ...] | None
+    source_file_hash: str | None
+    literal_keys: frozenset[tuple[int, int, str]]
+    property_name: str | None = None
+    analysis_value: str | None = field(default=None, repr=False)
+    static_transform: str | None = None
+
+
 class SecretDetector(BaseRule):
     """
     Detect hardcoded secrets in JavaScript.
@@ -78,6 +122,11 @@ class SecretDetector(BaseRule):
     description = "Detects hardcoded secrets, API keys, and credentials"
     category = Category.SECRET
     severity = Severity.HIGH
+    _MAX_PROVIDER_CANDIDATES = 4096
+    _MAX_RESIDUAL_CANDIDATES = 4096
+    _MAX_QUERY_FIELD_CANDIDATES = 4096
+    _MAX_QUERY_NAME_CHARACTERS = 512
+    _MAX_QUERY_SCAN_CHARACTERS = 16_384
 
     # Known secret patterns with (pattern, type, severity)
     SECRET_PATTERNS = [
@@ -107,13 +156,7 @@ class SecretDetector(BaseRule):
         ),
         # Google Cloud
         (r"AIza[0-9A-Za-z_-]{35}", "google_api_key", Severity.HIGH),
-        (
-            r"[0-9]{1,64}-[0-9A-Za-z_]{32}\.apps\.googleusercontent\.com",
-            "google_oauth_client",
-            Severity.HIGH,
-        ),
         (r"ya29\.[0-9A-Za-z_-]+", "google_oauth_token", Severity.HIGH),
-        (r'"type"\s*:\s*"service_account"', "google_service_account", Severity.HIGH),
         # DigitalOcean
         (r"dop_v1_[a-f0-9]{64}", "digitalocean_pat", Severity.HIGH),
         (r"doo_v1_[a-f0-9]{64}", "digitalocean_oauth", Severity.HIGH),
@@ -167,7 +210,6 @@ class SecretDetector(BaseRule):
         # Stripe
         (r"sk_live_[0-9a-zA-Z]{24,}", "stripe_secret_key", Severity.CRITICAL),
         (r"sk_test_[0-9a-zA-Z]{24,}", "stripe_test_key", Severity.MEDIUM),
-        (r"pk_live_[0-9a-zA-Z]{24,}", "stripe_publishable_key", Severity.MEDIUM),
         (r"rk_live_[0-9a-zA-Z]{24,}", "stripe_restricted_key", Severity.HIGH),
         (r"whsec_[a-zA-Z0-9]{32,}", "stripe_webhook_secret", Severity.HIGH),
         # Square
@@ -190,8 +232,6 @@ class SecretDetector(BaseRule):
         # Communication Services
         # ===========================================
         # Twilio
-        (r"\bSK[0-9a-fA-F]{32}\b", "twilio_api_key", Severity.HIGH),
-        (r"\bAC[a-zA-Z0-9]{32}\b", "twilio_account_sid", Severity.MEDIUM),
         # Slack
         (r"xox[baprs]-[0-9]{10,}-[0-9]{10,}-[a-zA-Z0-9]{24}", "slack_token", Severity.HIGH),
         (r"xox[baprs]-[0-9]{10,}-[a-zA-Z0-9]{24,}", "slack_token", Severity.HIGH),
@@ -229,12 +269,6 @@ class SecretDetector(BaseRule):
         # ===========================================
         # Firebase
         (r"AAAA[A-Za-z0-9_-]{7}:[A-Za-z0-9_-]{140}", "firebase_cloud_messaging", Severity.HIGH),
-        (r"[a-zA-Z0-9_-]{1,253}\.firebaseio\.com", "firebase_database_url", Severity.MEDIUM),
-        (
-            r"[a-zA-Z0-9_-]{1,253}\.firebasestorage\.googleapis\.com",
-            "firebase_storage_url",
-            Severity.MEDIUM,
-        ),
         # Supabase
         (r"sbp_[a-f0-9]{40}", "supabase_service_key", Severity.CRITICAL),
         # Note: the generic HS256 JWT header (eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9) is not
@@ -286,13 +320,7 @@ class SecretDetector(BaseRule):
         # ===========================================
         # New Relic
         (r"NRAK-[A-Z0-9]{27}", "newrelic_user_key", Severity.HIGH),
-        (r"NRJS-[a-f0-9]{19}", "newrelic_browser_key", Severity.MEDIUM),
         # Sentry
-        (
-            r"https://[a-f0-9]{32}@[a-z0-9]+\.ingest\.sentry\.io/[0-9]+",
-            "sentry_dsn",
-            Severity.MEDIUM,
-        ),
         (r"sntrys_[a-zA-Z0-9]{64}", "sentry_auth_token", Severity.HIGH),
         # ===========================================
         # CDN & Infrastructure
@@ -324,7 +352,6 @@ class SecretDetector(BaseRule):
             Severity.MEDIUM,
         ),
         # Auth0
-        (r"[a-zA-Z0-9_-]{32,253}\.auth0\.com", "auth0_domain", Severity.MEDIUM),
         # Okta
         (
             r"(?:okta|SSWS)\s*[:=]\s*['\"]?(00[a-zA-Z0-9]{40})['\"]?",
@@ -339,8 +366,6 @@ class SecretDetector(BaseRule):
         ),
         (r"-----BEGIN PGP PRIVATE KEY BLOCK-----", "pgp_private_key", Severity.CRITICAL),
         # SSH Keys
-        (r"ssh-rsa AAAA[0-9A-Za-z+/]+[=]{0,3}", "ssh_public_key", Severity.LOW),
-        (r"ssh-ed25519 AAAA[0-9A-Za-z+/]+[=]{0,3}", "ssh_public_key", Severity.LOW),
         # Database URLs (additional)
         (
             r"(?:mongodb|postgres|mysql|redis|amqp|rabbitmq)://[^'\"\s]{1,256}:[^'\"\s]{1,256}@[^'\"\s]{1,512}",
@@ -445,6 +470,21 @@ class SecretDetector(BaseRule):
         r"private|access[_-]?token|client[_-]?secret",
         re.IGNORECASE,
     )
+    _ENCRYPTION_KEY_PROPERTY_NAME = re.compile(
+        r"^(?:(?:en|de)crypt(?:ion)?)[_-]?key$",
+        re.IGNORECASE,
+    )
+    _LEGACY_SECRET_PROPERTY_NAME = re.compile(
+        r"^(?:api[_-]?key|apikey|secret[_-]?key|access[_-]?token|auth[_-]?token|"
+        r"client[_-]?secret|private[_-]?key|session(?:[_-]?(?:id|token|key))?|"
+        r"secret|token|password|passwd|pwd|"
+        r"credential(?:s|[_-]?(?:data|material))?)$",
+        re.IGNORECASE,
+    )
+    _SEMANTIC_NAME_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+    _PATH_CREDENTIAL_WORDS = frozenset(
+        {"key", "keys", "pass", "passwd", "password", "secret", "secrets", "token", "tokens"}
+    )
 
     def __init__(self, entropy_threshold: float = 3.5):
         self.entropy_threshold = entropy_threshold
@@ -454,95 +494,346 @@ class SecretDetector(BaseRule):
         ir: IntermediateRepresentation,
         context: AnalysisContext,
     ) -> Iterator[RuleResult]:
-        """Match secrets in IR."""
+        """Match secrets after exact provider/public span partitioning."""
+        static_analysis = public_static_analysis(ir, context)
+        if not static_analysis.source_binding_valid:
+            return
+        source_view = source_bound_ir_view(ir, context, analysis=static_analysis)
+        if source_view is None:
+            return
+        contextual_public = dict(static_analysis.contextual_literal_matches)
         emitted_occurrences: set[tuple[str, int]] = set()
-        entropy_candidates = []
+        emitted_transformed_entropy_occurrences: set[tuple[str, int, int, int]] = set()
+        structured_assignment_ranges: set[tuple[int, int]] = set()
+        entropy_candidates: list[tuple[str, _SecretStringCandidate, int, bool]] = []
+        string_candidates: list[_SecretStringCandidate] = []
+        seen_literal_keys: set[tuple[int, int, str]] = set()
+        atob_source_signatures = frozenset(
+            (candidate.encoded_value, candidate.literal_keys)
+            for candidate in static_analysis.atob_candidates
+        )
+        classified_atob_source_signatures: set[tuple[str, frozenset[tuple[int, int, str]]]] = set()
+        direct_static_candidates = {
+            key: candidate
+            for candidate in static_analysis.candidates
+            if not candidate.composed
+            for key in candidate.literal_keys
+        }
 
-        for literal in ir.string_literals:
-            value = literal.value
-
-            # Skip short strings
-            if len(value) < 8:
+        for literal in source_view.direct_string_literals:
+            value = literal.value or ""
+            literal_key = (literal.line, literal.column, value)
+            if literal_key in seen_literal_keys:
                 continue
-
-            # Skip excluded patterns
-            if self._is_excluded(value):
+            seen_literal_keys.add(literal_key)
+            if (
+                literal_key in static_analysis.suppressed_literal_keys
+                or literal_key in static_analysis.composed_direct_literal_keys
+            ):
                 continue
+            public_matches = contextual_public.get(literal_key)
+            if public_matches is None:
+                public_matches = iter_public_configuration_matches(value, context=context)
+            direct_candidate = direct_static_candidates.get(literal_key)
+            literal_provenance_is_usable = bool(
+                literal.decoded_source_provenance_version == 1
+                and literal.source_coordinate_space == "unicode_code_point"
+                and literal.source_file_hash == ir.file_hash
+                and not static_analysis.source_offsets_are_utf16
+                and context.file_hash == ir.file_hash
+                and self._literal_source_matches(literal, context.source_content)
+            )
+            string_candidates.append(
+                _SecretStringCandidate(
+                    value=value,
+                    line=literal.line,
+                    column=literal.column,
+                    ast_node_type="Literal",
+                    composed=False,
+                    public_matches=public_matches,
+                    source_start=(
+                        direct_candidate.source_start
+                        if direct_candidate is not None
+                        else literal.source_start
+                    ),
+                    source_end=(
+                        direct_candidate.source_end
+                        if direct_candidate is not None
+                        else literal.source_end
+                    ),
+                    decoded_source_spans=(
+                        direct_candidate.decoded_source_spans
+                        if direct_candidate is not None
+                        else (
+                            literal.decoded_source_spans if literal_provenance_is_usable else None
+                        )
+                    ),
+                    source_file_hash=(
+                        direct_candidate.source_file_hash
+                        if direct_candidate is not None
+                        else (literal.source_file_hash if literal_provenance_is_usable else None)
+                    ),
+                    literal_keys=frozenset({literal_key}),
+                    property_name=(
+                        direct_candidate.property_name if direct_candidate is not None else None
+                    ),
+                )
+            )
 
-            # Check known patterns (precompiled + sound required-literal prefilter)
-            provider_match = False
-            for pattern, secret_type, severity, required in self._COMPILED_SECRET_PATTERNS:
-                if required is not None and required not in value:
-                    continue
-                for match in pattern.finditer(value):
-                    provider_match = True
-                    matched_value = match.group(0)
-                    if len(match.groups()) > 0:
-                        matched_value = match.group(1)
+        for static_candidate in static_analysis.candidates:
+            if not static_candidate.composed:
+                continue
+            string_candidates.append(
+                _SecretStringCandidate(
+                    value=static_candidate.value,
+                    line=static_candidate.line,
+                    column=static_candidate.column,
+                    ast_node_type=static_candidate.ast_node_type,
+                    composed=True,
+                    public_matches=iter_public_configuration_matches(
+                        static_candidate.value,
+                        allow_legacy_storage=static_candidate.property_name
+                        in {"storageBucket", "storage_bucket"},
+                        context=context,
+                    ),
+                    source_start=static_candidate.source_start,
+                    source_end=static_candidate.source_end,
+                    decoded_source_spans=static_candidate.decoded_source_spans,
+                    source_file_hash=static_candidate.source_file_hash,
+                    literal_keys=static_candidate.literal_keys,
+                    property_name=static_candidate.property_name,
+                )
+            )
 
-                    effective_secret_type = secret_type
-                    effective_severity = severity
-                    effective_confidence = Confidence.HIGH
-                    context_override = self._session_context_override(
-                        secret_type=secret_type,
-                        literal_line=literal.line,
-                        source_content=context.source_content or "",
-                    )
-                    if context_override:
-                        effective_secret_type = context_override["value_type"]
-                        effective_severity = context_override["severity"]
-                        effective_confidence = context_override["confidence"]
+        for atob_candidate in static_analysis.atob_candidates:
+            string_candidates.append(
+                _SecretStringCandidate(
+                    value=atob_candidate.encoded_value,
+                    line=atob_candidate.line,
+                    column=atob_candidate.column,
+                    ast_node_type="CallExpression",
+                    composed=atob_candidate.composed,
+                    public_matches=iter_public_configuration_matches(
+                        atob_candidate.decoded_value,
+                        context=context,
+                    ),
+                    source_start=atob_candidate.source_start,
+                    source_end=atob_candidate.source_end,
+                    decoded_source_spans=atob_candidate.decoded_source_spans,
+                    source_file_hash=atob_candidate.source_file_hash,
+                    literal_keys=atob_candidate.literal_keys,
+                    property_name=None,
+                    analysis_value=atob_candidate.decoded_value,
+                    static_transform="atob",
+                )
+            )
 
-                    # Prevent a generic assignment matcher from duplicating this provider match on
-                    # the same line while preserving independent occurrences on other lines.
-                    emitted_occurrences.add((matched_value, literal.line))
+        for secret_candidate in string_candidates:
+            analysis_value = (
+                secret_candidate.analysis_value
+                if secret_candidate.analysis_value is not None
+                else secret_candidate.value
+            )
+            if len(analysis_value) < 8:
+                continue
+            provider_candidates = tuple(self._provider_candidates(analysis_value, context=context))
+            source_signature = (secret_candidate.value, secret_candidate.literal_keys)
+            if secret_candidate.static_transform == "atob" and (
+                provider_candidates or secret_candidate.public_matches
+            ):
+                classified_atob_source_signatures.add(source_signature)
+            excluded_spans: list[tuple[int, int]] = [
+                (provider.start, provider.end) for provider in provider_candidates
+            ]
+            excluded_spans.extend(
+                (public.start, public.end) for public in secret_candidate.public_matches
+            )
+            credential_value_spans = self._credential_query_value_spans(
+                analysis_value,
+                context=context,
+            )
 
-                    yield RuleResult(
-                        rule_id=self.id,
-                        category=self.category,
-                        severity=effective_severity,
-                        confidence=effective_confidence,
-                        title=f"Hardcoded {effective_secret_type.replace('_', ' ').title()}",
-                        description=f"Found hardcoded {effective_secret_type} in source code",
-                        extracted_value=matched_value,
-                        value_type=effective_secret_type,
-                        line=literal.line,
-                        column=literal.column + match.start(),
-                        ast_node_type="Literal",
-                        tags=["secret", effective_secret_type],
-                        metadata={
-                            "matched_text": match.group(0),
-                            "match_uses_capture_group": len(match.groups()) > 0
-                            and matched_value != match.group(0),
-                            "matched_pattern_type": secret_type,
-                            "contextual_type_override": (
-                                effective_secret_type
-                                if effective_secret_type != secret_type
-                                else None
-                            ),
-                        },
-                    )
-            if not provider_match:
-                entropy_candidates.append((value, literal))
+            # Query credentials are independently scored after subtracting stronger provider and
+            # public spans. Their complete value spans are then removed from the whole-URL
+            # residual so URL/selector exclusion cannot hide the credential or report the URL as
+            # one entropy blob.
+            protected_spans = sorted(excluded_spans)
+            protected_index = 0
+            for value_start, value_end in credential_value_spans:
+                while (
+                    protected_index < len(protected_spans)
+                    and protected_spans[protected_index][1] <= value_start
+                ):
+                    protected_index += 1
+                overlap_index = protected_index
+                relative_protected: list[tuple[int, int]] = []
+                while (
+                    overlap_index < len(protected_spans)
+                    and protected_spans[overlap_index][0] < value_end
+                ):
+                    protected_start, protected_end = protected_spans[overlap_index]
+                    overlap_start = max(value_start, protected_start)
+                    overlap_end = min(value_end, protected_end)
+                    if overlap_start < overlap_end:
+                        relative_protected.append(
+                            (overlap_start - value_start, overlap_end - value_start)
+                        )
+                    overlap_index += 1
 
-        # Scan source content for generic assignment-context patterns
-        if context.source_content:
-            for pattern, secret_type, severity, confidence in self._COMPILED_GENERIC_PATTERNS:
-                for match in pattern.finditer(context.source_content):
-                    matched_value = match.group(0)
-                    if len(match.groups()) > 0:
-                        matched_value = match.group(1)
-
-                    if self._is_excluded(matched_value):
+                query_value = analysis_value[value_start:value_end]
+                for residual, relative_offset in self._secret_residuals(
+                    query_value,
+                    relative_protected,
+                    context,
+                ):
+                    if len(residual) < 8 or self._is_excluded(
+                        residual,
+                        exact_secret_context=True,
+                        source_value_is_plaintext=secret_candidate.static_transform is None,
+                    ):
                         continue
+                    entropy_candidates.append(
+                        (
+                            residual,
+                            secret_candidate,
+                            value_start + relative_offset,
+                            True,
+                        )
+                    )
+            excluded_spans.extend(credential_value_spans)
 
-                    line = context.source_content[: match.start()].count("\n") + 1
-                    if (matched_value, line) in emitted_occurrences:
-                        continue
-                    emitted_occurrences.add((matched_value, line))
-                    line_start = context.source_content.rfind("\n", 0, match.start()) + 1
-                    column = match.start() - line_start
+            # Strong provider candidates are evaluated before any whole-value placeholder, URL,
+            # data-URI, or path exclusion. Those exclusions apply only to remaining candidates.
+            for provider in provider_candidates:
+                effective_secret_type = provider.value_type
+                effective_severity = provider.severity
+                effective_confidence = Confidence.HIGH
+                context_override = self._session_context_override(
+                    secret_type=provider.value_type,
+                    literal_line=secret_candidate.line,
+                    source_content=context.source_content or "",
+                )
+                if context_override:
+                    effective_secret_type = context_override["value_type"]
+                    effective_severity = context_override["severity"]
+                    effective_confidence = context_override["confidence"]
 
+                transformed = secret_candidate.static_transform == "atob"
+                reported_value = secret_candidate.value if transformed else provider.value
+                emitted_occurrences.add((reported_value, secret_candidate.line))
+                if transformed:
+                    resolved_start = 0
+                    resolved_end = len(reported_value)
+                    column = secret_candidate.column
+                    matched_text = reported_value
+                else:
+                    resolved_start = provider.start
+                    resolved_end = provider.end
+                    provider_column = (
+                        len(secret_candidate.value[: provider.start].encode("utf-16-le")) // 2
+                        if static_analysis.source_offsets_are_utf16
+                        else provider.start
+                    )
+                    column = (
+                        secret_candidate.column
+                        if secret_candidate.composed
+                        else secret_candidate.column + provider_column
+                    )
+                    matched_text = provider.matched_text
+                provider_metadata: dict[str, object] = {
+                    "matched_text": matched_text,
+                    "match_uses_capture_group": provider.uses_capture_group,
+                    "matched_pattern_type": provider.value_type,
+                    "contextual_type_override": (
+                        effective_secret_type
+                        if effective_secret_type != provider.value_type
+                        else None
+                    ),
+                    "static_composed": secret_candidate.composed,
+                    "resolved_match_start": resolved_start,
+                    "resolved_match_end": resolved_end,
+                }
+                if transformed:
+                    provider_metadata.update(
+                        {
+                            "static_transform": "atob",
+                            "decoded_value_length": len(analysis_value),
+                            "decoded_value_sha256": hashlib.sha256(
+                                analysis_value.encode("latin-1")
+                            ).hexdigest(),
+                            "decoded_match_length": len(provider.value),
+                            "decoded_match_sha256": hashlib.sha256(
+                                provider.value.encode("latin-1")
+                            ).hexdigest(),
+                            "transformed_match_start": provider.start,
+                            "transformed_match_end": provider.end,
+                        }
+                    )
+                provider_metadata.update(
+                    self._decoded_source_metadata(
+                        secret_candidate,
+                        value_start=resolved_start,
+                        value_end=resolved_end,
+                        file_hash=ir.file_hash,
+                    )
+                )
+                tags = ["secret", effective_secret_type]
+                if transformed:
+                    tags.extend(["encoded-source", "static-transform-atob"])
+                yield RuleResult(
+                    rule_id=self.id,
+                    category=self.category,
+                    severity=effective_severity,
+                    confidence=effective_confidence,
+                    title=f"Hardcoded {effective_secret_type.replace('_', ' ').title()}",
+                    description=f"Found hardcoded {effective_secret_type} in source code",
+                    extracted_value=reported_value,
+                    value_type=effective_secret_type,
+                    line=secret_candidate.line,
+                    column=column,
+                    ast_node_type=secret_candidate.ast_node_type,
+                    tags=tags,
+                    metadata=provider_metadata,
+                )
+
+            structured_secret = self._structured_assignment_secret(
+                secret_candidate,
+                provider_candidates=provider_candidates,
+            )
+            if structured_secret is not None:
+                secret_type, severity, confidence = structured_secret
+                if (
+                    secret_candidate.source_start is not None
+                    and secret_candidate.source_end is not None
+                    and secret_candidate.source_end > secret_candidate.source_start
+                ):
+                    structured_assignment_ranges.add(
+                        (
+                            secret_candidate.source_start,
+                            secret_candidate.source_end,
+                        )
+                    )
+                occurrence = (secret_candidate.value, secret_candidate.line)
+                if occurrence not in emitted_occurrences:
+                    emitted_occurrences.add(occurrence)
+                    structured_metadata: dict[str, object] = {
+                        "matched_text": secret_candidate.value,
+                        "match_uses_capture_group": True,
+                        "matched_pattern_type": secret_type,
+                        "contextual_type_override": None,
+                        "static_composed": True,
+                        "source_assignment_match": True,
+                        "resolved_match_start": 0,
+                        "resolved_match_end": len(secret_candidate.value),
+                    }
+                    structured_metadata.update(
+                        self._decoded_source_metadata(
+                            secret_candidate,
+                            value_start=0,
+                            value_end=len(secret_candidate.value),
+                            file_hash=ir.file_hash,
+                        )
+                    )
                     yield RuleResult(
                         rule_id=self.id,
                         category=self.category,
@@ -550,22 +841,220 @@ class SecretDetector(BaseRule):
                         confidence=confidence,
                         title=f"Hardcoded {secret_type.replace('_', ' ').title()}",
                         description=f"Found hardcoded {secret_type} in source code",
-                        extracted_value=matched_value,
+                        extracted_value=secret_candidate.value,
                         value_type=secret_type,
-                        line=line,
-                        column=column,
-                        ast_node_type="Expression",
+                        line=secret_candidate.line,
+                        column=secret_candidate.column,
+                        ast_node_type=secret_candidate.ast_node_type,
                         tags=["secret", secret_type],
-                        metadata={
-                            "matched_text": match.group(0),
-                            "match_uses_capture_group": len(match.groups()) > 0
-                            and matched_value != match.group(0),
-                            "match_column": column,
-                        },
+                        metadata=structured_metadata,
                     )
 
-        for value, literal in entropy_candidates:
-            if (value, literal.line) in emitted_occurrences:
+            if (
+                secret_candidate.static_transform is not None
+                and secret_candidate.static_transform != "atob"
+            ):
+                continue
+            for residual, offset in self._secret_residuals(
+                analysis_value,
+                excluded_spans,
+                context,
+            ):
+                if len(residual) < 8 or self._is_excluded(
+                    residual,
+                    property_name=secret_candidate.property_name,
+                    source_value_is_plaintext=secret_candidate.static_transform is None,
+                ):
+                    continue
+                entropy_candidates.append((residual, secret_candidate, offset, False))
+
+        # Scan source content for assignment context, but emit only exact residual candidates.
+        if context.source_content:
+            source_content = context.source_content
+            line_starts = [0]
+            line_starts.extend(
+                match.end() for match in re.finditer(r"\r\n|[\n\r\u2028\u2029]", source_content)
+            )
+            exact_public_ranges = static_analysis.exact_public_expression_ranges
+            for pattern, secret_type, severity, confidence in self._COMPILED_GENERIC_PATTERNS:
+                for match in pattern.finditer(source_content):
+                    capture_index = (
+                        1 if match.lastindex is not None and match.group(1) is not None else 0
+                    )
+                    matched_value = match.group(capture_index)
+                    capture_start, capture_end = match.span(capture_index)
+                    capture_coordinate_start = (
+                        len(source_content[:capture_start].encode("utf-16-le")) // 2
+                        if static_analysis.source_offsets_are_utf16
+                        else capture_start
+                    )
+                    capture_coordinate_end = (
+                        len(source_content[:capture_end].encode("utf-16-le")) // 2
+                        if static_analysis.source_offsets_are_utf16
+                        else capture_end
+                    )
+                    if any(
+                        start <= capture_coordinate_start and capture_coordinate_end <= end
+                        for start, end in exact_public_ranges
+                    ):
+                        continue
+                    if any(
+                        start <= capture_coordinate_start and capture_coordinate_end <= end
+                        for start, end in structured_assignment_ranges
+                    ):
+                        continue
+
+                    provider_candidates = tuple(
+                        self._provider_candidates(matched_value, context=context)
+                    )
+                    public_matches = iter_public_configuration_matches(
+                        matched_value,
+                        context=context,
+                    )
+                    excluded_spans = [
+                        (provider.start, provider.end) for provider in provider_candidates
+                    ]
+                    excluded_spans.extend((public.start, public.end) for public in public_matches)
+                    for provider in provider_candidates:
+                        absolute_start = capture_start + provider.start
+                        line_index = bisect_right(line_starts, absolute_start) - 1
+                        line = line_index + 1
+                        occurrence = (provider.value, line)
+                        if occurrence in emitted_occurrences:
+                            continue
+                        emitted_occurrences.add(occurrence)
+                        line_prefix = source_content[line_starts[line_index] : absolute_start]
+                        column = (
+                            len(line_prefix.encode("utf-16-le")) // 2
+                            if static_analysis.source_offsets_are_utf16
+                            else len(line_prefix)
+                        )
+                        effective_secret_type = provider.value_type
+                        effective_severity = provider.severity
+                        effective_confidence = Confidence.HIGH
+                        context_override = self._session_context_override(
+                            secret_type=provider.value_type,
+                            literal_line=line,
+                            source_content=source_content,
+                        )
+                        if context_override:
+                            effective_secret_type = context_override["value_type"]
+                            effective_severity = context_override["severity"]
+                            effective_confidence = context_override["confidence"]
+                        yield RuleResult(
+                            rule_id=self.id,
+                            category=self.category,
+                            severity=effective_severity,
+                            confidence=effective_confidence,
+                            title=(f"Hardcoded {effective_secret_type.replace('_', ' ').title()}"),
+                            description=(f"Found hardcoded {effective_secret_type} in source code"),
+                            extracted_value=provider.value,
+                            value_type=effective_secret_type,
+                            line=line,
+                            column=column,
+                            ast_node_type="Expression",
+                            tags=["secret", effective_secret_type],
+                            metadata={
+                                "matched_text": provider.matched_text,
+                                "match_uses_capture_group": provider.uses_capture_group,
+                                "matched_pattern_type": provider.value_type,
+                                "contextual_type_override": (
+                                    effective_secret_type
+                                    if effective_secret_type != provider.value_type
+                                    else None
+                                ),
+                                "source_assignment_match": True,
+                                "resolved_match_start": provider.start,
+                                "resolved_match_end": provider.end,
+                            },
+                        )
+                    for residual, offset in self._secret_residuals(
+                        matched_value,
+                        excluded_spans,
+                        context,
+                    ):
+                        if len(residual) < 8 or self._is_excluded(
+                            residual,
+                            exact_secret_context=True,
+                        ):
+                            continue
+                        absolute_start = capture_start + offset
+                        line_index = bisect_right(line_starts, absolute_start) - 1
+                        line = line_index + 1
+                        if (residual, line) in emitted_occurrences:
+                            continue
+                        emitted_occurrences.add((residual, line))
+                        line_prefix = source_content[line_starts[line_index] : absolute_start]
+                        column = (
+                            len(line_prefix.encode("utf-16-le")) // 2
+                            if static_analysis.source_offsets_are_utf16
+                            else len(line_prefix)
+                        )
+                        yield RuleResult(
+                            rule_id=self.id,
+                            category=self.category,
+                            severity=severity,
+                            confidence=confidence,
+                            title=f"Hardcoded {secret_type.replace('_', ' ').title()}",
+                            description=f"Found hardcoded {secret_type} in source code",
+                            extracted_value=residual,
+                            value_type=secret_type,
+                            line=line,
+                            column=column,
+                            ast_node_type="Expression",
+                            tags=["secret", secret_type],
+                            metadata={
+                                "matched_text": match.group(0),
+                                "match_uses_capture_group": capture_index != 0,
+                                "match_column": column,
+                                "residual_offset": offset,
+                                "source_assignment_match": True,
+                                "resolved_match_start": offset,
+                                "resolved_match_end": offset + len(residual),
+                            },
+                        )
+
+        # Resolve transformed classifications before their encoded raw candidates. This keeps a
+        # provider/public/transformed-secret replacement authoritative while allowing an otherwise
+        # unclassified source candidate to survive until occurrence-level semantic validation.
+        entropy_candidates.sort(
+            key=lambda candidate: (
+                candidate[1].static_transform is None
+                and (candidate[1].value, candidate[1].literal_keys) in atob_source_signatures
+            )
+        )
+        for value, entropy_candidate, offset, exact_secret_context in entropy_candidates:
+            transformed = entropy_candidate.static_transform == "atob"
+            reported_value = entropy_candidate.value if transformed else value
+            source_signature = (entropy_candidate.value, entropy_candidate.literal_keys)
+            raw_atob_source = not transformed and source_signature in atob_source_signatures
+            transformed_occurrence = (
+                reported_value,
+                entropy_candidate.line,
+                offset,
+                offset + len(value),
+            )
+            if transformed and exact_secret_context:
+                if transformed_occurrence in emitted_transformed_entropy_occurrences:
+                    continue
+            elif (
+                reported_value,
+                entropy_candidate.line,
+            ) in emitted_occurrences and not raw_atob_source:
+                continue
+            if raw_atob_source and source_signature in classified_atob_source_signatures:
+                continue
+            if (
+                not transformed
+                and offset == 0
+                and value == entropy_candidate.value
+                and entropy_candidate.literal_keys
+                and entropy_candidate.literal_keys <= static_analysis.eval_source_literal_keys
+            ):
+                continue
+            if match_feature_flag_key(value) is not None:
+                if transformed:
+                    classified_atob_source_signatures.add(source_signature)
                 continue
             if not self._looks_like_secret(value) or not self._is_high_quality_random(value):
                 continue
@@ -582,7 +1071,7 @@ class SecretDetector(BaseRule):
                 confidence = Confidence.HIGH
 
             tags = ["secret", "entropy"]
-            metadata: dict[str, object] = {
+            entropy_metadata: dict[str, object] = {
                 "entropy": entropy,
                 "normalized_entropy": normalized,
                 "bigram_entropy": bigram,
@@ -590,12 +1079,45 @@ class SecretDetector(BaseRule):
             }
             # Context gate: demote (never drop) high-entropy blobs on lines without secret
             # vocabulary, so real credential-context secrets rank above bland random strings.
-            if not self._line_has_secret_context(
-                self._source_line(context.source_content or "", literal.line)
+            if not exact_secret_context and not self._line_has_secret_context(
+                self._source_line(context.source_content or "", entropy_candidate.line)
             ):
                 confidence = Confidence.LOW
                 tags.append("entropy-no-context")
-                metadata["downgrade_reason"] = "no_secret_context"
+                entropy_metadata["downgrade_reason"] = "no_secret_context"
+            entropy_metadata["static_composed"] = entropy_candidate.composed
+            resolved_start = 0 if transformed else offset
+            resolved_end = len(reported_value) if transformed else offset + len(value)
+            entropy_metadata["resolved_match_start"] = resolved_start
+            entropy_metadata["resolved_match_end"] = resolved_end
+            if transformed:
+                decoded_value = entropy_candidate.analysis_value
+                if decoded_value is None:
+                    continue
+                entropy_metadata.update(
+                    {
+                        "static_transform": "atob",
+                        "decoded_value_length": len(decoded_value),
+                        "decoded_value_sha256": hashlib.sha256(
+                            decoded_value.encode("latin-1")
+                        ).hexdigest(),
+                        "decoded_match_length": len(value),
+                        "decoded_match_sha256": hashlib.sha256(value.encode("latin-1")).hexdigest(),
+                        "transformed_match_start": offset,
+                        "transformed_match_end": offset + len(value),
+                    }
+                )
+                tags.extend(["encoded-source", "static-transform-atob"])
+            entropy_metadata.update(
+                self._decoded_source_metadata(
+                    entropy_candidate,
+                    value_start=resolved_start,
+                    value_end=resolved_end,
+                    file_hash=ir.file_hash,
+                )
+            )
+            if transformed:
+                classified_atob_source_signatures.add(source_signature)
 
             yield RuleResult(
                 rule_id=self.id,
@@ -604,17 +1126,252 @@ class SecretDetector(BaseRule):
                 confidence=confidence,
                 title="Potential Hardcoded Secret",
                 description=f"High-entropy string found (entropy: {entropy:.2f}, normalized: {normalized:.2f})",
-                extracted_value=value,
+                extracted_value=reported_value,
                 value_type="potential_secret",
-                line=literal.line,
-                column=literal.column,
-                ast_node_type="Literal",
+                line=entropy_candidate.line,
+                column=(
+                    entropy_candidate.column
+                    if transformed or entropy_candidate.composed
+                    else entropy_candidate.column
+                    + (
+                        len(entropy_candidate.value[:offset].encode("utf-16-le")) // 2
+                        if static_analysis.source_offsets_are_utf16
+                        else offset
+                    )
+                ),
+                ast_node_type=entropy_candidate.ast_node_type,
                 tags=tags,
-                metadata=metadata,
+                metadata=entropy_metadata,
             )
-            emitted_occurrences.add((value, literal.line))
+            if transformed and exact_secret_context:
+                emitted_transformed_entropy_occurrences.add(transformed_occurrence)
+            else:
+                emitted_occurrences.add((reported_value, entropy_candidate.line))
 
-    def _is_excluded(self, value: str) -> bool:
+    def _structured_assignment_secret(
+        self,
+        candidate: _SecretStringCandidate,
+        *,
+        provider_candidates: tuple[_ProviderCandidate, ...],
+    ) -> tuple[str, Severity, Confidence] | None:
+        if (
+            not candidate.composed
+            or candidate.static_transform is not None
+            or not candidate.property_name
+            or provider_candidates
+            or self._is_excluded(
+                candidate.value,
+                property_name=candidate.property_name,
+            )
+        ):
+            return None
+        synthetic = f'{candidate.property_name}="{candidate.value}"'
+        for pattern, secret_type, severity, confidence in self._COMPILED_GENERIC_PATTERNS:
+            match = pattern.fullmatch(synthetic)
+            if match is None:
+                continue
+            capture_index = 1 if match.lastindex is not None and match.group(1) is not None else 0
+            if match.group(capture_index) == candidate.value:
+                return secret_type, severity, confidence
+        return None
+
+    @staticmethod
+    def _decoded_source_metadata(
+        candidate: _SecretStringCandidate,
+        *,
+        value_start: int,
+        value_end: int,
+        file_hash: str,
+    ) -> dict[str, object]:
+        metadata: dict[str, object] = {}
+        if (
+            candidate.source_start is not None
+            and candidate.source_end is not None
+            and candidate.source_end > candidate.source_start
+        ):
+            metadata["source_start"] = candidate.source_start
+            metadata["source_end"] = candidate.source_end
+        provenance = decoded_source_provenance_payload(
+            source_spans=candidate.decoded_source_spans,
+            value_start=value_start,
+            value_end=value_end,
+            file_hash=(
+                candidate.source_file_hash if candidate.source_file_hash == file_hash else None
+            ),
+        )
+        if provenance is not None:
+            metadata["decoded_source_provenance"] = provenance
+        return metadata
+
+    @staticmethod
+    def _literal_source_matches(literal: StringLiteral, source_content: str) -> bool:
+        if (
+            literal.raw is None
+            or literal.source_start is None
+            or literal.source_end is None
+            or literal.source_end > len(source_content)
+        ):
+            return False
+        if literal.context == "TemplateLiteral":
+            body_start = literal.source_start + 1
+            body_end = body_start + len(literal.raw)
+            return (
+                body_end <= literal.source_end
+                and source_content[body_start:body_end] == literal.raw
+            )
+        return source_content[literal.source_start : literal.source_end] == literal.raw
+
+    def _provider_candidates(
+        self,
+        value: str,
+        *,
+        context: AnalysisContext | None = None,
+    ) -> Iterator[_ProviderCandidate]:
+        emitted = 0
+        for pattern, secret_type, severity, required in self._COMPILED_SECRET_PATTERNS:
+            if required is not None and required not in value:
+                continue
+            for match in pattern.finditer(value):
+                if emitted >= self._MAX_PROVIDER_CANDIDATES:
+                    self._record_incomplete(
+                        context,
+                        phase="provider_match",
+                        reason="provider_candidate_cap",
+                        limit=self._MAX_PROVIDER_CANDIDATES,
+                    )
+                    return
+                capture_index = (
+                    1 if match.lastindex is not None and match.group(1) is not None else 0
+                )
+                start, end = match.span(capture_index)
+                yield _ProviderCandidate(
+                    start=start,
+                    end=end,
+                    value=match.group(capture_index),
+                    matched_text=match.group(0),
+                    value_type=secret_type,
+                    severity=severity,
+                    uses_capture_group=capture_index != 0,
+                )
+                emitted += 1
+
+    def _secret_residuals(
+        self,
+        value: str,
+        spans: list[tuple[int, int]],
+        context: AnalysisContext,
+    ) -> tuple[tuple[str, int], ...]:
+        return residuals_after_spans(
+            value,
+            spans,
+            minimum_length=8,
+            maximum_count=self._MAX_RESIDUAL_CANDIDATES,
+            on_limit=lambda: self._record_incomplete(
+                context,
+                phase="residual_partition",
+                reason="residual_candidate_cap",
+                limit=self._MAX_RESIDUAL_CANDIDATES,
+            ),
+        )
+
+    def _credential_query_value_spans(
+        self,
+        value: str,
+        *,
+        context: AnalysisContext,
+    ) -> tuple[tuple[int, int], ...]:
+        """Return bounded, complete values for shared-classifier credential query fields."""
+        query_marker = value.find("?")
+        if query_marker < 0:
+            return ()
+
+        query_start = query_marker + 1
+        scan_end = min(len(value), query_start + self._MAX_QUERY_SCAN_CHARACTERS)
+        query_end = scan_end
+        query_complete = scan_end == len(value)
+        for index in range(query_start, scan_end):
+            character = value[index]
+            if character == "#" or character.isspace() or character in "\"'`":
+                query_end = index
+                query_complete = True
+                break
+        if not query_complete:
+            self._record_incomplete(
+                context,
+                phase="query_credential_partition",
+                reason="query_scan_character_cap",
+                limit=self._MAX_QUERY_SCAN_CHARACTERS,
+            )
+
+        spans: list[tuple[int, int]] = []
+        cursor = query_start
+        field_count = 0
+        while cursor <= query_end:
+            separator = value.find("&", cursor, query_end)
+            field_end = query_end if separator < 0 else separator
+            field_complete = separator >= 0 or query_complete
+            if field_complete and field_end > cursor:
+                field_count += 1
+                if field_count > self._MAX_QUERY_FIELD_CANDIDATES:
+                    self._record_incomplete(
+                        context,
+                        phase="query_credential_partition",
+                        reason="query_field_candidate_cap",
+                        limit=self._MAX_QUERY_FIELD_CANDIDATES,
+                    )
+                    break
+                equals = value.find("=", cursor, field_end)
+                if equals > cursor:
+                    name = value[cursor:equals]
+                    if len(name) > self._MAX_QUERY_NAME_CHARACTERS:
+                        self._record_incomplete(
+                            context,
+                            phase="query_credential_partition",
+                            reason="query_name_character_cap",
+                            limit=self._MAX_QUERY_NAME_CHARACTERS,
+                        )
+                    else:
+                        value_start = equals + 1
+                        if (
+                            value_start < field_end
+                            and credential_slot_for_name(name, location="query") is not None
+                        ):
+                            spans.append((value_start, field_end))
+            if separator < 0:
+                break
+            cursor = separator + 1
+        return tuple(spans)
+
+    def _record_incomplete(
+        self,
+        context: AnalysisContext | None,
+        *,
+        phase: str,
+        reason: str,
+        limit: int,
+    ) -> None:
+        if context is None:
+            return
+        event: dict[str, object] = {
+            "component": "secret_detector",
+            "rule_id": self.id,
+            "phase": phase,
+            "reason": reason,
+            "partial_results": True,
+            "limit": limit,
+        }
+        events = context.metadata.setdefault("analysis_incomplete", [])
+        if isinstance(events, list) and event not in events:
+            events.append(event)
+
+    def _is_excluded(
+        self,
+        value: str,
+        *,
+        property_name: str | None = None,
+        exact_secret_context: bool = False,
+        source_value_is_plaintext: bool = True,
+    ) -> bool:
         """Check if value matches exclusion patterns."""
         for pattern in self.EXCLUDE_PATTERNS:
             if re.match(pattern, value, re.IGNORECASE):
@@ -650,12 +1407,37 @@ class SecretDetector(BaseRule):
         if value.startswith("data:"):
             return True
 
-        # Exclude file paths
-        if value.startswith("/") and "/" in value[1:]:
-            if not any(kw in value.lower() for kw in ["secret", "key", "token", "pass"]):
+        # A root-absolute segment is still a path. Exact property/assignment context may retain
+        # opaque values; otherwise only credential vocabulary at a semantic word boundary is
+        # evidence. Unrelated vocabulary elsewhere on the source line is not evidence.
+        if value.startswith("/") and not (
+            exact_secret_context
+            or (property_name is not None and self._is_secret_property_name(property_name))
+        ):
+            if "/" not in value[1:]:
+                if not source_value_is_plaintext:
+                    return False
+                return not self._path_has_credential_word(value)
+            if not self._path_has_credential_word(value):
                 return True
 
         return False
+
+    @classmethod
+    def _is_secret_property_name(cls, property_name: str) -> bool:
+        """Return whether an exact property name denotes credential material."""
+        return (
+            credential_slot_for_name(property_name, location="property") is not None
+            or cls._ENCRYPTION_KEY_PROPERTY_NAME.fullmatch(property_name) is not None
+            or cls._LEGACY_SECRET_PROPERTY_NAME.fullmatch(property_name) is not None
+        )
+
+    @classmethod
+    def _path_has_credential_word(cls, value: str) -> bool:
+        """Match credential vocabulary only at delimiter or camel-case word boundaries."""
+        separated = cls._SEMANTIC_NAME_BOUNDARY.sub(" ", value.lstrip("/"))
+        words = {word.casefold() for word in re.split(r"[^A-Za-z0-9]+", separated) if word}
+        return bool(words & cls._PATH_CREDENTIAL_WORDS)
 
     def _session_context_override(
         self,

@@ -47,7 +47,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from bundleInspector.storage.models import Category, Finding, Report
+from bundleInspector.core.finding_semantics import is_replayable_http_finding
+from bundleInspector.storage.models import Finding, Report
 
 
 def _norm(name: str) -> str:
@@ -356,7 +357,7 @@ def classify_download_surface(finding: Finding) -> dict[str, Any] | None:
     """Return a download-surface descriptor for an endpoint finding, or None if it is not a
     file-download surface. Pure and defensive."""
     try:
-        if getattr(finding, "category", None) != Category.ENDPOINT:
+        if not is_replayable_http_finding(finding):
             return None
         raw = getattr(finding, "extracted_value", "") or ""
         path, _ = _path_and_query(raw)

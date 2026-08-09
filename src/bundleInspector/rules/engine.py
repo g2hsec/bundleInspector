@@ -10,6 +10,12 @@ import structlog
 
 from bundleInspector.config import RuleConfig
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
+from bundleInspector.rules.semantic_evidence import (
+    TrustedEndpointFindingAuthority,
+    TrustedRouteFindingAuthority,
+    capture_trusted_endpoint_finding_authority,
+    capture_trusted_route_finding_authority,
+)
 from bundleInspector.storage.models import Category, Finding, IntermediateRepresentation
 
 if TYPE_CHECKING:
@@ -51,6 +57,7 @@ class RuleEngine:
         from bundleInspector.rules.detectors.domains import DomainDetector
         from bundleInspector.rules.detectors.endpoints import EndpointDetector
         from bundleInspector.rules.detectors.flags import FlagDetector
+        from bundleInspector.rules.detectors.public_config import PublicConfigDetector
         from bundleInspector.rules.detectors.routes import RouteDetector
         from bundleInspector.rules.detectors.secrets import SecretDetector
         from bundleInspector.rules.detectors.sinks import DomSinkDetector
@@ -59,6 +66,7 @@ class RuleEngine:
 
         self.register(EndpointDetector(self.config))
         self.register(SecretDetector(entropy_threshold=self.config.entropy_threshold))
+        self.register(PublicConfigDetector())
         self.register(DomainDetector())
         self.register(FlagDetector())
         self.register(DebugDetector())
@@ -107,7 +115,12 @@ class RuleEngine:
         Returns:
             List of findings
         """
+        from bundleInspector.rules.detectors.endpoints import EndpointDetector
+        from bundleInspector.rules.detectors.routes import RouteDetector
+
         findings = []
+        trusted_endpoint_finding_authorities: dict[int, TrustedEndpointFindingAuthority] = {}
+        trusted_route_finding_authorities: dict[int, TrustedRouteFindingAuthority] = {}
         if self._custom_rule_load_events:
             incomplete = context.metadata.setdefault("analysis_incomplete", [])
             if isinstance(incomplete, list):
@@ -142,6 +155,8 @@ class RuleEngine:
             # Skip rules not in enabled categories
             if rule.category not in enabled_categories:
                 continue
+            trusted_endpoint_detector = type(rule) is EndpointDetector
+            trusted_route_detector = type(rule) is RouteDetector
 
             # Obtain the result iterator. A failure constructing it (or a
             # generator raising mid-iteration) is contained to THIS rule.
@@ -179,12 +194,26 @@ class RuleEngine:
                 # detector for the file (silent detection drop).
                 try:
                     finding = rule.to_finding(result, context)
+                    endpoint_authority = (
+                        capture_trusted_endpoint_finding_authority(finding)
+                        if trusted_endpoint_detector
+                        else None
+                    )
+                    route_authority = (
+                        capture_trusted_route_finding_authority(finding)
+                        if trusted_route_detector
+                        else None
+                    )
 
                     # Mask secrets if configured
                     if self.config.mask_secrets and finding.category == Category.SECRET:
                         finding.mask_value(self.config.secret_visible_chars)
 
                     findings.append(finding)
+                    if endpoint_authority is not None:
+                        trusted_endpoint_finding_authorities[id(finding)] = endpoint_authority
+                    if route_authority is not None:
+                        trusted_route_finding_authorities[id(finding)] = route_authority
                 except Exception as e:
                     logger.warning("rule_result_error", rule_id=rule.id, error=str(e))
                     self._record_rule_execution_error(
@@ -204,6 +233,11 @@ class RuleEngine:
                 ir=ir,
                 source_content=context.source_content,
                 file_url=context.file_url,
+                analysis_metadata=context.metadata,
+                analysis_file_hash=context.file_hash,
+                trusted_endpoint_finding_authorities=trusted_endpoint_finding_authorities,
+                trusted_route_finding_authorities=trusted_route_finding_authorities,
+                analysis_context=context,
             )
 
         # Context analysis is allowed to lower confidence (for example a provider credential in

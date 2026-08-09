@@ -1,0 +1,84 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "plan_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Plan Id",
+      "type": "string"
+    },
+    "released_uncommitted_bytes": {
+      "description": "Unique union of uncommitted reservation intervals removed from this plan; this is plan-local and not the marginal decrease in global charged bytes.",
+      "minimum": 0,
+      "title": "Released Uncommitted Bytes",
+      "type": "integer"
+    },
+    "retained_committed_bytes": {
+      "description": "Unique union of this plan's committed item intervals retained durably; this is plan-local and not the family's global committed total.",
+      "minimum": 0,
+      "title": "Retained Committed Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "plan_id",
+    "released_uncommitted_bytes",
+    "retained_committed_bytes"
+  ],
+  "title": "CancelPlanView",
+  "type": "object"
+}

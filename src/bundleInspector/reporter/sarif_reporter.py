@@ -12,6 +12,13 @@ import re
 from typing import Any
 
 from bundleInspector import __version__
+from bundleInspector.core.finding_semantics import is_route_inventory_finding
+from bundleInspector.core.report_finalizer import normalize_report_completeness
+from bundleInspector.core.triage import (
+    finding_effective_risk_score,
+    finding_effective_risk_tier,
+    finding_effective_severity,
+)
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.reporter.redaction import sanitize_report_copy
 from bundleInspector.storage.models import (
@@ -48,13 +55,6 @@ class SARIFReporter(BaseReporter):
 
     def generate(self, report: Report) -> str:
         """Generate SARIF report."""
-        fingerprints = {
-            finding.id: self._stable_fingerprint(
-                finding,
-                self._result_rule_id(finding),
-            )
-            for finding in report.findings
-        }
         # DQ-O15: mask on a deep copy so masking never mutates the caller's shared Report in place.
         if self.mask_secrets:
             report = sanitize_report_copy(
@@ -62,6 +62,16 @@ class SARIFReporter(BaseReporter):
                 visible_chars=self.secret_visible_chars,
                 honor_existing_mask=False,
             )
+        else:
+            report = report.model_copy(deep=True)
+        normalize_report_completeness(report)
+        fingerprints = {
+            finding.id: self._stable_fingerprint(
+                finding,
+                self._result_rule_id(finding),
+            )
+            for finding in report.findings
+        }
         sarif = {
             "$schema": self.SARIF_SCHEMA,
             "version": self.SARIF_VERSION,
@@ -180,6 +190,42 @@ class SARIFReporter(BaseReporter):
                 "defaultConfiguration": {"level": "warning"},
                 "properties": {"category": "Security", "tags": ["upload", "file-upload", "CWE-434"]},
             },
+            {
+                "id": "JSFINDER008",
+                "name": "PublicClientConfiguration",
+                "shortDescription": {"text": "Public client configuration identified"},
+                "fullDescription": {
+                    "text": (
+                        "An intentionally client-visible provider identifier or configuration value "
+                        "was identified. It is not an authenticator by itself; verify ownership, "
+                        "provider restrictions, allowed origins, and abuse controls."
+                    )
+                },
+                "helpUri": f"{self.TOOL_INFO_URI}/docs/rules/public-configuration",
+                "defaultConfiguration": {"level": "note"},
+                "properties": {
+                    "category": "Information",
+                    "tags": ["configuration", "public-identifier"],
+                },
+            },
+            {
+                "id": "JSFINDER009",
+                "name": "ClientRouteInventory",
+                "shortDescription": {"text": "Client-side route inventory identified"},
+                "fullDescription": {
+                    "text": (
+                        "A client-side route declaration or inferred route was identified. "
+                        "This is navigation inventory and does not by itself prove that an HTTP "
+                        "request is issued or that the route is reachable."
+                    )
+                },
+                "helpUri": f"{self.TOOL_INFO_URI}/docs/rules/routes",
+                "defaultConfiguration": {"level": "note"},
+                "properties": {
+                    "category": "Information",
+                    "tags": ["route", "client-inventory"],
+                },
+            },
         ]
         defined = {rule["id"] for rule in rules}
         for finding in report.findings if report is not None else []:
@@ -277,6 +323,17 @@ class SARIFReporter(BaseReporter):
 
         return artifacts
 
+    @staticmethod
+    def _build_artifact_index(
+        report: Report,
+    ) -> dict[tuple[str, str], int | None]:
+        """Map one exact asset version to its unique SARIF artifact index."""
+        indexes: dict[tuple[str, str], int | None] = {}
+        for index, asset in enumerate(report.assets):
+            key = (asset.url, asset.content_hash)
+            indexes[key] = index if key not in indexes else None
+        return indexes
+
     def _generate_results(
         self,
         report: Report,
@@ -284,9 +341,15 @@ class SARIFReporter(BaseReporter):
     ) -> list[dict[str, Any]]:
         """Generate results (findings)."""
         results = []
+        artifact_indexes = self._build_artifact_index(report)
 
         for finding in report.findings:
-            result = self._finding_to_result(finding, report, fingerprints or {})
+            result = self._finding_to_result(
+                finding,
+                report,
+                fingerprints or {},
+                artifact_indexes,
+            )
             results.append(result)
 
         return results
@@ -296,13 +359,15 @@ class SARIFReporter(BaseReporter):
         finding: Finding,
         report: Report,
         fingerprints: dict[str, str] | None = None,
+        artifact_indexes: dict[tuple[str, str], int | None] | None = None,
     ) -> dict[str, Any]:
         """Convert a Finding to a SARIF result."""
         # Map finding type to rule ID
         rule_id = self._result_rule_id(finding)
 
         # Map severity to SARIF level
-        level = self._severity_to_level(finding.severity)
+        effective_severity = finding_effective_severity(finding)
+        level = self._severity_to_level(Severity(effective_severity))
 
         # Build the result
         result = {
@@ -311,7 +376,7 @@ class SARIFReporter(BaseReporter):
             "message": {
                 "text": finding.title,
             },
-            "locations": self._generate_locations(finding, report),
+            "locations": self._generate_locations(finding, report, artifact_indexes),
             "fingerprints": {
                 # DQ-O16: derive from STABLE content, not the per-run uuid finding.id, so SARIF
                 # baselining/dedup is deterministic across runs.
@@ -322,14 +387,21 @@ class SARIFReporter(BaseReporter):
             },
             "properties": {
                 "confidence": finding.confidence.value if finding.confidence else "medium",
-                "riskTier": finding.risk_tier.value if finding.risk_tier else "P3",
-                "riskScore": finding.risk_score,
+                "riskTier": finding_effective_risk_tier(finding) or "P3",
+                "riskScore": finding_effective_risk_score(finding),
+                "rawSeverity": finding.severity.value,
+                "rawRiskTier": finding.risk_tier.value if finding.risk_tier else None,
+                "rawRiskScore": finding.risk_score,
                 "category": finding.category.value if finding.category else "unknown",
                 "valueType": finding.value_type,
             },
         }
 
-        related_locations = self._generate_related_locations(finding, report)
+        related_locations = self._generate_related_locations(
+            finding,
+            report,
+            artifact_indexes,
+        )
         if related_locations:
             result["relatedLocations"] = related_locations
 
@@ -345,6 +417,7 @@ class SARIFReporter(BaseReporter):
         self,
         finding: Finding,
         report: Report,
+        artifact_indexes: dict[tuple[str, str], int | None] | None = None,
     ) -> list[dict[str, Any]]:
         """Generate location information for a finding."""
         locations: list[dict[str, Any]] = []
@@ -352,12 +425,14 @@ class SARIFReporter(BaseReporter):
         if not finding.evidence:
             return locations
 
-        # Get artifact index
-        artifact_index = None
-        for i, asset in enumerate(report.assets):
-            if asset.url == finding.evidence.file_url:
-                artifact_index = i
-                break
+        indexes = (
+            artifact_indexes
+            if artifact_indexes is not None
+            else self._build_artifact_index(report)
+        )
+        artifact_index = indexes.get(
+            (finding.evidence.file_url, finding.evidence.file_hash)
+        )
 
         location_uri = finding.evidence.original_file_url or finding.evidence.file_url
         start_line = (
@@ -455,6 +530,7 @@ class SARIFReporter(BaseReporter):
         self,
         finding: Finding,
         report: Report,
+        artifact_indexes: dict[tuple[str, str], int | None] | None = None,
     ) -> list[dict[str, Any]]:
         """Generate related locations for normalized bundle positions when source maps exist."""
         if not finding.evidence:
@@ -462,11 +538,14 @@ class SARIFReporter(BaseReporter):
         if not (finding.evidence.original_file_url or finding.evidence.original_line):
             return []
 
-        artifact_index = None
-        for i, asset in enumerate(report.assets):
-            if asset.url == finding.evidence.file_url:
-                artifact_index = i
-                break
+        indexes = (
+            artifact_indexes
+            if artifact_indexes is not None
+            else self._build_artifact_index(report)
+        )
+        artifact_index = indexes.get(
+            (finding.evidence.file_url, finding.evidence.file_hash)
+        )
 
         related: dict[str, Any] = {
             "id": 1,
@@ -518,6 +597,8 @@ class SARIFReporter(BaseReporter):
 
     def _get_rule_id(self, finding: Finding) -> str:
         """Map finding category to rule ID."""
+        if is_route_inventory_finding(finding):
+            return "JSFINDER009"
         category_map = {
             Category.SECRET: "JSFINDER001",
             Category.ENDPOINT: "JSFINDER002",
@@ -526,15 +607,19 @@ class SARIFReporter(BaseReporter):
             Category.DEBUG: "JSFINDER005",
             Category.SINK: "JSFINDER006",
             Category.UPLOAD: "JSFINDER007",
+            Category.CONFIG: "JSFINDER008",
         }
 
         return category_map.get(finding.category, "JSFINDER002")
 
     def _result_rule_id(self, finding: Finding) -> str:
         """Preserve built-ins while giving custom rules a distinct, stable SARIF identity."""
+        if is_route_inventory_finding(finding):
+            return "JSFINDER009"
         builtin_ids = {
             "secret-detector", "endpoint-detector", "domain-detector", "flag-detector",
             "debug-detector", "sink-detector", "taint", "upload-detector",
+            "public-config-detector", "runtime_observed_endpoint", "taint-flow-detector",
         }
         if finding.rule_id in builtin_ids:
             return self._get_rule_id(finding)

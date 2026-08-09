@@ -1,0 +1,76 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "description": "The closed set of expected error codes (doc 09 sec. 8.2).",
+      "enum": [
+        "INVALID_ARGUMENT",
+        "RESOURCE_UNAVAILABLE",
+        "CAPABILITY_DENIED",
+        "APPROVAL_REQUIRED",
+        "SCOPE_DENIED",
+        "REVISION_CONFLICT",
+        "CURSOR_INVALID",
+        "CONTEXT_UNAVAILABLE",
+        "BUDGET_EXCEEDED",
+        "RATE_LIMITED",
+        "BUSY",
+        "CANCELLED",
+        "INTERNAL_ERROR"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    },
+    "ErrorDetail": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "retryable": {
+          "title": "Retryable",
+          "type": "boolean"
+        },
+        "safe_details": {
+          "additionalProperties": true,
+          "title": "Safe Details",
+          "type": "object"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "title": "ErrorDetail",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The structured payload of an expected tool execution error (doc 09 sec. 8.2).",
+  "properties": {
+    "error": {
+      "$ref": "#/$defs/ErrorDetail"
+    },
+    "request_id": {
+      "title": "Request Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "mcp-ai-error-1",
+      "default": "mcp-ai-error-1",
+      "title": "Schema Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "error"
+  ],
+  "title": "ErrorEnvelope",
+  "type": "object"
+}

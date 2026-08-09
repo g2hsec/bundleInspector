@@ -26,6 +26,7 @@ def _finding(
     category: Category = Category.FLAG,
     value: str = "value",
     *,
+    file_hash: str | None = None,
     line: int = 10,
     value_type: str = "test",
     metadata: dict[str, object] | None = None,
@@ -39,7 +40,7 @@ def _finding(
         title=finding_id,
         evidence=Evidence(
             file_url=file_url,
-            file_hash=f"hash-{finding_id}",
+            file_hash=file_hash or f"hash:{file_url}",
             line=line,
             column=0,
             snippet="",
@@ -306,6 +307,7 @@ def test_secret_endpoint_file_cap_does_not_starve_late_file() -> None:
                 Category.ENDPOINT,
                 f"/early/{index}",
                 line=11,
+                value_type="api_endpoint",
             )
             for index in range(60)
         ],
@@ -316,6 +318,7 @@ def test_secret_endpoint_file_cap_does_not_starve_late_file() -> None:
             Category.ENDPOINT,
             "/late",
             line=11,
+            value_type="api_endpoint",
         ),
     ]
 
@@ -383,12 +386,14 @@ def test_cluster_origin_canonicalization_is_credential_free_and_shared_with_conf
         "file:///one.js",
         Category.ENDPOINT,
         "https://user:pass@EXAMPLE.com:443/alpha",
+        value_type="api_endpoint",
     )
     second = _finding(
         "second-origin",
         "file:///two.js",
         Category.ENDPOINT,
         "https://example.com/beta",
+        value_type="api_endpoint",
     )
 
     graph = Correlator().correlate([first, second])
@@ -410,12 +415,14 @@ def test_correlator_clears_stale_cluster_id_when_membership_changes() -> None:
         "file:///one.js",
         Category.ENDPOINT,
         "https://example.com/alpha",
+        value_type="api_endpoint",
     )
     second = _finding(
         "cluster-second",
         "file:///two.js",
         Category.ENDPOINT,
         "https://example.com/beta",
+        value_type="api_endpoint",
     )
     correlator = Correlator()
 

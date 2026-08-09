@@ -1,0 +1,487 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "ContractBodyField": {
+      "additionalProperties": false,
+      "description": "One body/GraphQL field: its name and inferred value type (never a literal value).",
+      "properties": {
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "value_type": {
+          "title": "Value Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value_type",
+        "evidence_ref"
+      ],
+      "title": "ContractBodyField",
+      "type": "object"
+    },
+    "ContractField": {
+      "additionalProperties": false,
+      "description": "One header/query field with an optional non-secret literal or typed credential slot.",
+      "properties": {
+        "credential_slot": {
+          "anyOf": [
+            {
+              "enum": [
+                "authorization",
+                "api_key",
+                "cookie",
+                "token",
+                "credential",
+                "signature"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credential Slot"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "required": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Required"
+        },
+        "value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Value"
+        }
+      },
+      "required": [
+        "name",
+        "evidence_ref"
+      ],
+      "title": "ContractField",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Revision-bound anchor a material claim resolves to (doc 09 sec. 5.1, MCP-AI-016).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "asset_ref": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "coordinate_space": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coordinate Space"
+        },
+        "finding_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding Id"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        },
+        "scoped_evidence_digest": {
+          "maxLength": 64,
+          "minLength": 32,
+          "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$",
+          "title": "Scoped Evidence Digest",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "scoped_evidence_digest"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "RequestContractAuth": {
+      "additionalProperties": false,
+      "description": "The auth scheme and where it sits — never the credential value itself.",
+      "properties": {
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "field_name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Field Name",
+          "type": "string"
+        },
+        "location": {
+          "enum": [
+            "header",
+            "query"
+          ],
+          "title": "Location",
+          "type": "string"
+        },
+        "scheme": {
+          "enum": [
+            "bearer",
+            "basic",
+            "digest",
+            "bearer?",
+            "apikey",
+            "cookie",
+            "token",
+            "credential",
+            "signature"
+          ],
+          "title": "Scheme",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scheme",
+        "location",
+        "field_name",
+        "evidence_ref"
+      ],
+      "title": "RequestContractAuth",
+      "type": "object"
+    },
+    "RequestContractBody": {
+      "additionalProperties": false,
+      "description": "The request body shape: kind + field names/types, never the resolved literal body.",
+      "properties": {
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "fields": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ContractBodyField"
+          },
+          "maxItems": 100,
+          "title": "Fields",
+          "type": "array"
+        },
+        "fields_truncated": {
+          "default": false,
+          "title": "Fields Truncated",
+          "type": "boolean"
+        },
+        "kind": {
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "evidence_ref"
+      ],
+      "title": "RequestContractBody",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A credential-free reconstructed request contract for one endpoint finding (doc 09 sec. 9.2).",
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "auth": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RequestContractAuth"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "body": {
+      "$ref": "#/$defs/RequestContractBody"
+    },
+    "confidence": {
+      "title": "Confidence",
+      "type": "string"
+    },
+    "content_type": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Content Type"
+    },
+    "evidence_ref": {
+      "$ref": "#/$defs/EvidenceRef"
+    },
+    "field_selector": {
+      "anyOf": [
+        {
+          "items": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 200,
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Field Selector"
+    },
+    "finding_ref": {
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Finding Ref",
+      "type": "string"
+    },
+    "headers": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ContractField"
+      },
+      "maxItems": 100,
+      "title": "Headers",
+      "type": "array"
+    },
+    "method": {
+      "title": "Method",
+      "type": "string"
+    },
+    "names_truncated": {
+      "default": false,
+      "title": "Names Truncated",
+      "type": "boolean"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Cursor"
+    },
+    "notes": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 100,
+      "title": "Notes",
+      "type": "array"
+    },
+    "notes_truncated": {
+      "default": false,
+      "title": "Notes Truncated",
+      "type": "boolean"
+    },
+    "query_params": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ContractField"
+      },
+      "maxItems": 100,
+      "title": "Query Params",
+      "type": "array"
+    },
+    "returned": {
+      "minimum": 0,
+      "title": "Returned",
+      "type": "integer"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "total": {
+      "minimum": 0,
+      "title": "Total",
+      "type": "integer"
+    },
+    "truncated": {
+      "title": "Truncated",
+      "type": "boolean"
+    },
+    "url_template": {
+      "title": "Url Template",
+      "type": "string"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "evidence_ref",
+    "finding_ref",
+    "method",
+    "url_template",
+    "confidence",
+    "body",
+    "total",
+    "returned",
+    "truncated"
+  ],
+  "title": "RequestContractView",
+  "type": "object"
+}

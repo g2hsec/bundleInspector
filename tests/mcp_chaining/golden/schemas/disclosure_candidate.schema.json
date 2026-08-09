@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One ``plan_source_disclosure`` candidate: a server-issued anchor plus clamped context.\n\nThe caller never names a byte range or path — only an opaque AEAD ``slice_anchor_id`` minted by\n``get_finding_context``, bounded context, and an optional audit purpose token\n(doc 09 sec. 9.2, VAL-038).",
+  "properties": {
+    "after": {
+      "default": 3,
+      "minimum": 0,
+      "title": "After",
+      "type": "integer"
+    },
+    "before": {
+      "default": 3,
+      "minimum": 0,
+      "title": "Before",
+      "type": "integer"
+    },
+    "max_utf8_bytes": {
+      "default": 16384,
+      "minimum": 0,
+      "title": "Max Utf8 Bytes",
+      "type": "integer"
+    },
+    "purpose_code": {
+      "anyOf": [
+        {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Purpose Code"
+    },
+    "slice_anchor_id": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "title": "Slice Anchor Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "slice_anchor_id"
+  ],
+  "title": "DisclosureCandidate",
+  "type": "object"
+}

@@ -81,6 +81,8 @@ jobs:
           $wheelPython = Join-Path $venv "Scripts/python.exe"
           $bundleCli = Join-Path $venv "Scripts/bundleInspector.exe"
           $mcpCli = Join-Path $venv "Scripts/bundleInspector-mcp.exe"
+          $mcpConfigCli = Join-Path $venv "Scripts/bundleInspector-mcp-config.exe"
+          $privilegedMcpCli = Join-Path $venv "Scripts/bundleInspector-mcp-privileged.exe"
           & $wheelPython -m pip install --upgrade "pip==26.1.2"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $wheelSpec = "$($wheel.FullName)[mcp]"
@@ -94,7 +96,19 @@ jobs:
           if (-not (Test-Path -LiteralPath $mcpCli -PathType Leaf)) {
             throw "installed bundleInspector-mcp.exe is missing"
           }
+          if (-not (Test-Path -LiteralPath $mcpConfigCli -PathType Leaf)) {
+            throw "installed bundleInspector-mcp-config.exe is missing"
+          }
+          if (-not (Test-Path -LiteralPath $privilegedMcpCli -PathType Leaf)) {
+            throw "installed bundleInspector-mcp-privileged.exe is missing"
+          }
           & $bundleCli version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $mcpConfigCli --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $privilegedMcpCli --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $wheelPython -c 'from bundleInspector.mcp_server.privileged.wire import tool_output_schema; assert isinstance(tool_output_schema("get_capabilities"), dict)'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $wheelPython -c 'from importlib.resources import files; assert files("bundleInspector.parser").joinpath("acorn_parse.js").is_file(); assert files("bundleInspector").joinpath("py.typed").is_file()'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -179,8 +193,42 @@ jobs:
                                   for item in listed.content
                                   if hasattr(item, "text")
                               ))
+                              assert listed.structuredContent == listed_payload
+                              assert listed_payload["schema_version"] == 3
+                              revision = listed_payload["revision"]
+                              assert isinstance(revision, str) and len(revision) == 64
+                              assert set(revision) <= set("0123456789abcdef")
                               public_job_id = listed_payload["jobs"][0]["job_id"]
+                              assert listed_payload["jobs"][0]["schema_version"] == 3
                               assert public_job_id != "wheel-job-1"
+                              status = await client.call_tool(
+                                  "get_job_status",
+                                  {"job_id": public_job_id},
+                              )
+                              assert not status.isError
+                              status_payload = json.loads("".join(
+                                  item.text
+                                  for item in status.content
+                                  if hasattr(item, "text")
+                              ))
+                              assert status.structuredContent == status_payload
+                              assert status_payload["schema_version"] == 3
+                              report = await client.call_tool(
+                                  "get_report_page",
+                                  {"job_id": public_job_id, "limit": 1},
+                              )
+                              assert not report.isError
+                              report_payload = json.loads("".join(
+                                  item.text
+                                  for item in report.content
+                                  if hasattr(item, "text")
+                              ))
+                              assert report.structuredContent == report_payload
+                              assert report_payload["schema_version"] == 3
+                              report_revision = report_payload["revision"]
+                              assert isinstance(report_revision, str)
+                              assert len(report_revision) == 64
+                              assert set(report_revision) <= set("0123456789abcdef")
                               templates = await client.list_resource_templates()
                               assert len(templates.resourceTemplates) == 1
                               template = templates.resourceTemplates[0]
@@ -194,8 +242,13 @@ jobs:
                               assert hasattr(content, "text")
                               assert content.mimeType == "application/json"
                               payload = json.loads(content.text)
+                              assert payload == status_payload
+                              assert payload["schema_version"] == 3
                               assert payload["job_id"] == public_job_id
-                              encoded = json.dumps(payload, sort_keys=True)
+                              encoded = json.dumps(
+                                  [listed_payload, payload, report_payload],
+                                  sort_keys=True,
+                              )
                               assert "wheel-job-1" not in encoded
                               assert "wheel-report-1" not in encoded
                               assert "WHEEL_PRIVATE_" not in encoded
@@ -216,6 +269,31 @@ jobs:
           asyncio.run(asyncio.wait_for(smoke(), timeout=30))
           '@ | & $wheelPython -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $wheelPython scripts/smoke_installed_privileged_mcp.py --entrypoint $privilegedMcpCli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  dashboard-browser:
+    name: Dashboard file browser contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install project and browser dependencies
+        run: |
+          python -m pip install --upgrade "pip==26.1.2"
+          python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev]"
+          python -m pip check
+          python -m playwright install --with-deps chromium
+      - name: Run generated dashboard from file URL
+        env:
+          BUNDLEINSPECTOR_DASHBOARD_BROWSER: "1"
+        run: >-
+          python -m pytest -q -p no:cacheprovider --tb=short
+          tests/test_reporter/test_dashboard_ui.py
 
   quality:
     name: Static, metrics, coverage, package
@@ -272,6 +350,9 @@ jobs:
           "$RUNNER_TEMP/bundleinspector-wheel/bin/python" -c 'from bundleInspector.parser.js_parser import parse_js; r=parse_js("const view: JSX.Element = <div />", language_hint="tsx"); assert r.success and not r.partial and r.parser_used == "tree-sitter-tsx"'
           "$RUNNER_TEMP/bundleinspector-wheel/bin/python" -m pip install "${wheel}[mcp]"
           "$RUNNER_TEMP/bundleinspector-wheel/bin/python" -m pip check
+          "$RUNNER_TEMP/bundleinspector-wheel/bin/bundleInspector-mcp-config" --help >/dev/null
+          "$RUNNER_TEMP/bundleinspector-wheel/bin/bundleInspector-mcp-privileged" --help >/dev/null
+          "$RUNNER_TEMP/bundleinspector-wheel/bin/python" -c 'from bundleInspector.mcp_server.privileged.wire import tool_output_schema; assert isinstance(tool_output_schema("get_capabilities"), dict)'
           "$RUNNER_TEMP/bundleinspector-wheel/bin/python" -m playwright install --with-deps chromium
           "$RUNNER_TEMP/bundleinspector-wheel/bin/python" - <<'PY'
           import asyncio
@@ -368,8 +449,46 @@ jobs:
                                   if hasattr(item, "text")
                               )
                           )
+                          assert listed.structuredContent == listed_payload
+                          assert listed_payload["schema_version"] == 3
+                          revision = listed_payload["revision"]
+                          assert isinstance(revision, str) and len(revision) == 64
+                          assert set(revision) <= set("0123456789abcdef")
                           public_job_id = listed_payload["jobs"][0]["job_id"]
+                          assert listed_payload["jobs"][0]["schema_version"] == 3
                           assert public_job_id != "wheel-job-1"
+                          status = await client.call_tool(
+                              "get_job_status",
+                              {"job_id": public_job_id},
+                          )
+                          assert not status.isError
+                          status_payload = json.loads(
+                              "".join(
+                                  item.text
+                                  for item in status.content
+                                  if hasattr(item, "text")
+                              )
+                          )
+                          assert status.structuredContent == status_payload
+                          assert status_payload["schema_version"] == 3
+                          report = await client.call_tool(
+                              "get_report_page",
+                              {"job_id": public_job_id, "limit": 1},
+                          )
+                          assert not report.isError
+                          report_payload = json.loads(
+                              "".join(
+                                  item.text
+                                  for item in report.content
+                                  if hasattr(item, "text")
+                              )
+                          )
+                          assert report.structuredContent == report_payload
+                          assert report_payload["schema_version"] == 3
+                          report_revision = report_payload["revision"]
+                          assert isinstance(report_revision, str)
+                          assert len(report_revision) == 64
+                          assert set(report_revision) <= set("0123456789abcdef")
                           templates = await client.list_resource_templates()
                           assert len(templates.resourceTemplates) == 1
                           template = templates.resourceTemplates[0]
@@ -383,8 +502,13 @@ jobs:
                           assert hasattr(content, "text")
                           assert content.mimeType == "application/json"
                           payload = json.loads(content.text)
+                          assert payload == status_payload
+                          assert payload["schema_version"] == 3
                           assert payload["job_id"] == public_job_id
-                          encoded = json.dumps(payload, sort_keys=True)
+                          encoded = json.dumps(
+                              [listed_payload, payload, report_payload],
+                              sort_keys=True,
+                          )
                           assert "wheel-job-1" not in encoded
                           assert "wheel-report-1" not in encoded
                           assert "WHEEL_PRIVATE_" not in encoded
@@ -408,6 +532,9 @@ jobs:
 
           asyncio.run(bounded_smoke())
           PY
+          "$RUNNER_TEMP/bundleinspector-wheel/bin/python" \
+            scripts/smoke_installed_privileged_mcp.py \
+            --entrypoint "$RUNNER_TEMP/bundleinspector-wheel/bin/bundleInspector-mcp-privileged"
 
   heldout-governance:
     name: Frozen held-out governance release gate

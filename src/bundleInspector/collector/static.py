@@ -12,7 +12,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from inspect import isawaitable
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -21,6 +21,7 @@ from bs4 import BeautifulSoup
 from bundleInspector.collector.base import BaseCollector
 from bundleInspector.collector.scope import ScopePolicy, normalize_url
 from bundleInspector.config import AuthConfig, CrawlerConfig
+from bundleInspector.core.dedup import DedupCache
 from bundleInspector.core.rate_limiter import RateLimiter
 from bundleInspector.core.safe_http import (
     ResponseTooLarge,
@@ -36,9 +37,99 @@ from bundleInspector.parser.lexical_context import (
     is_line_terminator,
     line_comment_end,
 )
-from bundleInspector.storage.models import JSReference, LoadMethod
+from bundleInspector.storage.models import (
+    AssetProvenance,
+    JSReference,
+    JSReferenceBodyRef,
+    LoadMethod,
+)
 
 logger = logging.getLogger(__name__)
+
+_REFERENCE_RESUME_VERSION = 2
+_LEGACY_RAW_REFERENCE_RESUME_VERSION = 1
+_REFERENCE_RESUME_VERSION_KEY = "reference_resume_version"
+_COLLECTED_REF_KEYS_KEY = "collected_js_ref_keys"
+_MAX_RESUME_REFERENCE_FIELD_LENGTH = 8192
+ReferenceBodyKind = Literal["captured_bytes", "inline_utf8"]
+ReferenceBodySink = Callable[
+    [bytes, str, ReferenceBodyKind],
+    Awaitable[JSReferenceBodyRef],
+]
+
+
+def _reference_content_identity(ref: JSReference) -> str:
+    if ref.body_ref is not None:
+        kind = (
+            "captured"
+            if ref.body_ref.kind == "captured_bytes"
+            else "inline"
+        )
+        return f"{kind}:{ref.body_ref.sha256}"
+    if ref.captured_content is not None:
+        return f"captured:{hashlib.sha256(ref.captured_content).hexdigest()}"
+    if ref.inline_content is not None:
+        return f"inline:{hashlib.sha256(ref.inline_content.encode('utf-8')).hexdigest()}"
+    return "bodyless"
+
+
+def _reference_resume_identity(ref: JSReference) -> str:
+    """Return a stable resource/content/discovery-path identity for resume cursors."""
+    fields = (
+        DedupCache.resource_url_identity(ref.url),
+        _reference_content_identity(ref),
+        ref.initiator,
+        ref.load_context,
+        ref.method.value,
+    )
+    digest = hashlib.sha256()
+    for field in fields:
+        encoded = field.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return f"v1:{digest.hexdigest()}"
+
+
+def _serialize_provenance(item: AssetProvenance) -> dict[str, str]:
+    return {
+        "url": item.url,
+        "initiator": item.initiator,
+        "load_context": item.load_context,
+        "method": item.method.value,
+    }
+
+
+def _deserialize_provenance(payload: Any) -> AssetProvenance | None:
+    if not isinstance(payload, dict):
+        return None
+    url = payload.get("url")
+    if (
+        not isinstance(url, str)
+        or not url.strip()
+        or len(url.strip()) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
+        or urlparse(url.strip()).scheme not in {"http", "https"}
+    ):
+        return None
+    method_value = payload.get("method", LoadMethod.SCRIPT_TAG.value)
+    try:
+        method = LoadMethod(method_value)
+    except (TypeError, ValueError):
+        return None
+    initiator = payload.get("initiator", "")
+    load_context = payload.get("load_context", "")
+    if (
+        not isinstance(initiator, str)
+        or not isinstance(load_context, str)
+        or len(initiator) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
+        or len(load_context) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
+    ):
+        return None
+    return AssetProvenance(
+        url=url.strip(),
+        initiator=initiator,
+        load_context=load_context,
+        method=method,
+    )
 
 # Inline <script> types that hold executable JS (DQ-I01/I05). Empty/absent type defaults to JS.
 # Everything else (application/json, importmap, text/template, application/ld+json, ...) is data,
@@ -336,6 +427,13 @@ def _serialize_reference(ref: JSReference) -> dict[str, Any]:
         # DQ-I01: an inline-script ref has no fetchable URL; without round-tripping the body,
         # a resumed inline ref would try to download its synthetic URL and be lost.
         payload["inline_content"] = ref.inline_content
+    if ref.body_ref is not None:
+        payload["body_ref"] = ref.body_ref.model_dump(mode="json")
+    if ref.provenance:
+        payload["provenance"] = [
+            _serialize_provenance(item)
+            for item in ref.provenance
+        ]
     return payload
 
 
@@ -344,7 +442,12 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
     if not isinstance(payload, dict):
         return None
     url = payload.get("url")
-    if not isinstance(url, str) or not url.strip():
+    if (
+        not isinstance(url, str)
+        or not url.strip()
+        or len(url.strip()) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
+        or urlparse(url.strip()).scheme not in {"http", "https"}
+    ):
         return None
     method_value = payload.get("method", LoadMethod.SCRIPT_TAG.value)
     try:
@@ -353,6 +456,28 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
         method = LoadMethod.SCRIPT_TAG
     headers = payload.get("headers")
     inline_content = payload.get("inline_content")
+    body_ref_payload = payload.get("body_ref")
+    body_ref: JSReferenceBodyRef | None = None
+    if body_ref_payload is not None:
+        try:
+            body_ref = JSReferenceBodyRef.model_validate(body_ref_payload)
+        except (TypeError, ValueError):
+            return None
+        if isinstance(inline_content, str):
+            return None
+    provenance_payload = payload.get("provenance", [])
+    provenance = (
+        [
+            item
+            for item in (
+                _deserialize_provenance(candidate)
+                for candidate in provenance_payload
+            )
+            if item is not None
+        ]
+        if isinstance(provenance_payload, list)
+        else []
+    )
     return JSReference(
         url=url.strip(),
         initiator=payload.get("initiator", "") if isinstance(payload.get("initiator"), str) else "",
@@ -360,6 +485,8 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
         method=method,
         headers=dict(headers) if isinstance(headers, dict) else {},
         inline_content=inline_content if isinstance(inline_content, str) else None,
+        body_ref=body_ref,
+        provenance=provenance,
     )
 
 
@@ -379,13 +506,41 @@ class StaticCollector(BaseCollector):
         *,
         allow_private_ips: bool = False,
         rate_limiter: RateLimiter | None = None,
+        body_sink: ReferenceBodySink | None = None,
     ):
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
         self.allow_private_ips = allow_private_ips
         self.rate_limiter = rate_limiter
+        self._body_sink = body_sink
         self._client: httpx.AsyncClient | None = None
         self._auth_origins: set[tuple[str, str, int]] = set()
+
+    async def _seal_reference_body(self, ref: JSReference) -> JSReference:
+        """Persist a raw inline body before any resumable cursor can publish it."""
+        if ref.body_ref is not None or self._body_sink is None:
+            return ref
+        if ref.inline_content is None:
+            return ref
+        content = ref.inline_content.encode("utf-8")
+        descriptor = await self._body_sink(
+            content,
+            ref.url,
+            "inline_utf8",
+        )
+        if (
+            descriptor.kind != "inline_utf8"
+            or descriptor.plaintext_size != len(content)
+            or descriptor.sha256 != hashlib.sha256(content).hexdigest()
+        ):
+            raise ValueError("body sink returned a mismatched inline descriptor")
+        return ref.model_copy(
+            update={
+                "inline_content": None,
+                "body_ref": descriptor,
+            },
+            deep=True,
+        )
 
     async def setup(self) -> None:
         """Initialize HTTP client."""
@@ -495,18 +650,51 @@ class StaticCollector(BaseCollector):
 
         try:
             response = await self._request(url, scope)
+            if self._is_redirect_http_status(response.status_code):
+                self._record_terminal_failure(
+                    url,
+                    f"HTTP {response.status_code} redirect response was not followed",
+                    "static_redirect_not_followed",
+                    response.status_code,
+                )
+                return
             response.raise_for_status()
         except UnsafeRequestTarget as e:
             logger.warning("Blocked unsafe static request %s: %s", e.url, e.reason)
+            self._record_terminal_failure(
+                e.url,
+                e.reason,
+                "static_request_policy_blocked",
+            )
             return
         except ResponseTooLarge as e:
             logger.warning("Static response exceeded body limit for %s", e.url)
+            self._record_terminal_failure(
+                e.url,
+                "response exceeded configured decoded-body limit",
+                "static_response_too_large",
+            )
+            return
+        except httpx.TooManyRedirects:
+            logger.warning("Static request exceeded redirect limit for %s", url)
+            self._record_terminal_failure(
+                url,
+                "redirect limit exceeded",
+                "static_redirect_limit_exceeded",
+            )
             return
         except httpx.HTTPStatusError as e:
             status = e.response.status_code
             logger.warning(f"HTTP error fetching {url}: {status}")
             if self._is_transient_http_status(status):
                 self._record_retryable_failure(url, f"HTTP {status}", status)  # DQ-C06
+            else:
+                self._record_terminal_failure(
+                    url,
+                    f"HTTP {status}",
+                    "static_http_terminal",
+                    status,
+                )
             return
         except httpx.RequestError as e:
             logger.warning(f"Request error fetching {url}: {e}")
@@ -520,19 +708,24 @@ class StaticCollector(BaseCollector):
         soup = BeautifulSoup(html, "lxml")
         document_url = _response_document_url(response, url)
 
-        # Track inline script URLs found in script tags to avoid duplicates
-        seen_urls: set[str] = set()
+        # Retain distinct discovery paths even when script and preload tags name one resource.
+        seen_refs: set[str] = set()
 
         # Collect from script tags (includes inline script dynamic imports)
         async for ref in self._collect_script_tags(soup, document_url, scope):
-            seen_urls.add(ref.url)
+            ref_key = _reference_resume_identity(ref)
+            if ref_key in seen_refs:
+                continue
+            seen_refs.add(ref_key)
             yield ref
 
         # Collect from preload links
         async for ref in self._collect_preload_links(soup, document_url, scope):
-            if ref.url not in seen_urls:
-                seen_urls.add(ref.url)
-                yield ref
+            ref_key = _reference_resume_identity(ref)
+            if ref_key in seen_refs:
+                continue
+            seen_refs.add(ref_key)
+            yield ref
 
     async def _collect_script_tags(
         self,
@@ -578,13 +771,14 @@ class StaticCollector(BaseCollector):
                 if _is_inline_js_type(script.get("type")):
                     body = script.get_text()
                     if body and body.strip():
-                        yield JSReference(
+                        ref = JSReference(
                             url=self._inline_asset_url(document_url, i, body),
                             initiator=document_url,
                             load_context=document_url,
                             method=LoadMethod.INLINE,
                             inline_content=body,
                         )
+                        yield await self._seal_reference_body(ref)
 
     @staticmethod
     def _inline_asset_url(base_url: str, index: int, body: str) -> str:
@@ -689,6 +883,7 @@ class MultiPageStaticCollector(BaseCollector):
         *,
         allow_private_ips: bool = False,
         rate_limiter: RateLimiter | None = None,
+        body_sink: ReferenceBodySink | None = None,
     ):
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
@@ -697,10 +892,14 @@ class MultiPageStaticCollector(BaseCollector):
             auth_config,
             allow_private_ips=allow_private_ips,
             rate_limiter=rate_limiter,
+            body_sink=body_sink,
         )
         self._visited_urls: set[str] = set()
         self._collected_js: set[str] = set()
+        self._collected_ref_keys: set[str] = set()
+        self._legacy_url_only_collection = False
         self._pending_pages: list[tuple[str, int]] = []
+        self._pending_page_index = 0
         self._inflight_page: tuple[str, int] | None = None
         self._inflight_html: str | None = None
         self._inflight_document_url: str | None = None
@@ -710,7 +909,10 @@ class MultiPageStaticCollector(BaseCollector):
         self._inflight_links: list[str] = []
         self._inflight_link_index: int = 0
         self._inflight_links_complete: bool = False
+        self._inflight_retryable_failure = False
         self._resume_loaded = False
+        self._progress_event_count = 0
+        self._progress_published_event_count = 0
         self.on_page_complete: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
 
     async def setup(self) -> None:
@@ -730,7 +932,10 @@ class MultiPageStaticCollector(BaseCollector):
         if not self._resume_loaded:
             self._visited_urls.clear()
             self._collected_js.clear()
+            self._collected_ref_keys.clear()
+            self._legacy_url_only_collection = False
             self._pending_pages = [(url, 0)]
+            self._pending_page_index = 0
             self._inflight_page = None
             self._inflight_html = None
             self._inflight_document_url = None
@@ -740,23 +945,46 @@ class MultiPageStaticCollector(BaseCollector):
             self._inflight_links = []
             self._inflight_link_index = 0
             self._inflight_links_complete = False
-        elif not self._pending_pages and normalize_url(url) not in self._visited_urls:
+            self._inflight_retryable_failure = False
+            self._progress_event_count = 0
+            self._progress_published_event_count = 0
+        elif (
+            self._pending_page_index >= len(self._pending_pages)
+            and normalize_url(url) not in self._visited_urls
+        ):
             self._pending_pages = [(url, 0)]
+            self._pending_page_index = 0
 
         self._resume_loaded = False
         self._collector._bind_auth_origin(url)
 
-        while self._pending_pages:
-            page_url, depth = self._pending_pages.pop(0)
+        while self._pending_page_index < len(self._pending_pages):
+            if len(self._visited_urls) >= self.config.max_pages:
+                pending_count = len(self._pending_pages) - self._pending_page_index
+                self._record_cap_event(
+                    code="static_max_pages_reached",
+                    url=url,
+                    discovered=len(self._visited_urls) + pending_count,
+                    retained=len(self._visited_urls),
+                    dropped=pending_count,
+                    resumable=False,
+                )
+                await self._notify_page_complete(force=True)
+                return
+            page_url, depth = self._pending_pages[self._pending_page_index]
+            self._pending_page_index += 1
             self._inflight_page = (page_url, depth)
+            self._inflight_retryable_failure = False
             if not self._inflight_refs:
                 self._inflight_ref_index = 0
                 self._inflight_refs_complete = False
             if not self._inflight_links and not self._inflight_links_complete:
                 self._inflight_link_index = 0
-            await self._notify_page_complete()
             async for ref in self._crawl_page(page_url, scope, depth=depth):
                 yield ref
+            if self._inflight_retryable_failure:
+                await self._notify_page_complete(force=True)
+                return
             self._inflight_page = None
             self._inflight_html = None
             self._inflight_document_url = None
@@ -766,7 +994,9 @@ class MultiPageStaticCollector(BaseCollector):
             self._inflight_links = []
             self._inflight_link_index = 0
             self._inflight_links_complete = False
-            await self._notify_page_complete()
+        self._pending_pages = []
+        self._pending_page_index = 0
+        await self._notify_page_complete(force=True)
 
     def load_resume_state(self, state: dict[str, Any]) -> None:
         """Load persisted crawl state for resuming a partial multipage crawl."""
@@ -784,20 +1014,50 @@ class MultiPageStaticCollector(BaseCollector):
             for url in state.get("collected_js_urls", [])
             if isinstance(url, str) and url.strip()
         }
+        raw_resume_version = state.get(_REFERENCE_RESUME_VERSION_KEY)
+        known_resume_version = raw_resume_version == _REFERENCE_RESUME_VERSION
+        legacy_raw_resume_version = (
+            raw_resume_version == _LEGACY_RAW_REFERENCE_RESUME_VERSION
+        )
+        resume_frontier_is_trusted = (
+            known_resume_version
+            or legacy_raw_resume_version
+            or raw_resume_version is None
+        )
+        raw_ref_keys = state.get(_COLLECTED_REF_KEYS_KEY)
+        self._collected_ref_keys = {
+            key
+            for key in raw_ref_keys
+            if isinstance(key, str)
+            and re.fullmatch(r"v1:[0-9a-f]{64}", key)
+        } if (
+            (known_resume_version or legacy_raw_resume_version)
+            and isinstance(raw_ref_keys, list)
+        ) else set()
+        self._legacy_url_only_collection = raw_resume_version is None
+        if raw_resume_version is not None and not resume_frontier_is_trusted:
+            self._record_retryable_failure(
+                "",
+                "unsupported static reference resume version",
+            )
+            self._visited_urls.clear()
+            self._collected_js.clear()
         self._pending_pages = []
-        for item in state.get("pending_pages", []):
-            if not isinstance(item, dict):
-                continue
-            url = item.get("url")
-            depth = item.get("depth", 0)
-            normalized = normalize_url(url) if isinstance(url, str) else None
-            if not normalized or normalized in self._visited_urls:
-                continue
-            try:
-                page_depth = int(depth)
-            except (TypeError, ValueError):
-                page_depth = 0
-            self._pending_pages.append((normalized, page_depth))
+        self._pending_page_index = 0
+        if resume_frontier_is_trusted:
+            for item in state.get("pending_pages", []):
+                if not isinstance(item, dict):
+                    continue
+                url = item.get("url")
+                depth = item.get("depth", 0)
+                normalized = normalize_url(url) if isinstance(url, str) else None
+                if not normalized or normalized in self._visited_urls:
+                    continue
+                try:
+                    page_depth = int(depth)
+                except (TypeError, ValueError):
+                    page_depth = 0
+                self._pending_pages.append((normalized, page_depth))
         self._inflight_page = None
         self._inflight_html = None
         self._inflight_document_url = None
@@ -807,16 +1067,27 @@ class MultiPageStaticCollector(BaseCollector):
         self._inflight_links = []
         self._inflight_link_index = 0
         self._inflight_links_complete = False
-        inflight = state.get("inflight_page")
+        self._inflight_retryable_failure = False
+        inflight = (
+            state.get("inflight_page")
+            if resume_frontier_is_trusted
+            else None
+        )
         if isinstance(inflight, dict):
             inflight_url = inflight.get("url")
             inflight_depth = inflight.get("depth", 0)
             normalized = normalize_url(inflight_url) if isinstance(inflight_url, str) else None
-            if normalized and normalized not in self._visited_urls and all(page_url != normalized for page_url, _ in self._pending_pages):
+            if normalized:
                 try:
                     page_depth = int(inflight_depth)
                 except (TypeError, ValueError):
                     page_depth = 0
+                self._visited_urls.discard(normalized)
+                self._pending_pages = [
+                    item
+                    for item in self._pending_pages
+                    if item[0] != normalized
+                ]
                 self._pending_pages.insert(0, (normalized, page_depth))
                 self._inflight_page = (normalized, page_depth)
                 html_snapshot = inflight.get("html_snapshot")
@@ -825,47 +1096,99 @@ class MultiPageStaticCollector(BaseCollector):
                 document_url = inflight.get("document_url")
                 if isinstance(document_url, str):
                     self._inflight_document_url = normalize_url(document_url) or None
-                self._inflight_refs = [
-                    ref
-                    for ref in (
-                        _deserialize_reference(item)
-                        for item in inflight.get("discovered_refs", [])
-                    )
-                    if ref
-                ]
                 try:
-                    self._inflight_ref_index = max(0, int(inflight.get("next_ref_index", 0)))
-                except (TypeError, ValueError):
-                    self._inflight_ref_index = 0
-                self._inflight_refs_complete = bool(inflight.get("refs_complete"))
-                self._inflight_links = [
-                    normalized_link
-                    for normalized_link in (
-                        normalize_url(link)
-                        for link in inflight.get("discovered_links", [])
-                        if isinstance(link, str)
+                    raw_ref_index = max(
+                        0,
+                        int(inflight.get("next_ref_index", 0)),
                     )
-                    if normalized_link
-                ]
-                try:
-                    self._inflight_link_index = max(0, int(inflight.get("next_link_index", 0)))
                 except (TypeError, ValueError):
-                    self._inflight_link_index = 0
+                    raw_ref_index = 0
+                raw_inflight_refs = inflight.get("discovered_refs", [])
+                restored_ref_index = 0
+                invalid_body_descriptor = False
+                if isinstance(raw_inflight_refs, list):
+                    for position, item in enumerate(raw_inflight_refs):
+                        ref = _deserialize_reference(item)
+                        if ref is None:
+                            if (
+                                isinstance(item, dict)
+                                and item.get("body_ref") is not None
+                            ):
+                                invalid_url = item.get("url")
+                                self._record_retryable_failure(
+                                    (
+                                        invalid_url
+                                        if isinstance(invalid_url, str)
+                                        and len(invalid_url)
+                                        <= _MAX_RESUME_REFERENCE_FIELD_LENGTH
+                                        else ""
+                                    ),
+                                    (
+                                        "invalid static reference body descriptor "
+                                        "requires page replay"
+                                    ),
+                                )
+                                invalid_body_descriptor = True
+                                break
+                            continue
+                        self._inflight_refs.append(ref)
+                        if position < raw_ref_index:
+                            restored_ref_index += 1
+                self._inflight_ref_index = min(
+                    restored_ref_index,
+                    len(self._inflight_refs),
+                )
+                self._inflight_refs_complete = (
+                    bool(inflight.get("refs_complete"))
+                    and not invalid_body_descriptor
+                )
+                try:
+                    raw_link_index = max(
+                        0,
+                        int(inflight.get("next_link_index", 0)),
+                    )
+                except (TypeError, ValueError):
+                    raw_link_index = 0
+                raw_inflight_links = inflight.get("discovered_links", [])
+                restored_link_index = 0
+                if isinstance(raw_inflight_links, list):
+                    for position, link in enumerate(raw_inflight_links):
+                        if not isinstance(link, str):
+                            continue
+                        normalized_link = normalize_url(link)
+                        if not normalized_link:
+                            continue
+                        self._inflight_links.append(normalized_link)
+                        if position < raw_link_index:
+                            restored_link_index += 1
+                self._inflight_link_index = min(
+                    restored_link_index,
+                    len(self._inflight_links),
+                )
                 self._inflight_links_complete = (
                     bool(inflight.get("links_complete"))
                     or bool(self._inflight_links)
                     or self._inflight_link_index > 0
                 )
+        self._progress_event_count = 0
+        self._progress_published_event_count = 0
         self._resume_loaded = True
 
     def export_resume_state(self) -> dict[str, Any]:
         """Export the current multipage crawl state."""
+        collected_ref_keys = set(self._collected_ref_keys)
+        collected_urls = set(self._collected_js)
+        for ref in self._inflight_refs[: self._inflight_ref_index]:
+            collected_ref_keys.add(_reference_resume_identity(ref))
+            collected_urls.add(ref.url)
         state = {
+            _REFERENCE_RESUME_VERSION_KEY: _REFERENCE_RESUME_VERSION,
             "visited_urls": sorted(self._visited_urls),
-            "collected_js_urls": sorted(self._collected_js),
+            "collected_js_urls": sorted(collected_urls),
+            _COLLECTED_REF_KEYS_KEY: sorted(collected_ref_keys),
             "pending_pages": [
                 {"url": page_url, "depth": depth}
-                for page_url, depth in self._pending_pages
+                for page_url, depth in self._pending_pages[self._pending_page_index:]
             ],
         }
         if self._inflight_page:
@@ -891,13 +1214,51 @@ class MultiPageStaticCollector(BaseCollector):
             state["inflight_page"] = inflight_state
         return state
 
-    async def _notify_page_complete(self) -> None:
+    async def _notify_page_complete(self, *, force: bool = False) -> None:
         """Publish page-level crawl progress when a callback is configured."""
         if not self.on_page_complete:
+            return
+        if not force:
+            self._progress_event_count += 1
+            if self._progress_event_count & (self._progress_event_count - 1):
+                return
+        if (
+            not force
+            and self._progress_published_event_count == self._progress_event_count
+        ):
             return
         result = self.on_page_complete(self.export_resume_state())
         if isawaitable(result):
             await result
+        self._progress_published_event_count = self._progress_event_count
+
+    def _ref_was_collected(self, ref: JSReference) -> bool:
+        if _reference_resume_identity(ref) in self._collected_ref_keys:
+            return True
+        return (
+            self._legacy_url_only_collection
+            and ref.inline_content is None
+            and ref.captured_content is None
+            and ref.body_ref is None
+            and ref.url in self._collected_js
+        )
+
+    def _mark_ref_collected(self, ref: JSReference) -> None:
+        self._collected_js.add(ref.url)
+        self._collected_ref_keys.add(_reference_resume_identity(ref))
+
+    async def _yield_inflight_ref_suffix(self) -> AsyncIterator[JSReference]:
+        while self._inflight_ref_index < len(self._inflight_refs):
+            ref = await self._collector._seal_reference_body(
+                self._inflight_refs[self._inflight_ref_index]
+            )
+            self._inflight_refs[self._inflight_ref_index] = ref
+            if self._ref_was_collected(ref):
+                self._inflight_ref_index += 1
+                continue
+            yield ref
+            self._mark_ref_collected(ref)
+            self._inflight_ref_index += 1
 
     async def _crawl_page(
         self,
@@ -909,14 +1270,24 @@ class MultiPageStaticCollector(BaseCollector):
         if depth > self.config.max_depth:
             return
 
-        if len(self._visited_urls) >= self.config.max_pages:
-            return
-
         normalized = normalize_url(url)
         if normalized in self._visited_urls:
             return
 
         self._visited_urls.add(normalized)
+
+        # A persisted ref suffix is authenticated evidence. Deliver it before any optional
+        # refetch needed only to complete ref or link discovery.
+        suffix_iterator = self._yield_inflight_ref_suffix()
+        try:
+            async for ref in suffix_iterator:
+                yield ref
+        finally:
+            close = getattr(suffix_iterator, "aclose", None)
+            if callable(close):
+                result = close()
+                if isawaitable(result):
+                    await result
 
         need_page_fetch = (
             not self._inflight_refs_complete
@@ -936,22 +1307,57 @@ class MultiPageStaticCollector(BaseCollector):
 
                 try:
                     response = await self._collector._request(url, scope)
+                    if self._is_redirect_http_status(response.status_code):
+                        self._record_terminal_failure(
+                            url,
+                            f"HTTP {response.status_code} redirect response was not followed",
+                            "static_redirect_not_followed",
+                            response.status_code,
+                        )
+                        return
                     response.raise_for_status()
                 except UnsafeRequestTarget as e:
                     logger.warning("Blocked unsafe static crawl request %s: %s", e.url, e.reason)
+                    self._record_terminal_failure(
+                        e.url,
+                        e.reason,
+                        "static_request_policy_blocked",
+                    )
                     return
                 except ResponseTooLarge as e:
                     logger.warning("Static crawl response exceeded body limit for %s", e.url)
+                    self._record_terminal_failure(
+                        e.url,
+                        "response exceeded configured decoded-body limit",
+                        "static_response_too_large",
+                    )
+                    return
+                except httpx.TooManyRedirects:
+                    logger.warning("Static crawl exceeded redirect limit for %s", url)
+                    self._record_terminal_failure(
+                        url,
+                        "redirect limit exceeded",
+                        "static_redirect_limit_exceeded",
+                    )
                     return
                 except httpx.HTTPStatusError as e:
                     status = e.response.status_code
                     logger.debug(f"HTTP error crawling {url}: {status}")
                     if self._is_transient_http_status(status):
                         self._record_retryable_failure(url, f"HTTP {status}", status)  # DQ-C06
+                        self._inflight_retryable_failure = True
+                    else:
+                        self._record_terminal_failure(
+                            url,
+                            f"HTTP {status}",
+                            "static_http_terminal",
+                            status,
+                        )
                     return
                 except httpx.RequestError as e:
                     logger.debug(f"Request error crawling {url}: {e}")
                     self._record_retryable_failure(url, f"request error: {type(e).__name__}")  # DQ-C06
+                    self._inflight_retryable_failure = True
                     return
 
                 if not _response_looks_like_html(response):
@@ -964,28 +1370,34 @@ class MultiPageStaticCollector(BaseCollector):
         document_url = self._inflight_document_url or normalized or url
         if soup is not None and not self._inflight_refs_complete:
             discovered_refs: list[JSReference] = []
-            seen_page_urls: set[str] = set()
+            seen_page_refs: set[str] = set()
             async for ref in self._collector._collect_script_tags(soup, document_url, scope):
-                if ref.url in seen_page_urls:
+                ref_key = _reference_resume_identity(ref)
+                if ref_key in seen_page_refs:
                     continue
-                seen_page_urls.add(ref.url)
+                seen_page_refs.add(ref_key)
                 discovered_refs.append(ref)
             async for ref in self._collector._collect_preload_links(soup, document_url, scope):
-                if ref.url in seen_page_urls:
+                ref_key = _reference_resume_identity(ref)
+                if ref_key in seen_page_refs:
                     continue
-                seen_page_urls.add(ref.url)
+                seen_page_refs.add(ref_key)
                 discovered_refs.append(ref)
             self._inflight_refs = discovered_refs
             self._inflight_ref_index = min(self._inflight_ref_index, len(self._inflight_refs))
             self._inflight_refs_complete = True
             await self._notify_page_complete()
 
-        for ref in self._inflight_refs[self._inflight_ref_index:]:
-            if ref.url not in self._collected_js:
-                self._collected_js.add(ref.url)
+        suffix_iterator = self._yield_inflight_ref_suffix()
+        try:
+            async for ref in suffix_iterator:
                 yield ref
-            self._inflight_ref_index += 1
-            await self._notify_page_complete()
+        finally:
+            close = getattr(suffix_iterator, "aclose", None)
+            if callable(close):
+                result = close()
+                if isawaitable(result):
+                    await result
 
         # Extract page links from the same parsed HTML
         if depth < self.config.max_depth:
@@ -993,7 +1405,16 @@ class MultiPageStaticCollector(BaseCollector):
             if not self._inflight_links_complete:
                 if soup is None:
                     return
-                links = self._extract_page_links(soup, document_url, scope)[:20]
+                discovered_links = self._extract_page_links(soup, document_url, scope)
+                links = discovered_links[:20]
+                self._record_cap_event(
+                    code="static_page_link_limit",
+                    url=document_url,
+                    discovered=len(discovered_links),
+                    retained=len(links),
+                    dropped=max(0, len(discovered_links) - len(links)),
+                    resumable=False,
+                )
                 self._inflight_links = list(links)
                 self._inflight_link_index = min(self._inflight_link_index, len(self._inflight_links))
                 self._inflight_links_complete = True
@@ -1002,19 +1423,19 @@ class MultiPageStaticCollector(BaseCollector):
                 normalized_link = normalize_url(link)
                 if not normalized_link:
                     self._inflight_link_index += 1
-                    await self._notify_page_complete()
                     continue
                 if normalized_link in self._visited_urls:
                     self._inflight_link_index += 1
-                    await self._notify_page_complete()
                     continue
-                if any(normalize_url(page_url) == normalized_link for page_url, _ in self._pending_pages):
+                if any(
+                    normalize_url(page_url) == normalized_link
+                    for page_url, _ in self._pending_pages[self._pending_page_index:]
+                ):
                     self._inflight_link_index += 1
-                    await self._notify_page_complete()
                     continue
                 self._pending_pages.append((normalized_link, depth + 1))
                 self._inflight_link_index += 1
-                await self._notify_page_complete()
+            await self._notify_page_complete()
 
     def _extract_page_links(
         self,

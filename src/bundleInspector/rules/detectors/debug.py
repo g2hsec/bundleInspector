@@ -26,7 +26,7 @@ class DebugDetector(BaseRule):
     Detect debug endpoints and development artifacts.
 
     Looks for:
-    - Debug/admin endpoints
+    - Debug and diagnostic endpoints
     - Health check and metrics endpoints
     - Logging and diagnostic calls
     - Development-only code
@@ -42,8 +42,6 @@ class DebugDetector(BaseRule):
     # Use word boundary (/dev/ or /dev$) to avoid matching /devices, /developers etc.
     DEBUG_ENDPOINTS = [
         (r"^/debug(?:/|$)", "debug_endpoint", Severity.HIGH),
-        (r"^/admin(?:/|$)", "admin_endpoint", Severity.HIGH),
-        (r"^/internal(?:/|$)", "internal_endpoint", Severity.HIGH),
         # `/_` marks an underscore-prefixed (often internal) path, but framework BUILD ASSETS
         # (/_next/, /_nuxt/) are public artifacts in every Next.js/Nuxt bundle -- exclude them so a
         # scan of any such app isn't flooded with MEDIUM "hidden endpoint" false positives.
@@ -80,8 +78,12 @@ class DebugDetector(BaseRule):
         "console.dir",
         "console.table",
         "debugger",
-        "alert",
     ]
+    _SENSITIVE_LOG_TOKEN = re.compile(
+        r"(?<![a-z0-9])(?:password|passwd|pwd|token|secret|api[_-]?key|private[_-]?key|"
+        r"auth(?:orization)?|credential|session|cookie|bearer)(?![a-z0-9])",
+        re.IGNORECASE,
+    )
 
     # Development-only patterns
     DEV_PATTERNS = [
@@ -139,7 +141,7 @@ class DebugDetector(BaseRule):
                     severity=severity,
                     confidence=Confidence.HIGH,
                     title=f"Debug Endpoint: {endpoint_type.replace('_', ' ').title()}",
-                    description=f"Found debug/admin endpoint: {value}",
+                    description=f"Found debug/diagnostic endpoint: {value}",
                     extracted_value=value,
                     value_type=endpoint_type,
                     line=literal.line,
@@ -177,23 +179,6 @@ class DebugDetector(BaseRule):
                     ast_node_type="CallExpression",
                     tags=["debug", "logging"],
                 )
-
-        # Check for alert (often used for debugging)
-        if call.name == "alert":
-            yield RuleResult(
-                rule_id=self.id,
-                category=self.category,
-                severity=Severity.LOW,
-                confidence=Confidence.MEDIUM,
-                title="Alert Statement",
-                description="Found alert() call, possibly for debugging",
-                extracted_value="alert",
-                value_type="alert_call",
-                line=call.line,
-                column=call.column,
-                ast_node_type="CallExpression",
-                tags=["debug", "alert"],
-            )
 
     def _iter_nodes(self, root: Any) -> Iterator[dict[str, Any]]:
         stack = [root]
@@ -245,29 +230,18 @@ class DebugDetector(BaseRule):
 
     def _check_logged_data(self, arguments: list) -> bool:
         """Check if logged data might be sensitive."""
-        sensitive_keywords = [
-            "password",
-            "token",
-            "secret",
-            "key",
-            "auth",
-            "credential",
-            "session",
-            "cookie",
-            "bearer",
-        ]
-
         for arg in arguments:
             # Check literals
             if arg.get("type") == "Literal":
-                value = str(arg.get("value", "")).lower()
-                if any(kw in value for kw in sensitive_keywords):
+                value = str(arg.get("value", ""))
+                if self._SENSITIVE_LOG_TOKEN.search(value):
                     return True
 
             # Check identifiers
             if arg.get("type") == "Identifier":
-                name = arg.get("name", "").lower()
-                if any(kw in name for kw in sensitive_keywords):
+                name = str(arg.get("name", ""))
+                words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name)
+                if self._SENSITIVE_LOG_TOKEN.search(words):
                     return True
 
         return False

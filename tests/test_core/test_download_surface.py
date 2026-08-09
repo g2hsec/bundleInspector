@@ -48,6 +48,15 @@ def _risk(url, **kw):
     return d["primary_risk"] if d else None
 
 
+def test_client_route_inventory_is_not_a_download_request_surface():
+    assert (
+        classify_download_surface(
+            _ep("/reports/export", value_type="client_route")
+        )
+        is None
+    )
+
+
 # ---------------------------------------------------------------- FALSE-POSITIVE TRAPS (critical)
 
 @pytest.mark.parametrize("url,kw", [

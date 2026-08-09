@@ -35,6 +35,20 @@ def _make_symlink(link: Path, target: Path) -> None:
         pytest.skip(f"symbolic links are unavailable: {exc}")
 
 
+def test_atomic_bounded_read_stops_at_max_plus_one_without_rewriting(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "bounded.bin"
+    payload = b"x" * 65
+    atomic_write_bytes(target, payload)
+
+    assert atomic_module.atomic_read_bytes_bounded(target, max_bytes=65) == payload
+    with pytest.raises(atomic_module.AtomicReadLimitError):
+        atomic_module.atomic_read_bytes_bounded(target, max_bytes=64)
+
+    assert target.read_bytes() == payload
+
+
 def test_lock_shards_are_stable_across_process_hash_seeds(tmp_path: Path) -> None:
     target = tmp_path / "Case-Sensitive-Name.json"
     expected = atomic_module._lock_path(target).name
@@ -659,4 +673,134 @@ def test_post_unlink_fsync_failure_reports_committed_state(
 
     assert exc_info.value.operation == "unlink"
     assert isinstance(exc_info.value.cause, OSError)
+    assert not target.exists()
+
+
+def test_cross_parent_transaction_allows_only_direct_report_and_job_children(
+    tmp_path: Path,
+) -> None:
+    job_path = tmp_path / "job"
+    reports_path = job_path / "reports"
+    reports_path.mkdir(parents=True)
+    report = reports_path / "report.json"
+    key = job_path / ".report-head-key"
+
+    with atomic_module.atomic_file_transaction(
+        reports_path / ".report-transaction-v1",
+        include_parent_directory=True,
+    ) as transaction:
+        transaction.write_bytes(report, b"report")
+        transaction.write_bytes(key, b"key")
+        assert transaction.read_bytes(report, max_bytes=6) == b"report"
+        assert transaction.read_bytes(key, max_bytes=3) == b"key"
+        assert transaction.unlink(report)
+        assert transaction.unlink(key)
+
+    assert not report.exists()
+    assert not key.exists()
+
+
+@pytest.mark.parametrize("operation", ["read", "write", "unlink"])
+def test_cross_parent_transaction_rejects_every_non_direct_child(
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    job_path = tmp_path / "job"
+    reports_path = job_path / "reports"
+    reports_path.mkdir(parents=True)
+    rejected = (
+        tmp_path / "sibling-job" / "key",
+        tmp_path / "key",
+        reports_path / "nested" / "payload",
+        reports_path / ".." / "lexical-parent",
+    )
+
+    with atomic_module.atomic_file_transaction(
+        reports_path / ".report-transaction-v1",
+        include_parent_directory=True,
+    ) as transaction:
+        for path in rejected:
+            with pytest.raises(ValueError, match="outside its allowlisted directories"):
+                if operation == "read":
+                    transaction.read_bytes(path, max_bytes=1)
+                elif operation == "write":
+                    transaction.write_bytes(path, b"x")
+                else:
+                    transaction.unlink(path)
+
+
+def test_cross_parent_transaction_rejects_hard_link_for_all_operations(
+    tmp_path: Path,
+) -> None:
+    job_path = tmp_path / "job"
+    reports_path = job_path / "reports"
+    reports_path.mkdir(parents=True)
+    outside = tmp_path / "outside.bin"
+    target = job_path / ".report-head-key"
+    outside.write_bytes(b"outside")
+    try:
+        os.link(outside, target)
+    except OSError as exc:
+        raise AssertionError("hard-link creation failed") from exc
+
+    with atomic_module.atomic_file_transaction(
+        reports_path / ".report-transaction-v1",
+        include_parent_directory=True,
+    ) as transaction:
+        with pytest.raises(UnsafePathError):
+            transaction.read_bytes(target, max_bytes=16)
+        with pytest.raises(UnsafePathError):
+            transaction.write_bytes(target, b"replacement")
+        with pytest.raises(UnsafePathError):
+            transaction.unlink(target)
+
+    assert outside.read_bytes() == b"outside"
+    assert target.exists()
+
+
+def test_cross_parent_transaction_rejects_symbolic_link_for_all_operations(
+    tmp_path: Path,
+) -> None:
+    job_path = tmp_path / "job"
+    reports_path = job_path / "reports"
+    reports_path.mkdir(parents=True)
+    outside = tmp_path / "outside.bin"
+    target = job_path / ".report-head-key"
+    outside.write_bytes(b"outside")
+    _make_symlink(target, outside)
+
+    with atomic_module.atomic_file_transaction(
+        reports_path / ".report-transaction-v1",
+        include_parent_directory=True,
+    ) as transaction:
+        with pytest.raises(UnsafePathError):
+            transaction.read_bytes(target, max_bytes=16)
+        with pytest.raises(UnsafePathError):
+            transaction.write_bytes(target, b"replacement")
+        with pytest.raises(UnsafePathError):
+            transaction.unlink(target)
+
+    assert outside.read_bytes() == b"outside"
+
+
+def test_transaction_unlink_post_commit_failure_preserves_committed_classification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports_path = tmp_path / "job" / "reports"
+    reports_path.mkdir(parents=True)
+    target = reports_path / "stage.payload"
+    atomic_module.atomic_write_bytes(target, b"payload")
+
+    def fail_fsync(directory: Path) -> None:
+        raise OSError(errno.EIO, "injected directory fsync failure", str(directory))
+
+    monkeypatch.setattr(atomic_module, "_fsync_parent_directory", fail_fsync)
+    with atomic_module.atomic_file_transaction(
+        reports_path / ".report-transaction-v1"
+    ) as transaction:
+        with pytest.raises(AtomicCommitError, match="committed") as exc_info:
+            transaction.unlink(target)
+
+    assert exc_info.value.operation == "unlink"
     assert not target.exists()

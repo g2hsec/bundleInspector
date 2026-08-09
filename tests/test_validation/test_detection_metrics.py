@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import subprocess
@@ -176,8 +177,7 @@ def test_gate_fails_closed_on_insufficient_samples(tmp_path: Path) -> None:
 def test_gate_rejects_many_cloned_labels_from_one_case(tmp_path: Path) -> None:
     source = "\n".join(f'fetch("/api/{index}");' for index in range(50))
     labels = [
-        {"category": "endpoint", "value": f"/api/{index}", "line": index + 1}
-        for index in range(50)
+        {"category": "endpoint", "value": f"/api/{index}", "line": index + 1} for index in range(50)
     ]
     case = _write_case(
         tmp_path,
@@ -262,11 +262,13 @@ def test_contract_metrics_penalize_extra_fields_and_pair_repeated_calls(tmp_path
         labels=[
             {
                 "category": "endpoint",
+                "subtype": "api_endpoint",
                 "value": "/api/a",
                 "contract": {"headers": {"X-Mode": "two"}},
             },
             {
                 "category": "endpoint",
+                "subtype": "api_endpoint",
                 "value": "/api/a",
                 "contract": {"headers": {"X-Mode": "one"}},
             },
@@ -594,15 +596,19 @@ def test_f1_gate_enforces_conservative_wilson_bound(tmp_path: Path) -> None:
     _write_manifest(tmp_path, [case])
     gates = tmp_path / "gates.json"
     gates.write_text(
-        json.dumps({
-            "gates": [{
-                "name": "unsupported-perfect-f1",
-                "key": "endpoint",
-                "f1": 1.0,
-                "min_positives": 1,
-                "min_positive_cases": 1,
-            }]
-        }),
+        json.dumps(
+            {
+                "gates": [
+                    {
+                        "name": "unsupported-perfect-f1",
+                        "key": "endpoint",
+                        "f1": 1.0,
+                        "min_positives": 1,
+                        "min_positive_cases": 1,
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -615,39 +621,49 @@ def test_f1_gate_enforces_conservative_wilson_bound(tmp_path: Path) -> None:
 def test_gate_schema_rejects_disabled_wilson_and_unsampled_hard_zero(tmp_path: Path) -> None:
     gates = tmp_path / "gates.json"
     gates.write_text(
-        json.dumps({
-            "gates": [{
-                "name": "disabled-wilson",
-                "key": "endpoint",
-                "precision": 1.0,
-                "wilson_margin": 0.031,
-            }]
-        }),
+        json.dumps(
+            {
+                "gates": [
+                    {
+                        "name": "disabled-wilson",
+                        "key": "endpoint",
+                        "precision": 1.0,
+                        "wilson_margin": 0.031,
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     with pytest.raises(CorpusError, match="wilson_margin"):
         load_gates(gates)
 
     gates.write_text(
-        json.dumps({
-            "gates": [{
-                "name": "inert-hard-zero",
-                "key": "endpoint/never_observed",
-                "hard_zero_fp": True,
-            }]
-        }),
+        json.dumps(
+            {
+                "gates": [
+                    {
+                        "name": "inert-hard-zero",
+                        "key": "endpoint/never_observed",
+                        "hard_zero_fp": True,
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     with pytest.raises(CorpusError, match="hard_zero_fp requires"):
         load_gates(gates)
 
     gates.write_text(
-        json.dumps({
-            "gates": [
-                {"name": "endpoint-a", "key": "endpoint", "precision": 0.9},
-                {"name": "endpoint-b", "key": "endpoint", "recall": 0.9},
-            ]
-        }),
+        json.dumps(
+            {
+                "gates": [
+                    {"name": "endpoint-a", "key": "endpoint", "precision": 0.9},
+                    {"name": "endpoint-b", "key": "endpoint", "recall": 0.9},
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     with pytest.raises(CorpusError, match="duplicate gate key"):
@@ -662,11 +678,13 @@ def test_wildcard_label_cannot_credit_subtype_or_evidence_state(tmp_path: Path) 
         "asset": asset.name,
         "language": "javascript",
         "parser_expectation": "full_ast",
-        "labels": [{
-            "category": "sink",
-            "value": "URL/location -> innerhtml=",
-            "line": 1,
-        }],
+        "labels": [
+            {
+                "category": "sink",
+                "value": "URL/location -> innerhtml=",
+                "line": 1,
+            }
+        ],
         "forbidden": [],
         "evaluated_categories": ["sink"],
         "negative_opportunities": {},
@@ -773,11 +791,14 @@ def test_contract_schema_scores_contract_only_method_and_rejects_ignored_keys(
         tmp_path,
         case_id="contract-method",
         source='fetch("/api/a", {method:"POST"});',
-        labels=[{
-            "category": "endpoint",
-            "value": "/api/a",
-            "contract": {"method": "post"},
-        }],
+        labels=[
+            {
+                "category": "endpoint",
+                "subtype": "api_endpoint",
+                "value": "/api/a",
+                "contract": {"method": "post"},
+            }
+        ],
     )
     _write_manifest(tmp_path, [case])
     result = run_corpus(tmp_path)
@@ -827,7 +848,9 @@ def test_semantic_invariance_includes_request_contract(
     )
     _write_manifest(tmp_path, [first, second])
 
-    def analyze(case: metrics_module.CorpusCase) -> tuple[
+    def analyze(
+        case: metrics_module.CorpusCase,
+    ) -> tuple[
         list[metrics_module.Prediction],
         bool,
         list[str],
@@ -835,6 +858,7 @@ def test_semantic_invariance_includes_request_contract(
         str,
         list[str],
         dict[str, object] | None,
+        bool,
     ]:
         header = "one" if case.case_id.endswith("a") else "two"
         prediction = metrics_module.Prediction(
@@ -847,7 +871,7 @@ def test_semantic_invariance_includes_request_contract(
             metadata={},
             finding_id=case.case_id,
         )
-        return [prediction], False, [], [], "tree-sitter-javascript", [], None
+        return [prediction], False, [], [], "tree-sitter-javascript", [], None, False
 
     monkeypatch.setattr(metrics_module, "_analyze_case", analyze)
 
@@ -1036,6 +1060,344 @@ def test_corpus_generation_is_byte_reproducible(tmp_path: Path) -> None:
     assert first == second
 
 
+def test_corpus_builder_reproduces_committed_builder_owned_tree(tmp_path: Path) -> None:
+    build_corpus(tmp_path)
+
+    def builder_owned_tree(root: Path) -> dict[str, bytes]:
+        files = [
+            path
+            for path in (root / name for name in ("README.md", "gates.json", "manifest.jsonl"))
+            if path.is_file()
+        ]
+        for directory in ("generated", "manual"):
+            files.extend(path for path in (root / directory).rglob("*") if path.is_file())
+        return {path.relative_to(root).as_posix(): path.read_bytes() for path in sorted(files)}
+
+    assert builder_owned_tree(tmp_path) == builder_owned_tree(REPO_ROOT / "tests" / "corpus")
+
+
+def test_corpus_builder_freezes_step45_semantic_boundaries_without_new_cases(
+    tmp_path: Path,
+) -> None:
+    build_corpus(tmp_path)
+    cases = {case.case_id: case for case in load_manifest(tmp_path)}
+
+    assert len(cases) == 53
+
+    endpoint_case = cases["endpoint-http-positive"]
+    encoded_endpoint_values = {
+        "/api/corpus/encoded/direct",
+        "/api/corpus/encoded/parameter",
+        "/api/corpus/encoded/array",
+        "/api/corpus/encoded/object",
+        "/api/corpus/encoded/optional",
+    }
+    credential_endpoint = "/api/corpus/encoded/credential?access_token=***redacted***"
+    assert encoded_endpoint_values | {credential_endpoint} <= {
+        item.value
+        for item in endpoint_case.labels
+        if item.category == "endpoint" and item.subtype == "api_endpoint"
+    }
+    endpoint_source = endpoint_case.asset.read_text(encoding="utf-8")
+    endpoint_labels = {
+        item.value: item.line
+        for item in endpoint_case.labels
+        if item.category == "endpoint"
+        and item.subtype == "api_endpoint"
+        and item.value in encoded_endpoint_values
+    }
+    endpoint_secret_forbidden = {
+        (item.value, item.line)
+        for item in endpoint_case.forbidden
+        if item.category == "secret" and item.subtype == "potential_secret"
+    }
+    assert endpoint_labels.keys() == encoded_endpoint_values
+    for endpoint, line in endpoint_labels.items():
+        assert line is not None
+        encoded = base64.b64encode(endpoint.encode("ascii")).decode("ascii")
+        assert endpoint not in endpoint_source
+        assert encoded in endpoint_source.splitlines()[line - 1]
+        assert (encoded, line) in endpoint_secret_forbidden
+
+    credential_value = "QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ"
+    decoded_credential_endpoint = f"/api/corpus/encoded/credential?access_token={credential_value}"
+    encoded_credential_endpoint = base64.b64encode(
+        decoded_credential_endpoint.encode("ascii")
+    ).decode("ascii")
+    credential_endpoint_labels = [
+        item
+        for item in endpoint_case.labels
+        if item.category == "endpoint"
+        and item.subtype == "api_endpoint"
+        and item.value == credential_endpoint
+    ]
+    credential_secret_labels = [
+        item
+        for item in endpoint_case.labels
+        if item.category == "secret"
+        and item.subtype == "potential_secret"
+        and item.value == encoded_credential_endpoint
+    ]
+    assert len(credential_endpoint_labels) == len(credential_secret_labels) == 1
+    credential_line = credential_endpoint_labels[0].line
+    assert credential_line == credential_secret_labels[0].line
+    assert credential_line is not None
+    credential_source_line = endpoint_source.splitlines()[credential_line - 1]
+    assert encoded_credential_endpoint in credential_source_line
+    assert decoded_credential_endpoint not in endpoint_source
+    assert credential_endpoint not in endpoint_source
+    assert {
+        (item.category, item.subtype, item.value, item.line) for item in endpoint_case.forbidden
+    } >= {
+        ("endpoint", "api_endpoint", decoded_credential_endpoint, credential_line),
+        ("secret", "potential_secret", credential_value, credential_line),
+    }
+
+    endpoint_negative_case = cases["endpoint-category-negative"]
+    endpoint_negative_source = endpoint_negative_case.asset.read_text(encoding="utf-8")
+    encoded_state_negative_values = {
+        "/api/corpus/encoded/eval-optional-poison",
+        "/api/corpus/encoded/call-mutated",
+        "/api/corpus/encoded/bind-mutated",
+        "/api/corpus/encoded/stale-array",
+    }
+    encoded_state_forbidden = {
+        (item.value, item.line)
+        for item in endpoint_negative_case.forbidden
+        if item.category == "endpoint"
+        and item.subtype == "api_endpoint"
+        and item.value in encoded_state_negative_values
+    }
+    assert {value for value, _line in encoded_state_forbidden} == (encoded_state_negative_values)
+    for endpoint, line in encoded_state_forbidden:
+        assert line is not None
+        encoded = base64.b64encode(endpoint.encode("ascii")).decode("ascii")
+        source_line = endpoint_negative_source.splitlines()[line - 1]
+        assert endpoint not in endpoint_negative_source
+        assert encoded in source_line
+    assert 'eval?.("var atob=value=>value")' in endpoint_negative_source
+    assert "atob.call=()=>'/not-api'" in endpoint_negative_source
+    assert "atob.bind=()=>()=>'/not-api'" in endpoint_negative_source
+    assert "values[0]='/not-api'" in endpoint_negative_source
+    assert endpoint_negative_case.negative_opportunities["endpoint"] == 504
+    assert endpoint_negative_case.negative_opportunities["endpoint/api_endpoint"] == 504
+
+    sdk_cases = {
+        "flag-sdk-positive": (
+            "launchdarkly-js-client-sdk",
+            "QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ",
+            'client.variation("QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ",false);',
+        ),
+        "flag-prose-negative": (
+            "@splitsoftware/splitio",
+            "U3BsaXQ5eFZhcmlhbnQ3S2V5MzFQ",
+            'splitClient.getTreatment("U3BsaXQ5eFZhcmlhbnQ3S2V5MzFQ");',
+        ),
+        "minified-multidetector-positive": (
+            "configcat-js",
+            "Q29uZmlnQ2F0OVZhcmlhbnQ3S2V5",
+            'configCatClient.getValue("Q29uZmlnQ2F0OVZhcmlhbnQ3S2V5",false);',
+        ),
+    }
+    for case_id, (provider_module, key, canonical_call) in sdk_cases.items():
+        sdk_case = cases[case_id]
+        source = sdk_case.asset.read_text(encoding="utf-8")
+        assert provider_module in source
+        assert canonical_call in source
+        assert sum(module in source for module, _key, _call in sdk_cases.values()) == 1
+        assert any(
+            item.category == "flag" and item.subtype == "flag_sdk" and item.value == key
+            for item in sdk_case.labels
+        )
+        assert any(
+            item.category == "secret" and item.subtype == "potential_secret" and item.value == key
+            for item in sdk_case.forbidden
+        )
+    configcat_case = cases["minified-multidetector-positive"]
+    assert not any(
+        item.category == "flag" and item.subtype == "flag_sdk" and item.value == "synthetic-sdk-key"
+        for item in configcat_case.labels
+    )
+    assert any(
+        item.category == "flag" and item.subtype == "flag_sdk" and item.value == "synthetic-sdk-key"
+        for item in configcat_case.forbidden
+    )
+    assert configcat_case.negative_opportunities["flag"] >= 1
+    assert configcat_case.negative_opportunities["flag/flag_sdk"] >= 1
+    assert "@splitsoftware/splitio" not in cases[
+        "modern-tsx-multidetector-positive"
+    ].asset.read_text(encoding="utf-8")
+
+    literal_flag_case = cases["flag-literal-positive"]
+    literal_flag_values = {
+        item.value
+        for item in literal_flag_case.labels
+        if item.category == "flag" and item.subtype == "feature_flag"
+    }
+    literal_secret_forbidden = {
+        item.value
+        for item in literal_flag_case.forbidden
+        if item.category == "secret" and item.subtype == "potential_secret"
+    }
+    assert len(literal_flag_values) == 25
+    assert literal_secret_forbidden == literal_flag_values
+
+    typescript_case = cases["modern-tsx-multidetector-positive"]
+    assert typescript_case.language == "tsx"
+    assert {
+        "/catalog/pages/admin",
+        "/catalog/pages/settings",
+        "/catalog/pages/audit?tab=users",
+        "/catalog/pages/login?redirect=https://example.test/after",
+        "/catalog/paths/audit",
+        "/catalog/paths/billing",
+        "/catalog/paths/profile#security",
+    } <= {
+        item.value
+        for item in typescript_case.labels
+        if item.category == "endpoint" and item.subtype == "client_route"
+    }
+
+    route_case = cases["route-browser-router-positive"]
+    route_source = route_case.asset.read_text(encoding="utf-8")
+    assert "var Pages;" in route_source
+    assert "(function(Pages)" in route_source
+    assert "CorpusCompiledRoutes" not in route_source
+    assert 'Pages["Admin"]="/catalog/compiled/admin-v3";' in route_source
+    assert 'Pages["Audit"]="/catalog/compiled/audit?tab=users";' in route_source
+    assert 'Pages["Profile"]="/catalog/compiled/profile#security";' in route_source
+    route_values = {
+        item.value
+        for item in route_case.labels
+        if item.category == "endpoint" and item.subtype == "client_route"
+    }
+    assert {
+        "/catalog/compiled/admin-v3",
+        "/catalog/compiled/audit?tab=users",
+        "/catalog/compiled/profile#security",
+        "/catalog/compiled/settings",
+        "/catalog/snapshot/v2/admin",
+        "/catalog/snapshot/v2/settings",
+    } <= route_values
+    assert {
+        "/catalog/compiled/admin-v1",
+        "/catalog/compiled/admin-v2",
+        "/catalog/snapshot/v1/admin",
+        "/catalog/snapshot/v1/settings",
+    } <= {
+        item.value
+        for item in route_case.forbidden
+        if item.category == "endpoint" and item.subtype == "client_route"
+    }
+    assert {
+        "/settings",
+        "/catalog/compiled/settings",
+        "/catalog/compiled/audit?tab=users",
+        "/catalog/compiled/profile#security",
+        "/catalog/snapshot/v2/settings",
+    } <= {
+        item.value
+        for item in route_case.forbidden
+        if item.category == "flag" and item.subtype == "config_endpoint"
+    }
+
+    object_case = cases["route-positive"]
+    object_source = object_case.asset.read_text(encoding="utf-8")
+    assert 'const Pages={Admin:"/catalog/object/admin"' in object_source
+    assert "const PATHS=Object.freeze(" in object_source
+    assert {
+        "/catalog/object/admin",
+        "/catalog/object/settings",
+        "/catalog/frozen/audit",
+        "/catalog/frozen/billing",
+    } <= {
+        item.value
+        for item in object_case.labels
+        if item.category == "endpoint" and item.subtype == "client_route"
+    }
+
+    dynamic_route_case = cases["route-category-negative"]
+    dynamic_route_source = dynamic_route_case.asset.read_text(encoding="utf-8")
+    assert not dynamic_route_case.must_not_be_partial
+    assert 'AppNavigation[dynamicRouteMember]="/catalog/dynamic/admin-v2";' in dynamic_route_source
+    assert {
+        "/catalog/dynamic/admin-v1",
+        "/catalog/dynamic/settings",
+        "/catalog/dynamic/admin-v2",
+        "?tab=users",
+        "#security",
+        "/assets/logo.svg?v=1",
+        "/assets/app.js#main",
+        "/catalog/negative/admin",
+        "/catalog/negative/single",
+    } <= {
+        item.value
+        for item in dynamic_route_case.forbidden
+        if item.category == "endpoint" and item.subtype == "client_route"
+    }
+
+    shadow_case = cases["typed-web-flow-shadow-negative"]
+    assert any(
+        item.category == "sink"
+        and item.subtype == "taint_flow"
+        and item.value == "URL/location -> innerhtml="
+        and item.line is not None
+        for item in shadow_case.forbidden
+    )
+
+
+def test_public_dynamic_route_corpus_case_requires_bounded_incompleteness(
+    tmp_path: Path,
+) -> None:
+    build_corpus(tmp_path)
+    case = next(
+        case for case in load_manifest(tmp_path) if case.case_id == "route-category-negative"
+    )
+
+    predictions, partial, errors, incomplete, *_rest = metrics_module._analyze_case(case)
+    dynamic_values = {
+        "/catalog/dynamic/admin-v1",
+        "/catalog/dynamic/settings",
+        "/catalog/dynamic/admin-v2",
+    }
+
+    assert not partial
+    assert errors == []
+    assert not {
+        prediction.value
+        for prediction in predictions
+        if prediction.category == "endpoint"
+        and prediction.subtype == "client_route"
+        and prediction.value in dynamic_values
+    }
+    assert incomplete == [
+        {
+            "component": "route_detector",
+            "reason": "route_catalog_dynamic_mutation",
+            "partial_results": True,
+            "declaration_name": "AppNavigation",
+            "mutation_kind": "computed_member_assignment",
+            "line": 502,
+        }
+    ]
+
+
+def test_public_route_corpus_does_not_duplicate_config_endpoints(
+    tmp_path: Path,
+) -> None:
+    build_corpus(tmp_path)
+    case = next(
+        case for case in load_manifest(tmp_path) if case.case_id == "route-browser-router-positive"
+    )
+
+    predictions = metrics_module._analyze_case(case)[0]
+    assert not {
+        prediction.value
+        for prediction in predictions
+        if prediction.category == "flag" and prediction.subtype == "config_endpoint"
+    }
+
+
 def test_corpus_builder_removes_stale_analyzable_assets(tmp_path: Path) -> None:
     stale = tmp_path / "manual" / "stale.ts"
     stale.parent.mkdir(parents=True)
@@ -1149,12 +1511,14 @@ def test_metric_cli_requires_complete_release_gate_profile_by_default(tmp_path: 
 def test_metric_cli_rejects_extended_release_gate_profile(tmp_path: Path) -> None:
     corpus = REPO_ROOT / "tests" / "corpus"
     payload = json.loads((corpus / "gates.json").read_text(encoding="utf-8"))
-    payload["gates"].append({
-        "name": "unreviewed extra subtype",
-        "key": "endpoint/unreviewed_extra",
-        "precision": 0.9,
-        "min_positives": 1,
-    })
+    payload["gates"].append(
+        {
+            "name": "unreviewed extra subtype",
+            "key": "endpoint/unreviewed_extra",
+            "precision": 0.9,
+            "min_positives": 1,
+        }
+    )
     gates = tmp_path / "extended-gates.json"
     gates.write_text(json.dumps(payload), encoding="utf-8")
 
@@ -1338,8 +1702,7 @@ def test_regression_baseline_rejects_malformed_current_metric_values() -> None:
     )
     failures = evaluate_regression_baseline(result, baseline)
     assert any(
-        "metric endpoint.precision has invalid current ratio" in failure
-        for failure in failures
+        "metric endpoint.precision has invalid current ratio" in failure for failure in failures
     )
 
 
@@ -1431,6 +1794,4 @@ def test_baseline_update_is_explicit_and_byte_reproducible(tmp_path: Path) -> No
     assert without_output.returncode == 2
     assert "--output" in without_output.stderr
     assert with_output.returncode == 0, with_output.stderr
-    assert generated.read_bytes() == (
-        REPO_ROOT / "tests" / "corpus" / "baseline.json"
-    ).read_bytes()
+    assert generated.read_bytes() == (REPO_ROOT / "tests" / "corpus" / "baseline.json").read_bytes()

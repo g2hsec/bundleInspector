@@ -17,10 +17,26 @@ Design guarantees:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
-from bundleInspector.correlator.dormant import _SENSITIVE_RE, _split
+from bundleInspector.core.finding_semantics import (
+    is_replayable_http_finding,
+    is_websocket_endpoint_finding,
+)
+from bundleInspector.core.runtime_observation import (
+    HTTP_RESPONSE_EVIDENCE,
+    canonical_runtime_url_identity,
+    join_evidence_facts,
+    normalize_evidence_facts,
+)
+from bundleInspector.correlator.dormant import (
+    _SENSITIVE_RE,
+    _finding_runtime_origin,
+    _origin_host,
+    _primary_origin_contract,
+    _split,
+)
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -36,6 +52,8 @@ def surface_runtime_endpoints(
     observed_websockets: Iterable[Any] | None = None,
     config: Any | None = None,
     primary_hosts: Iterable[str] | None = None,
+    *,
+    observed_request_evidence: Mapping[Any, Iterable[str]] | None = None,
 ) -> int:
     """Append endpoint findings for first-party HTTP/WS URLs observed at runtime that are
     not already present as static endpoint findings.
@@ -51,69 +69,121 @@ def surface_runtime_endpoints(
     if not observed and not observed_websockets:
         return 0
 
-    primary = {h.lower() for h in primary_hosts} if primary_hosts else None
+    primary_origins, primary_legacy_hosts = _primary_origin_contract(primary_hosts)
+    primary_known = bool(primary_origins or primary_legacy_hosts)
 
     # Endpoints already covered by static findings, so we never duplicate. DQ-H02: keyed by verb (and
     # host for absolute findings), NOT path only -- else a static GET would suppress a runtime DELETE
     # on the same path, and a static third-party URL would suppress a first-party call. A relative
     # static finding is host-agnostic (resolves against the app origin), so it still suppresses a
     # first-party absolute runtime call of the same verb.
-    known_rel: set[tuple[str, str]] = set()  # (METHOD, path) -- relative/host-less findings
-    known_host: set[tuple[str, str, str]] = set()  # (host, METHOD, path) -- absolute findings
+    # Transport is part of the identity: route/import inventory and a static WebSocket must not
+    # suppress an observed HTTP request (or vice versa).
+    known_rel: set[tuple[str, str, str]] = set()  # (transport, METHOD, path)
+    known_host: set[tuple[str, str, str, str]] = set()  # (transport, host, METHOD, path)
     for f in findings:
-        if f.category == Category.ENDPOINT and f.extracted_value:
-            try:
-                fhost, fpath = _split(f.extracted_value)
-            except Exception:
-                continue
-            fmethod = str((f.metadata or {}).get("method") or "GET").upper()
-            if fhost:
-                known_host.add((fhost, fmethod, fpath))
+        if not f.extracted_value:
+            continue
+        if is_replayable_http_finding(f):
+            transport = "http"
+        elif is_websocket_endpoint_finding(f):
+            transport = "websocket"
+        else:
+            continue
+        try:
+            fhost, fpath = _split(f.extracted_value)
+        except Exception:
+            continue
+        fmethod = str((f.metadata or {}).get("method") or "GET").upper()
+        if fhost:
+            known_host.add((transport, fhost, fmethod, fpath))
+        else:
+            source_origin = _finding_runtime_origin(f)
+            if not source_origin and len(primary_origins) == 1:
+                source_origin = next(iter(primary_origins))
+            if source_origin:
+                known_host.add((transport, source_origin, fmethod, fpath))
             else:
-                known_rel.add((fmethod, fpath))
+                # Missing/ambiguous provenance suppresses duplicates conservatively.
+                known_rel.add((transport, fmethod, fpath))
 
     def _in_scope(host: str) -> bool:
         # Relative (host-less) or first-party only; when no primary set is known, keep the
         # relative ones and skip absolute third-party hosts to stay FP-safe.
         if not host:
             return True
-        if primary is None:
+        if not primary_known:
             return False
-        return host in primary
+        return host in primary_origins or _origin_host(host) in primary_legacy_hosts
 
     added = 0
-    seen_new: set[tuple[str, str, str]] = set()
+    seen_new: set[tuple[str, str, str, str]] = set()
 
-    def _emit(url: str, method: str, transport: str) -> None:
+    def _emit(
+        url: str,
+        method: str,
+        transport: str,
+        response_facts: frozenset[str] | None = None,
+    ) -> None:
         nonlocal added
+        canonical_url = canonical_runtime_url_identity(
+            url,
+            websocket=transport == "websocket",
+            max_length=8192,
+        )
+        if canonical_url is None:
+            return
         try:
-            host, path = _split(url)
+            host, path = _split(canonical_url)
         except Exception:
             return
         if path in ("", "/") or not _in_scope(host):
             return
         m = str(method or "GET").upper()
-        if (m, path) in known_rel or (host, m, path) in known_host or (host, m, path) in seen_new:
+        request_identity = (transport, host, m, path)
+        if (
+            (transport, m, path) in known_rel
+            or request_identity in known_host
+            or request_identity in seen_new
+        ):
             return
-        seen_new.add((host, m, path))
+
+        facts = response_facts or frozenset({"response_success"})
+        confirmed = bool(
+            facts & {"response_success", "response_redirect", "response_auth"}
+        )
+        if not confirmed and facts <= {"response_absent"}:
+            return
+        seen_new.add(request_identity)
 
         sensitive = bool(_SENSITIVE_RE.search(path))
         severity = Severity.MEDIUM if sensitive else Severity.LOW
         label = "WebSocket" if transport == "websocket" else method
+        if transport == "websocket":
+            description = (
+                "Endpoint completed a WebSocket handshake and exchanged at least one frame "
+                "but static analysis did not surface it."
+            )
+        elif confirmed:
+            description = (
+                "Endpoint returned success, redirect, or access-control evidence at runtime "
+                "but static analysis did not surface it."
+            )
+        else:
+            description = (
+                "Endpoint returned only inconclusive client, server, or legacy response "
+                "evidence at runtime and was not found statically."
+            )
         findings.append(
             Finding(
                 rule_id="runtime_observed_endpoint",
                 category=Category.ENDPOINT,
                 severity=severity,
-                confidence=Confidence.HIGH,  # we literally observed the call happen
+                confidence=Confidence.HIGH if confirmed else Confidence.MEDIUM,
                 title=f"Runtime-observed endpoint: {label} {path}",
-                description=(
-                    "Endpoint the running application called at runtime but which static "
-                    "analysis did not surface (likely a dynamically-assembled URL). Reachable "
-                    "and replayable by hand."
-                ),
-                evidence=Evidence(file_url=url, file_hash="", line=0),
-                extracted_value=url,
+                description=description,
+                evidence=Evidence(file_url=canonical_url, file_hash="", line=0),
+                extracted_value=canonical_url,
                 value_type="websocket_url" if transport == "websocket" else "api_endpoint",
                 tags=["runtime-observed", "dynamically-discovered"],
                 metadata={
@@ -122,10 +192,33 @@ def surface_runtime_endpoints(
                     "transport": transport,
                     "runtime_sensitive": sensitive,
                     "is_first_party": True,
+                    "runtime_response_evidence": sorted(facts),
                 },
             )
         )
         added += 1
+
+    normalized_evidence: dict[tuple[str, str], frozenset[str]] = {}
+    for raw_identity, raw_facts in (observed_request_evidence or {}).items():
+        if not isinstance(raw_identity, (tuple, list)):
+            continue
+        try:
+            raw_method, raw_url = raw_identity
+        except (TypeError, ValueError, RuntimeError):
+            continue
+        canonical_url = canonical_runtime_url_identity(
+            raw_url,
+            websocket=False,
+            max_length=8192,
+        )
+        facts = normalize_evidence_facts(raw_facts, allowed=HTTP_RESPONSE_EVIDENCE)
+        if canonical_url is not None and facts is not None:
+            identity = (str(raw_method or "GET").upper(), canonical_url)
+            normalized_evidence[identity] = join_evidence_facts(
+                normalized_evidence.get(identity),
+                facts,
+                allowed=HTTP_RESPONSE_EVIDENCE,
+            )
 
     for item in observed or []:
         if isinstance(item, (tuple, list)) and len(item) >= 2:
@@ -133,7 +226,19 @@ def surface_runtime_endpoints(
         else:
             method, url = "GET", item
         if isinstance(url, str) and url.strip():
-            _emit(url, method, "http")
+            canonical_url = canonical_runtime_url_identity(
+                url,
+                websocket=False,
+                max_length=8192,
+            )
+            facts = (
+                normalized_evidence.get((method, canonical_url))
+                if canonical_url is not None and observed_request_evidence is not None
+                else frozenset({"response_success"})
+            )
+            if facts is None:
+                facts = frozenset({"response_unknown"})
+            _emit(url, method, "http", facts)
 
     for url in observed_websockets or []:
         if isinstance(url, str) and url.strip():

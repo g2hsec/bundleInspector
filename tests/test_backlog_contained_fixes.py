@@ -153,11 +153,11 @@ def _secret_report() -> Report:
     )])
 
 
-def test_dqo15_html_reporter_does_not_mutate_shared_report():
-    from bundleInspector.reporter.html_reporter import HTMLReporter
+def test_dqo15_dashboard_reporter_does_not_mutate_shared_report():
+    from bundleInspector.reporter.dashboard_reporter import DashboardReporter
     report = _secret_report()
     raw = report.findings[0].extracted_value
-    HTMLReporter().generate(report)
+    DashboardReporter().generate(report)
     assert report.findings[0].extracted_value == raw  # caller's Report untouched
 
 
@@ -280,12 +280,12 @@ def test_dqo13_config_secrets_redacted():
 # ---------------------------------------------------------------- DQ-O14 non-UTF8 asset serialization
 
 def test_dqo14_non_utf8_asset_does_not_crash_reporters():
-    from bundleInspector.reporter.html_reporter import HTMLReporter
+    from bundleInspector.reporter.dashboard_reporter import DashboardReporter
     from bundleInspector.reporter.json_reporter import JSONReporter
     from bundleInspector.storage.models import JSAsset
     report = Report(assets=[JSAsset(url="f", content_hash="h", content=b"\xff\xfe not utf8")])
     JSONReporter().generate(report)   # must not raise UnicodeDecodeError
-    HTMLReporter().generate(report)
+    DashboardReporter().generate(report)
 
 
 # ---------------------------------------------------------------- DQ-O16 SARIF execution + fingerprint

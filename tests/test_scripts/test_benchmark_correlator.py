@@ -231,6 +231,18 @@ def test_fixture_builds_exact_requested_load_context_count() -> None:
 
     contexts = {finding.metadata.get("load_context") for finding in findings}
     assert contexts == {"/route/0", "/route/1", "/route/2", "/route/3"}
+    hashes_by_url: dict[str, set[str]] = {}
+    for finding in findings:
+        hashes_by_url.setdefault(finding.evidence.file_url, set()).add(
+            finding.evidence.file_hash
+        )
+    assert all(len(hashes) == 1 for hashes in hashes_by_url.values())
+    assert len({next(iter(hashes)) for hashes in hashes_by_url.values()}) == 10
+    assert all(
+        len(file_hash) == 64 and file_hash == file_hash.lower()
+        for hashes in hashes_by_url.values()
+        for file_hash in hashes
+    )
 
 
 @pytest.mark.parametrize("load_contexts", [0, 5])
@@ -249,6 +261,17 @@ def test_benchmark_reports_determinism_percentiles_and_memory() -> None:
     assert result["python_tracemalloc_peak_bytes"] > 0
     assert len(result["timings_ms"]["samples"]) == 2
     assert len(result["timings_ms"]["p95_bootstrap_95_ci"]) == 2
+
+
+def test_release_fixture_reuses_no_ephemeral_asset_list_identity() -> None:
+    result = run_benchmark(modules=80, fanout=3, load_contexts=4, runs=5, warmups=0)
+
+    assert result["edge_signature_variants"] == 1
+    assert (
+        result["edge_signature_sha256"]
+        == benchmark_correlator.SCENARIO_GATES[80].edge_sha256
+    )
+    assert result["telemetry_stable"] is True
 
 
 def test_release_gate_fails_closed_without_runs_threshold_and_telemetry() -> None:
@@ -384,6 +407,33 @@ def test_release_gate_rejects_bootstrap_interval_mutation(
     assert f"reported {field} differs from timing samples" in failures
 
 
+def test_release_gate_rejects_unknown_timing_field(
+    valid_release_result: dict[str, object],
+) -> None:
+    result = copy.deepcopy(valid_release_result)
+    timings = result["timings_ms"]
+    assert isinstance(timings, dict)
+    timings["unknown_timing_field"] = 1
+
+    assert "timings_ms has an invalid schema" in evaluate_gates(result)
+
+
+def test_release_gate_uses_recalculated_cv_for_stability_threshold(
+    valid_release_result: dict[str, object],
+) -> None:
+    result = copy.deepcopy(valid_release_result)
+    samples = [1.0] * (RELEASE_RUNS - 1) + [3.0]
+    summary = benchmark_correlator._timing_summary(samples)
+    assert summary["coefficient_of_variation"] > 0.25
+    summary["coefficient_of_variation"] = 0.2495
+    result["timings_ms"] = summary
+
+    failures = evaluate_gates(result)
+
+    assert "reported coefficient_of_variation differs from timing samples" in failures
+    assert "runner timing coefficient of variation exceeds 0.25" in failures
+
+
 def test_release_gate_rejects_nonpositive_sample_and_memory(
     valid_release_result: dict[str, object],
 ) -> None:
@@ -431,6 +481,50 @@ def test_release_gate_rejects_inconsistent_nested_telemetry(
 
     assert "telemetry.candidates differs from candidate_attempts" in failures
     assert any("pass total for cap_dropped" in failure for failure in failures)
+
+
+def test_release_gate_requires_bounded_traversal_telemetry(
+    valid_release_result: dict[str, object],
+) -> None:
+    missing = copy.deepcopy(valid_release_result)
+    missing_telemetry = missing["telemetry"]
+    assert isinstance(missing_telemetry, dict)
+    missing_telemetry.pop("traversal")
+
+    excessive = copy.deepcopy(valid_release_result)
+    excessive_telemetry = excessive["telemetry"]
+    assert isinstance(excessive_telemetry, dict)
+    traversal = excessive_telemetry["traversal"]
+    assert isinstance(traversal, dict)
+    traversal["work"] = traversal["roots"] * traversal["work_limit_per_root"] + 1
+
+    assert any(
+        "telemetry.traversal is unavailable" in failure
+        for failure in evaluate_gates(missing)
+    )
+    assert any(
+        "per-root hard bound" in failure
+        for failure in evaluate_gates(excessive)
+    )
+
+
+def test_release_gate_rejects_inconsistent_traversal_rollup(
+    valid_release_result: dict[str, object],
+) -> None:
+    result = copy.deepcopy(valid_release_result)
+    telemetry = result["telemetry"]
+    assert isinstance(telemetry, dict)
+    traversal = telemetry["traversal"]
+    assert isinstance(traversal, dict)
+    by_traversal = traversal["by_traversal"]
+    assert isinstance(by_traversal, dict)
+    first = next(iter(by_traversal.values()))
+    assert isinstance(first, dict)
+    first["work"] += 1
+
+    failures = evaluate_gates(result)
+
+    assert any("work total differs from by_traversal" in failure for failure in failures)
 
 
 @pytest.mark.parametrize(
@@ -484,6 +578,25 @@ def test_cli_rejects_baseline_without_assert_gates(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert "--baseline requires --assert-gates" in result.stderr
+
+
+def test_correlator_baseline_loader_rejects_duplicate_json_keys(
+    tmp_path: Path,
+    valid_release_suite: list[dict[str, object]],
+) -> None:
+    baseline = tmp_path / "baseline.json"
+    payload = json.dumps(
+        create_baseline_payload(valid_release_suite, _baseline_environment())
+    )
+    duplicate = payload.replace(
+        f'"runs": {RELEASE_RUNS}',
+        f'"runs": {RELEASE_RUNS - 1}, "runs": {RELEASE_RUNS}',
+        1,
+    )
+    baseline.write_text(duplicate, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="duplicate JSON key 'runs'"):
+        benchmark_correlator._load_baseline(baseline)
 
 
 @pytest.mark.parametrize(

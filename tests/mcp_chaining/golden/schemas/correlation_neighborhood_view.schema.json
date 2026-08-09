@@ -1,0 +1,456 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Revision-bound anchor a material claim resolves to (doc 09 sec. 5.1, MCP-AI-016).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "asset_ref": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "coordinate_space": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coordinate Space"
+        },
+        "finding_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding Id"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        },
+        "scoped_evidence_digest": {
+          "maxLength": 64,
+          "minLength": 32,
+          "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$",
+          "title": "Scoped Evidence Digest",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "scoped_evidence_digest"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "NeighborhoodEdge": {
+      "additionalProperties": false,
+      "description": "One typed correlation between two findings (no internal correlation metadata).",
+      "properties": {
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Confidence",
+          "type": "string"
+        },
+        "edge_id": {
+          "pattern": "^priv-correlation-[A-Za-z0-9_-]{24}$",
+          "title": "Edge Id",
+          "type": "string"
+        },
+        "edge_type": {
+          "$ref": "#/$defs/NeighborhoodEdgeType"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "reasoning": {
+          "title": "Reasoning",
+          "type": "string"
+        },
+        "source_ref": {
+          "pattern": "^priv-finding-[A-Za-z0-9_-]{24}$",
+          "title": "Source Ref",
+          "type": "string"
+        },
+        "target_ref": {
+          "pattern": "^priv-finding-[A-Za-z0-9_-]{24}$",
+          "title": "Target Ref",
+          "type": "string"
+        }
+      },
+      "required": [
+        "edge_id",
+        "evidence_ref",
+        "edge_type",
+        "source_ref",
+        "target_ref",
+        "confidence",
+        "reasoning"
+      ],
+      "title": "NeighborhoodEdge",
+      "type": "object"
+    },
+    "NeighborhoodEdgeType": {
+      "description": "The exact correlation edge vocabulary exposed to privileged clients.",
+      "enum": [
+        "same_file",
+        "import",
+        "call_chain",
+        "config",
+        "env",
+        "runtime",
+        "taint"
+      ],
+      "title": "NeighborhoodEdgeType",
+      "type": "string"
+    },
+    "NeighborhoodNode": {
+      "additionalProperties": false,
+      "description": "One finding reached in the neighborhood, with safe classification facts only.",
+      "properties": {
+        "asset_ref": {
+          "anyOf": [
+            {
+              "pattern": "^priv-asset-[A-Za-z0-9_-]{24}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "category": {
+          "enum": [
+            "endpoint",
+            "secret",
+            "config",
+            "domain",
+            "flag",
+            "debug",
+            "sink",
+            "upload"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Confidence",
+          "type": "string"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "finding_ref": {
+          "pattern": "^priv-finding-[A-Za-z0-9_-]{24}$",
+          "title": "Finding Ref",
+          "type": "string"
+        },
+        "hop": {
+          "minimum": 0,
+          "title": "Hop",
+          "type": "integer"
+        },
+        "risk_tier": {
+          "anyOf": [
+            {
+              "enum": [
+                "P0",
+                "P1",
+                "P2",
+                "P3"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Risk Tier"
+        },
+        "severity": {
+          "enum": [
+            "critical",
+            "high",
+            "medium",
+            "low",
+            "info"
+          ],
+          "title": "Severity",
+          "type": "string"
+        }
+      },
+      "required": [
+        "finding_ref",
+        "evidence_ref",
+        "category",
+        "severity",
+        "confidence",
+        "hop"
+      ],
+      "title": "NeighborhoodNode",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A bounded, deterministically ordered slice of the correlation graph (doc 09 sec. 9.2).",
+  "properties": {
+    "allowed_edge_types": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/NeighborhoodEdgeType"
+          },
+          "maxItems": 7,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Allowed Edge Types"
+    },
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "edge_count": {
+      "minimum": 0,
+      "title": "Edge Count",
+      "type": "integer"
+    },
+    "edges": {
+      "items": {
+        "$ref": "#/$defs/NeighborhoodEdge"
+      },
+      "title": "Edges",
+      "type": "array"
+    },
+    "evidence_ref": {
+      "$ref": "#/$defs/EvidenceRef"
+    },
+    "has_cycles": {
+      "title": "Has Cycles",
+      "type": "boolean"
+    },
+    "max_edges": {
+      "maximum": 400,
+      "minimum": 1,
+      "title": "Max Edges",
+      "type": "integer"
+    },
+    "max_hops": {
+      "maximum": 4,
+      "minimum": 0,
+      "title": "Max Hops",
+      "type": "integer"
+    },
+    "max_nodes": {
+      "maximum": 200,
+      "minimum": 1,
+      "title": "Max Nodes",
+      "type": "integer"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Cursor"
+    },
+    "node_count": {
+      "minimum": 0,
+      "title": "Node Count",
+      "type": "integer"
+    },
+    "nodes": {
+      "items": {
+        "$ref": "#/$defs/NeighborhoodNode"
+      },
+      "title": "Nodes",
+      "type": "array"
+    },
+    "returned": {
+      "minimum": 0,
+      "title": "Returned",
+      "type": "integer"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "seed_refs": {
+      "items": {
+        "pattern": "^priv-(?:finding|correlation|cluster)-[A-Za-z0-9_-]{24}$",
+        "type": "string"
+      },
+      "maxItems": 20,
+      "minItems": 1,
+      "title": "Seed Refs",
+      "type": "array"
+    },
+    "total": {
+      "minimum": 0,
+      "title": "Total",
+      "type": "integer"
+    },
+    "truncated": {
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "evidence_ref",
+    "seed_refs",
+    "max_hops",
+    "max_nodes",
+    "max_edges",
+    "nodes",
+    "edges",
+    "node_count",
+    "edge_count",
+    "total",
+    "returned",
+    "has_cycles",
+    "truncated"
+  ],
+  "title": "CorrelationNeighborhoodView",
+  "type": "object"
+}

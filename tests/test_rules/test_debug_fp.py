@@ -25,3 +25,19 @@ def test_framework_static_assets_not_flagged_hidden_endpoint():
     )
     # a genuine underscore-prefixed internal path is STILL flagged
     assert _debug_findings('var a = "/_internal/config";')
+
+
+def test_admin_and_internal_routes_are_not_mislabeled_as_debug_artifacts():
+    assert _debug_findings('var a = "/admin/orders"; var b = "/internal/catalog";') == []
+    assert _debug_findings('var a = "/debug/config";')
+
+
+def test_alert_and_keyword_substrings_are_not_debug_logging():
+    assert _debug_findings('alert("Saved"); console.log("keyboard shortcuts");') == []
+
+
+def test_sensitive_console_tokens_still_report():
+    findings = _debug_findings(
+        'console.log("api key", apiKey); console.info("authorization", bearerToken);'
+    )
+    assert len([finding for finding in findings if finding.value_type == "debug_logging"]) == 2

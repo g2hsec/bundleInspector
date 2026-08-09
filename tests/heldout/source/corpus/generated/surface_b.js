@@ -213,3 +213,278 @@ void import(/* webpackChunkName: 'governance-b-021' */ './FrozenPanel1021');
 void import(/* webpackChunkName: 'governance-b-022' */ './FrozenPanel1022');
 void import(/* webpackChunkName: 'governance-b-023' */ './FrozenPanel1023');
 void import(/* webpackChunkName: 'governance-b-024' */ './FrozenPanel1024');
+function frozenOauth000(){return Object.seal({clientId:"8500000000100-heldout100client.apps.googleusercontent.com"});}
+function frozenStripe000(){return Object.seal({publishable:"pk_live_090000000000000000000000"});}
+function frozenTwilioKey000(){return Object.seal({sid:"SK08000000000000000000000000000064"});}
+function frozenTwilioAccount000(){return Object.seal({sid:"AC04000000000000000000000000000064"});}
+function frozenDatabase000(){return Object.seal({databaseURL:"frozen-1-000.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage000(){return Object.seal({storageBucket:"frozen-1-000.firebasestorage.app"});}
+function frozenBrowser000(){return Object.seal({browserKey:"NRJS-0400000000000000064"});}
+function frozenSentry000(){return Object.seal({dsn:"https://40000000000000000000000000000064@o1010.ingest.de.sentry.io/1300"});}
+function frozenAuth000(){return Object.seal({domain:"frozen-1-000.uk.auth0.com"});}
+function frozenSsh000(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService000(){return Object.seal({"type":"service_account",project_id:"frozen-1-000"});}
+function frozenOauth001(){return Object.seal({clientId:"8500000000101-heldout101client.apps.googleusercontent.com"});}
+function frozenStripe001(){return Object.seal({publishable:"pk_live_090000000000000000000001"});}
+function frozenTwilioKey001(){return Object.seal({sid:"SK08000000000000000000000000000065"});}
+function frozenTwilioAccount001(){return Object.seal({sid:"AC04000000000000000000000000000065"});}
+function frozenDatabase001(){return Object.seal({databaseURL:"frozen-1-001.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage001(){return Object.seal({storageBucket:"frozen-1-001.firebasestorage.app"});}
+function frozenBrowser001(){return Object.seal({browserKey:"NRJS-0400000000000000065"});}
+function frozenSentry001(){return Object.seal({dsn:"https://40000000000000000000000000000065@o1011.ingest.de.sentry.io/1301"});}
+function frozenAuth001(){return Object.seal({domain:"frozen-1-001.uk.auth0.com"});}
+function frozenSsh001(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService001(){return Object.seal({"type":"service_account",project_id:"frozen-1-001"});}
+function frozenOauth002(){return Object.seal({clientId:"8500000000102-heldout102client.apps.googleusercontent.com"});}
+function frozenStripe002(){return Object.seal({publishable:"pk_live_090000000000000000000002"});}
+function frozenTwilioKey002(){return Object.seal({sid:"SK08000000000000000000000000000066"});}
+function frozenTwilioAccount002(){return Object.seal({sid:"AC04000000000000000000000000000066"});}
+function frozenDatabase002(){return Object.seal({databaseURL:"frozen-1-002.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage002(){return Object.seal({storageBucket:"frozen-1-002.firebasestorage.app"});}
+function frozenBrowser002(){return Object.seal({browserKey:"NRJS-0400000000000000066"});}
+function frozenSentry002(){return Object.seal({dsn:"https://40000000000000000000000000000066@o1012.ingest.de.sentry.io/1302"});}
+function frozenAuth002(){return Object.seal({domain:"frozen-1-002.uk.auth0.com"});}
+function frozenSsh002(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService002(){return Object.seal({"type":"service_account",project_id:"frozen-1-002"});}
+function frozenOauth003(){return Object.seal({clientId:"8500000000103-heldout103client.apps.googleusercontent.com"});}
+function frozenStripe003(){return Object.seal({publishable:"pk_live_090000000000000000000003"});}
+function frozenTwilioKey003(){return Object.seal({sid:"SK08000000000000000000000000000067"});}
+function frozenTwilioAccount003(){return Object.seal({sid:"AC04000000000000000000000000000067"});}
+function frozenDatabase003(){return Object.seal({databaseURL:"frozen-1-003.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage003(){return Object.seal({storageBucket:"frozen-1-003.firebasestorage.app"});}
+function frozenBrowser003(){return Object.seal({browserKey:"NRJS-0400000000000000067"});}
+function frozenSentry003(){return Object.seal({dsn:"https://40000000000000000000000000000067@o1013.ingest.de.sentry.io/1303"});}
+function frozenAuth003(){return Object.seal({domain:"frozen-1-003.uk.auth0.com"});}
+function frozenSsh003(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService003(){return Object.seal({"type":"service_account",project_id:"frozen-1-003"});}
+function frozenOauth004(){return Object.seal({clientId:"8500000000104-heldout104client.apps.googleusercontent.com"});}
+function frozenStripe004(){return Object.seal({publishable:"pk_live_090000000000000000000004"});}
+function frozenTwilioKey004(){return Object.seal({sid:"SK08000000000000000000000000000068"});}
+function frozenTwilioAccount004(){return Object.seal({sid:"AC04000000000000000000000000000068"});}
+function frozenDatabase004(){return Object.seal({databaseURL:"frozen-1-004.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage004(){return Object.seal({storageBucket:"frozen-1-004.firebasestorage.app"});}
+function frozenBrowser004(){return Object.seal({browserKey:"NRJS-0400000000000000068"});}
+function frozenSentry004(){return Object.seal({dsn:"https://40000000000000000000000000000068@o1014.ingest.de.sentry.io/1304"});}
+function frozenAuth004(){return Object.seal({domain:"frozen-1-004.uk.auth0.com"});}
+function frozenSsh004(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService004(){return Object.seal({"type":"service_account",project_id:"frozen-1-004"});}
+function frozenOauth005(){return Object.seal({clientId:"8500000000105-heldout105client.apps.googleusercontent.com"});}
+function frozenStripe005(){return Object.seal({publishable:"pk_live_090000000000000000000005"});}
+function frozenTwilioKey005(){return Object.seal({sid:"SK08000000000000000000000000000069"});}
+function frozenTwilioAccount005(){return Object.seal({sid:"AC04000000000000000000000000000069"});}
+function frozenDatabase005(){return Object.seal({databaseURL:"frozen-1-005.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage005(){return Object.seal({storageBucket:"frozen-1-005.firebasestorage.app"});}
+function frozenBrowser005(){return Object.seal({browserKey:"NRJS-0400000000000000069"});}
+function frozenSentry005(){return Object.seal({dsn:"https://40000000000000000000000000000069@o1015.ingest.de.sentry.io/1305"});}
+function frozenAuth005(){return Object.seal({domain:"frozen-1-005.uk.auth0.com"});}
+function frozenSsh005(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService005(){return Object.seal({"type":"service_account",project_id:"frozen-1-005"});}
+function frozenOauth006(){return Object.seal({clientId:"8500000000106-heldout106client.apps.googleusercontent.com"});}
+function frozenStripe006(){return Object.seal({publishable:"pk_live_090000000000000000000006"});}
+function frozenTwilioKey006(){return Object.seal({sid:"SK0800000000000000000000000000006a"});}
+function frozenTwilioAccount006(){return Object.seal({sid:"AC0400000000000000000000000000006a"});}
+function frozenDatabase006(){return Object.seal({databaseURL:"frozen-1-006.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage006(){return Object.seal({storageBucket:"frozen-1-006.firebasestorage.app"});}
+function frozenBrowser006(){return Object.seal({browserKey:"NRJS-040000000000000006a"});}
+function frozenSentry006(){return Object.seal({dsn:"https://4000000000000000000000000000006a@o1016.ingest.de.sentry.io/1306"});}
+function frozenAuth006(){return Object.seal({domain:"frozen-1-006.uk.auth0.com"});}
+function frozenSsh006(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService006(){return Object.seal({"type":"service_account",project_id:"frozen-1-006"});}
+function frozenOauth007(){return Object.seal({clientId:"8500000000107-heldout107client.apps.googleusercontent.com"});}
+function frozenStripe007(){return Object.seal({publishable:"pk_live_090000000000000000000007"});}
+function frozenTwilioKey007(){return Object.seal({sid:"SK0800000000000000000000000000006b"});}
+function frozenTwilioAccount007(){return Object.seal({sid:"AC0400000000000000000000000000006b"});}
+function frozenDatabase007(){return Object.seal({databaseURL:"frozen-1-007.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage007(){return Object.seal({storageBucket:"frozen-1-007.firebasestorage.app"});}
+function frozenBrowser007(){return Object.seal({browserKey:"NRJS-040000000000000006b"});}
+function frozenSentry007(){return Object.seal({dsn:"https://4000000000000000000000000000006b@o1017.ingest.de.sentry.io/1307"});}
+function frozenAuth007(){return Object.seal({domain:"frozen-1-007.uk.auth0.com"});}
+function frozenSsh007(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService007(){return Object.seal({"type":"service_account",project_id:"frozen-1-007"});}
+function frozenOauth008(){return Object.seal({clientId:"8500000000108-heldout108client.apps.googleusercontent.com"});}
+function frozenStripe008(){return Object.seal({publishable:"pk_live_090000000000000000000008"});}
+function frozenTwilioKey008(){return Object.seal({sid:"SK0800000000000000000000000000006c"});}
+function frozenTwilioAccount008(){return Object.seal({sid:"AC0400000000000000000000000000006c"});}
+function frozenDatabase008(){return Object.seal({databaseURL:"frozen-1-008.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage008(){return Object.seal({storageBucket:"frozen-1-008.firebasestorage.app"});}
+function frozenBrowser008(){return Object.seal({browserKey:"NRJS-040000000000000006c"});}
+function frozenSentry008(){return Object.seal({dsn:"https://4000000000000000000000000000006c@o1018.ingest.de.sentry.io/1308"});}
+function frozenAuth008(){return Object.seal({domain:"frozen-1-008.uk.auth0.com"});}
+function frozenSsh008(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService008(){return Object.seal({"type":"service_account",project_id:"frozen-1-008"});}
+function frozenOauth009(){return Object.seal({clientId:"8500000000109-heldout109client.apps.googleusercontent.com"});}
+function frozenStripe009(){return Object.seal({publishable:"pk_live_090000000000000000000009"});}
+function frozenTwilioKey009(){return Object.seal({sid:"SK0800000000000000000000000000006d"});}
+function frozenTwilioAccount009(){return Object.seal({sid:"AC0400000000000000000000000000006d"});}
+function frozenDatabase009(){return Object.seal({databaseURL:"frozen-1-009.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage009(){return Object.seal({storageBucket:"frozen-1-009.firebasestorage.app"});}
+function frozenBrowser009(){return Object.seal({browserKey:"NRJS-040000000000000006d"});}
+function frozenSentry009(){return Object.seal({dsn:"https://4000000000000000000000000000006d@o1019.ingest.de.sentry.io/1309"});}
+function frozenAuth009(){return Object.seal({domain:"frozen-1-009.uk.auth0.com"});}
+function frozenSsh009(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService009(){return Object.seal({"type":"service_account",project_id:"frozen-1-009"});}
+function frozenOauth010(){return Object.seal({clientId:"8500000000110-heldout110client.apps.googleusercontent.com"});}
+function frozenStripe010(){return Object.seal({publishable:"pk_live_09000000000000000000000a"});}
+function frozenTwilioKey010(){return Object.seal({sid:"SK0800000000000000000000000000006e"});}
+function frozenTwilioAccount010(){return Object.seal({sid:"AC0400000000000000000000000000006e"});}
+function frozenDatabase010(){return Object.seal({databaseURL:"frozen-1-010.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage010(){return Object.seal({storageBucket:"frozen-1-010.firebasestorage.app"});}
+function frozenBrowser010(){return Object.seal({browserKey:"NRJS-040000000000000006e"});}
+function frozenSentry010(){return Object.seal({dsn:"https://4000000000000000000000000000006e@o1020.ingest.de.sentry.io/1310"});}
+function frozenAuth010(){return Object.seal({domain:"frozen-1-010.uk.auth0.com"});}
+function frozenSsh010(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService010(){return Object.seal({"type":"service_account",project_id:"frozen-1-010"});}
+function frozenOauth011(){return Object.seal({clientId:"8500000000111-heldout111client.apps.googleusercontent.com"});}
+function frozenStripe011(){return Object.seal({publishable:"pk_live_09000000000000000000000b"});}
+function frozenTwilioKey011(){return Object.seal({sid:"SK0800000000000000000000000000006f"});}
+function frozenTwilioAccount011(){return Object.seal({sid:"AC0400000000000000000000000000006f"});}
+function frozenDatabase011(){return Object.seal({databaseURL:"frozen-1-011.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage011(){return Object.seal({storageBucket:"frozen-1-011.firebasestorage.app"});}
+function frozenBrowser011(){return Object.seal({browserKey:"NRJS-040000000000000006f"});}
+function frozenSentry011(){return Object.seal({dsn:"https://4000000000000000000000000000006f@o1021.ingest.de.sentry.io/1311"});}
+function frozenAuth011(){return Object.seal({domain:"frozen-1-011.uk.auth0.com"});}
+function frozenSsh011(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService011(){return Object.seal({"type":"service_account",project_id:"frozen-1-011"});}
+function frozenOauth012(){return Object.seal({clientId:"8500000000112-heldout112client.apps.googleusercontent.com"});}
+function frozenStripe012(){return Object.seal({publishable:"pk_live_09000000000000000000000c"});}
+function frozenTwilioKey012(){return Object.seal({sid:"SK08000000000000000000000000000070"});}
+function frozenTwilioAccount012(){return Object.seal({sid:"AC04000000000000000000000000000070"});}
+function frozenDatabase012(){return Object.seal({databaseURL:"frozen-1-012.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage012(){return Object.seal({storageBucket:"frozen-1-012.firebasestorage.app"});}
+function frozenBrowser012(){return Object.seal({browserKey:"NRJS-0400000000000000070"});}
+function frozenSentry012(){return Object.seal({dsn:"https://40000000000000000000000000000070@o1022.ingest.de.sentry.io/1312"});}
+function frozenAuth012(){return Object.seal({domain:"frozen-1-012.uk.auth0.com"});}
+function frozenSsh012(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService012(){return Object.seal({"type":"service_account",project_id:"frozen-1-012"});}
+function frozenOauth013(){return Object.seal({clientId:"8500000000113-heldout113client.apps.googleusercontent.com"});}
+function frozenStripe013(){return Object.seal({publishable:"pk_live_09000000000000000000000d"});}
+function frozenTwilioKey013(){return Object.seal({sid:"SK08000000000000000000000000000071"});}
+function frozenTwilioAccount013(){return Object.seal({sid:"AC04000000000000000000000000000071"});}
+function frozenDatabase013(){return Object.seal({databaseURL:"frozen-1-013.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage013(){return Object.seal({storageBucket:"frozen-1-013.firebasestorage.app"});}
+function frozenBrowser013(){return Object.seal({browserKey:"NRJS-0400000000000000071"});}
+function frozenSentry013(){return Object.seal({dsn:"https://40000000000000000000000000000071@o1023.ingest.de.sentry.io/1313"});}
+function frozenAuth013(){return Object.seal({domain:"frozen-1-013.uk.auth0.com"});}
+function frozenSsh013(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService013(){return Object.seal({"type":"service_account",project_id:"frozen-1-013"});}
+function frozenOauth014(){return Object.seal({clientId:"8500000000114-heldout114client.apps.googleusercontent.com"});}
+function frozenStripe014(){return Object.seal({publishable:"pk_live_09000000000000000000000e"});}
+function frozenTwilioKey014(){return Object.seal({sid:"SK08000000000000000000000000000072"});}
+function frozenTwilioAccount014(){return Object.seal({sid:"AC04000000000000000000000000000072"});}
+function frozenDatabase014(){return Object.seal({databaseURL:"frozen-1-014.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage014(){return Object.seal({storageBucket:"frozen-1-014.firebasestorage.app"});}
+function frozenBrowser014(){return Object.seal({browserKey:"NRJS-0400000000000000072"});}
+function frozenSentry014(){return Object.seal({dsn:"https://40000000000000000000000000000072@o1024.ingest.de.sentry.io/1314"});}
+function frozenAuth014(){return Object.seal({domain:"frozen-1-014.uk.auth0.com"});}
+function frozenSsh014(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService014(){return Object.seal({"type":"service_account",project_id:"frozen-1-014"});}
+function frozenOauth015(){return Object.seal({clientId:"8500000000115-heldout115client.apps.googleusercontent.com"});}
+function frozenStripe015(){return Object.seal({publishable:"pk_live_09000000000000000000000f"});}
+function frozenTwilioKey015(){return Object.seal({sid:"SK08000000000000000000000000000073"});}
+function frozenTwilioAccount015(){return Object.seal({sid:"AC04000000000000000000000000000073"});}
+function frozenDatabase015(){return Object.seal({databaseURL:"frozen-1-015.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage015(){return Object.seal({storageBucket:"frozen-1-015.firebasestorage.app"});}
+function frozenBrowser015(){return Object.seal({browserKey:"NRJS-0400000000000000073"});}
+function frozenSentry015(){return Object.seal({dsn:"https://40000000000000000000000000000073@o1025.ingest.de.sentry.io/1315"});}
+function frozenAuth015(){return Object.seal({domain:"frozen-1-015.uk.auth0.com"});}
+function frozenSsh015(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService015(){return Object.seal({"type":"service_account",project_id:"frozen-1-015"});}
+function frozenOauth016(){return Object.seal({clientId:"8500000000116-heldout116client.apps.googleusercontent.com"});}
+function frozenStripe016(){return Object.seal({publishable:"pk_live_090000000000000000000010"});}
+function frozenTwilioKey016(){return Object.seal({sid:"SK08000000000000000000000000000074"});}
+function frozenTwilioAccount016(){return Object.seal({sid:"AC04000000000000000000000000000074"});}
+function frozenDatabase016(){return Object.seal({databaseURL:"frozen-1-016.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage016(){return Object.seal({storageBucket:"frozen-1-016.firebasestorage.app"});}
+function frozenBrowser016(){return Object.seal({browserKey:"NRJS-0400000000000000074"});}
+function frozenSentry016(){return Object.seal({dsn:"https://40000000000000000000000000000074@o1026.ingest.de.sentry.io/1316"});}
+function frozenAuth016(){return Object.seal({domain:"frozen-1-016.uk.auth0.com"});}
+function frozenSsh016(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService016(){return Object.seal({"type":"service_account",project_id:"frozen-1-016"});}
+function frozenOauth017(){return Object.seal({clientId:"8500000000117-heldout117client.apps.googleusercontent.com"});}
+function frozenStripe017(){return Object.seal({publishable:"pk_live_090000000000000000000011"});}
+function frozenTwilioKey017(){return Object.seal({sid:"SK08000000000000000000000000000075"});}
+function frozenTwilioAccount017(){return Object.seal({sid:"AC04000000000000000000000000000075"});}
+function frozenDatabase017(){return Object.seal({databaseURL:"frozen-1-017.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage017(){return Object.seal({storageBucket:"frozen-1-017.firebasestorage.app"});}
+function frozenBrowser017(){return Object.seal({browserKey:"NRJS-0400000000000000075"});}
+function frozenSentry017(){return Object.seal({dsn:"https://40000000000000000000000000000075@o1027.ingest.de.sentry.io/1317"});}
+function frozenAuth017(){return Object.seal({domain:"frozen-1-017.uk.auth0.com"});}
+function frozenSsh017(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService017(){return Object.seal({"type":"service_account",project_id:"frozen-1-017"});}
+function frozenOauth018(){return Object.seal({clientId:"8500000000118-heldout118client.apps.googleusercontent.com"});}
+function frozenStripe018(){return Object.seal({publishable:"pk_live_090000000000000000000012"});}
+function frozenTwilioKey018(){return Object.seal({sid:"SK08000000000000000000000000000076"});}
+function frozenTwilioAccount018(){return Object.seal({sid:"AC04000000000000000000000000000076"});}
+function frozenDatabase018(){return Object.seal({databaseURL:"frozen-1-018.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage018(){return Object.seal({storageBucket:"frozen-1-018.firebasestorage.app"});}
+function frozenBrowser018(){return Object.seal({browserKey:"NRJS-0400000000000000076"});}
+function frozenSentry018(){return Object.seal({dsn:"https://40000000000000000000000000000076@o1028.ingest.de.sentry.io/1318"});}
+function frozenAuth018(){return Object.seal({domain:"frozen-1-018.uk.auth0.com"});}
+function frozenSsh018(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService018(){return Object.seal({"type":"service_account",project_id:"frozen-1-018"});}
+function frozenOauth019(){return Object.seal({clientId:"8500000000119-heldout119client.apps.googleusercontent.com"});}
+function frozenStripe019(){return Object.seal({publishable:"pk_live_090000000000000000000013"});}
+function frozenTwilioKey019(){return Object.seal({sid:"SK08000000000000000000000000000077"});}
+function frozenTwilioAccount019(){return Object.seal({sid:"AC04000000000000000000000000000077"});}
+function frozenDatabase019(){return Object.seal({databaseURL:"frozen-1-019.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage019(){return Object.seal({storageBucket:"frozen-1-019.firebasestorage.app"});}
+function frozenBrowser019(){return Object.seal({browserKey:"NRJS-0400000000000000077"});}
+function frozenSentry019(){return Object.seal({dsn:"https://40000000000000000000000000000077@o1029.ingest.de.sentry.io/1319"});}
+function frozenAuth019(){return Object.seal({domain:"frozen-1-019.uk.auth0.com"});}
+function frozenSsh019(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService019(){return Object.seal({"type":"service_account",project_id:"frozen-1-019"});}
+function frozenOauth020(){return Object.seal({clientId:"8500000000120-heldout120client.apps.googleusercontent.com"});}
+function frozenStripe020(){return Object.seal({publishable:"pk_live_090000000000000000000014"});}
+function frozenTwilioKey020(){return Object.seal({sid:"SK08000000000000000000000000000078"});}
+function frozenTwilioAccount020(){return Object.seal({sid:"AC04000000000000000000000000000078"});}
+function frozenDatabase020(){return Object.seal({databaseURL:"frozen-1-020.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage020(){return Object.seal({storageBucket:"frozen-1-020.firebasestorage.app"});}
+function frozenBrowser020(){return Object.seal({browserKey:"NRJS-0400000000000000078"});}
+function frozenSentry020(){return Object.seal({dsn:"https://40000000000000000000000000000078@o1030.ingest.de.sentry.io/1320"});}
+function frozenAuth020(){return Object.seal({domain:"frozen-1-020.uk.auth0.com"});}
+function frozenSsh020(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService020(){return Object.seal({"type":"service_account",project_id:"frozen-1-020"});}
+function frozenOauth021(){return Object.seal({clientId:"8500000000121-heldout121client.apps.googleusercontent.com"});}
+function frozenStripe021(){return Object.seal({publishable:"pk_live_090000000000000000000015"});}
+function frozenTwilioKey021(){return Object.seal({sid:"SK08000000000000000000000000000079"});}
+function frozenTwilioAccount021(){return Object.seal({sid:"AC04000000000000000000000000000079"});}
+function frozenDatabase021(){return Object.seal({databaseURL:"frozen-1-021.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage021(){return Object.seal({storageBucket:"frozen-1-021.firebasestorage.app"});}
+function frozenBrowser021(){return Object.seal({browserKey:"NRJS-0400000000000000079"});}
+function frozenSentry021(){return Object.seal({dsn:"https://40000000000000000000000000000079@o1031.ingest.de.sentry.io/1321"});}
+function frozenAuth021(){return Object.seal({domain:"frozen-1-021.uk.auth0.com"});}
+function frozenSsh021(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService021(){return Object.seal({"type":"service_account",project_id:"frozen-1-021"});}
+function frozenOauth022(){return Object.seal({clientId:"8500000000122-heldout122client.apps.googleusercontent.com"});}
+function frozenStripe022(){return Object.seal({publishable:"pk_live_090000000000000000000016"});}
+function frozenTwilioKey022(){return Object.seal({sid:"SK0800000000000000000000000000007a"});}
+function frozenTwilioAccount022(){return Object.seal({sid:"AC0400000000000000000000000000007a"});}
+function frozenDatabase022(){return Object.seal({databaseURL:"frozen-1-022.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage022(){return Object.seal({storageBucket:"frozen-1-022.firebasestorage.app"});}
+function frozenBrowser022(){return Object.seal({browserKey:"NRJS-040000000000000007a"});}
+function frozenSentry022(){return Object.seal({dsn:"https://4000000000000000000000000000007a@o1032.ingest.de.sentry.io/1322"});}
+function frozenAuth022(){return Object.seal({domain:"frozen-1-022.uk.auth0.com"});}
+function frozenSsh022(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService022(){return Object.seal({"type":"service_account",project_id:"frozen-1-022"});}
+function frozenOauth023(){return Object.seal({clientId:"8500000000123-heldout123client.apps.googleusercontent.com"});}
+function frozenStripe023(){return Object.seal({publishable:"pk_live_090000000000000000000017"});}
+function frozenTwilioKey023(){return Object.seal({sid:"SK0800000000000000000000000000007b"});}
+function frozenTwilioAccount023(){return Object.seal({sid:"AC0400000000000000000000000000007b"});}
+function frozenDatabase023(){return Object.seal({databaseURL:"frozen-1-023.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage023(){return Object.seal({storageBucket:"frozen-1-023.firebasestorage.app"});}
+function frozenBrowser023(){return Object.seal({browserKey:"NRJS-040000000000000007b"});}
+function frozenSentry023(){return Object.seal({dsn:"https://4000000000000000000000000000007b@o1033.ingest.de.sentry.io/1323"});}
+function frozenAuth023(){return Object.seal({domain:"frozen-1-023.uk.auth0.com"});}
+function frozenSsh023(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService023(){return Object.seal({"type":"service_account",project_id:"frozen-1-023"});}
+function frozenOauth024(){return Object.seal({clientId:"8500000000124-heldout124client.apps.googleusercontent.com"});}
+function frozenStripe024(){return Object.seal({publishable:"pk_live_090000000000000000000018"});}
+function frozenTwilioKey024(){return Object.seal({sid:"SK0800000000000000000000000000007c"});}
+function frozenTwilioAccount024(){return Object.seal({sid:"AC0400000000000000000000000000007c"});}
+function frozenDatabase024(){return Object.seal({databaseURL:"frozen-1-024.asia-southeast1.firebasedatabase.app"});}
+function frozenStorage024(){return Object.seal({storageBucket:"frozen-1-024.firebasestorage.app"});}
+function frozenBrowser024(){return Object.seal({browserKey:"NRJS-040000000000000007c"});}
+function frozenSentry024(){return Object.seal({dsn:"https://4000000000000000000000000000007c@o1034.ingest.de.sentry.io/1324"});}
+function frozenAuth024(){return Object.seal({domain:"frozen-1-024.uk.auth0.com"});}
+function frozenSsh024(){return Object.seal({publicKey:"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIDc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3Nzc3AAAABHNzaDo="});}
+function frozenService024(){return Object.seal({"type":"service_account",project_id:"frozen-1-024"});}

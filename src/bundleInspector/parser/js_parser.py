@@ -27,6 +27,9 @@ except ImportError:
     PYJSPARSER_AVAILABLE = False
 
 from bundleInspector.parser import native_acorn, tree_sitter_backend
+from bundleInspector.parser.js_string_codec import (
+    attach_ast_source_coordinate_metadata,
+)
 from bundleInspector.parser.lexical_context import (
     LexicalGoal,
     is_line_terminator,
@@ -121,7 +124,10 @@ class JSParser:
                 language_hint=language_hint,
             )
             if structural is not None and structural.success:
-                return self._tree_sitter_result(structural)
+                return self._with_source_coordinate_metadata(
+                    self._tree_sitter_result(structural),
+                    source,
+                )
 
         # Optional native (acorn) fast path -- opt-in via BUNDLEINSPECTOR_NATIVE_PARSER.
         # Returns an ESTree AST equivalent to esprima's on parseable input (and a more
@@ -129,13 +135,16 @@ class JSParser:
         # so detection can never degrade relative to the default parser.
         native_ast = native_acorn.parse_source(source, temp_dir=self.temp_dir)
         if native_ast is not None:
-            return ParseResult(
-                success=True,
-                ast=native_ast,
-                errors=[],
-                partial=False,
-                parser_used="acorn",
-                completeness="complete",
+            return self._with_source_coordinate_metadata(
+                ParseResult(
+                    success=True,
+                    ast=native_ast,
+                    errors=[],
+                    partial=False,
+                    parser_used="acorn",
+                    completeness="complete",
+                ),
+                source,
             )
 
         if self._parser == "esprima":
@@ -149,7 +158,7 @@ class JSParser:
         # it had to lower syntax, recover fragments, or fall back lexically, prefer the structural
         # backend: this is the production path that restores modern JS/JSX/TS/TSX semantics.
         if language_hint is None and legacy_result.completeness == "complete":
-            return legacy_result
+            return self._with_source_coordinate_metadata(legacy_result, source)
 
         structural = tree_sitter_backend.parse_tree_sitter(
             source,
@@ -164,24 +173,47 @@ class JSParser:
                 or not legacy_result.success
             )
         ):
-            return self._tree_sitter_result(structural)
+            return self._with_source_coordinate_metadata(
+                self._tree_sitter_result(structural),
+                source,
+            )
 
         if language_hint is not None:
             reason = tree_sitter_backend.tree_sitter_availability_reason()
             errors = list(legacy_result.errors)
             errors.append(f"Requested {language_hint} structural backend unavailable: {reason}")
             gaps = tuple(dict.fromkeys((*legacy_result.capability_gaps, reason)))
-            return ParseResult(
-                success=legacy_result.success,
-                ast=legacy_result.ast,
-                errors=errors,
-                partial=legacy_result.partial,
-                parser_used=legacy_result.parser_used,
-                completeness=legacy_result.completeness,
-                capability_gaps=gaps,
-                truncation_reasons=legacy_result.truncation_reasons,
+            return self._with_source_coordinate_metadata(
+                ParseResult(
+                    success=legacy_result.success,
+                    ast=legacy_result.ast,
+                    errors=errors,
+                    partial=legacy_result.partial,
+                    parser_used=legacy_result.parser_used,
+                    completeness=legacy_result.completeness,
+                    capability_gaps=gaps,
+                    truncation_reasons=legacy_result.truncation_reasons,
+                ),
+                source,
             )
-        return legacy_result
+        return self._with_source_coordinate_metadata(legacy_result, source)
+
+    @staticmethod
+    def _with_source_coordinate_metadata(
+        result: ParseResult,
+        source: str,
+    ) -> ParseResult:
+        if result.ast is not None:
+            attach_ast_source_coordinate_metadata(
+                result.ast,
+                source,
+                (
+                    "utf16_code_unit"
+                    if result.parser_used == "acorn"
+                    else "unicode_code_point"
+                ),
+            )
+        return result
 
     def _tree_sitter_result(
         self,

@@ -106,3 +106,33 @@ def test_poc_get_omits_method_and_body():
     c = _contracts('fetch("https://api.acme.io/v1/ping");')[0].metadata["request_contract"]
     assert build_fetch(c) == 'fetch("https://api.acme.io/v1/ping")'
     assert build_curl(c).startswith("curl '")  # no -X for GET
+
+
+def test_poc_body_uses_placeholders_not_literal_body():
+    """A literal request body (raw_preview) must NEVER be emitted verbatim -- it can carry a
+    hardcoded credential the secret detector did not flag. raw/urlencoded bodies use placeholders."""
+    secret_body = '{"username":"admin","password":"hunter2"}'
+    for kind in ("raw", "urlencoded"):
+        c = {
+            "method": "POST", "url": "https://api.acme.io/login",
+            "headers": {}, "body": {"kind": kind, "raw_preview": secret_body},
+        }
+        assert "hunter2" not in build_curl(c)
+        assert "hunter2" not in build_fetch(c)
+
+
+def test_detector_discards_literal_body_values_before_contract_storage():
+    canary = "BI_CANARY_BODY_SECRET_7f9a2d91"
+    findings = _contracts(
+        f"""
+        fetch("/api/raw", {{method:"POST", body:"{canary}"}});
+        fetch("/api/form", {{method:"POST", body:"token={canary}&mode=test"}});
+        """
+    )
+    contracts = [finding.metadata["request_contract"] for finding in findings]
+
+    assert len(contracts) == 2
+    assert {contract["body"]["kind"] for contract in contracts} == {"raw", "urlencoded"}
+    for contract in contracts:
+        assert "raw_preview" not in contract["body"]
+        assert canary not in str(contract)

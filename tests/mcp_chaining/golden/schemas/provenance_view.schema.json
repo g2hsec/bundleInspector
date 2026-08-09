@@ -1,0 +1,383 @@
+{
+  "$defs": {
+    "AnalysisKind": {
+      "description": "Mandatory, never inferred from a URL shape (doc 09 sec. 11.1).",
+      "enum": [
+        "remote",
+        "local"
+      ],
+      "title": "AnalysisKind",
+      "type": "string"
+    },
+    "AnalysisRef": {
+      "additionalProperties": false,
+      "description": "Immutable, revision-bound reference to one privileged analysis (doc 09 sec. 5.1).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_kind": {
+          "$ref": "#/$defs/AnalysisKind"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "analysis_kind"
+      ],
+      "title": "AnalysisRef",
+      "type": "object"
+    },
+    "AvailabilityState": {
+      "description": "Discriminated availability of an optional evidence component (doc 09 sec. 5.2).",
+      "enum": [
+        "available",
+        "not_collected",
+        "unavailable",
+        "redacted",
+        "truncated",
+        "failed"
+      ],
+      "title": "AvailabilityState",
+      "type": "string"
+    },
+    "EvidenceRef": {
+      "additionalProperties": false,
+      "description": "Revision-bound anchor a material claim resolves to (doc 09 sec. 5.1, MCP-AI-016).",
+      "properties": {
+        "analysis_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Id",
+          "type": "string"
+        },
+        "analysis_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Analysis Revision",
+          "type": "string"
+        },
+        "asset_ref": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Asset Ref"
+        },
+        "coordinate_space": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Coordinate Space"
+        },
+        "finding_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Finding Id"
+        },
+        "projection_revision": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+          "title": "Projection Revision",
+          "type": "string"
+        },
+        "scoped_evidence_digest": {
+          "maxLength": 64,
+          "minLength": 32,
+          "pattern": "^(?:[0-9a-f]{32}|[0-9a-f]{64})$",
+          "title": "Scoped Evidence Digest",
+          "type": "string"
+        },
+        "span": {
+          "anyOf": [
+            {
+              "maxItems": 2,
+              "minItems": 2,
+              "prefixItems": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Span"
+        }
+      },
+      "required": [
+        "analysis_id",
+        "analysis_revision",
+        "projection_revision",
+        "scoped_evidence_digest"
+      ],
+      "title": "EvidenceRef",
+      "type": "object"
+    },
+    "ProvenanceAttribute": {
+      "additionalProperties": false,
+      "description": "One safe (name, value) fact of a provenance record.\n\n``value`` is always a safe scalar rendered as text: an enum value, ``\"true\"``/``\"false\"``, a\nnon-negative count, or an opaque/derived hash — never a path or raw URL.",
+      "properties": {
+        "name": {
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "value": {
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Value",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "title": "ProvenanceAttribute",
+      "type": "object"
+    },
+    "ProvenanceKind": {
+      "description": "The evidence-trail record kinds for one asset.",
+      "enum": [
+        "collector",
+        "parser",
+        "sourcemap",
+        "load_context"
+      ],
+      "title": "ProvenanceKind",
+      "type": "string"
+    },
+    "ProvenanceRecord": {
+      "additionalProperties": false,
+      "description": "One collector/parser/sourcemap/load-context record for one asset.",
+      "properties": {
+        "asset_ref": {
+          "pattern": "^priv-asset-[A-Za-z0-9_-]{24}$",
+          "title": "Asset Ref",
+          "type": "string"
+        },
+        "attributes": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ProvenanceAttribute"
+          },
+          "title": "Attributes",
+          "type": "array"
+        },
+        "evidence_digest": {
+          "pattern": "^[0-9a-f]{64}$",
+          "title": "Evidence Digest",
+          "type": "string"
+        },
+        "evidence_ref": {
+          "$ref": "#/$defs/EvidenceRef"
+        },
+        "kind": {
+          "$ref": "#/$defs/ProvenanceKind"
+        },
+        "reason_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasonCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "state": {
+          "$ref": "#/$defs/AvailabilityState"
+        }
+      },
+      "required": [
+        "kind",
+        "asset_ref",
+        "state",
+        "evidence_digest",
+        "evidence_ref"
+      ],
+      "title": "ProvenanceRecord",
+      "type": "object"
+    },
+    "ReasonCode": {
+      "description": "Closed privacy-safe reasons emitted by passive DTOs and their wire envelopes.",
+      "enum": [
+        "analysis_mode_local",
+        "collector_evidence_complete",
+        "collector_evidence_incomplete",
+        "collector_evidence_unavailable",
+        "legacy_resume_runtime_observation_unknown",
+        "runtime_observation_marker_missing",
+        "runtime_observation_reason_unspecified",
+        "source_not_collected",
+        "request_contract_not_detected",
+        "flow_path_not_detected",
+        "correlations_not_detected",
+        "collaboration_tier_not_enabled",
+        "collaboration_evidence_not_collected",
+        "source_disclosure_not_provisioned",
+        "source_artifact_unavailable",
+        "provenance_not_available",
+        "provenance_incomplete",
+        "completeness_not_available",
+        "correlation_analysis_complete",
+        "correlation_graph_truncated",
+        "correlation_quality_marker_missing",
+        "correlation_quality_invalid",
+        "legacy_resume_correlation_quality_unknown",
+        "analysis_issue",
+        "retryable",
+        "no_sourcemap",
+        "PAGE_LIMIT",
+        "COMPLETENESS_ISSUE_LIMIT",
+        "HANDOFF_HISTORY_LIMIT",
+        "SOURCE_SLICE_LIMIT",
+        "GRAPH_LIMIT",
+        "REQUEST_CONTRACT_LIMIT",
+        "REQUEST_CONTRACT_NAME_LIMIT",
+        "REQUEST_CONTRACT_SOURCE_LIMIT",
+        "REQUEST_CONTRACT_NOTE_LIMIT",
+        "FLOW_DEPTH_LIMIT",
+        "TOTAL_NOT_COMPUTED",
+        "SOURCE_EXTENT_NOT_DISCLOSED",
+        "REQUEST_CONTRACT_SOURCE_EXTENT_NOT_COMPUTED",
+        "COMPLETENESS_NOT_REPORTED"
+      ],
+      "title": "ReasonCode",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A bounded, deterministically ordered page of provenance records (doc 09 sec. 9.2).",
+  "properties": {
+    "analysis_ref": {
+      "$ref": "#/$defs/AnalysisRef"
+    },
+    "evidence_ref": {
+      "$ref": "#/$defs/EvidenceRef"
+    },
+    "next_cursor": {
+      "anyOf": [
+        {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Next Cursor"
+    },
+    "records": {
+      "items": {
+        "$ref": "#/$defs/ProvenanceRecord"
+      },
+      "title": "Records",
+      "type": "array"
+    },
+    "returned": {
+      "minimum": 0,
+      "title": "Returned",
+      "type": "integer"
+    },
+    "schema_version": {
+      "const": "mcp-ai-analysis-7",
+      "default": "mcp-ai-analysis-7",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "subject_refs": {
+      "items": {
+        "pattern": "^priv-(?:asset|finding)-[A-Za-z0-9_-]{24}$",
+        "type": "string"
+      },
+      "maxItems": 20,
+      "minItems": 1,
+      "title": "Subject Refs",
+      "type": "array"
+    },
+    "total": {
+      "minimum": 0,
+      "title": "Total",
+      "type": "integer"
+    },
+    "truncated": {
+      "title": "Truncated",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "analysis_ref",
+    "evidence_ref",
+    "subject_refs",
+    "records",
+    "total",
+    "returned",
+    "truncated"
+  ],
+  "title": "ProvenanceView",
+  "type": "object"
+}

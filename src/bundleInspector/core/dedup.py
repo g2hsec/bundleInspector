@@ -34,7 +34,7 @@ class DedupCache:
 
     def has_url(self, url: str) -> bool:
         """Check if URL has been seen."""
-        normalized = self._normalize_url(url)
+        normalized = self.canonical_url_identity(url)
         return normalized in self._url_cache
 
     def add_url(self, url: str, content_hash: str | None = None) -> bool:
@@ -48,7 +48,7 @@ class DedupCache:
         Returns:
             True if new, False if duplicate
         """
-        normalized = self._normalize_url(url)
+        normalized = self.canonical_url_identity(url)
 
         if normalized in self._url_cache:
             return False
@@ -100,8 +100,9 @@ class DedupCache:
         """Compute SHA-256 hash of content."""
         return hashlib.sha256(content).hexdigest()
 
-    def _normalize_url(self, url: str) -> str:
-        """Normalize URL for deduplication."""
+    @staticmethod
+    def canonical_url_identity(url: str) -> str:
+        """Return the canonical identity used for URL deduplication."""
         from urllib.parse import urlparse, urlunparse
 
         parsed = urlparse(url)
@@ -130,6 +131,65 @@ class DedupCache:
         )
 
         return normalized
+
+    @staticmethod
+    def resource_url_identity(url: str) -> str:
+        """Return HTTP request identity without collapsing distinct paths or queries."""
+        from urllib.parse import urlsplit, urlunsplit
+
+        parsed = urlsplit(url)
+        scheme = parsed.scheme.lower()
+        raw_netloc = parsed.netloc
+        userinfo = ""
+        host_port = raw_netloc
+        if "@" in raw_netloc:
+            raw_userinfo, host_port = raw_netloc.rsplit("@", 1)
+            userinfo = f"{raw_userinfo}@"
+
+        port_text = ""
+        if host_port.startswith("["):
+            closing = host_port.find("]")
+            if closing >= 0:
+                host = host_port[: closing + 1].lower()
+                suffix = host_port[closing + 1 :]
+                if suffix.startswith(":"):
+                    port_text = suffix[1:]
+                elif suffix:
+                    host = host_port.lower()
+            else:
+                host = host_port.lower()
+        else:
+            host = host_port
+            if ":" in host_port:
+                possible_host, possible_port = host_port.rsplit(":", 1)
+                if possible_port.isdecimal():
+                    host = possible_host
+                    port_text = possible_port
+            host = host.lower()
+
+        default_port = 80 if scheme == "http" else 443 if scheme == "https" else None
+        keep_port = bool(port_text)
+        if port_text and default_port is not None:
+            try:
+                keep_port = int(port_text, 10) != default_port
+            except ValueError:
+                keep_port = True
+        normalized_netloc = f"{userinfo}{host}"
+        if keep_port:
+            normalized_netloc = f"{normalized_netloc}:{port_text}"
+
+        path = parsed.path
+        if scheme in {"http", "https"} and normalized_netloc and not path:
+            path = "/"
+        return urlunsplit(
+            (
+                scheme,
+                normalized_netloc,
+                path,
+                parsed.query,
+                "",
+            )
+        )
 
     @property
     def url_count(self) -> int:

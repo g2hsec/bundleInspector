@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
+from playwright.async_api import WebSocket
 
 from bundleInspector.collector import headless as headless_module
 from bundleInspector.collector.headless import HeadlessCollector, HeadlessMultiPageCollector
 from bundleInspector.collector.scope import ScopePolicy
 from bundleInspector.config import AuthConfig, CrawlerConfig, ScopeConfig, ThirdPartyPolicy
-from bundleInspector.storage.models import JSReference, LoadMethod
+from bundleInspector.storage.artifact_store import ArtifactStore
+from bundleInspector.storage.models import (
+    AssetProvenance,
+    JSReference,
+    JSReferenceBodyRef,
+    LoadMethod,
+)
 
 
 class _FakeFrame:
@@ -44,12 +55,554 @@ class _FakeResponse:
         frame_url: str | None = "https://example.com/frame",
         method: str = "GET",
         resource_type: str = "document",
+        status: int = 200,
     ):
         self.url = url
+        self.status = status
         self.headers = {"content-type": content_type}
         self.request = _FakeRequest(
-            frame_url=frame_url, method=method, resource_type=resource_type
+            frame_url=frame_url, method=method, resource_type=resource_type, url=url
         )
+
+
+def _invalid_captured_body_ref_cases():
+    return [
+        pytest.param(
+            {
+                "version": 1,
+                "authority": "job_artifact_store",
+                "kind": "captured_bytes",
+                "sha256": "not-a-sha256",
+                "plaintext_size": 16,
+            },
+            id="malformed",
+        ),
+        pytest.param(
+            {
+                "version": 999,
+                "authority": "job_artifact_store",
+                "kind": "captured_bytes",
+                "sha256": "1" * 64,
+                "plaintext_size": 16,
+            },
+            id="unknown-version",
+        ),
+    ]
+
+
+def test_headless_reference_resume_round_trip_preserves_extra_provenance():
+    ref = JSReference(
+        url="https://example.com/static/app.js",
+        initiator="https://example.com/a",
+        load_context="https://example.com/a",
+        method=LoadMethod.NETWORK_CAPTURE,
+        captured_content=b"const value = 1;",
+        provenance=[
+            AssetProvenance(
+                url="https://example.com/static/app.js",
+                initiator="https://example.com/b",
+                load_context="https://example.com/b",
+                method=LoadMethod.MODULE_PRELOAD,
+            )
+        ],
+    )
+
+    restored = headless_module._deserialize_reference(
+        headless_module._serialize_reference(ref)
+    )
+
+    assert restored is not None
+    assert restored.provenance == ref.provenance
+
+
+def test_headless_reference_resume_round_trip_preserves_body_descriptor():
+    body = b"const captured = true;"
+    body_ref = JSReferenceBodyRef(
+        kind="captured_bytes",
+        sha256=hashlib.sha256(body).hexdigest(),
+        plaintext_size=len(body),
+    )
+    ref = JSReference(
+        url="https://example.com/static/app.js",
+        method=LoadMethod.NETWORK_CAPTURE,
+        body_ref=body_ref,
+    )
+
+    payload = headless_module._serialize_reference(ref)
+    restored = headless_module._deserialize_reference(payload)
+
+    assert payload["body_ref"] == body_ref.model_dump(mode="json")
+    assert "captured_content" not in payload
+    assert restored is not None
+    assert restored.body_ref == body_ref
+    assert restored.captured_content is None
+
+
+def test_headless_reference_resume_rejects_malformed_extra_provenance():
+    payload = headless_module._serialize_reference(
+        JSReference(url="https://example.com/static/app.js")
+    )
+    payload["provenance"] = [
+        {
+            "url": "https://example.com/static/app.js",
+            "initiator": "https://example.com/a",
+            "load_context": "https://example.com/a",
+            "method": LoadMethod.SCRIPT_TAG.value,
+        },
+        {"url": "", "method": LoadMethod.SCRIPT_TAG.value},
+        {"url": "https://example.com/static/app.js", "method": "invalid"},
+        "not-a-record",
+    ]
+
+    restored = headless_module._deserialize_reference(payload)
+
+    assert restored is not None
+    assert restored.provenance == [
+        AssetProvenance(
+            url="https://example.com/static/app.js",
+            initiator="https://example.com/a",
+            load_context="https://example.com/a",
+            method=LoadMethod.SCRIPT_TAG,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_legacy_bodyless_network_ref_does_not_block_live_body_hydration(
+    _enable_headless,
+):
+    url = "https://example.com/static/app.js"
+    body = b'const key = "AKIAABCDEFGHIJKLMNOP";'
+
+    class _BodyResponse(_FakeResponse):
+        async def body(self):
+            return body
+
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    collector.load_resume_state(
+        {
+            "discovered_refs": [
+                {
+                    "url": url,
+                    "initiator": "https://example.com",
+                    "load_context": "https://example.com/dashboard",
+                    "method": LoadMethod.NETWORK_CAPTURE.value,
+                }
+            ],
+            "next_ref_index": 1,
+            "refs_complete": True,
+        }
+    )
+
+    assert collector._discovered_refs == []
+    assert collector._discovered_ref_keys == set()
+    assert collector.retryable_failures
+
+    collector._on_response(
+        _BodyResponse(
+            url,
+            frame_url="https://example.com/dashboard",
+            resource_type="script",
+        ),
+        "https://example.com",
+        _scope(),
+    )
+    await collector._wait_for_response_bodies()
+
+    assert [ref.captured_content for ref in collector._discovered_refs] == [body]
+
+
+@pytest.mark.asyncio
+async def test_unknown_headless_reference_resume_version_replays_live_capture(
+    _enable_headless,
+):
+    url = "https://example.com/static/app.js"
+    body = b"const current = true;"
+
+    class _BodyResponse(_FakeResponse):
+        async def body(self):
+            return body
+
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    collector.load_resume_state(
+        {
+            "reference_resume_version": 999,
+            "discovered_refs": [
+                {
+                    "url": url,
+                    "method": LoadMethod.NETWORK_CAPTURE.value,
+                    "captured_content": base64.b64encode(b"stale").decode("ascii"),
+                }
+            ],
+            "next_ref_index": 1,
+            "refs_complete": True,
+        }
+    )
+
+    collector._on_response(
+        _BodyResponse(url, resource_type="script"),
+        "https://example.com",
+        _scope(),
+    )
+    await collector._wait_for_response_bodies()
+
+    assert [ref.captured_content for ref in collector._discovered_refs] == [body]
+    assert collector._discovered_ref_index == 0
+    assert collector.retryable_failures
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_body_ref",
+    _invalid_captured_body_ref_cases(),
+)
+async def test_headless_invalid_nested_body_ref_replays_from_failure_cursor(
+    _enable_headless,
+    invalid_body_ref,
+):
+    page_url = "https://example.com/app"
+    urls = (
+        "https://example.com/static/already-published.js",
+        "https://example.com/static/invalid-checkpoint.js",
+        "https://example.com/static/valid-live-suffix.js",
+    )
+    bodies = (
+        b"const alreadyPublished = true;",
+        b"const invalidCheckpointBody = true;",
+        b"const validLiveSuffix = true;",
+    )
+
+    def _valid_ref(index: int) -> JSReference:
+        return JSReference(
+            url=urls[index],
+            initiator=page_url,
+            load_context=page_url,
+            method=LoadMethod.NETWORK_CAPTURE,
+            body_ref=JSReferenceBodyRef(
+                kind="captured_bytes",
+                sha256=hashlib.sha256(bodies[index]).hexdigest(),
+                plaintext_size=len(bodies[index]),
+            ),
+        )
+
+    valid_before = _valid_ref(0)
+    valid_after = _valid_ref(2)
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    current_version = collector.export_resume_state()[
+        "reference_resume_version"
+    ]
+    collector.load_resume_state(
+        {
+            "reference_resume_version": current_version,
+            "discovered_refs": [
+                headless_module._serialize_reference(valid_before),
+                {
+                    "url": urls[1],
+                    "initiator": page_url,
+                    "load_context": page_url,
+                    "method": LoadMethod.NETWORK_CAPTURE.value,
+                    "body_ref": invalid_body_ref,
+                },
+                headless_module._serialize_reference(valid_after),
+            ],
+            "next_ref_index": 2,
+            "refs_complete": True,
+        }
+    )
+
+    # A failed raw position invalidates the suffix, but not its published prefix.
+    assert [ref.url for ref in collector._discovered_refs] == [
+        valid_before.url
+    ]
+    assert collector._discovered_refs[0].body_ref == valid_before.body_ref
+    assert collector._discovered_ref_index == 1
+    assert collector._discovered_refs_complete is False
+    assert collector.retryable_failures == [
+        {
+            "url": urls[1],
+            "reason": (
+                "invalid headless reference body descriptor requires live replay"
+            ),
+            "status": None,
+            "phase": "headless",
+        }
+    ]
+
+    class _BodyResponse(_FakeResponse):
+        def __init__(self, index: int):
+            super().__init__(
+                urls[index],
+                frame_url=page_url,
+                resource_type="script",
+            )
+            self._body = bodies[index]
+
+        async def body(self):
+            return self._body
+
+    for index in (1, 2):
+        collector._on_response(
+            _BodyResponse(index),
+            page_url,
+            _scope(),
+        )
+    await collector._wait_for_response_bodies()
+    replayed = [
+        ref
+        async for ref in collector._drain_discovered_refs(_scope(), set())
+    ]
+
+    assert [(ref.url, ref.captured_content) for ref in replayed] == [
+        (urls[1], bodies[1]),
+        (urls[2], bodies[2]),
+    ]
+    assert urls[0] not in [ref.url for ref in replayed]
+
+
+@pytest.mark.asyncio
+async def test_unknown_headless_reference_resume_version_discards_route_frontier(
+    _enable_headless,
+):
+    caller_url = "https://example.com/current"
+    stale_url = "https://example.com/future-route"
+    page = _FakePage()
+    context = _FakeContext(page)
+    collector = HeadlessCollector(
+        CrawlerConfig(
+            page_timeout=1,
+            headless_wait_time=0,
+            explore_routes=False,
+        )
+    )
+    collector._browser = _FakeBrowser(context)
+    collector.load_resume_state(
+        {
+            "reference_resume_version": 999,
+            "route_links": ["/already-completed"],
+            "next_route_index": 1,
+            "route_links_complete": True,
+            "route_explored_count": 1,
+            "current_route_url": stale_url,
+            "route_return_pending": True,
+            "interactive_selector_index": 4,
+            "interactive_element_index": 3,
+            "interactive_pending_selector_index": 2,
+            "interactive_pending_element_index": 1,
+            "interactive_complete": True,
+            "current_page_url": stale_url,
+            "runtime_observation": headless_module._runtime_resume_payload(
+                {("GET", "https://example.com/stale-api")},
+                {"wss://example.com/stale-socket"},
+            ),
+        }
+    )
+
+    assert collector._route_links == []
+    assert collector._route_index == 0
+    assert collector._route_links_complete is False
+    assert collector._route_current_url == ""
+    assert collector._route_return_pending is False
+    assert collector._route_explored_count == 0
+    assert collector._interactive_selector_index == 0
+    assert collector._interactive_element_index == 0
+    assert collector._interactive_pending_selector_index is None
+    assert collector._interactive_pending_element_index is None
+    assert collector._interactive_complete is False
+    assert collector._current_page_url == ""
+    assert collector.runtime_request_evidence == {}
+    assert collector.websocket_evidence == {}
+
+    refs = [ref async for ref in collector.collect(caller_url, _scope())]
+
+    assert refs == []
+    assert page.goto_calls[0][0] == caller_url
+
+
+@pytest.mark.asyncio
+async def test_unknown_headless_multipage_version_discards_page_frontier(
+    _enable_headless,
+):
+    requested: list[str] = []
+
+    class _Collector(HeadlessCollector):
+        async def collect(self, url, scope):
+            del scope
+            requested.append(url)
+            yield JSReference(url=f"{url.rstrip('/')}/static/app.js")
+
+    config = CrawlerConfig(
+        max_depth=0,
+        max_pages=3,
+        explore_routes=False,
+    )
+    collector = HeadlessMultiPageCollector(config)
+    collector._collector = _Collector(config)
+    collector.load_resume_state(
+        {
+            "reference_resume_version": 999,
+            "visited_urls": ["https://example.com/"],
+            "pending_pages": [
+                {"url": "https://example.com/future-child", "depth": 0}
+            ],
+            "inflight_page": {
+                "url": "https://example.com/",
+                "depth": 0,
+                "discovered_refs": [
+                    {"url": "https://example.com/static/stale.js"}
+                ],
+                "next_ref_index": 1,
+                "refs_complete": True,
+                "links_complete": True,
+            },
+        }
+    )
+
+    refs = [
+        ref
+        async for ref in collector.collect("https://example.com/", _scope())
+    ]
+
+    assert requested == ["https://example.com/"]
+    assert [ref.url for ref in refs] == [
+        "https://example.com/static/app.js"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid_body_ref",
+    _invalid_captured_body_ref_cases(),
+)
+async def test_headless_multipage_invalid_nested_body_ref_replays_from_failure_cursor(
+    _enable_headless,
+    invalid_body_ref,
+):
+    page_url = "https://example.com/"
+    urls = (
+        "https://example.com/static/already-published.js",
+        "https://example.com/static/invalid-checkpoint.js",
+        "https://example.com/static/valid-live-suffix.js",
+    )
+    bodies = (
+        b"const alreadyPublished = true;",
+        b"const invalidCheckpointBody = true;",
+        b"const validLiveSuffix = true;",
+    )
+
+    def _valid_ref(index: int) -> JSReference:
+        return JSReference(
+            url=urls[index],
+            initiator=page_url,
+            load_context=page_url,
+            method=LoadMethod.NETWORK_CAPTURE,
+            body_ref=JSReferenceBodyRef(
+                kind="captured_bytes",
+                sha256=hashlib.sha256(bodies[index]).hexdigest(),
+                plaintext_size=len(bodies[index]),
+            ),
+        )
+
+    live_refs = [
+        JSReference(
+            url=urls[index],
+            initiator=page_url,
+            load_context=page_url,
+            method=LoadMethod.NETWORK_CAPTURE,
+            captured_content=bodies[index],
+        )
+        for index in (1, 2)
+    ]
+    requested: list[str] = []
+
+    class _ReplayCollector(HeadlessCollector):
+        async def collect(self, url, scope):
+            del scope
+            requested.append(url)
+            for ref in live_refs:
+                yield ref
+
+    config = CrawlerConfig(
+        max_depth=0,
+        max_pages=1,
+        explore_routes=False,
+    )
+    collector = HeadlessMultiPageCollector(config)
+    collector._collector = _ReplayCollector(config)
+    valid_before = _valid_ref(0)
+    valid_after = _valid_ref(2)
+    current_version = collector.export_resume_state()[
+        "reference_resume_version"
+    ]
+    collector.load_resume_state(
+        {
+            "reference_resume_version": current_version,
+            "inflight_page": {
+                "url": page_url,
+                "depth": 0,
+                "discovered_refs": [
+                    headless_module._serialize_reference(valid_before),
+                    {
+                        "url": urls[1],
+                        "initiator": page_url,
+                        "load_context": page_url,
+                        "method": LoadMethod.NETWORK_CAPTURE.value,
+                        "body_ref": invalid_body_ref,
+                    },
+                    headless_module._serialize_reference(valid_after),
+                ],
+                "next_ref_index": 2,
+                "refs_complete": True,
+                "links_complete": True,
+            },
+        }
+    )
+
+    assert [ref.url for ref in collector._inflight_refs] == [
+        valid_before.url
+    ]
+    assert collector._inflight_refs[0].body_ref == valid_before.body_ref
+    assert collector._inflight_ref_index == 1
+    assert collector._inflight_refs_complete is False
+    assert collector.retryable_failures == [
+        {
+            "url": urls[1],
+            "reason": (
+                "invalid headless multipage reference body descriptor "
+                "requires live replay"
+            ),
+            "status": None,
+            "phase": "headless_crawler",
+        }
+    ]
+
+    refs = [
+        ref
+        async for ref in collector.collect(page_url, _scope())
+    ]
+
+    assert requested == [page_url]
+    assert [(ref.url, ref.captured_content) for ref in refs] == [
+        (urls[1], bodies[1]),
+        (urls[2], bodies[2]),
+    ]
+    assert urls[0] not in [ref.url for ref in refs]
+
+
+class _FakeSocket:
+    def __init__(self, url: str) -> None:
+        self.url = url
+        self.handlers: dict[str, list[Any]] = {}
+        socket = MagicMock(spec=WebSocket)
+        socket.url = url
+        socket.on.side_effect = self.on
+        self.playwright: WebSocket = socket
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers.setdefault(event, []).append(handler)
+
+    def emit(self, event: str) -> None:
+        for handler in self.handlers.get(event, []):
+            handler(None)
 
 
 class _FakeRoute:
@@ -331,7 +884,7 @@ async def test_security_route_remains_installed_when_mutation_guard_and_auth_are
 
 
 @pytest.mark.asyncio
-async def test_state_change_blocked_and_endpoint_recorded(_enable_headless):
+async def test_state_change_blocked_is_attempted_but_not_dispatched_or_observed(_enable_headless):
     collector, handler = await _route_handler_for(CrawlerConfig())  # guard on by default
     assert handler is not None
     collector._suppress_mutations = True  # exploration phase in flight
@@ -341,8 +894,15 @@ async def test_state_change_blocked_and_endpoint_recorded(_enable_headless):
         await handler(route, _FakeRequest(method=method, resource_type="xhr", url=url))
         assert route.aborted and not route.continued, method
     assert {b["method"] for b in collector._blocked_state_changes} == {"POST", "PUT", "PATCH", "DELETE"}
-    # Blocked endpoints are still recorded for discovery (never sent, but observed).
-    assert ("POST", "https://example.com/api/post") in collector.observed_requests
+    assert {item["method"] for item in collector.attempted_state_changes} == {
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE",
+    }
+    assert all(item["allowed"] is False for item in collector.attempted_state_changes)
+    assert collector.dispatched_requests == set()
+    assert collector.observed_requests == set()
 
 
 @pytest.mark.asyncio
@@ -374,12 +934,21 @@ async def test_confirm_handler_can_allow_state_change(_enable_headless):
     collector.on_state_change_attempt = lambda info: (seen.append(info) or True)
     collector._suppress_mutations = True
     route = _FakeRoute()
-    await handler(route, _FakeRequest(method="POST", url="https://example.com/api/delete"))
+    await handler(
+        route,
+        _FakeRequest(
+            method="POST",
+            resource_type="xhr",
+            url="https://example.com/api/delete",
+        ),
+    )
     assert route.continued and not route.aborted
     assert seen and seen[0]["method"] == "POST" and seen[0]["url"].endswith("/api/delete")
     assert collector._blocked_state_changes == []
-    # Even when allowed, the endpoint is recorded.
-    assert ("POST", "https://example.com/api/delete") in collector.observed_requests
+    assert collector.attempted_state_changes[-1]["allowed"] is True
+    assert ("POST", "https://example.com/api/delete") in collector.dispatched_requests
+    # Dispatch acceptance is not a response. _on_response owns response-observed evidence.
+    assert collector.observed_requests == set()
 
 
 @pytest.mark.asyncio
@@ -563,6 +1132,45 @@ async def test_route_validation_exception_and_unsupported_scheme_fail_closed(
     assert collector.blocked_request_count == 3
     assert collector.blocked_requests[0]["reason"] == "request validation failed: OSError"
     assert "secret" not in str(collector.blocked_requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_during_continue", [False, True])
+async def test_route_settlement_race_does_not_escape_playwright_callback(
+    _enable_headless,
+    monkeypatch,
+    fail_during_continue,
+):
+    class ClosingRoute(_FakeRoute):
+        def __init__(self):
+            super().__init__()
+            self.abort_attempts = 0
+
+        async def continue_(self, headers=None):
+            await super().continue_(headers=headers)
+            if fail_during_continue:
+                raise RuntimeError("Target page, context or browser has been closed")
+
+        async def abort(self):
+            self.abort_attempts += 1
+            self.aborted = True
+            raise RuntimeError("Route is already handled")
+
+    monkeypatch.setattr(
+        headless_module,
+        "is_url_safe",
+        lambda *args, **kwargs: (fail_during_continue, "blocked"),
+    )
+    _, handler = await _route_handler_for(
+        CrawlerConfig(block_state_changing_requests=False)
+    )
+    route = ClosingRoute()
+
+    await handler(route, _FakeRequest(url="https://example.com/api"))
+
+    assert route.abort_attempts == (0 if fail_during_continue else 1)
+    assert route.aborted is (not fail_during_continue)
+    assert route.continued is fail_during_continue
 
 
 @pytest.mark.asyncio
@@ -879,18 +1487,12 @@ async def test_headless_multipage_collector_tracks_page_progress(_enable_headles
         ]
         and state.get("inflight_page", {}).get("next_ref_index") == 1
         and state.get("inflight_page", {}).get("refs_complete") is True
-        and any(pending.get("url") == "https://example.com/next" for pending in state["pending_pages"])
         for state in progress_states
     )
     assert any(
         state.get("inflight_page", {}).get("discovered_links") == ["https://example.com/next"]
         and state.get("inflight_page", {}).get("next_link_index") == 0
         for state in progress_states
-    )
-    assert any(
-        pending.get("url") == "https://example.com/next"
-        for state in progress_states
-        for pending in state["pending_pages"]
     )
     assert progress_states[-1]["pending_pages"] == []
     assert progress_states[-1]["collected_js_urls"] == [
@@ -1096,7 +1698,7 @@ async def test_headless_multipage_collector_resumes_link_extraction_from_html_sn
 
     async def _collect(url: str, scope: ScopePolicy):
         requested_urls.append(url)
-        if url == "https://example.com":
+        if url == "https://example.com/":
             yield JSReference(url="https://example.com/static/a.js")
         elif url == "https://example.com/next":
             yield JSReference(url="https://example.com/static/b.js")
@@ -1130,7 +1732,7 @@ async def test_headless_multipage_collector_resumes_link_extraction_from_html_sn
         "https://example.com/static/a.js",
         "https://example.com/static/b.js",
     ]
-    assert requested_urls == ["https://example.com", "https://example.com/next"]
+    assert requested_urls == ["https://example.com/", "https://example.com/next"]
 
 
 @pytest.mark.asyncio
@@ -1265,10 +1867,13 @@ async def test_headless_collector_logs_background_progress_exceptions(_enable_he
     collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
     warnings: list[tuple] = []
 
+    failure = RuntimeError("synthetic progress failure")
+
     async def _boom():
-        raise RuntimeError("synthetic progress failure")
+        raise failure
 
     monkeypatch.setattr(collector, "_notify_progress", _boom)
+    collector.on_progress = lambda state: None
     # `logger` here is a stdlib logging.Logger, so warning() takes a message +
     # positional args (NOT structlog-style kwargs). The mock mirrors that real
     # signature so this test would catch a regression to `warning(evt, error=..)`.
@@ -1280,8 +1885,10 @@ async def test_headless_collector_logs_background_progress_exceptions(_enable_he
 
     collector._schedule_progress_notification()
     await asyncio.sleep(0)
-    await collector._wait_for_progress_notifications()
+    with pytest.raises(RuntimeError) as raised:
+        await collector._wait_for_progress_notifications()
 
+    assert raised.value is failure
     assert warnings
     assert "headless progress notification error" in warnings[0][0]
     assert "synthetic progress failure" in str(warnings[0][1][0])
@@ -1333,13 +1940,17 @@ async def test_headless_collector_replays_saved_discovered_refs_and_deduplicates
 def test_headless_collector_exports_and_restores_discovered_ref_resume_state(_enable_headless):
     """Nested headless checkpoints should carry discovered network refs and replay index state."""
     collector = HeadlessCollector(CrawlerConfig(explore_routes=True))
+    captured = b"authenticated app body"
     collector.load_resume_state({
+        "reference_resume_version": 2,
         "discovered_refs": [
             {
                 "url": "https://example.com/static/a.js",
                 "initiator": "https://example.com/app",
                 "load_context": "https://example.com/dashboard",
                 "method": LoadMethod.NETWORK_CAPTURE.value,
+                "captured_content": base64.b64encode(captured).decode("ascii"),
+                "captured_status_code": 200,
             }
         ],
         "next_ref_index": 1,
@@ -1354,11 +1965,13 @@ def test_headless_collector_exports_and_restores_discovered_ref_resume_state(_en
     assert state["discovered_refs"] == [
         {
             "url": "https://example.com/static/a.js",
-            "initiator": "https://example.com/app",
-            "load_context": "https://example.com/dashboard",
-            "method": LoadMethod.NETWORK_CAPTURE.value,
-        }
-    ]
+                "initiator": "https://example.com/app",
+                "load_context": "https://example.com/dashboard",
+                "method": LoadMethod.NETWORK_CAPTURE.value,
+                "captured_content": base64.b64encode(captured).decode("ascii"),
+                "captured_status_code": 200,
+            }
+        ]
     assert state["next_ref_index"] == 1
     assert state["refs_complete"] is True
     assert state["route_links"] == ["/next"]
@@ -1405,13 +2018,20 @@ def test_headless_multipage_collector_exports_and_restores_headless_route_resume
     """In-flight multipage checkpoints should carry nested headless route-exploration progress."""
     collector = HeadlessMultiPageCollector(CrawlerConfig(max_depth=1, use_headless=True, explore_routes=True))
     collector._inflight_page = ("https://example.com", 0)
+    current_reference_version = collector._collector.export_resume_state()[
+        "reference_resume_version"
+    ]
+    captured = b"authenticated app body"
     collector._collector.load_resume_state({
+        "reference_resume_version": 2,
         "discovered_refs": [
             {
                 "url": "https://example.com/static/a.js",
                 "initiator": "https://example.com/app",
                 "load_context": "https://example.com/dashboard",
                 "method": LoadMethod.NETWORK_CAPTURE.value,
+                "captured_content": base64.b64encode(captured).decode("ascii"),
+                "captured_status_code": 200,
             }
         ],
         "next_ref_index": 1,
@@ -1419,6 +2039,7 @@ def test_headless_multipage_collector_exports_and_restores_headless_route_resume
         "route_links": ["/first", "/second"],
         "next_route_index": 1,
         "route_links_complete": True,
+        "route_explored_count": 2,
         "current_route_url": "https://example.com/second",
         "route_return_pending": True,
         "interactive_selector_index": 2,
@@ -1430,12 +2051,15 @@ def test_headless_multipage_collector_exports_and_restores_headless_route_resume
     state = collector.export_resume_state()
 
     assert state["inflight_page"]["headless_route_state"] == {
+        "reference_resume_version": current_reference_version,
         "discovered_refs": [
             {
                 "url": "https://example.com/static/a.js",
                 "initiator": "https://example.com/app",
                 "load_context": "https://example.com/dashboard",
                 "method": LoadMethod.NETWORK_CAPTURE.value,
+                "captured_content": base64.b64encode(captured).decode("ascii"),
+                "captured_status_code": 200,
             }
         ],
         "next_ref_index": 1,
@@ -1443,6 +2067,7 @@ def test_headless_multipage_collector_exports_and_restores_headless_route_resume
         "route_links": ["/first", "/second"],
         "next_route_index": 1,
         "route_links_complete": True,
+        "route_explored_count": 2,
         "current_route_url": "https://example.com/second",
         "route_return_pending": True,
         "interactive_selector_index": 2,
@@ -1551,6 +2176,50 @@ async def test_navigation_policy_block_is_terminal_and_not_retried(_enable_headl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_navigation_access_denied_is_typed_terminal_and_not_retried(
+    _enable_headless,
+    status: int,
+):
+    class NavigationResponse:
+        def __init__(self, response_status: int):
+            self.status = response_status
+
+    class AccessDeniedPage(_FakePage):
+        async def goto(
+            self,
+            url: str,
+            wait_until: str,
+            timeout: int,
+        ) -> NavigationResponse:
+            await super().goto(url, wait_until, timeout)
+            return NavigationResponse(status)
+
+    page = AccessDeniedPage()
+    collector = HeadlessCollector(CrawlerConfig(
+        max_retries=3,
+        retry_delay=0,
+        page_timeout=1,
+        headless_wait_time=0,
+        explore_routes=False,
+    ))
+    collector._browser = _FakeBrowser(_FakeContext(page))
+
+    assert [ref async for ref in collector.collect("https://example.com/app", _scope())] == []
+    assert len(page.goto_calls) == 1
+    assert collector.retryable_failures == []
+    assert collector.terminal_failures == [
+        {
+            "url": "https://example.com/app",
+            "reason": f"HTTP {status}",
+            "status": status,
+            "code": "headless_navigation_http_terminal",
+            "phase": "headless",
+        }
+    ]
+
+
+@pytest.mark.asyncio
 async def test_navigation_transient_failure_uses_configured_retry_count(_enable_headless):
     class FailingPage(_FakePage):
         async def goto(self, url: str, wait_until: str, timeout: int) -> None:
@@ -1622,3 +2291,1269 @@ async def test_headless_body_capture_rejects_declared_and_actual_oversize(_enabl
     assert {item["code"] for item in collector.terminal_failures} == {
         "browser_response_too_large"
     }
+
+
+def test_runtime_request_observations_are_capped_when_produced(_enable_headless):
+    collector = HeadlessCollector(CrawlerConfig())
+    limit = headless_module._MAX_RESUME_RUNTIME_REQUESTS
+    scope = _scope()
+
+    for index in range(limit):
+        collector._on_response(
+            _FakeResponse(
+                f"https://example.com/api/{index}",
+                content_type="application/json",
+                method="GET",
+                resource_type="xhr",
+            ),
+            "https://example.com",
+            scope,
+        )
+
+    assert len(collector.observed_requests) == limit
+    assert collector.export_resume_state()["runtime_observation"]["truncated"] is False
+
+    collector._on_response(
+        _FakeResponse(
+            "https://example.com/api/0",
+            content_type="application/json",
+            method="GET",
+            resource_type="xhr",
+        ),
+        "https://example.com",
+        scope,
+    )
+    assert collector.export_resume_state()["runtime_observation"]["truncated"] is False
+
+    collector._on_response(
+        _FakeResponse(
+            f"https://example.com/api/{limit}",
+            content_type="application/json",
+            method="GET",
+            resource_type="xhr",
+        ),
+        "https://example.com",
+        scope,
+    )
+    payload = collector.export_resume_state()["runtime_observation"]
+    assert len(collector.observed_requests) == limit
+    assert payload["truncated"] is True
+
+    reversed_collector = HeadlessCollector(CrawlerConfig())
+    for index in reversed(range(limit + 1)):
+        reversed_collector._on_response(
+            _FakeResponse(
+                f"https://example.com/api/{index}",
+                content_type="application/json",
+                method="GET",
+                resource_type="xhr",
+            ),
+            "https://example.com",
+            scope,
+        )
+    assert reversed_collector.observed_requests == collector.observed_requests
+
+
+def test_runtime_websocket_observations_are_validated_and_capped_at_producer(
+    _enable_headless,
+):
+    collector = HeadlessCollector(CrawlerConfig())
+    limit = headless_module._MAX_RESUME_RUNTIME_WEBSOCKETS
+
+    collector._on_websocket(_FakeSocket("javascript:alert(1)").playwright)
+    collector._on_websocket(_FakeSocket("wss://" + ("x" * 9000)).playwright)
+    assert collector.observed_websockets == set()
+
+    for index in range(limit):
+        socket = _FakeSocket(f"wss://example.com/socket/{index}")
+        collector._on_websocket(socket.playwright)
+        assert socket.url in collector.dispatched_websockets
+        assert socket.url not in collector.observed_websockets
+        socket.emit("framereceived")
+
+    assert len(collector.observed_websockets) == limit
+    assert collector.export_resume_state()["runtime_observation"]["truncated"] is False
+
+    duplicate = _FakeSocket("wss://example.com/socket/0")
+    collector._on_websocket(duplicate.playwright)
+    duplicate.emit("framesent")
+    assert collector.export_resume_state()["runtime_observation"]["truncated"] is False
+
+    overflow = _FakeSocket(f"wss://example.com/socket/{limit}")
+    collector._on_websocket(overflow.playwright)
+    overflow.emit("framereceived")
+    payload = collector.export_resume_state()["runtime_observation"]
+    assert len(collector.observed_websockets) == limit
+    assert payload["truncated"] is True
+
+    reversed_collector = HeadlessCollector(CrawlerConfig())
+    for index in reversed(range(limit + 1)):
+        socket = _FakeSocket(f"wss://example.com/socket/{index}")
+        reversed_collector._on_websocket(socket.playwright)
+        socket.emit("framesent")
+    assert reversed_collector.observed_websockets == collector.observed_websockets
+
+
+def test_runtime_websocket_socketerror_is_not_observed_and_identity_is_scrubbed(
+    _enable_headless,
+):
+    collector = HeadlessCollector(CrawlerConfig())
+    failed = _FakeSocket(
+        "wss://user:password@example.com/socket/private?access_token=secret#fragment"
+    )
+
+    collector._on_websocket(failed.playwright)
+
+    assert collector.observed_websockets == set()
+    assert collector.dispatched_websockets == {"wss://example.com/socket/private"}
+    failed.emit("socketerror")
+    assert collector.observed_websockets == set()
+    assert "password" not in repr(collector.export_resume_state())
+    assert "access_token" not in repr(collector.export_resume_state())
+
+
+def test_runtime_request_validation_happens_before_retention(_enable_headless):
+    collector = HeadlessCollector(CrawlerConfig())
+    scope = _scope()
+
+    collector._on_response(
+        _FakeResponse(
+            "file:///etc/passwd",
+            content_type="application/json",
+            method="GET",
+            resource_type="xhr",
+        ),
+        "https://example.com",
+        scope,
+    )
+    collector._on_response(
+        _FakeResponse(
+            "https://example.com/" + ("x" * 9000),
+            content_type="application/json",
+            method="GET\r\nX-Evil",
+            resource_type="fetch",
+        ),
+        "https://example.com",
+        scope,
+    )
+
+    assert collector.observed_requests == set()
+
+
+def test_policy_blocked_runtime_request_is_endpoint_scoped_and_credential_free(
+    _enable_headless,
+):
+    collector = HeadlessCollector(CrawlerConfig())
+    collector._record_blocked_request(
+        _FakeRequest(
+            method="GET",
+            resource_type="xhr",
+            url=(
+                "https://user:password@example.com/api/policy"
+                "?access_token=secret#fragment"
+            ),
+        ),
+        "SSRF policy rejected request",
+    )
+
+    identity = ("GET", "https://example.com/api/policy")
+    assert collector.runtime_request_evidence[identity] == frozenset(
+        {"request_blocked"}
+    )
+    assert identity not in collector.observed_requests
+    assert "password" not in repr(collector.export_resume_state())
+    assert "access_token" not in repr(collector.export_resume_state())
+
+
+def test_runtime_http_outcomes_are_closed_and_request_identity_is_credential_free(
+    _enable_headless,
+):
+    collector = HeadlessCollector(CrawlerConfig())
+    scope = _scope()
+    cases = {
+        204: "response_success",
+        302: "response_redirect",
+        401: "response_auth",
+        403: "response_auth",
+        404: "response_absent",
+        410: "response_absent",
+        422: "response_client_error",
+        503: "response_server_error",
+    }
+
+    for status, outcome in cases.items():
+        collector._on_response(
+            _FakeResponse(
+                f"https://user:password@example.com/api/{status}?access_token=secret#part",
+                content_type="application/json",
+                method="GET",
+                resource_type="xhr",
+                status=status,
+            ),
+            "https://example.com",
+            scope,
+        )
+        identity = ("GET", f"https://example.com/api/{status}")
+        assert identity in collector.observed_requests
+        assert collector.observed_request_evidence[identity] == frozenset({outcome})
+
+    payload = collector.export_resume_state()["runtime_observation"]
+    assert "password" not in repr(payload)
+    assert "access_token" not in repr(payload)
+    assert {
+        fact
+        for item in payload["observed_requests"]
+        for fact in item["evidence"]
+    } == set(cases.values())
+
+
+def test_runtime_http_evidence_join_is_order_independent_and_idempotent(
+    _enable_headless,
+):
+    identity = ("GET", "https://example.com/api/join")
+
+    def collect(statuses: list[int]) -> HeadlessCollector:
+        collector = HeadlessCollector(CrawlerConfig())
+        for status in statuses:
+            collector._on_response(
+                _FakeResponse(
+                    identity[1],
+                    content_type="application/json",
+                    resource_type="xhr",
+                    status=status,
+                ),
+                "https://example.com",
+                _scope(),
+            )
+        return collector
+
+    absent_then_success = collect([404, 200, 200])
+    success_then_absent = collect([200, 404])
+    server_then_auth = collect([503, 401])
+    auth_then_server = collect([401, 503])
+
+    assert absent_then_success.observed_request_evidence[identity] == frozenset(
+        {"response_absent", "response_success"}
+    )
+    assert (
+        success_then_absent.observed_request_evidence[identity]
+        == absent_then_success.observed_request_evidence[identity]
+    )
+    assert server_then_auth.observed_request_evidence[identity] == frozenset(
+        {"response_auth", "response_server_error"}
+    )
+    assert (
+        auth_then_server.observed_request_evidence[identity]
+        == server_then_auth.observed_request_evidence[identity]
+    )
+    assert len(absent_then_success.runtime_request_evidence) == 1
+
+
+def test_unknown_nested_runtime_resume_version_fails_closed(_enable_headless):
+    collector = HeadlessCollector(CrawlerConfig())
+
+    collector.load_resume_state(
+        {
+            "runtime_observation": {
+                "version": 999,
+                "observed_requests": [
+                    {"method": "GET", "url": "https://example.com/not-trusted"}
+                ],
+                "observed_websockets": ["wss://example.com/not-trusted"],
+                "truncated": False,
+            }
+        }
+    )
+
+    payload = collector.export_resume_state()["runtime_observation"]
+    assert collector.observed_requests == set()
+    assert collector.observed_websockets == set()
+    assert payload["version"] == headless_module._RUNTIME_RESUME_VERSION
+    assert payload["invalid"] is True
+    assert payload["truncated"] is False
+
+
+def test_legacy_nested_runtime_resume_migrates_once_without_false_cap(
+    _enable_headless,
+):
+    identity = ("GET", "https://example.com/api/legacy")
+    websocket_url = "wss://example.com/socket/legacy"
+    legacy = {
+        "version": 1,
+        "observed_requests": [
+            {"method": identity[0], "url": identity[1]},
+        ],
+        "observed_websockets": [websocket_url],
+        "truncated": False,
+    }
+    first = HeadlessCollector(CrawlerConfig())
+    first.load_resume_state({"runtime_observation": legacy})
+    migrated = first.export_resume_state()["runtime_observation"]
+
+    assert migrated["invalid"] is True
+    assert migrated["truncated"] is False
+    assert first.runtime_request_evidence[identity] == frozenset({"response_unknown"})
+    assert first.websocket_evidence[websocket_url] == frozenset({"request_sent"})
+    assert first.observed_websockets == set()
+
+    second = HeadlessCollector(CrawlerConfig())
+    second.load_resume_state({"runtime_observation": migrated})
+    assert second.export_resume_state()["runtime_observation"] == migrated
+
+
+@pytest.mark.asyncio
+async def test_state_change_telemetry_is_one_bounded_credential_free_journal(
+    _enable_headless,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level("INFO")
+    collector, handler = await _route_handler_for(CrawlerConfig())
+    assert handler is not None
+    collector._suppress_mutations = True
+    limit = collector._MAX_STATE_CHANGE_ATTEMPTS
+
+    for index in range(limit + 7):
+        await handler(
+            _FakeRoute(),
+            _FakeRequest(
+                method="POST",
+                resource_type="xhr",
+                url=(
+                    "https://user:password@example.com/api/delete/"
+                    f"{index}?access_token=secret-{index}#fragment"
+                ),
+            ),
+        )
+
+    attempted = collector.attempted_state_changes
+    blocked = collector.blocked_state_changes
+    assert len(attempted) == limit
+    assert blocked == attempted
+    assert collector.state_change_attempt_count == limit + 7
+    assert collector.state_change_attempts_dropped == 7
+    assert all(item["allowed"] is False for item in attempted)
+    assert all(
+        item["url"].startswith("https://example.com/api/delete/")
+        for item in attempted
+    )
+    assert all("?" not in item["url"] and "#" not in item["url"] for item in attempted)
+    assert "password" not in repr(attempted)
+    assert "access_token" not in repr(attempted)
+    assert "password" not in caplog.text
+    assert "access_token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_runtime_observation_events_publish_latest_progress_with_bounded_callbacks(
+    _enable_headless,
+):
+    collector = HeadlessCollector(CrawlerConfig())
+    snapshots: list[dict[str, Any]] = []
+
+    async def on_progress(state: dict[str, Any]) -> None:
+        snapshots.append(state)
+
+    collector.on_progress = on_progress
+    for index in range(5000):
+        collector._on_response(
+            _FakeResponse(
+                f"https://example.com/api/{index}",
+                content_type="application/json",
+                resource_type="xhr",
+            ),
+            "https://example.com",
+            _scope(),
+        )
+    await asyncio.sleep(0)
+    await collector._wait_for_progress_notifications()
+
+    assert snapshots
+    assert len(snapshots) <= collector._MAX_RUNTIME_PROGRESS_NOTIFICATIONS
+    latest = snapshots[-1]["runtime_observation"]
+    assert len(latest["observed_requests"]) == headless_module._MAX_RESUME_RUNTIME_REQUESTS
+    assert latest["truncated"] is True
+
+
+def test_runtime_overflow_survives_headless_and_multipage_resume_round_trip(
+    _enable_headless,
+):
+    limit = headless_module._MAX_RESUME_RUNTIME_REQUESTS
+    payload = {
+        "version": 1,
+        "observed_requests": [
+            {"method": "GET", "url": f"https://example.com/api/{index}"}
+            for index in range(limit)
+        ],
+        "observed_websockets": [],
+        "truncated": True,
+    }
+
+    collector = HeadlessCollector(CrawlerConfig())
+    collector.load_resume_state({"runtime_observation": payload})
+    restored = collector.export_resume_state()["runtime_observation"]
+    assert len(restored["observed_requests"]) == limit
+    assert restored["truncated"] is True
+
+    multipage = HeadlessMultiPageCollector(CrawlerConfig())
+    multipage.load_resume_state({"runtime_observation": payload})
+    multipage_restored = multipage.export_resume_state()["runtime_observation"]
+    assert len(multipage_restored["observed_requests"]) == limit
+    assert multipage_restored["truncated"] is True
+
+
+def test_runtime_resume_loader_bounds_adversarial_collection_work(_enable_headless):
+    class CountingList(list[Any]):
+        def __init__(self, values: list[Any]) -> None:
+            super().__init__(values)
+            self.iterated = 0
+
+        def __iter__(self):
+            for value in super().__iter__():
+                self.iterated += 1
+                yield value
+
+    request_limit = headless_module._MAX_RESUME_RUNTIME_REQUESTS
+    websocket_limit = headless_module._MAX_RESUME_RUNTIME_WEBSOCKETS
+    requests = CountingList([
+        {"method": "GET", "url": f"https://example.com/api/{index}"}
+        for index in range(request_limit + 97)
+    ])
+    websockets = CountingList([
+        f"wss://example.com/socket/{index}"
+        for index in range(websocket_limit + 97)
+    ])
+    collector = HeadlessCollector(CrawlerConfig())
+
+    collector.load_resume_state({
+        "runtime_observation": {
+            "version": 1,
+            "observed_requests": requests,
+            "observed_websockets": websockets,
+        }
+    })
+
+    assert requests.iterated <= request_limit + 1
+    assert websockets.iterated <= websocket_limit + 1
+    assert len(collector.observed_requests) <= request_limit
+    assert len(collector.observed_websockets) <= websocket_limit
+    assert collector.export_resume_state()["runtime_observation"]["truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_dispatched_request_telemetry_is_bounded_at_route_producer(
+    _enable_headless,
+):
+    collector, handler = await _route_handler_for(
+        CrawlerConfig(block_state_changing_requests=False)
+    )
+    assert handler is not None
+    limit = headless_module._MAX_RESUME_RUNTIME_REQUESTS
+
+    for index in range(limit + 1):
+        await handler(
+            _FakeRoute(),
+            _FakeRequest(
+                method="GET",
+                resource_type="fetch",
+                url=f"https://example.com/api/dispatch/{index}",
+            ),
+        )
+
+    assert len(collector.dispatched_requests) == limit
+
+
+@pytest.mark.asyncio
+async def test_discovered_ref_is_yielded_before_resume_cursor_is_published(
+    _enable_headless,
+):
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    ref = JSReference(url="https://example.com/static/app.js")
+    collector._discovered_refs = [ref]
+    collector._discovered_ref_keys = {
+        (ref.url, ref.initiator, ref.load_context, ref.method.value)
+    }
+    failure = RuntimeError("cursor checkpoint failed")
+
+    async def _fail_progress(state):
+        del state
+        raise failure
+
+    collector.on_progress = _fail_progress
+    iterator = collector._drain_discovered_refs(_scope(), set())
+
+    yielded = await anext(iterator)
+
+    assert yielded is ref
+    assert collector._discovered_ref_index == 0
+    with pytest.raises(StopAsyncIteration):
+        await anext(iterator)
+    assert collector._discovered_ref_index == 1
+    assert collector.export_resume_state()["next_ref_index"] == 1
+
+
+@pytest.mark.asyncio
+async def test_discovered_ref_progress_export_work_is_geometrically_bounded(
+    _enable_headless,
+    monkeypatch,
+):
+    count = 128
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    calls = 0
+    exported_refs = 0
+    original_export = collector.export_resume_state
+
+    def _counted_export():
+        nonlocal calls, exported_refs
+        state = original_export()
+        calls += 1
+        exported_refs += len(state.get("discovered_refs", []))
+        return state
+
+    async def _on_progress(state):
+        del state
+
+    collector.on_progress = _on_progress
+    monkeypatch.setattr(collector, "export_resume_state", _counted_export)
+
+    class _BodyResponse(_FakeResponse):
+        async def body(self):
+            return b"const chunk = true;"
+
+    for index in range(count):
+        collector._on_response(
+            _BodyResponse(
+                f"https://example.com/static/chunk-{index:03d}.js",
+                resource_type="script",
+            ),
+            "https://example.com",
+            _scope(),
+        )
+        await asyncio.sleep(0)
+    await collector._wait_for_response_bodies()
+    await collector._wait_for_progress_notifications()
+
+    assert calls <= 9
+    assert exported_refs <= count * 3
+    final_state = collector.export_resume_state()
+    assert len(final_state["discovered_refs"]) == count
+    restored = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    restored.load_resume_state(final_state)
+    assert len(restored._discovered_refs) == count
+
+
+@pytest.mark.asyncio
+async def test_progress_drain_reaches_fixed_point_and_propagates_spawned_failure(
+    _enable_headless,
+    monkeypatch,
+):
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    failure = RuntimeError("spawned progress failure")
+    calls = 0
+
+    async def _notify():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            collector._runtime_progress_dirty = True
+            await asyncio.sleep(0)
+            return
+        raise failure
+
+    monkeypatch.setattr(collector, "_notify_progress", _notify)
+    collector.on_progress = lambda state: None
+    collector._runtime_progress_dirty = True
+    collector._schedule_runtime_observation_progress()
+
+    with pytest.raises(RuntimeError) as raised:
+        await collector._wait_for_progress_notifications()
+
+    assert raised.value is failure
+    assert calls == 2
+    assert not collector._progress_tasks
+    assert not collector._runtime_progress_scheduled
+
+
+@pytest.mark.asyncio
+async def test_response_progress_waits_for_authenticated_body_capture(
+    _enable_headless,
+):
+    body = b'const stripeSecret = "sk_live_FAKEFAKEFAKEFAKEFAKE1234";'
+    release_body = asyncio.Event()
+
+    class _DelayedBodyResponse(_FakeResponse):
+        async def body(self):
+            await release_body.wait()
+            return body
+
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    snapshots: list[dict[str, Any]] = []
+
+    async def _on_progress(state):
+        snapshots.append(state)
+
+    collector.on_progress = _on_progress
+    collector._on_response(
+        _DelayedBodyResponse(
+            "https://example.com/static/auth-only.js",
+            resource_type="script",
+        ),
+        "https://example.com",
+        _scope(),
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    published_before_body = bool(snapshots)
+
+    release_body.set()
+    await collector._wait_for_response_bodies()
+    await collector._wait_for_progress_notifications()
+
+    assert not published_before_body
+    restored = headless_module._deserialize_reference(
+        snapshots[-1]["discovered_refs"][0]
+    )
+    assert restored is not None
+    assert restored.captured_content == body
+
+
+@pytest.mark.asyncio
+async def test_response_body_is_spooled_before_progress_publication(
+    _enable_headless,
+    tmp_path,
+):
+    body = b"const authenticated = 'spooled';"
+    store = ArtifactStore(tmp_path / "artifacts")
+
+    async def _body_sink(content, url, kind):
+        content_hash, _ = await store.store_js(content, url)
+        return JSReferenceBodyRef(
+            kind=kind,
+            sha256=content_hash,
+            plaintext_size=len(content),
+        )
+
+    class _BodyResponse(_FakeResponse):
+        async def body(self):
+            return body
+
+    collector = HeadlessCollector(
+        CrawlerConfig(explore_routes=False),
+        body_sink=_body_sink,
+    )
+    snapshots: list[dict[str, Any]] = []
+
+    async def _on_progress(state):
+        snapshots.append(state)
+
+    collector.on_progress = _on_progress
+    collector._on_response(
+        _BodyResponse(
+            "https://example.com/static/auth-only.js",
+            resource_type="script",
+        ),
+        "https://example.com",
+        _scope(),
+    )
+    await collector._wait_for_response_bodies()
+    await collector._wait_for_progress_notifications()
+
+    assert len(collector._discovered_refs) == 1
+    ref = collector._discovered_refs[0]
+    assert ref.captured_content is None
+    assert ref.body_ref is not None
+    assert ref.body_ref.kind == "captured_bytes"
+    assert (
+        await store.get_js_exact(
+            ref.body_ref.sha256,
+            ref.body_ref.plaintext_size,
+        )
+        == body
+    )
+    assert snapshots
+    serialized = snapshots[-1]["discovered_refs"][0]
+    assert "captured_content" not in serialized
+    assert serialized["body_ref"] == ref.body_ref.model_dump(mode="json")
+
+
+@pytest.mark.asyncio
+async def test_response_body_admission_bounds_workers_sink_io_and_total_work(
+    _enable_headless,
+):
+    max_concurrent = 2
+    total_responses = 12
+    release_sink = asyncio.Event()
+    active_sinks = 0
+    peak_active_sinks = 0
+
+    async def _body_sink(content, url, kind):
+        nonlocal active_sinks, peak_active_sinks
+        active_sinks += 1
+        peak_active_sinks = max(peak_active_sinks, active_sinks)
+        try:
+            await release_sink.wait()
+        finally:
+            active_sinks -= 1
+        return JSReferenceBodyRef(
+            kind=kind,
+            sha256=hashlib.sha256(content).hexdigest(),
+            plaintext_size=len(content),
+        )
+
+    class _BurstBodyResponse(_FakeResponse):
+        def __init__(self, index: int):
+            super().__init__(
+                f"https://example.com/static/burst-{index}.js",
+                resource_type="script",
+            )
+            self._body = f"const burst{index} = true;".encode()
+
+        async def body(self):
+            return self._body
+
+    collector = HeadlessCollector(
+        CrawlerConfig(
+            explore_routes=False,
+            max_concurrent=max_concurrent,
+            max_js_files=5,
+        ),
+        body_sink=_body_sink,
+    )
+    for index in range(total_responses):
+        collector._on_response(
+            _BurstBodyResponse(index),
+            "https://example.com",
+            _scope(),
+        )
+
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    peak_worker_tasks = len(collector._response_body_tasks)
+    response_queue = getattr(collector, "_response_body_queue", None)
+    queued_captures = (
+        response_queue.qsize()
+        if isinstance(response_queue, asyncio.Queue)
+        else total_responses
+    )
+    release_sink.set()
+    await collector._wait_for_response_bodies()
+
+    assert peak_worker_tasks <= max_concurrent
+    assert queued_captures <= collector.config.max_js_files
+    assert peak_active_sinks <= max_concurrent
+    assert len(collector._discovered_refs) == collector.config.max_js_files
+    matching_caps = [
+        event
+        for event in collector.cap_events
+        if event["code"] == "headless_response_body_admission_cap"
+    ]
+    assert sum(event["dropped"] for event in matching_caps) == (
+        total_responses - collector.config.max_js_files
+    )
+    assert all(event["resumable"] is False for event in matching_caps)
+
+
+@pytest.mark.asyncio
+async def test_response_body_sink_failure_precedes_ref_and_cursor_publication(
+    _enable_headless,
+):
+    failure = RuntimeError("authenticated body sink unavailable")
+
+    async def _body_sink(content, url, kind):
+        del content, url, kind
+        raise failure
+
+    class _BodyResponse(_FakeResponse):
+        async def body(self):
+            return b"const mustNotPublish = true;"
+
+    collector = HeadlessCollector(
+        CrawlerConfig(explore_routes=False),
+        body_sink=_body_sink,
+    )
+    snapshots: list[dict[str, Any]] = []
+
+    async def _on_progress(state):
+        snapshots.append(state)
+
+    collector.on_progress = _on_progress
+    collector._on_response(
+        _BodyResponse(
+            "https://example.com/static/auth-only.js",
+            resource_type="script",
+        ),
+        "https://example.com",
+        _scope(),
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        await collector._wait_for_response_bodies()
+
+    assert raised.value is failure
+    assert collector._discovered_refs == []
+    assert all(
+        not state.get("discovered_refs")
+        for state in snapshots
+    )
+
+
+@pytest.mark.asyncio
+async def test_response_progress_never_serializes_a_later_body_still_in_flight(
+    _enable_headless,
+):
+    releases = {
+        "slow": asyncio.Event(),
+        "fast": asyncio.Event(),
+    }
+    bodies = {
+        "slow": b'const slowSecret = "AKIAABCDEFGHIJKLMNOP";',
+        "fast": b"const fastVariant = true;",
+    }
+
+    class _OutOfOrderBodyResponse(_FakeResponse):
+        def __init__(self, name: str):
+            super().__init__(
+                f"https://example.com/static/{name}.js",
+                resource_type="script",
+            )
+            self._name = name
+
+        async def body(self):
+            await releases[self._name].wait()
+            return bodies[self._name]
+
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    snapshots: list[dict[str, Any]] = []
+
+    async def _on_progress(state):
+        snapshots.append(state)
+
+    collector.on_progress = _on_progress
+    collector._on_response(
+        _OutOfOrderBodyResponse("slow"),
+        "https://example.com",
+        _scope(),
+    )
+    collector._on_response(
+        _OutOfOrderBodyResponse("fast"),
+        "https://example.com",
+        _scope(),
+    )
+
+    try:
+        releases["fast"].set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        assert all(
+            item.get("captured_content") is not None
+            for state in snapshots
+            for item in state.get("discovered_refs", [])
+        )
+    finally:
+        releases["slow"].set()
+        await collector._wait_for_response_bodies()
+        await collector._wait_for_progress_notifications()
+
+    assert snapshots
+    restored = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    restored.load_resume_state(snapshots[-1])
+    assert {
+        ref.captured_content
+        for ref in restored._discovered_refs
+    } == set(bodies.values())
+
+
+@pytest.mark.asyncio
+async def test_response_body_failure_is_retryable_coverage_loss(
+    _enable_headless,
+):
+    body_failure = RuntimeError("authenticated response body unavailable")
+
+    class _FailingBodyResponse(_FakeResponse):
+        async def body(self):
+            raise body_failure
+
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    snapshots: list[dict[str, Any]] = []
+
+    async def _on_progress(state):
+        snapshots.append(state)
+
+    collector.on_progress = _on_progress
+    url = "https://example.com/static/auth-only.js"
+    collector._on_response(
+        _FailingBodyResponse(url, resource_type="script"),
+        "https://example.com",
+        _scope(),
+    )
+    await collector._wait_for_response_bodies()
+    await collector._wait_for_progress_notifications()
+
+    yielded = [
+        ref
+        async for ref in collector._drain_discovered_refs(_scope(), set())
+    ]
+
+    assert yielded == []
+    assert all(
+        item.get("url") != url
+        for state in snapshots
+        for item in state.get("discovered_refs", [])
+    )
+    assert collector.retryable_failures == [
+        {
+            "url": url,
+            "reason": "browser response body capture failed: RuntimeError",
+            "status": None,
+            "phase": "headless",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_completed_response_body_base_exception_is_observed_exactly_once(
+    _enable_headless,
+):
+    class _BodyAbort(BaseException):
+        pass
+
+    failure = _BodyAbort("authenticated response capture aborted")
+
+    class _AbortingBodyResponse(_FakeResponse):
+        async def body(self):
+            raise failure
+
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    collector._on_response(
+        _AbortingBodyResponse(
+            "https://example.com/static/auth-only.js",
+            resource_type="script",
+        ),
+        "https://example.com",
+        _scope(),
+    )
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    assert collector._response_body_tasks == set()
+    with pytest.raises(_BodyAbort) as raised:
+        await collector._wait_for_response_bodies()
+    assert raised.value is failure
+
+    await collector._wait_for_response_bodies()
+
+
+@pytest.mark.asyncio
+async def test_active_collection_failure_is_not_masked_by_response_body_failure(
+    _enable_headless,
+):
+    class _CollectionAbort(BaseException):
+        pass
+
+    class _BodyAbort(BaseException):
+        pass
+
+    active_failure = _CollectionAbort("active collection aborted")
+    body_failure = _BodyAbort("body capture aborted during cleanup")
+
+    class _AbortingBodyResponse(_FakeResponse):
+        async def body(self):
+            raise body_failure
+
+    class _AbortingPage(_FakePage):
+        async def goto(self, url: str, wait_until: str, timeout: int) -> None:
+            self.goto_calls.append((url, wait_until, timeout))
+            for handler in self.handlers.get("response", []):
+                handler(
+                    _AbortingBodyResponse(
+                        "https://example.com/static/auth-only.js",
+                        resource_type="script",
+                    )
+                )
+            await asyncio.sleep(0)
+            raise active_failure
+
+    page = _AbortingPage()
+    context = _FakeContext(page)
+    collector = HeadlessCollector(
+        CrawlerConfig(
+            page_timeout=1,
+            headless_wait_time=0,
+            explore_routes=False,
+        )
+    )
+    collector._browser = _FakeBrowser(context)
+
+    with pytest.raises(_CollectionAbort) as raised:
+        refs = [ref async for ref in collector.collect("https://example.com", _scope())]
+        del refs
+
+    assert raised.value is active_failure
+    assert context.closed is True
+    assert collector._response_body_tasks == set()
+    await collector._wait_for_response_bodies()
+
+
+@pytest.mark.asyncio
+async def test_headless_multipage_close_cascades_and_unbinds_progress(
+    _enable_headless,
+):
+    closed = asyncio.Event()
+
+    class _SuspendingHeadlessCollector(HeadlessCollector):
+        iterator = None
+
+        def collect(self, url, scope):
+            del scope
+
+            async def _iterate():
+                try:
+                    yield JSReference(url=f"{url}/app.js")
+                    await asyncio.Future()
+                finally:
+                    closed.set()
+
+            self.iterator = _iterate()
+            return self.iterator
+
+    config = CrawlerConfig(
+        max_depth=1,
+        max_pages=2,
+        explore_routes=False,
+    )
+    collector = HeadlessMultiPageCollector(config)
+    nested = _SuspendingHeadlessCollector(config)
+    collector._collector = nested
+    iterator = collector.collect("https://example.com", _scope())
+
+    try:
+        yielded = await anext(iterator)
+        assert yielded.url == "https://example.com/app.js"
+        await iterator.aclose()
+
+        assert closed.is_set()
+        assert nested.on_progress is None
+    finally:
+        if nested.iterator is not None and not closed.is_set():
+            await nested.iterator.aclose()
+
+
+@pytest.mark.asyncio
+async def test_headless_drain_preserves_same_url_distinct_body_variants(
+    _enable_headless,
+):
+    shared_url = "https://example.com/static/app.js"
+    refs = [
+        JSReference(
+            url=shared_url,
+            initiator=f"https://example.com/route-{index}",
+            load_context=f"https://example.com/route-{index}",
+            method=LoadMethod.NETWORK_CAPTURE,
+            captured_content=f"const variant = {index};".encode(),
+        )
+        for index in range(2)
+    ]
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    collector._discovered_refs = refs
+    collector._discovered_ref_keys = {
+        (ref.url, ref.initiator, ref.load_context, ref.method.value)
+        for ref in refs
+    }
+
+    yielded = [
+        ref
+        async for ref in collector._drain_discovered_refs(_scope(), set())
+    ]
+
+    assert [(ref.url, ref.captured_content) for ref in yielded] == [
+        (shared_url, b"const variant = 0;"),
+        (shared_url, b"const variant = 1;"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_headless_multipage_preserves_same_url_distinct_body_variants(
+    _enable_headless,
+):
+    shared_url = "https://example.com/static/app.js"
+
+    class _VariantHeadlessCollector(HeadlessCollector):
+        async def collect(self, url, scope):
+            del scope
+            for index in range(2):
+                yield JSReference(
+                    url=shared_url,
+                    initiator=f"{url}/route-{index}",
+                    load_context=f"{url}/route-{index}",
+                    method=LoadMethod.NETWORK_CAPTURE,
+                    captured_content=f"const variant = {index};".encode(),
+                )
+
+    config = CrawlerConfig(
+        max_depth=0,
+        max_pages=1,
+        explore_routes=False,
+    )
+    collector = HeadlessMultiPageCollector(config)
+    collector._collector = _VariantHeadlessCollector(config)
+
+    yielded = [
+        ref
+        async for ref in collector.collect("https://example.com", _scope())
+    ]
+
+    assert [(ref.url, ref.captured_content) for ref in yielded] == [
+        (shared_url, b"const variant = 0;"),
+        (shared_url, b"const variant = 1;"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_headless_multipage_progress_export_work_is_geometrically_bounded(
+    _enable_headless,
+):
+    count = 128
+    collector = HeadlessMultiPageCollector(
+        CrawlerConfig(max_depth=2, use_headless=False)
+    )
+    collector._inflight_page = ("https://example.com", 0)
+    callbacks = 0
+    structured_work = 0
+
+    def _work(value):
+        if isinstance(value, dict):
+            return 1 + sum(
+                _work(key) + _work(item)
+                for key, item in value.items()
+            )
+        if isinstance(value, (list, tuple, set)):
+            return 1 + sum(_work(item) for item in value)
+        return 1
+
+    async def _on_page_complete(state):
+        nonlocal callbacks, structured_work
+        callbacks += 1
+        structured_work += _work(state)
+
+    collector.on_page_complete = _on_page_complete
+    for index in range(count):
+        collector._inflight_refs.append(
+            JSReference(url=f"https://example.com/static/{index:03d}.js")
+        )
+        collector._inflight_ref_index = index + 1
+        await collector._notify_page_complete()
+
+    assert callbacks <= 9
+    assert structured_work <= count * 16
+    assert collector.export_resume_state()[
+        "inflight_page"
+    ]["next_ref_index"] == count
+
+
+@pytest.mark.asyncio
+async def test_headless_response_producer_keeps_same_provenance_body_variants(
+    _enable_headless,
+):
+    bodies = [
+        b"const benign = true;",
+        b'const key = "AKIAABCDEFGHIJKLMNOP";',
+    ]
+
+    class _BodyResponse(_FakeResponse):
+        def __init__(self, body: bytes):
+            super().__init__(
+                "https://example.com/static/app.js",
+                frame_url="https://example.com/dashboard",
+                resource_type="script",
+            )
+            self._body = body
+
+        async def body(self):
+            return self._body
+
+    collector = HeadlessCollector(CrawlerConfig(explore_routes=False))
+    for body in [*bodies, bodies[1]]:
+        collector._on_response(
+            _BodyResponse(body),
+            "https://example.com",
+            _scope(),
+        )
+        await collector._wait_for_response_bodies()
+    await collector._wait_for_progress_notifications()
+
+    assert {ref.captured_content for ref in collector._discovered_refs} == set(
+        bodies
+    )
+    assert len(collector._discovered_refs) == 2
+
+
+@pytest.mark.asyncio
+async def test_headless_multipage_real_export_round_trip_resumes_inflight_suffix(
+    _enable_headless,
+):
+    config = CrawlerConfig(
+        max_depth=0,
+        max_pages=1,
+        explore_routes=False,
+    )
+    page_url = "https://example.com"
+    refs = [
+        JSReference(url=f"{page_url}/static/{name}.js")
+        for name in ("a", "b")
+    ]
+    original = HeadlessMultiPageCollector(config)
+    original._visited_urls = {page_url}
+    original._inflight_page = (page_url, 0)
+    original._inflight_refs = refs
+    original._inflight_ref_index = 1
+    original._inflight_refs_complete = True
+    original._inflight_links_complete = True
+    state = original.export_resume_state()
+
+    resumed = HeadlessMultiPageCollector(config)
+    resumed.load_resume_state(state)
+    yielded = [ref async for ref in resumed.collect(page_url, _scope())]
+
+    assert [ref.url for ref in yielded] == [refs[1].url]
+
+
+@pytest.mark.asyncio
+async def test_headless_multipage_resume_does_not_suppress_pending_body_variant(
+    _enable_headless,
+):
+    config = CrawlerConfig(
+        max_depth=0,
+        max_pages=1,
+        explore_routes=False,
+    )
+    page_url = "https://example.com"
+    shared_url = f"{page_url}/static/app.js"
+    refs = [
+        JSReference(
+            url=shared_url,
+            initiator=f"{page_url}/dashboard",
+            load_context=f"{page_url}/dashboard",
+            method=LoadMethod.NETWORK_CAPTURE,
+            captured_content=body,
+        )
+        for body in (
+            b"const benign = true;",
+            b'const key = "AKIAABCDEFGHIJKLMNOP";',
+        )
+    ]
+    original = HeadlessMultiPageCollector(config)
+    original._visited_urls = {page_url}
+    original._collected_js = {shared_url}
+    original._inflight_page = (page_url, 0)
+    original._inflight_refs = refs
+    original._inflight_ref_index = 1
+    original._inflight_refs_complete = True
+    original._inflight_links_complete = True
+
+    resumed = HeadlessMultiPageCollector(config)
+    resumed.load_resume_state(original.export_resume_state())
+    yielded = [ref async for ref in resumed.collect(page_url, _scope())]
+
+    assert [(ref.url, ref.captured_content) for ref in yielded] == [
+        (shared_url, refs[1].captured_content)
+    ]

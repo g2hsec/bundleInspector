@@ -14,6 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 from bundleInspector.storage.identifiers import validate_portable_component
 from bundleInspector.utils.yaml_loader import load_yaml
 
@@ -86,7 +87,7 @@ class ThirdPartyPolicy(str, Enum):
 
 
 class OutputFormat(str, Enum):
-    """Output report format."""
+    """Output report format. ``html`` renders the self-contained enterprise dashboard (the default)."""
     JSON = "json"
     HTML = "html"
     SARIF = "sarif"
@@ -270,10 +271,11 @@ class CrawlerConfig(StrictConfigModel):
     interactive_clicking: bool = False
     # Session guard: while the tool is actively driving the UI (route-link + interactive
     # clicks), block any non-idempotent (POST/PUT/PATCH/DELETE) request it induces instead of
-    # sending it to the target. The endpoint is still recorded (so discovery is not lost); a
-    # wired confirmation handler is asked first (pause-and-confirm) and the request proceeds
-    # only if approved. Default ON. Service workers are blocked while this is on so no request
-    # bypasses the guard. Disable only on a target you own and intend to mutate.
+    # sending it to the target. The attempt is recorded separately from dispatched and
+    # response-observed requests; a wired confirmation handler is asked first (pause-and-confirm)
+    # and the request proceeds only if approved. Default ON. Service workers are blocked while
+    # this is on so no request bypasses the guard. Disable only on a target you own and intend to
+    # mutate.
     block_state_changing_requests: bool = True
 
     # Retry
@@ -297,6 +299,16 @@ class CrawlerConfig(StrictConfigModel):
     def _reject_negative_ints(cls, v: int, info: Any) -> int:
         if isinstance(v, int) and v < 0:
             raise ValueError(f"{info.field_name} must be >= 0, got {v}")
+        return v
+
+    @field_validator("max_file_size")
+    @classmethod
+    def _bound_artifact_plaintext_size(cls, v: int) -> int:
+        if v > SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX:
+            raise ValueError(
+                "max_file_size must be <= "
+                f"{SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX} bytes (64 MiB)"
+            )
         return v
 
     @field_validator("rate_limit", "request_timeout", "page_timeout", "headless_wait_time", "retry_delay")
@@ -362,7 +374,7 @@ class RuleConfig(StrictConfigModel):
     """Rule engine configuration."""
     # Enabled categories
     enabled_categories: list[str] = Field(default_factory=lambda: [
-        "endpoint", "secret", "domain", "flag", "debug", "sink", "upload"
+        "endpoint", "secret", "config", "domain", "flag", "debug", "sink", "upload"
     ])
 
     # Custom rules file
@@ -414,7 +426,7 @@ class RuleConfig(StrictConfigModel):
     @classmethod
     def _normalize_categories(cls, values: list[str]) -> list[str]:
         normalized = [value.strip().lower() for value in values]
-        valid = {"endpoint", "secret", "domain", "flag", "debug", "sink", "upload"}
+        valid = {"endpoint", "secret", "config", "domain", "flag", "debug", "sink", "upload"}
         unknown = [value for value in normalized if value not in valid]
         if unknown:
             raise ValueError(f"unknown enabled_categories: {unknown}")
@@ -442,8 +454,8 @@ class RuleConfig(StrictConfigModel):
 
 class OutputConfig(StrictConfigModel):
     """Output configuration."""
-    # Format
-    format: OutputFormat = OutputFormat.JSON
+    # Format. Default is the self-contained enterprise dashboard (rendered by the ``html`` format).
+    format: OutputFormat = OutputFormat.HTML
 
     # Files
     output_file: Path | None = None
@@ -618,7 +630,7 @@ def create_config(
     depth: int = 3,
     rate_limit: float = 1.0,
     headless: bool = True,
-    output_format: str = "json",
+    output_format: str = "html",
     output_file: str | None = None,
     verbose: bool = False,
     bearer_token: str | None = None,

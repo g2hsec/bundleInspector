@@ -5,14 +5,20 @@ and chunk_analyzer memory bound.
 
 from __future__ import annotations
 
-import inspect
-
 from bundleInspector.config import Config
+from bundleInspector.correlator.graph import Correlator
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
-from bundleInspector.storage.models import JSAsset
+from bundleInspector.storage.models import (
+    Category,
+    Confidence,
+    Evidence,
+    Finding,
+    JSAsset,
+    Severity,
+)
 
 # ---------------------------------------------------------------- rate limiter
 
@@ -33,13 +39,65 @@ def test_rate_limiter_negative_max_concurrent_no_crash():
 
 # ---------------------------------------------------------------- scoring determinism
 
-def test_correlation_edges_iterate_sorted():
+def test_correlation_edges_iterate_sorted(monkeypatch):
     # Edge selection under the max_edges cap must iterate SORTED sets so correlation counts
     # (and thus risk scores/tiers) are deterministic, not PYTHONHASHSEED-dependent.
-    from bundleInspector.correlator import graph as graph_mod
-    src = inspect.getsource(graph_mod)
-    assert "for import_source in sorted(imports)" in src
-    assert "for import_source in sorted(dynamic_imports)" in src
+    def finding(
+        finding_id: str,
+        file_url: str,
+        metadata: dict[str, list[str]] | None = None,
+    ) -> Finding:
+        return Finding(
+            id=finding_id,
+            rule_id=f"rule-{finding_id}",
+            category=Category.ENDPOINT,
+            severity=Severity.INFO,
+            confidence=Confidence.HIGH,
+            title=finding_id,
+            evidence=Evidence(
+                file_url=file_url,
+                file_hash=f"hash-{finding_id}",
+                line=1,
+                column=0,
+                snippet="",
+                snippet_lines=(1, 1),
+            ),
+            extracted_value=f"/{finding_id}",
+            metadata=metadata or {},
+        )
+
+    correlator = Correlator()
+    observed: list[str] = []
+    original = correlator._resolve_import_targets
+
+    def record_resolution(import_source, importer_url, file_aliases):
+        observed.append(import_source)
+        return original(import_source, importer_url, file_aliases)
+
+    monkeypatch.setattr(correlator, "_resolve_import_targets", record_resolution)
+    graph = correlator.correlate(
+        [
+            finding(
+                "source",
+                "file:///src/app.js",
+                {
+                    "imports": ["./z", "./a"],
+                    "dynamic_imports": ["./y", "./b"],
+                },
+            ),
+            *[
+                finding(name, f"file:///src/{name}.js")
+                for name in ("a", "b", "y", "z")
+            ],
+        ]
+    )
+
+    assert observed[:4] == ["./a", "./b", "./y", "./z"]
+    assert {
+        str(edge.metadata.get("import_source"))
+        for edge in graph.edges
+        if edge.source_id == "source"
+    } >= {"./a", "dynamic:./b", "dynamic:./y", "./z"}
 
 
 # ---------------------------------------------------------------- snippet cap (OOM)

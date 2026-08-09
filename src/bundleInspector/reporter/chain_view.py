@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from bundleInspector.core.finding_semantics import is_replayable_http_finding
+
 _SINK_INDICATOR_TYPES = {"dom_html_sink", "dom_attr_sink", "dom_attr_injection", "code_eval_sink"}
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
@@ -39,6 +41,11 @@ def _line(f: Any) -> int:
     return (getattr(ev, "line", 0) or 0) if ev else 0
 
 
+def _file_hash(f: Any) -> str:
+    ev = getattr(f, "evidence", None)
+    return (getattr(ev, "file_hash", "") or "") if ev else ""
+
+
 def _cat(f: Any) -> str:
     c = getattr(f, "category", None)
     return getattr(c, "value", "") if c is not None else ""
@@ -59,12 +66,12 @@ def build_chains(report: Any, first_party_only: bool = False) -> list[dict]:
     findings = list(getattr(report, "findings", []) or [])
     correlations = list(getattr(report, "correlations", []) or [])
     by_id = {getattr(f, "id", None): f for f in findings}
-    by_file: dict[str, list] = {}
+    by_asset: dict[tuple[str, str], list[Any]] = {}
     for f in findings:
-        by_file.setdefault(_file(f), []).append(f)
+        by_asset.setdefault((_file(f), _file_hash(f)), []).append(f)
 
     chains: list[dict] = []
-    confirmed_sinks: set[tuple[str, int]] = set()
+    confirmed_sinks: set[tuple[str, str, int]] = set()
 
     # --- CONFIRMED chains: one per taint_flow finding ---
     for f in findings:
@@ -72,20 +79,42 @@ def build_chains(report: Any, first_party_only: bool = False) -> list[dict]:
             continue
         md = getattr(f, "metadata", None) or {}
         fu = _file(f)
+        file_hash = _file_hash(f)
         sink_line = md.get("sink_line") or _line(f)
-        confirmed_sinks.add((fu, sink_line))
-        siblings = by_file.get(fu, [])
-        indicator = next(
-            (s for s in siblings
-             if getattr(s, "value_type", "") in _SINK_INDICATOR_TYPES and _line(s) == sink_line),
-            None,
+        confirmed_sinks.add((fu, file_hash, sink_line))
+        siblings = by_asset.get((fu, file_hash), [])
+        indicators = sorted(
+            (
+                s
+                for s in siblings
+                if getattr(s, "value_type", "") in _SINK_INDICATOR_TYPES
+                and _line(s) == sink_line
+            ),
+            key=lambda s: (
+                getattr(s, "value_type", ""),
+                getattr(s, "extracted_value", ""),
+                getattr(s, "id", ""),
+            ),
         )
-        uploads = [(getattr(s, "value_type", ""), getattr(s, "extracted_value", ""), _line(s))
-                   for s in siblings if _cat(s) == "upload"]
-        endpoints = [getattr(s, "extracted_value", "") for s in siblings if _cat(s) == "endpoint"]
+        indicator = indicators[0] if indicators else None
+        uploads = sorted(
+            (
+                getattr(s, "value_type", ""),
+                getattr(s, "extracted_value", ""),
+                _line(s),
+            )
+            for s in siblings
+            if _cat(s) == "upload"
+        )
+        endpoints = sorted(
+            getattr(s, "extracted_value", "")
+            for s in siblings
+            if is_replayable_http_finding(s)
+        )
         chains.append({
             "kind": "confirmed",
             "file": fu,
+            "file_hash": file_hash,
             "third_party": _vendor_of(fu),
             "severity": getattr(getattr(f, "severity", None), "value", "medium"),
             "confidence": getattr(getattr(f, "confidence", None), "value", "medium"),
@@ -116,12 +145,13 @@ def build_chains(report: Any, first_party_only: bool = False) -> list[dict]:
         # the non-sink side of the edge -- an UPLOAD finding OR an upload/file ENDPOINT (don't
         # assume 'upload'; label it by its real category so an endpoint source is not dropped).
         src_f = src if sink_f is tgt else tgt
-        fu, sl = _file(sink_f), _line(sink_f)
-        if (fu, sl) in confirmed_sinks:
+        fu, file_hash, sl = _file(sink_f), _file_hash(sink_f), _line(sink_f)
+        if (fu, file_hash, sl) in confirmed_sinks:
             continue  # a proven flow already covers this sink
         chains.append({
             "kind": "candidate",
             "file": fu,
+            "file_hash": file_hash,
             "third_party": _vendor_of(fu),
             "severity": getattr(getattr(sink_f, "severity", None), "value", "medium"),
             "confidence": "medium",
@@ -139,7 +169,10 @@ def build_chains(report: Any, first_party_only: bool = False) -> list[dict]:
     # confirmed first; within that, first-party before third-party library files; then severity.
     chains.sort(key=lambda ch: (0 if ch["kind"] == "confirmed" else 1,
                                 1 if ch.get("third_party") else 0,
-                                _SEV_RANK.get(ch["severity"], 5), ch["file"], ch["sink_line"]))
+                                _SEV_RANK.get(ch["severity"], 5), ch["file"],
+                                ch["file_hash"], ch["sink_line"], ch.get("sink", ""),
+                                ch.get("source_line", 0), ch.get("upload_line", 0),
+                                ch.get("upload", "")))
     return chains
 
 

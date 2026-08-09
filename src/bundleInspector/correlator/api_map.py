@@ -13,8 +13,9 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qs
 
+from bundleInspector.core.finding_semantics import is_replayable_http_finding
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
-from bundleInspector.storage.models import Category, Finding, Report
+from bundleInspector.storage.models import Finding, Report
 
 
 @dataclass
@@ -36,14 +37,17 @@ class APIRoute:
     sources: list[str] = field(default_factory=list)  # file URLs
     children: dict[str, APIRoute] = field(default_factory=dict)
     finding_count: int = 0
+    finding_indexes: list[int] = field(default_factory=list)
 
     def add_method(self, method: str) -> None:
         self.methods.add(method.upper())
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_finding_indexes: bool = False) -> dict[str, Any]:
         result: dict[str, Any] = {}
         if self.methods:
             result["methods"] = sorted(self.methods)
+        if include_finding_indexes and self.finding_indexes:
+            result["finding_indexes"] = sorted(set(self.finding_indexes))
         if self.parameters:
             result["parameters"] = [
                 {"name": p.name, "in": p.location, **({"example": p.example} if p.example else {})}
@@ -52,7 +56,10 @@ class APIRoute:
         if self.sources:
             result["sources"] = sorted(set(self.sources))[:5]
         if self.children:
-            result["children"] = {k: v.to_dict() for k, v in sorted(self.children.items())}
+            result["children"] = {
+                key: route.to_dict(include_finding_indexes=include_finding_indexes)
+                for key, route in sorted(self.children.items())
+            }
         return result
 
 
@@ -65,12 +72,15 @@ class APIDomain:
     routes: dict[str, APIRoute] = field(default_factory=dict)
     total_endpoints: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_finding_indexes: bool = False) -> dict[str, Any]:
         return {
             "domain": self.domain,
             "base_url": self.base_url,
             "total_endpoints": self.total_endpoints,
-            "routes": {k: v.to_dict() for k, v in sorted(self.routes.items())},
+            "routes": {
+                key: route.to_dict(include_finding_indexes=include_finding_indexes)
+                for key, route in sorted(self.routes.items())
+            },
         }
 
 
@@ -82,16 +92,16 @@ class APIMapBuilder:
     domain → path segments → methods/parameters
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, include_finding_indexes: bool = False) -> None:
         self.domains: dict[str, APIDomain] = {}
+        self.include_finding_indexes = include_finding_indexes
 
     def build(self, report: Report) -> dict[str, APIDomain]:
         """Build API map from report findings."""
         self.domains.clear()
-        endpoint_findings = [f for f in report.findings if f.category == Category.ENDPOINT]
-
-        for finding in endpoint_findings:
-            self._process_finding(finding)
+        for finding_index, finding in enumerate(report.findings):
+            if is_replayable_http_finding(finding):
+                self._process_finding(finding, finding_index)
 
         # Count totals
         for domain in self.domains.values():
@@ -99,7 +109,7 @@ class APIMapBuilder:
 
         return self.domains
 
-    def _process_finding(self, finding: Finding) -> None:
+    def _process_finding(self, finding: Finding, finding_index: int) -> None:
         """Process a single endpoint finding into the API map."""
         value = finding.extracted_value
         if not value:
@@ -143,6 +153,7 @@ class APIMapBuilder:
             if i == len(segments) - 1:
                 route.add_method(method)
                 route.finding_count += 1
+                route.finding_indexes.append(finding_index)
                 route.sources.append(finding.evidence.file_url)
 
                 # Extract parameters from normalized path (has {id}, {uuid} placeholders)
@@ -308,12 +319,21 @@ class APIMapBuilder:
 
     def to_json(self) -> str:
         """Generate JSON representation."""
-        data = {name: domain.to_dict() for name, domain in sorted(self.domains.items())}
+        data = {
+            name: domain.to_dict(
+                include_finding_indexes=self.include_finding_indexes,
+            )
+            for name, domain in sorted(self.domains.items())
+        }
         return json.dumps(data, indent=2, ensure_ascii=False)
 
 
-def build_api_map(report: Report) -> APIMapBuilder:
+def build_api_map(
+    report: Report,
+    *,
+    include_finding_indexes: bool = False,
+) -> APIMapBuilder:
     """Build API map from report."""
-    builder = APIMapBuilder()
+    builder = APIMapBuilder(include_finding_indexes=include_finding_indexes)
     builder.build(report)
     return builder

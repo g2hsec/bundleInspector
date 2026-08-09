@@ -15,12 +15,15 @@ import pytest
 from click.testing import CliRunner
 
 import bundleInspector.cli as cli_module
-from bundleInspector.cli import _run_local_analysis, main
+from bundleInspector.cli import _run_local_analysis, _try_resume_local_report, main
 from bundleInspector.config import Config
+from bundleInspector.core.report_finalizer import is_canonical_report
 from bundleInspector.core.resume_policy import (
     build_local_resume_signature,
     build_stage_state_with_resume_signature,
+    embed_report_resume_signature,
 )
+from bundleInspector.core.runtime_observation import runtime_observation_marker
 from bundleInspector.mcp_server.service import MCPService
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.storage.artifact_store import ArtifactStore
@@ -37,6 +40,7 @@ from bundleInspector.storage.models import (
     Finding,
     JSAsset,
     PipelineCheckpoint,
+    Report,
     Severity,
 )
 from tests.fixtures.fake_secrets import FAKE_STRIPE_LIVE
@@ -128,9 +132,14 @@ def test_analyze_uses_config_file_and_custom_rules():
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["job_id"]
     assert report["findings"]
+    assert len(report["assets"]) == 1
+    assert report["assets"][0]["parser_used"]
+    assert report["assets"][0]["parser_used"] != report["assets"][0]["language_hint"]
     assert any(f["rule_id"] == "custom-debug-marker" for f in report["findings"])
     stored_report = cache_dir / report["job_id"] / "reports" / f"{report['id']}.json"
     assert stored_report.exists()
+    stored = json.loads(stored_report.read_text(encoding="utf-8"))
+    assert stored["assets"][0]["parser_used"] == report["assets"][0]["parser_used"]
 
 
 def test_analyze_resume_reuses_latest_stored_report():
@@ -196,7 +205,181 @@ def test_analyze_resume_reuses_latest_stored_report():
 
     assert report_after["id"] == report_before["id"]
     assert report_after["job_id"] == "resume-job"
+    assert report_before["assets"][0]["parser_used"]
+    assert (
+        report_after["assets"][0]["parser_used"]
+        == report_before["assets"][0]["parser_used"]
+    )
     assert any(f["rule_id"] == "custom-debug-marker" for f in report_after["findings"])
+
+
+@pytest.mark.asyncio
+async def test_owned_local_resume_repairs_legacy_markers_once_and_repersist_same_id(
+    tmp_path,
+    monkeypatch,
+):
+    source = tmp_path / "owned-resume.js"
+    source.write_text('fetch("/api/resume");', encoding="utf-8")
+    cache_dir = tmp_path / "cache"
+    job_id = "owned-local-resume-repair"
+    paths = [str(source)]
+    config = Config()
+    config.cache_dir = cache_dir
+    config.job_id = job_id
+    repository = JobRepository(cache_dir)
+    repository.register_owner(job_id, "local")
+    signature = build_local_resume_signature(
+        config,
+        recursive=True,
+        include_json=False,
+        input_paths=paths,
+    )
+    report_config = embed_report_resume_signature({}, signature)
+    report_config["runtime_observation"] = {"revision": "invalid"}
+    report_config["report_finalization"] = {
+        "state": "canonical",
+        "revision": "invalid",
+    }
+    report = Report(
+        job_id=job_id,
+        seed_urls=paths,
+        config=report_config,
+        findings=[
+            Finding(
+                rule_id="endpoint-detector",
+                category=Category.ENDPOINT,
+                severity=Severity.INFO,
+                confidence=Confidence.HIGH,
+                title="Endpoint",
+                evidence=Evidence(
+                    file_url=source.as_uri(),
+                    file_hash="a" * 64,
+                    line=1,
+                ),
+                extracted_value="/api/resume",
+            )
+        ],
+    )
+    job_root = cache_dir / job_id
+    await FindingStore(job_root).store_report(report)
+
+    resumed = await _try_resume_local_report(
+        cache_dir,
+        job_id,
+        paths=paths,
+        config=config,
+        recursive=True,
+        include_json=False,
+    )
+
+    assert resumed is not None
+    assert resumed.id == report.id
+    assert runtime_observation_marker(resumed) == {
+        "revision": "runtime-observation-marker-v2",
+        "state": "not_collected",
+        "observed_request_count": 0,
+        "reason_code": "analysis_mode_local",
+    }
+    assert is_canonical_report(resumed)
+    assert resumed.summary.total_findings == 1
+    assert [path.stem for path in (job_root / "reports").glob("*.json")] == [report.id]
+    persisted = await repository.get_report(job_id, "local", report.id)
+    assert persisted is not None
+    assert persisted.id == report.id
+    assert runtime_observation_marker(persisted) == runtime_observation_marker(resumed)
+    assert is_canonical_report(persisted)
+    assert persisted.summary.total_findings == 1
+
+    writes = 0
+    original_store_report = FindingStore.store_report
+
+    async def _track_store(self, candidate):
+        nonlocal writes
+        writes += 1
+        return await original_store_report(self, candidate)
+
+    monkeypatch.setattr(FindingStore, "store_report", _track_store)
+    current = await _try_resume_local_report(
+        cache_dir,
+        job_id,
+        paths=paths,
+        config=config,
+        recursive=True,
+        include_json=False,
+    )
+
+    assert current is not None
+    assert current.id == report.id
+    assert writes == 0
+
+
+@pytest.mark.asyncio
+async def test_local_resume_does_not_repair_invalid_signature_or_ownerless_legacy(tmp_path):
+    source = tmp_path / "resume-guards.js"
+    source.write_text('fetch("/api/guard");', encoding="utf-8")
+    cache_dir = tmp_path / "cache"
+    paths = [str(source)]
+    config = Config()
+    config.cache_dir = cache_dir
+
+    invalid_job_id = "invalid-local-resume-signature"
+    JobRepository(cache_dir).register_owner(invalid_job_id, "local")
+    invalid_report = Report(
+        job_id=invalid_job_id,
+        seed_urls=paths,
+        config=embed_report_resume_signature({}, "not-the-current-signature"),
+    )
+    invalid_store = FindingStore(cache_dir / invalid_job_id)
+    await invalid_store.store_report(invalid_report)
+    invalid_path = cache_dir / invalid_job_id / "reports" / f"{invalid_report.id}.json"
+    invalid_before = invalid_path.read_bytes()
+
+    invalid_result = await _try_resume_local_report(
+        cache_dir,
+        invalid_job_id,
+        paths=paths,
+        config=config,
+        recursive=True,
+        include_json=False,
+    )
+
+    assert invalid_result is None
+    assert invalid_path.read_bytes() == invalid_before
+
+    ownerless_job_id = "ownerless-local-resume"
+    signature = build_local_resume_signature(
+        config,
+        recursive=True,
+        include_json=False,
+        input_paths=paths,
+    )
+    ownerless_report = Report(
+        job_id=ownerless_job_id,
+        seed_urls=paths,
+        config=embed_report_resume_signature({}, signature),
+    )
+    ownerless_store = FindingStore(cache_dir / ownerless_job_id)
+    await ownerless_store.store_report(ownerless_report)
+    ownerless_path = (
+        cache_dir / ownerless_job_id / "reports" / f"{ownerless_report.id}.json"
+    )
+    ownerless_before = ownerless_path.read_bytes()
+
+    ownerless_result = await _try_resume_local_report(
+        cache_dir,
+        ownerless_job_id,
+        paths=paths,
+        config=config,
+        recursive=True,
+        include_json=False,
+    )
+
+    assert ownerless_result is not None
+    assert ownerless_result.id == ownerless_report.id
+    assert runtime_observation_marker(ownerless_result) is None
+    assert not is_canonical_report(ownerless_result)
+    assert ownerless_path.read_bytes() == ownerless_before
+    assert not (cache_dir / ownerless_job_id / ".owner").exists()
 
 
 def test_analyze_resume_reanalyzes_when_input_file_changed():
@@ -361,6 +544,7 @@ async def test_local_analysis_resumes_from_checkpoint_without_final_report():
     config.resume = True
     config.ensure_dirs()
 
+    JobRepository(cache_dir).register_owner(config.job_id, "local")
     artifact_store = ArtifactStore(cache_dir / config.job_id / "artifacts")
     finding_store = FindingStore(cache_dir / config.job_id)
 
@@ -784,6 +968,7 @@ async def test_local_checkpoint_rehydrates_stored_completeness_exactly(tmp_path)
     config.resume = True
     config.ensure_dirs()
 
+    JobRepository(cache_dir).register_owner(config.job_id, "local")
     artifact_store = ArtifactStore(cache_dir / config.job_id / "artifacts")
     finding_store = FindingStore(cache_dir / config.job_id)
     asset = JSAsset(url=source.as_uri(), content=source.read_bytes())
@@ -1133,6 +1318,129 @@ async def test_local_sourcemap_mapping_budget_is_reported_as_partial(tmp_path):
     assert len(issues) == 1
     assert issues[0].stage == "normalize"
     assert issues[0].details == {"diagnostics": ["vlq_value_too_long"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resolve_sourcemaps", "expected_status"),
+    [
+        (False, CompletenessStatus.COMPLETE),
+        (True, CompletenessStatus.PARTIAL),
+    ],
+)
+async def test_local_missing_explicit_sourcemap_honors_resolution_config(
+    tmp_path: Path,
+    resolve_sourcemaps: bool,
+    expected_status: CompletenessStatus,
+) -> None:
+    source = tmp_path / f"missing-map-{str(resolve_sourcemaps).lower()}.js"
+    source.write_text(
+        'fetch("/api/missing-map");\n//# sourceMappingURL=missing.js.map\n',
+        encoding="utf-8",
+    )
+    config = Config(
+        cache_dir=tmp_path / f"cache-{str(resolve_sourcemaps).lower()}",
+        job_id=f"local-missing-map-{str(resolve_sourcemaps).lower()}",
+    )
+    config.parser.beautify = False
+    config.parser.resolve_sourcemaps = resolve_sourcemaps
+
+    report = await _run_local_analysis(
+        paths=[str(source)],
+        recursive=False,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=config,
+    )
+
+    assert report.completeness.status is expected_status
+    issue_codes = [issue.code for issue in report.completeness.issues]
+    if resolve_sourcemaps:
+        assert "local_sourcemap_missing" in issue_codes
+    else:
+        assert issue_codes == []
+    persisted = await JobRepository(config.cache_dir).get_report(
+        config.job_id or "",
+        "local",
+        report.id,
+    )
+    assert persisted is not None
+    assert persisted.completeness == report.completeness
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("endpoint_count", "truncated_candidates"),
+    [(10, None), (12, 16)],
+)
+async def test_local_correlation_cap_completeness_is_persisted(
+    tmp_path: Path,
+    endpoint_count: int,
+    truncated_candidates: int | None,
+) -> None:
+    source = tmp_path / f"correlation-{endpoint_count}.js"
+    source.write_text(
+        "\n".join(
+            f'fetch("/api/correlation-{index}");'
+            for index in range(endpoint_count)
+        ),
+        encoding="utf-8",
+    )
+    config = Config(
+        cache_dir=tmp_path / f"correlation-cache-{endpoint_count}",
+        job_id=f"local-correlation-{endpoint_count}",
+    )
+    config.parser.beautify = False
+    config.parser.resolve_sourcemaps = False
+
+    report = await _run_local_analysis(
+        paths=[str(source)],
+        recursive=False,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=config,
+    )
+
+    assert len(report.findings) == endpoint_count
+    correlation_issues = [
+        issue
+        for issue in report.completeness.issues
+        if issue.code == "correlation_graph_truncated"
+    ]
+    if truncated_candidates is None:
+        assert report.completeness.status is CompletenessStatus.COMPLETE
+        assert correlation_issues == []
+    else:
+        assert report.completeness.status is CompletenessStatus.PARTIAL
+        assert [issue.model_dump(mode="json") for issue in correlation_issues] == [
+            {
+                "code": "correlation_graph_truncated",
+                "stage": "correlate",
+                "message": (
+                    "Correlation analysis reached one or more deterministic graph caps"
+                ),
+                "retryable": False,
+                "affected_count": truncated_candidates,
+                "details": {
+                    "capped_passes": {"_add_same_file_edges": 1},
+                    "truncated_candidates": truncated_candidates,
+                    "truncated_candidates_lower_bound": truncated_candidates,
+                    "truncated_candidates_unknown": 0,
+                },
+            }
+        ]
+
+    persisted = await JobRepository(config.cache_dir).get_report(
+        config.job_id or "",
+        "local",
+        report.id,
+    )
+    assert persisted is not None
+    assert is_canonical_report(report)
+    assert is_canonical_report(persisted)
+    assert persisted.completeness == report.completeness
 
 
 @pytest.mark.asyncio
@@ -1701,3 +2009,502 @@ async def test_local_sourcemap_metadata_and_findings_survive_completed_report_re
         finding.extracted_value == "/api/resumed-source" for finding in resumed.findings
     )
 
+
+def _checkpoint_progress_lengths(
+    checkpoints: list[PipelineCheckpoint],
+    key: str,
+) -> list[int]:
+    lengths: list[int] = []
+    for checkpoint in checkpoints:
+        value = checkpoint.stage_state.get(key)
+        if not isinstance(value, list):
+            continue
+        length = len(value)
+        if not lengths or lengths[-1] != length:
+            lengths.append(length)
+    return lengths
+
+
+def _checkpoint_serialized_item_work(checkpoint: PipelineCheckpoint) -> int:
+    state = checkpoint.stage_state
+    work = len(checkpoint.asset_hashes)
+    work += len(checkpoint.line_mappers)
+    work += len(checkpoint.findings)
+    metadata = state.get("local_asset_metadata")
+    if isinstance(metadata, list):
+        work += len(metadata)
+    for key in (
+        "collect_complete_assets",
+        "normalize_complete_assets",
+        "parse_complete_assets",
+        "analyze_complete_assets",
+    ):
+        value = state.get(key)
+        if isinstance(value, list):
+            work += len(value)
+    return work
+
+
+@pytest.mark.asyncio
+async def test_local_checkpoint_boundaries_and_full_state_work_are_geometric(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    checkpoints: dict[str, list[PipelineCheckpoint]] = {}
+
+    async def _capture_checkpoint(self, checkpoint):
+        checkpoints.setdefault(checkpoint.job_id, []).append(
+            checkpoint.model_copy(deep=True)
+        )
+        return self.base_path / "checkpoint.json"
+
+    class _NoopAnalyzer:
+        def analyze_prebuilt_ir(self, *_args, **_kwargs):
+            return []
+
+    monkeypatch.setattr(FindingStore, "store_checkpoint", _capture_checkpoint)
+    monkeypatch.setattr(cli_module, "_build_analyzer", lambda _config: _NoopAnalyzer())
+
+    async def _run_case(asset_count: int) -> tuple[list[PipelineCheckpoint], int]:
+        source_dir = tmp_path / f"geometric-{asset_count}"
+        source_dir.mkdir()
+        for index in range(asset_count):
+            (source_dir / f"asset-{index:03d}.js").write_text(
+                f"const checkpointValue{index} = {index};",
+                encoding="utf-8",
+            )
+        job_id = f"local-geometric-{asset_count}"
+        config = Config(cache_dir=tmp_path / f"cache-{asset_count}", job_id=job_id)
+        config.parser.beautify = False
+        config.parser.resolve_sourcemaps = False
+
+        await _run_local_analysis(
+            paths=[str(source_dir)],
+            recursive=True,
+            include_json=False,
+            verbose=False,
+            quiet=True,
+            config=config,
+        )
+        snapshots = checkpoints[job_id]
+        return snapshots, sum(
+            _checkpoint_serialized_item_work(snapshot)
+            for snapshot in snapshots
+        )
+
+    checkpoints_50, work_50 = await _run_case(50)
+    checkpoints_100, work_100 = await _run_case(100)
+    expected_100 = [1, 2, 4, 8, 16, 32, 64, 100]
+
+    for key in (
+        "collect_complete_assets",
+        "normalize_complete_assets",
+        "parse_complete_assets",
+        "analyze_complete_assets",
+    ):
+        assert _checkpoint_progress_lengths(checkpoints_100, key) == expected_100
+
+    assert work_100 < work_50 * 3
+
+
+@pytest.mark.asyncio
+async def test_local_checkpoint_writer_failure_propagates_once_with_primary_identity(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = tmp_path / "checkpoint-writer-failure.js"
+    source.write_text('fetch("/api/checkpoint-writer-failure");', encoding="utf-8")
+    config = Config(cache_dir=tmp_path / "cache", job_id="checkpoint-writer-failure")
+    failure = RuntimeError("synthetic checkpoint writer failure")
+    calls = 0
+
+    async def _fail_checkpoint(self, checkpoint):
+        nonlocal calls
+        calls += 1
+        raise failure
+
+    monkeypatch.setattr(FindingStore, "store_checkpoint", _fail_checkpoint)
+
+    with pytest.raises(RuntimeError) as raised:
+        await _run_local_analysis(
+            paths=[str(source)],
+            recursive=False,
+            include_json=False,
+            verbose=False,
+            quiet=True,
+            config=config,
+        )
+
+    assert raised.value is failure
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_local_hard_death_does_not_force_a_checkpoint_flush(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from bundleInspector.normalizer.beautify import Beautifier
+
+    source_dir = tmp_path / "hard-death-no-flush"
+    source_dir.mkdir()
+    for index in range(3):
+        (source_dir / f"asset-{index}.js").write_text(
+            f'fetch("/api/hard-death-{index}");',
+            encoding="utf-8",
+        )
+    checkpoints: list[PipelineCheckpoint] = []
+
+    async def _capture_checkpoint(self, checkpoint):
+        checkpoints.append(checkpoint.model_copy(deep=True))
+        return self.base_path / "checkpoint.json"
+
+    class _HardProcessDeath(BaseException):
+        pass
+
+    original_beautify = Beautifier.beautify
+    calls = 0
+    writes_at_death = -1
+
+    def _hard_death_on_third(self, content, *args, **kwargs):
+        nonlocal calls, writes_at_death
+        calls += 1
+        if calls == 3:
+            writes_at_death = len(checkpoints)
+            raise _HardProcessDeath()
+        return original_beautify(self, content, *args, **kwargs)
+
+    monkeypatch.setattr(FindingStore, "store_checkpoint", _capture_checkpoint)
+    monkeypatch.setattr(Beautifier, "beautify", _hard_death_on_third)
+    config = Config(cache_dir=tmp_path / "cache", job_id="hard-death-no-flush")
+
+    with pytest.raises(_HardProcessDeath):
+        await _run_local_analysis(
+            paths=[str(source_dir)],
+            recursive=True,
+            include_json=False,
+            verbose=False,
+            quiet=True,
+            config=config,
+        )
+
+    assert writes_at_death >= 0
+    assert len(checkpoints) == writes_at_death
+
+
+@pytest.mark.asyncio
+async def test_local_ordinary_item_exception_gets_one_fresh_final_flush(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from bundleInspector.normalizer.beautify import Beautifier
+
+    source_dir = tmp_path / "ordinary-error-final-flush"
+    source_dir.mkdir()
+    for index in range(3):
+        (source_dir / f"asset-{index}.js").write_text(
+            f'fetch("/api/ordinary-error-{index}");',
+            encoding="utf-8",
+        )
+    checkpoints: list[PipelineCheckpoint] = []
+
+    async def _capture_checkpoint(self, checkpoint):
+        checkpoints.append(checkpoint.model_copy(deep=True))
+        return self.base_path / "checkpoint.json"
+
+    original_beautify = Beautifier.beautify
+    calls = 0
+    writes_at_error = -1
+
+    def _ordinary_error_on_third(self, content, *args, **kwargs):
+        nonlocal calls, writes_at_error
+        calls += 1
+        if calls == 3:
+            writes_at_error = len(checkpoints)
+            raise RuntimeError("synthetic ordinary normalization failure")
+        return original_beautify(self, content, *args, **kwargs)
+
+    monkeypatch.setattr(FindingStore, "store_checkpoint", _capture_checkpoint)
+    monkeypatch.setattr(Beautifier, "beautify", _ordinary_error_on_third)
+    config = Config(cache_dir=tmp_path / "cache", job_id="ordinary-error-final-flush")
+
+    report = await _run_local_analysis(
+        paths=[str(source_dir)],
+        recursive=True,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=config,
+    )
+
+    assert writes_at_error >= 0
+    after_error_before_parse: list[PipelineCheckpoint] = []
+    for checkpoint in checkpoints[writes_at_error:]:
+        if "parse_complete_assets" in checkpoint.stage_state:
+            break
+        after_error_before_parse.append(checkpoint)
+    assert len(after_error_before_parse) == 1
+    final_normalize = after_error_before_parse[0]
+    assert len(final_normalize.stage_state["normalize_complete_assets"]) == 2
+    assert any(
+        issue.code == "normalization_exception"
+        for issue in final_normalize.completeness.issues
+    )
+    assert report.completeness.status is CompletenessStatus.PARTIAL
+
+
+@pytest.mark.asyncio
+async def test_local_uncommitted_normalized_artifact_replays_original_content(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from bundleInspector.normalizer.beautify import Beautifier
+
+    source = tmp_path / "original-replay.js"
+    original_content = b'const  replayValue=1;\nfetch("/api/original-replay");'
+    normalized_content = b'const replayValue = 1;\nfetch("/api/original-replay");\n'
+    source.write_bytes(original_content)
+    paths = [str(source)]
+    cache_dir = tmp_path / "cache"
+    job_id = "local-original-content-replay"
+    config = Config(cache_dir=cache_dir, job_id=job_id)
+    config.resume = True
+    config.parser.resolve_sourcemaps = False
+    JobRepository(cache_dir).register_owner(job_id, "local")
+    artifact_store = ArtifactStore(cache_dir / job_id / "artifacts")
+    finding_store = FindingStore(cache_dir / job_id)
+    asset = JSAsset(url=source.as_uri(), content=original_content)
+    asset.compute_hash()
+    original_hash = asset.content_hash
+    await artifact_store.store_js(original_content, asset.url)
+    normalized_hash, _ = await artifact_store.store_js(normalized_content, asset.url)
+    asset.content = normalized_content
+    asset.size = len(normalized_content)
+    asset.normalized_hash = normalized_hash
+    await artifact_store.store_asset_meta(asset)
+    metadata = asset.model_dump(
+        mode="json",
+        exclude={"content", "sourcemap_content"},
+        exclude_computed_fields=True,
+    )
+    await finding_store.store_checkpoint(PipelineCheckpoint(
+        job_id=job_id,
+        seed_urls=paths,
+        stage="collect",
+        asset_hashes=[original_hash],
+        stage_state=_local_resume_stage_state(
+            config,
+            stage_state={
+                "local_asset_metadata": [metadata],
+                "normalize_complete_assets": [],
+            },
+            input_paths=paths,
+        ),
+    ))
+
+    original_beautify = Beautifier.beautify
+    observed_inputs: list[str] = []
+
+    def _observe_beautify(self, content, *args, **kwargs):
+        observed_inputs.append(content)
+        return original_beautify(self, content, *args, **kwargs)
+
+    monkeypatch.setattr(Beautifier, "beautify", _observe_beautify)
+
+    report = await _run_local_analysis(
+        paths=paths,
+        recursive=True,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=config,
+    )
+
+    assert observed_inputs
+    assert observed_inputs[0] == original_content.decode("utf-8")
+    assert report.assets[0].content_hash == original_hash
+    assert any(
+        finding.extracted_value == "/api/original-replay"
+        for finding in report.findings
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_parse_marker_requires_durable_ast_persistence(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source_dir = tmp_path / "ast-marker-authority"
+    source_dir.mkdir()
+    sources = [source_dir / f"asset-{index}.js" for index in range(2)]
+    for index, source in enumerate(sources):
+        source.write_text(
+            f'fetch("/api/ast-marker-{index}");',
+            encoding="utf-8",
+        )
+    failed_hash = hashlib.sha256(sources[1].read_bytes()).hexdigest()
+    original_store_ast = ArtifactStore.store_ast
+
+    async def _fail_one_ast(self, ast, content_hash):
+        if content_hash == failed_hash:
+            raise OSError("synthetic AST persistence failure")
+        return await original_store_ast(self, ast, content_hash)
+
+    monkeypatch.setattr(ArtifactStore, "store_ast", _fail_one_ast)
+    config = Config(cache_dir=tmp_path / "cache", job_id="ast-marker-authority")
+    config.parser.beautify = False
+
+    report = await _run_local_analysis(
+        paths=[str(source_dir)],
+        recursive=True,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=config,
+    )
+    checkpoint = await FindingStore(config.cache_dir / (config.job_id or "")).get_checkpoint()
+
+    assert checkpoint is not None
+    metadata = checkpoint.stage_state["local_asset_metadata"]
+    failed_id = next(
+        item["id"] for item in metadata if item["content_hash"] == failed_hash
+    )
+    assert failed_id not in checkpoint.stage_state["parse_complete_assets"]
+    assert any(
+        issue.code == "ast_persistence_failed"
+        for issue in report.completeness.issues
+    )
+
+
+@pytest.mark.asyncio
+async def test_local_analyze_hard_death_replays_without_duplicate_or_lost_findings(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source_dir = tmp_path / "analyze-hard-death"
+    source_dir.mkdir()
+    expected_endpoints = {f"/api/analyze-replay-{index}" for index in range(5)}
+    for index, endpoint in enumerate(sorted(expected_endpoints)):
+        (source_dir / f"asset-{index}.js").write_text(
+            f'fetch("{endpoint}");',
+            encoding="utf-8",
+        )
+    cache_dir = tmp_path / "cache"
+    job_id = "local-analyze-hard-death"
+    config = Config(cache_dir=cache_dir, job_id=job_id)
+    config.parser.beautify = False
+    config.parser.resolve_sourcemaps = False
+    original_build_analyzer = cli_module._build_analyzer
+    build_calls = 0
+    analysis_calls = 0
+
+    class _HardProcessDeath(BaseException):
+        pass
+
+    class _FailingAnalyzer:
+        def __init__(self, delegate):
+            self._delegate = delegate
+
+        def analyze_prebuilt_ir(self, *args, **kwargs):
+            nonlocal analysis_calls
+            analysis_calls += 1
+            if analysis_calls == 4:
+                raise _HardProcessDeath()
+            return self._delegate.analyze_prebuilt_ir(*args, **kwargs)
+
+    def _build_first_failing_analyzer(candidate_config):
+        nonlocal build_calls
+        build_calls += 1
+        analyzer = original_build_analyzer(candidate_config)
+        if build_calls == 1:
+            return _FailingAnalyzer(analyzer)
+        return analyzer
+
+    monkeypatch.setattr(
+        cli_module,
+        "_build_analyzer",
+        _build_first_failing_analyzer,
+    )
+
+    with pytest.raises(_HardProcessDeath):
+        await _run_local_analysis(
+            paths=[str(source_dir)],
+            recursive=True,
+            include_json=False,
+            verbose=False,
+            quiet=True,
+            config=config,
+        )
+
+    finding_store = FindingStore(cache_dir / job_id)
+    interrupted = await finding_store.get_checkpoint()
+    assert interrupted is not None
+    assert interrupted.stage == "parse"
+    assert len(interrupted.stage_state["analyze_complete_assets"]) == 2
+    assert len(interrupted.findings) == 2
+    assert all(
+        item["ast_hash"]
+        for item in interrupted.stage_state["local_asset_metadata"]
+    )
+
+    resume_config = config.model_copy(deep=True)
+    resume_config.resume = True
+    resumed = await _run_local_analysis(
+        paths=[str(source_dir)],
+        recursive=True,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=resume_config,
+    )
+    endpoint_values = [
+        finding.extracted_value
+        for finding in resumed.findings
+        if finding.category is Category.ENDPOINT
+    ]
+
+    assert set(endpoint_values) == expected_endpoints
+    assert len(endpoint_values) == len(expected_endpoints)
+
+
+@pytest.mark.asyncio
+async def test_local_multi_asset_analysis_runs_when_checkpoint_storage_is_unavailable(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source_dir = tmp_path / "storage-unavailable"
+    source_dir.mkdir()
+    expected_endpoints = {"/api/storage-unavailable-0", "/api/storage-unavailable-1"}
+    for index, endpoint in enumerate(sorted(expected_endpoints)):
+        (source_dir / f"asset-{index}.js").write_text(
+            f'fetch("{endpoint}");',
+            encoding="utf-8",
+        )
+
+    def _storage_unavailable(*_args, **_kwargs):
+        raise OSError("synthetic local storage outage")
+
+    monkeypatch.setattr(
+        cli_module,
+        "_prepare_local_job_storage",
+        _storage_unavailable,
+    )
+    config = Config(cache_dir=tmp_path / "cache", job_id="storage-unavailable")
+    config.parser.beautify = False
+
+    report = await _run_local_analysis(
+        paths=[str(source_dir)],
+        recursive=True,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=config,
+    )
+
+    endpoint_values = {
+        finding.extracted_value
+        for finding in report.findings
+        if finding.category is Category.ENDPOINT
+    }
+    assert endpoint_values == expected_endpoints
+    assert len(report.assets) == 2
