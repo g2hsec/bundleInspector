@@ -130,9 +130,11 @@ bundleInspector scan https://target.example.com --job-id acme --resume
 
 ## MCP Server
 
-The shipped MCP adapter is usable as a **local stdio, read-only public-report projection**. Install
-the extra from this source checkout, create a persisted CLI report, and configure the MCP client to
-launch the entry point:
+Expose a **persisted** scan/analyze report to an MCP host (e.g. Claude Desktop) as a **local,
+stdio-only, read-only** projection. The server only serves what a prior CLI run persisted — it never
+scans, writes reports, or touches the network.
+
+**Setup**
 
 ```bash
 python -m pip install -e ".[mcp]"
@@ -140,15 +142,9 @@ bundleInspector analyze ./dist --job-id mcp-example
 bundleInspector-mcp
 ```
 
-The default CLI and server both use `~/.bundleInspector/cache`, so omit `--cache-dir` to share it.
-For a configured or workspace-fallback cache, pass the exact same root:
-
-```bash
-bundleInspector-mcp --cache-dir /absolute/path/to/.bundleInspector/cache
-```
-
-A generic client configuration looks like this. Use the absolute executable and cache paths for
-the client's OS; remove `args` when using the default cache.
+Register it in your MCP client. Drop `args` for the default `~/.bundleInspector/cache`; otherwise pass
+the **exact same root** a scan used — there is **no supported adoption command** to point the server at
+a different cache, and a mismatch just yields an empty job list:
 
 ```json
 {
@@ -161,454 +157,41 @@ the client's OS; remove `args` when using the default cache.
 }
 ```
 
-| Capability | Contract |
+**Tools & resource** — read-only, and only opaque IDs the server itself returned are accepted:
+
+| Tool | Returns |
 |---|---|
-| `list_jobs(limit=50, cursor=null)` | Lists accessible persisted jobs using opaque IDs |
-| `get_job_status(job_id)` | Returns persisted-report-derived `completed`, `partial`, or `unknown` state and the latest opaque report ID |
-| `get_report_page(...)` | Reads `findings`, `assets`, `correlations`, or `clusters`; default 50, maximum 100 items |
-| `bundleinspector://jobs/{job_id}` | Status resource template, `application/json` MIME |
+| `list_jobs(limit=50, cursor=null)` | Accessible persisted jobs as opaque IDs |
+| `get_job_status(job_id)` | `completed` / `partial` / `unknown` state + latest opaque report ID |
+| `get_report_page(job_id, kind, ...)` | One page of `findings`, `assets`, `correlations`, or `clusters` (≤100 items) |
 
-Successful public tools return direct DTO objects. They are not wrapped in `mcp-ai-1` or
-`mcp-ai-error-1`; those envelopes belong only to the separate privileged server. The current
-worktree makes an intentional, unreleased **public-v4** payload migration without adding a tool or
-resource: `list_jobs`, every job row, `get_job_status`, the status resource, and `get_report_page`
-carry numeric `schema_version: 4`. Finding rows expose effective `severity`, `risk_tier`, and
-`risk_score`, plus `raw_severity`, `raw_risk_tier`, `raw_risk_score`, and exact `is_noise`,
-`confirmed`, and `likely_false_positive` booleans, plus `tags_total` and `tags_truncated`.
-Report headers expose closed runtime-observation state/reason/HTTP(S)-only request-count and raw-free
-correlation-quality counters. Runtime count is `null` only for unavailable observation, zero for
-not-collected observation, and otherwise a strict nonnegative integer. Correlation counters are all
-`null` only in the unavailable state; complete/truncated states require every counter and the
-closed arithmetic invariants.
-The runtime, correlation, route-inventory, and tag count/cardinality fields used by
-public-v4/analysis-v7 are
-strict nonnegative I-JSON integers capped at `9,007,199,254,740,991`. Boolean/coercible/oversized
-and non-finite inputs fail validation instead of losing precision on the wire. Public-v4 is not
-byte or semantic compatible with v3. There is no
-older-version selector, negotiation, fallback, or dual serve; restart pagination rather
-than replaying a pre-v4 cursor. The public FastMCP tools retain a generic object `outputSchema` with
-`additionalProperties: true`, so use the direct DTO's `schema_version` as the payload discriminator.
-New signed cursor bodies also carry numeric `schema_version: 4` and `kind: "jobs"` or
-`kind: "report"`. A limit is a strict nominal integer from 1 through 100; booleans, coercible
-numeric values, and out-of-range integers are invalid. The service rejects request-known-invalid
-schema, kind, page kind, limit, and cursor context before opaque-ID resolution, repository I/O,
-snapshot-cache lookup, or snapshot construction.
-
-Follow `next_cursor` without changing the page kind or limit. Cursors are signed and bound to the
-principal, request, and content revision; restart pagination after report/key changes. Raw job or
-report IDs are rejected, and missing/malformed/unauthorized identifiers intentionally collapse to
-`resource unavailable`. Backing `list_job_ids` failures likewise become that stable public error
-without repository exception or path detail. Queue `get_job()` `OSError`/`ValueError` failures use the
-same fixed error without a retained cause/context. Request validation remains separate: an invalid
-cursor, page kind, or limit retains its specific validation error before repository I/O.
-
-Repository-backed public pages and privileged `query_findings` use separate prepared-snapshot
-weighted LRUs; each is capped at 32 entries, 100,000 prepared rows, and 64 MiB of logical prepared
-data. A real report read admits the complete prepared report snapshot atomically, not just the
-requested page. Consequently, a one-row report request still returns `resource unavailable` when
-that snapshot exceeds any ceiling. The service authenticates the report HEAD before and after
-preparation. A cold process can rebuild a cursor-compatible report entry once when the authenticated
-semantic revision is unchanged; otherwise the cursor is stale. Genuine HEAD-less legacy
-compatibility reads are bounded and deliberately uncached.
-
-An admitted in-process job-list drain is immutable. The cached drain retains public encoded rows,
-principal-AAD AES-GCM-sealed job IDs, and fixed-size HMAC marker commitments, not plaintext raw job
-IDs or report-generation tokens. For each continuation, only the rows about to be returned are
-immediately reauthorized and checked against their exact keyed markers, making the check `O(page
-size)`. A revoked, changed, unsealable, or tampered returned row fails closed. An unrelated off-page
-change does not immediately stale the admitted drain. A cursor-free first page or pagination restart
-runs a fresh full descriptor probe and observes that change under a new revision. Eviction removes
-the in-process continuation guarantee. Report and job-list revisions remain keyed, principal-scoped,
-lowercase 64-hex values.
-
-If a genuine HEAD-less legacy row prevents generation-backed job-snapshot admission, `list_jobs`
-uses its uncached compatibility path. It rejects an authorized enumeration above the injected
-`max_items` before any status read. Logical-byte admission then reserves the canonical principal/
-zero-revision context, charges each UTF-8 raw job ID before its status read, and charges each
-canonical public row before digest/page work. Exact equality is accepted; the first raw-ID or row
-crossing returns stable `resource unavailable`, performs no later status work, and leaves every cache
-empty. This deterministic logical accounting is not Python allocation, heap, or RSS. Because the
-path is uncached, a cold first page, restart, and each continuation may re-enumerate all authorized
-jobs and authorize/parse each latest legacy report. HEAD-less report pages likewise re-prepare on
-each request rather than gaining generation-backed continuation reuse.
-
-The construction path additionally stops deterministic encoded-material and secret-pattern work as
-soon as one candidate cannot fit the configured logical budgets. This is not a 64 MiB process RSS
-guarantee. An already-loaded Pydantic `Report`, the repository's materialized job-ID list,
-Python/container overhead, and the combined cache + candidate + concurrent in-flight footprint are
-outside that guarantee. Public secret-matcher construction has two independent hard caps: at most
-4,096 deduplicated retained patterns, and 16 KiB total UTF-8 logical work across each raw pattern plus
-its normalized selected mask. Injected cache limits can only lower them to
-`min(max_items, 4,096)` patterns and `min(max_bytes, 16 KiB)` work bytes. The measured value is
-deterministic logical matcher input, not allocated matcher/container heap or RSS.
-
-The retained pattern set includes deduplicated raw/lower/casefold, NFC/NFD/NFKC/NFKD, reversible IDNA,
-and compressed/exploded IP spellings. Each semantic variant plus its normalized selected mask is
-charged to the same 4,096-count and 16-KiB work limits; normalization families do not receive fresh
-budgets. The projector accepts only a canonical marker or a mask structurally compatible with the
-raw secret. An arbitrary, partial/near-raw, incompatible, or oversized `masked_value` becomes fixed
-`***redacted***`, and the rejected mask is itself treated as sensitive public text. URI replacement
-runs both before sanitization and as the final operation after clipping. Text replacement likewise
-runs after every sanitizer and truncation marker, preventing normalization, NUL removal, URL
-lowercasing, or `...` from reconstructing a known secret. A nonsecret internationalized hostname
-still projects through ordinary IDNA canonicalization. Direct and bounded projection share this
-logic.
-
-Opaque job/report lookup has a separate process-local, positive-only resolution LRU. HMAC selector
-keys bind the opaque principal, selector kind, public job ID, and optional public report ID. Values
-AES-GCM-seal the raw selector kind and raw job/report IDs under matching AAD and use hidden repr.
-Defaults are at most 32 entries and 64 KiB logical key+ciphertext. Injected snapshot `max_entries`,
-`max_items`, and `max_bytes` can only reduce that capacity. An explicit report selector is one
-combined job+report entry, not a redundant job entry plus report entry; a job-only entry serves
-status/latest lookup. Every hit constant-time rederives the public IDs and rechecks current job
-ownership. Invalid tag, type, context, transplant, or revocation evicts the entry and returns stable
-`resource unavailable`; exact report generation and authenticated storage remain downstream
-authority. Concurrent identical cold explicit-report selectors use selector-scoped weak-lock
-singleflight when the resulting binding remains admitted. Different selectors do not head-of-line
-block. An oversized binding, cache-budget pressure, local sealing RNG failure, or admission failure
-serves the otherwise valid request uncached.
-
-The resolution LRU is positive-only and process-local. An unknown or evicted selector, or any
-selector after restart, performs the full authorized job/report scan; no negative cache claim is
-made. Capacity below the active selector set may thrash and cause bounded per-call rebuilds, so no
-universal one-build claim applies. Its 64 KiB logical cap excludes enumeration lists, in-flight work,
-Python heap/overhead, and RSS. This also does not change `list_jobs` first-page cost: every cursor-free
-first page/restart materializes every visible status and may authorize and parse each latest report
-once. Only continuation of an admitted job snapshot performs the `O(returned page)` row
-reauthorization and exact-marker work.
-
-For a report collection, `page_total` is the exact canonical count and `page_count` is only the
-current slice. `page_truncated` plus `next_cursor` pages through the remaining collection. The shared
-header is a different bounded projection: seed targets and completeness issues are each limited to
-100 entries while exact `target_count` / `issue_count` and `targets_truncated` /
-`issues_truncated` remain visible. A collection cursor does not page the omitted completeness issues.
-
-Operational boundaries:
-
-- The standalone server is not attached to an in-process `JobQueue`; it reports persisted state,
-  not live scan progress. A stored report is required for report pages.
-- Only current jobs with repository ownership for the built-in `local` principal are visible.
-  Ownerless legacy jobs are not auto-adopted and have no supported adoption command; re-run the
-  analysis into a fresh current-format job.
-- Public DTOs omit raw artifacts, config, snippets, and arbitrary metadata. Finding pages preserve
-  raw and effective severity/risk plus `is_noise`, `confirmed`, and `likely_false_positive`.
-  Completeness pages preserve stable issue/reason codes and a closed set of collection, resume,
-  runtime, and graph-loss counters while retaining field allowlists, bounded pagination, opaque
-  IDs, and secret/URI redaction.
-- Public report and job-list revisions are keyed and principal-scoped. Public local paths collapse
-  to `[local-resource]` and HTTP paths to `/[resource]`; these fixed tokens intentionally preserve
-  no path equality.
-- Read-only describes the MCP capabilities, not zero filesystem writes. First initialization may
-  create the cache, `.public-view-key`, and a lock shard. Deleting/rotating the key changes opaque
-  IDs and invalidates cursors.
-- Transport is `stdio` only and has no protocol authentication. Keep it client-launched and local;
-  do not expose it through a network bridge without separate authentication and isolation.
-- Chromium is unnecessary for serving existing reports. It is needed only when producing a report
-  through a headless scan.
+It also serves the `bundleinspector://jobs/{job_id}` status resource (`application/json`). Only jobs
+owned by the **built-in `local` principal** are visible. **Transport is `stdio` only** — a
+client-launched local process, not a network bridge — and the cache stays a private OS-level trust
+boundary. First initialization may create the cache, `.public-view-key`, and a lock shard, so
+"read-only" describes the MCP capabilities, not zero filesystem writes. The exhaustive public wire
+contract (schema versions, signed pagination cursors, cache limits) lives in the
+[storage & MCP contract](CONFIG_REFERENCE.md#persistent-storage-and-mcp-contract).
 
 ### Privileged AI and Burp collaboration
 
-`bundleInspector-mcp-privileged` is a separate, default-off stdio process for an explicitly granted
-AI evidence workflow. It reloads the same canonical owned persisted report from which the dashboard
-artifact was generated, but it does not receive or reproduce the dashboard's current search, facet,
-or first-party-focus state. It also does not inherit the public server's implicit `local` view:
-every principal, tool, job, exact report, mode, expiry, and policy revision comes from a protected
-signed startup profile.
-The process registers 13 base tools (`get_capabilities` plus twelve passive tools). A separately
-granted collaboration tier registers six more, for 19 tools when fully enabled; the startup
-profile still determines which grant-gated definitions are usable.
+For deeper AI analysis, a **separate, default-off** `bundleInspector-mcp-privileged` server exposes
+grant-gated **evidence tools** over the same persisted reports, plus an optional **Burp collaboration**
+tier. It refuses to start without a signed startup profile and its key, is imported by no default
+runtime, and is **not** a shipped, usable-by-default feature.
 
-The installed-wheel privileged smoke checks fail-closed default-off startup, exactly 19 nonduplicate
-registered and capability-advertised names, and a representative read-only chain:
-`get_capabilities`, `list_authorized_analyses`, `get_analysis_manifest`, then
-`get_collaboration_manifest`. It also checks canonical text/structured parity and protected-data
-absence on those calls. The exhaustive all-19 handler matrix is source-level coverage and remains a
-separate gate; the installed smoke does not claim to invoke every definition.
+**What it adds**
 
-The dashboard's **AI analysis reference** and **AI finding reference** are persisted,
-CSPRNG-generated, non-authorizing join labels. They are provisioned only after an owned canonical
-final report has committed successfully; persistence failures and ownerless outputs remain
-presentation-only and expose no labels. Legacy, stale, foreign, or presentation-only reports expose
-no fallback label.
-Presentation-only `convert` discards any supplied join context and never mints one. Give available
-labels to the AI; it first resolves them through `list_authorized_analyses` and `query_findings`,
-then pins the
-returned `analysis_revision`. A dashboard reference is never derived from a raw ID, does not grant
-access or carry browser filters, and changes the keyed projection revision when it is reissued.
-Only explicit `query_findings` arguments narrow the privileged finding set.
+- **12 passive evidence tools** — `list_authorized_analyses`, `get_analysis_manifest`,
+  `query_findings`, `get_finding_context`, `get_completeness`, `plan_source_disclosure`,
+  `get_source_slice`, `cancel_source_disclosure_plan`, `get_provenance`,
+  `get_correlation_neighborhood`, `get_request_contract`, and `get_flow_path` — every result is
+  bounded, redacted, and revision-pinned; credentials never cross the boundary.
+- **6 collaboration tools** — `create_validation_handoff`, `get_collaboration_manifest`,
+  `append_validation_evidence`, `query_validation_evidence`, `append_feedback_assessment`, and
+  `get_feedback_overlay` — for a host-mediated Burp round trip.
 
-Every privileged tool returns canonical-equivalent JSON text and `structuredContent` in one closed
-top-level envelope. Success is `schema_version: "mcp-ai-1"`; an expected or unexpected execution
-failure is `schema_version: "mcp-ai-error-1"` with MCP `isError=true`. The static
-`bundleinspector://capabilities` resource deliberately remains a direct canonical
-`CapabilityDocument`; only the `get_capabilities` tool wraps that document as success data.
-Capability negotiation advertises the `mcp-ai-analysis-7` (analysis-v7),
-`passive-privileged.v7`, and collaboration-v2 data-contract families while the outer success/error
-envelope versions remain unchanged. Analysis-v7 reports the persisted parser backend, closed
-correlation quality, aggregate provenance
-availability, and tag projection loss while tag filters inspect the complete canonical set. Its
-runtime feature exposes only a closed state/reason pair; it does not expose public-v4's
-`observed_request_count`, and a host must not infer a count from that omission.
-Request-contract structural header/query/body names are sanitized with a name-aware path:
-ordinary names retain their typed slot, but a detected secret embedded in any name is masked before
-projection. Every material analysis claim carries a typed `EvidenceRef` that binds the exact
-analysis and projection
-revisions to a scoped evidence digest and, where applicable, a finding, asset, coordinate space, and
-non-empty span. It is a non-authorizing citation returned with the claim, not a separate resolver
-tool or a substitute for the surrounding finding/asset identity. Preserve the exact returned
-reference when grounding a host answer or conclusion. It is distinct from collaboration
-`cited_evidence_refs`, which contains previously appended validation-event IDs.
-Before emission, every nested string value and mapping key must already be a fixed point of both
-credential redaction and local-path sanitization. The only local-path exception is the explicitly
-approved `get_source_slice.text` field; it still must be a credential-redaction fixed point.
-Complete HTTP(S) and protocol-relative URLs are preserved atomically by the path classifier.
-Canonical replayable-HTTP normalization may remove their query or fragment. Client-route inventory
-instead preserves route identity, including `#/admin`, `/admin#settings`, and
-`/search?tab=admin`. Ambiguous generic-scheme `abcD:/...` forms and case-insensitive macOS
-`/users/...` aliases that collide with routes are documented precision limits.
-
-`query_findings` supports exact `is_noise`, `confirmed`, and `likely_false_positive` boolean
-filters. Severity/risk filtering and sorting use the effective operational values while each
-summary retains the raw values for audit. Privileged replacement-index construction reuses the
-semantic candidate and compatible-mask rules above, but applies fixed 4,096-pattern and 16-KiB
-logical pattern+mask hard ceilings. A crossing fails with fixed, non-reflective privileged projection
-error text rather than dropping a secret pattern. Every privileged scalar forwards its field output
-ceiling to known-secret replacement before ordinary scalar sanitization/truncation. Source-slice
-redaction forwards the candidate's `max_utf8_bytes` as a conservative replacement-output ceiling,
-then clips the completely redacted result by UTF-8 bytes with the `...` marker inside that ceiling.
-These controls bound forward expansion and deterministic matcher work, not matcher/container heap or
-process RSS.
-
-Runtime observation comes from
-`runtime-observation-marker-v2` and evidence version 2. It projects as `available`, `truncated`,
-`not_collected`, or `unavailable`; malformed, unsupported, or integrity-invalid telemetry reports
-`collector_telemetry_invalid`, while request/WebSocket retention overflow reports
-`headless_runtime_observation_limit` and stays partial. `request_blocked` records an attempted but
-undispatched request. HTTP evidence distinguishes `response_absent`, authentication outcomes,
-redirects, client/server errors, and success. WebSocket evidence separately distinguishes request
-sent, handshake confirmed, frames, and socket error. An analysis kind alone does not imply runtime
-evidence, and a collected marker with zero observations is distinct from `not_collected`.
-`observed_request_count` covers response-observed HTTP(S) requests only; the privileged manifest
-exposes only runtime availability and safe reason, not counts or HTTP/WebSocket URLs.
-Every manifest/context availability row is explicit: `available` has no reason, while every reduced
-state has a stable non-empty reason. Disabled collaboration uses
-`collaboration_tier_not_enabled`; enabled collaboration with no journal evidence uses
-`collaboration_evidence_not_collected`. In the latter state, continue with
-`get_collaboration_manifest` and `query_validation_evidence`; do not infer that external validation
-is available. An unprovisioned source-disclosure service reports `source_disclosure_not_provisioned`,
-while a provisioned service that cannot resolve the artifact reports `source_artifact_unavailable`.
-
-Authorized-analysis listings, finding queries, completeness issues, provenance, correlation
-neighborhoods, request-contract fields/notes, flow steps, collaboration handoff history,
-validation evidence, and feedback pages carry exact totals and revision/context-bound signed
-cursors. Follow `next_cursor` without changing the selector, filter, limit, or graph/flow budget;
-tampered, stale, cross-tool, or cross-context reuse fails closed. A truncated source slice is the
-deliberate anti-stitching exception: it has no continuation cursor and its undisclosed source extent
-uses a tagged unknown total.
-Count-limited truncated pages return exactly their requested capacity. The byte-aware
-`query_findings`, `get_completeness`, `get_provenance`, `get_correlation_neighborhood`,
-`get_request_contract`, `get_collaboration_manifest`, `query_validation_evidence`, and
-`get_feedback_overlay` pages instead return the deterministic largest final-DTO prefix at or below
-96 KiB. If byte limiting leaves undisclosed rows and underfills the requested count, that truncated
-page is valid only when the signed cursor advances by the actual returned prefix and canonical data
-is between 64 and 96 KiB. Terminal and count-filled pages may be smaller. Graph offsets advance by
-the actual node-first and then edge prefix, so draining unchanged cursors
-is lossless. Reason codes, analysis stages, completeness issue and capped-pass identities,
-neighborhood edge types, and provenance kinds/attributes remain closed vocabularies. Unknown or
-component-inconsistent vocabulary fails closed.
-The wire also preflights canonical tool data at 128 KiB and rejects any complete host-visible
-`CallToolResult` above 256 KiB. `PRIVILEGED_EFFECTIVE_LIMITS.combined_read_payload_bytes`
-advertises `262144` as both its default and hard maximum.
-
-Capability negotiation uses only the closed `mcp-ai-capabilities-2` document; there is no v1
-fallback. The public/future profile leaves the unserved artifact, authority-aggregate, and
-normalized-line physical limits `null`, but publishes the normative disclosure defaults/hard
-maxima (20 candidates, 10%/64 KiB versus 20%/256 KiB never-full budget, 1/4 plans, 30/60-second
-TTL). Every profile declares `percentage_rounding="floor"` and
-`combination="minimum"`. The privileged profile publishes its enforced values: 64 MiB per exact artifact, 64 MiB
-aggregate authority scan, 1,000,000 lines, 20 candidates, 10% capped at 64 KiB and never full, one
-plan, and 30-second TTL, with default equal to hard maximum.
-
-`PERF-003: NOT_MET` is a formal `G2`/`G8` blocker. A 16 KiB slice from a 100 MiB artifact with
-bounded range reads and no more than 32 MiB additional RSS is not implemented by the current
-whole-envelope AES-GCM reader and full line index. The enforced 64 MiB pre-provider cap is truthful
-availability behavior, not evidence that the future chunk/range performance gate passes.
-
-`get_analysis_manifest` is not pageable, so its rule registry reports `rule_identities_total` and
-`rule_identities_truncated` explicitly. The returned sorted unique prefix contains at most 1,000
-identities and is shortened further when needed to keep the final manifest at or below the 96 KiB
-producer target.
-
-The source workflow is `get_finding_context` -> `plan_source_disclosure` -> `get_source_slice` ->
-`cancel_source_disclosure_plan`. A production generation-aware report that contains any `SECRET`
-finding must carry a valid raw-free source redaction authority authenticated by the exact report
-commit key. A report with no secret finding records authority as not required. Missing legacy
-authority, malformed or tampered authentication, incomplete recovery, and ambiguous proof evidence
-all make source unavailable. `get_finding_context` then issues no anchor, and
-`plan_source_disclosure` / `get_source_slice` reject any surviving stale anchor or plan before
-ledger reservation or commit.
-
-Production finding-to-asset selection is exact and unique. The finding's
-`(evidence.file_url, evidence.file_hash)` must match precisely one report asset's
-`(asset.url, asset.content_hash)`; zero or duplicate matches are unavailable. The artifact family
-used for source access is that authenticated asset's `normalized_hash` when present, otherwise its
-original `content_hash`, together with the authenticated byte size.
-
-`get_finding_context` returns a v4 (`BISA4`) opaque, nonce-randomized AES-GCM anchor. Its encrypted
-payload binds the protected principal/policy, raw job scope, authority-bound analysis and projection
-revisions, normalized-hash source family, authenticated asset byte size, keyed source revision,
-finding, line, and the opaque asset reference issued by finding context. The token contains no
-readable JSON, raw job, artifact hash, size, path, or line value. Bit changes, a different
-key/context, and the former transparent signed-token format all fail closed. The earlier AEAD
-`BISA3` format is also rejected. Reissuing the same semantic anchor produces an unlinkable token,
-while a new engine with the same protected key can authenticate it after restart.
-
-The production reader opens only the named raw job's existing sealed JS entry. It does not create or
-migrate directories or keys, consult mutable plaintext metadata for redirection, or search another
-authorized job. Before returning bytes it enforces the authenticated expected size against the
-bounded `BIC1` envelope, authenticates AES-GCM with the exact file identity, verifies decrypted
-length, and verifies normalized SHA-256. Authority recovery is request-local and reads each required
-source family once.
-
-In `plan_source_disclosure` and `get_source_slice`, the last artifact-provider await is an
-authorization boundary, not an authorization snapshot. Immediately after that await and before
-the synchronous reserve/commit, the service checks the grant with a fresh clock, requires canonical
-finalization, compares the exact storage generation when supported, and recomputes the complete
-authority-bound `AnalysisRef`; any expiry, overwrite, finalization removal, generation drift,
-authority removal, or revision drift leaves the ledger unchanged. The current Phase-B contract is
-locked by 39 cases. Authority
-construction/recovery and source slicing use the same strict bounded
-`normalized_utf8` byte-coordinate owner. CRLF is one terminator; lone CR, LF, U+2028, and U+2029
-also advance one line. A candidate cap ending inside a two-, three-, or four-byte UTF-8 scalar is
-rejected before ledger mutation instead of emitting replacement text.
-
-The persisted authority contains only bounded non-secret identities, spans, sizes, hashes, and
-domain-separated authentication values. Recovered secret values never enter canonical report
-fields, audit logs, disclosure/collaboration journals, or public MCP output; they exist only in the
-bounded request-local replacement index used to redact the approved slice.
-
-Security remediation status: **REMEDIATED in the current repository implementation and
-repository-tested within the named matrices**. The former `VAL-039`
-**percent-encoded partial-slice** and **form-urlencoded plus full-slice** disclosures are covered by
-bounded transform-aware decoding with original-byte provenance, interval-first masking, exact/+1
-work limits, and final output closure. The actual RuleEngine -> passive service -> FastMCP route is
-included. This result is bounded to the tested encodings and contracts and is not a universal claim
-that every future credential representation is known.
-
-A generation-aware persisted report uses `SourceRedactionAuthorityV2` for cooked JavaScript and
-static-composition secrets. It stores no raw credential and no SHA-256 of the raw credential.
-Domain-separated keyed authentication binds ordered, multiplicity-preserving recipes from decoded
-coverage to normalized-UTF-8 identity, string-escape, and template-escape spans. Exact artifact
-recovery replays each recipe into request-local replacements and protected intervals keyed by
-normalized content family. Interval overlap is masked before transform matching. Missing,
-malformed, tampered, ambiguous, unsupported, over-budget, or unrecoverable authority makes source
-unavailable before provider/ledger effects while ordinary sanitized report intelligence remains
-readable.
-
-Generationless direct/custom callers have no authenticated recipe plane. The service therefore
-denies source before anchor resolution, provider read, reservation, or commit for an actual
-RuleEngine `static_composed=true` secret, a present but non-boolean `static_composed` marker, or an
-exact/subclass v2 authority that cannot be recovered in that path. Missing/`false` remains a
-compatibility allowance for legacy contiguous raw secrets and verified single cooked literals.
-Custom integrations must fail closed for composed or ambiguous provenance instead of using that
-allowance as a claim of persisted-authority equivalence.
-
-Canonical storage retains deterministic full asset discovery provenance for static, manifest, and
-manifest-only attribution. Public MCP exposes a sanitized summary, while privileged analysis-v7
-exposes a closed, bounded, redacted projection with explicit availability/truncation; neither
-exposes the internal authority or raw stored paths, headers, or credentials. Dashboard rendering
-uses finding-aware decoded provenance for cooked literals, static concatenation, templates,
-repeated/reversed spans, and noncontiguous composition evidence. The result remains one offline
-self-contained `file://` file. The 32 MiB threshold is telemetry only and never triggers a server.
-
-The maintained operational pipeline gate passes the same 53 committed cases through the
-direct engine, four local shards, and four real-loopback remote shards in two discovery orders. The
-2026-07-29 certificate checks 2,765 adjudicated predictions plus 383 unadjudicated findings, 3,148
-total findings, shard totals 1,228 / 780 / 537 / 603, and eight local plus eight remote persisted
-reports in 190.38 seconds. Direct/local/remote semantic output has SHA-256
-`e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717`. The gate checks
-semantic/provenance/completeness/correlation-quality parity,
-static/manifest/manifest-only discovery, authenticated repeated persistence, sanitized `Report`
-payload equality, and trusted `dashboard_join_context` structure. It does not execute
-`PublicReportProjector`, `PrivilegedAnalysisProjector`, or `DashboardReporter`;
-dashboard/public/privileged MCP behavior is covered by separate synthetic/contract tests. This is
-not a 53-case dashboard/MCP end-to-end certificate.
-
-The 383 unadjudicated findings are outside the labeled FP/FN denominator and therefore do not
-support a precision or recall percentage. This operational PASS certifies deterministic parity for
-the recorded fixtures; it does not certify every emitted finding as true, arbitrary external
-JavaScript, route reachability, live-target behavior, or production-model analysis quality.
-
-The gate runs with `use_headless=False`. Its pytest node is always selected by the complete pytest
-suite and the CI branch-coverage command. The `no_cover` marker pauses coverage tracing only for the
-wall-clock-sensitive call phase and does not skip the test; that call path does not contribute to
-the aggregate coverage percentage. Headless Chromium, public-Internet behavior, an external target,
-Claude Desktop, Burp, and production model quality remain outside this result.
-
-A plan accepts 1-20 unique anchors. `before`/`after` are clamped to 50 lines,
-`max_utf8_bytes` is 1-16,384, and optional `purpose_code` is a 1-160 character safe token. Candidate
-admission is atomic: an anchor is either represented completely by accepted plan items or appears
-once in `rejected`, never both. Overlap is charged once, including overlap with previously committed
-bytes. The same idempotency key succeeds only for the exact normalized anchors, context, byte caps,
-purpose, and TTL; changing any of them fails closed. Plan IDs are random opaque identifiers and the
-audit record binds a one-way digest of the canonical candidate facts rather than recording source
-text.
-
-Each plan item describes a non-empty raw `normalized_utf8` interval of at most 16,384 bytes. Fetch
-commits that interval before disclosure, masks credentials over the complete interval, then applies
-a second 16,384-byte UTF-8 output ceiling including the `...` marker. `byte_start`, `byte_end`,
-`byte_length`, line coordinates, and durable budget charge continue to describe the raw interval;
-`truncated=true` reports either raw-window capping or post-redaction output clipping. The 32-hex
-`scoped_digest` is a domain-separated keyed equality token bound to the principal, analysis/source,
-plan, item, anchors, raw coordinates, and returned text. It is not a content hash and cannot be used
-to test offline source or password candidates.
-The slice `EvidenceRef` repeats that digest plus the exact finding, optional asset, coordinate space,
-and raw byte span. Exact replay and same-key restart preserve that subject; tampering or
-asset/finding tuple drift fails before disclosure. An explicit direct-engine call without an asset
-keeps `asset_ref=null`.
-The candidate's `max_utf8_bytes` caps both its raw interval and its post-redaction UTF-8 output;
-merged items use the minimum cap of all contributing candidates. The schema additionally limits
-`text` to 16,384 characters, while runtime validation separately limits its encoding to 16,384
-UTF-8 bytes. Rejection reasons are closed to `INVALID_SPAN`, `PER_CALL_LIMIT`, and
-`BUDGET_EXCEEDED`.
-
-For an immutable source asset of `N` bytes, the shipped runtime's exact default family budget is
-`max(0, min(64 KiB, N//10, N-1))`. The DTO contract also recognizes the separately gated hard
-profile `max(0, min(256 KiB, N//5, N-1))`, but the shipped server does not emit that profile.
-
-`reserved_bytes` is plan-local: it is the unique union of that plan's currently uncommitted item
-intervals. It may overlap an earlier durable commit or another live plan, so it is not the marginal
-global charge and must not be added to `committed_bytes` to derive the remainder. `remaining_bytes`
-is the authoritative global value after the ledger unions every committed and live-reserved
-interval for the principal/content family.
-Cancellation fields are also plan-local: `released_uncommitted_bytes` is the reservation union
-removed from that plan, not necessarily a decrease in global charge, and
-`retained_committed_bytes` is that plan's committed-item union rather than the family's total.
-
-Cancel and exact terminal replay remain available only until the original plan expiry, never longer
-than 60 seconds. Expiry and cancellation release uncommitted reservations and bounded replay state,
-but durable committed unique-byte charges and their immutable asset sizes survive cancellation,
-expiry, and restart. There is no cursor or caller-selected offset that can reconstruct the remaining
-source.
-Cancel replay is bound to the original plan and exact idempotency key by a dedicated keyed digest;
-a changed key fails closed. The sealed ledger owns a nonblocking process-lifetime exclusive sibling
-lease. Contention, fork-child reuse, unsupported Windows remote storage, and WSL `9p`/`drvfs`
-shared paths fail closed. Native local Windows and native POSIX/WSL filesystems use OS lock
-lifetime, so explicit close or process exit releases the lease.
-
-Request-contract `names_truncated`, `body.fields_truncated`, and `notes_truncated` are independent
-unrecoverable source/policy-loss flags rather than page omission: the current page may have no
-cursor while the outer envelope remains partial/truncated. At most the first 100 raw notes are
-inspected and retained. Name loss contributes `REQUEST_CONTRACT_NAME_LIMIT`, body-shape loss
-contributes `REQUEST_CONTRACT_SOURCE_LIMIT`, and note loss contributes
-`REQUEST_CONTRACT_NOTE_LIMIT`; any of them makes the outer total unknown with
-`REQUEST_CONTRACT_SOURCE_EXTENT_NOT_COMPUTED`.
-Field selectors contain at most 200 unique bounded names and match exact redacted projected names
-before the 200 combined header/query-name and 50 body-field source caps. Detector-provided upstream
-loss is independent of those local caps, and upstream `notes_truncated=true` remains true even when
-the currently visible notes do not exceed the first-100 local policy.
-
-Create a private key and sign a closed startup payload:
+**Start it** — create a key, sign a closed profile, then launch:
 
 ```bash
 bundleInspector-mcp-config init-key --key /private/bundleinspector-mcp.key
@@ -618,217 +201,18 @@ bundleInspector-mcp-privileged --config /private/privileged.json \
   --config-key /private/bundleinspector-mcp.key
 ```
 
-There are five independent stored top-level key domains: per-job `.checkpoint-key`, per-artifact-root
-`.artifact-key`, per-job `.report-head-key`, cache-root `.public-view-key`, and the separately supplied
-privileged `--config-key`. The startup key's five derived runtime subkeys are not additional stored
-domains. Current report writes commit payload -> authenticated exact-report HEAD -> authenticated
-latest-report HEAD. Reads authenticate the HEAD and enforce a 64 MiB pre-parse limit. If either HEAD
-remains, a missing, wrong, or replaced `.report-head-key` fails hard; restore the exact key rather
-than manufacturing a replacement or deleting HEADs. `BIC1` AES-GCM with path-name AAD covers
-JS/AST/source-map payloads only. Asset metadata is not `BIC1`-encrypted or authenticated: it is
-`redact_tree`-sanitized plaintext JSON. Writable payload and metadata access shares the per-root
-`.artifact-key` generation lease. Metadata has symmetric read/write admission at 8 MiB (8,388,608
-bytes), reads receive model validation, and metadata is excluded from encrypted-entry
-migration/preflight. The exact limit is accepted; `+1` raises `ValueError` before any target write.
-Keep the artifact root inside the private local trust boundary.
+**Burp workflow (host-mediated).** Register the privileged server next to your existing Burp MCP so the
+host owns both sessions, then let it drive the loop: resolve the dashboard's analysis/finding
+references → query bounded evidence → `create_validation_handoff` (returns only target/subject
+bindings — no credential or Burp name) → the host calls its own authorized Burp MCP → copy the bounded
+result into `append_validation_evidence` → re-query, and optionally append/read a cited feedback
+overlay.
 
-**Artifact recovery and lease boundary.** JS/canonical-AST/source-map plaintext writes and reads are
-symmetric at the 67,108,864-byte limit; sealed readers allow the exact plaintext size plus the
-32-byte `BIC1` envelope overhead. The exact limit is accepted; `+1` raises `ValueError` with no
-target. A missing key beside an empty cache or fully valid legacy plaintext may be created after
-bounded validation and then migrate those entries. Any unverified sealed, invalid, oversized, or
-unsafe candidate instead raises `ArtifactKeyUnavailableError` with no key or payload mutation.
-Under an existing key, invalid existing entries remain unchanged and isolated while unrelated work
-stays writable; known-plaintext recapture repairs only its requested same-SHA path. Portable
-casefold aliases raise `ArtifactPathAliasError` at startup or late access. Deep JSON
-`RecursionError` becomes `ValueError`, and every writable live access reads the 32-byte disk key and
-uses `compare_digest` against the in-memory generation.
-
-The single `.artifact-key` generation lease serializes writable stores, cleanup, and writable
-`ArtifactStore` reads. A real subprocess verifies contention, release, commit, and readback. Pre-set
-cancellation raises `AtomicRepairCancelledError` before lease entry; a token set after that check
-cannot interrupt a thread already blocked in the OS file-lock call. `ExistingArtifactReader` is
-mutation-free and outside the lease on its direct bounded path.
-
-In the post-fix operational replay, a 3,227,780-byte TypeScript source produced a 68,141,120-byte
-canonical AST. First run and resume both returned retryable `ast_persistence_failed`
-(`retryable=true`), retained checkpoint `normalize`/partial with `parse_complete_assets=0` and
-`ast_hash=null`, created no AST target, and had no `AtomicReadLimitError` or hard crash. AST and
-metadata admission runs after complete serialization, so it protects stored readability rather
-than parser/redaction/serialization peak allocation. Multi-SHA throughput may be lower under the
-single lease, and there is no throughput or p95 benchmark. OS-lock wait, full-directory
-portable-alias scan, and cleanup duration have no fixed work/time bound. Hostile namespace
-replacement is outside the cooperative threat model. See
-[Storage key domains, encryption, and redaction](CONFIG_REFERENCE.md#storage-key-domains-encryption-and-redaction)
-before backup, migration, or rotation.
-
-This example grants one exact remote report and one exact local report. Replace every identifier,
-hash, target, scope label, and expiry with reviewed values from your cache and authorization policy.
-The order of `grant.analysis_ids` must exactly match the analysis order.
-
-```json
-{
-  "schema_version": "bundleinspector.privileged-startup/v2",
-  "cache_dir": "/absolute/path/to/.bundleInspector/cache",
-  "passive": {
-    "grant": {
-      "principal_id": "local",
-      "tier": "passive-privileged",
-      "analysis_ids": ["remote-job", "local-job"],
-      "permitted_tools": [
-        "list_authorized_analyses",
-        "get_analysis_manifest",
-        "query_findings",
-        "get_finding_context",
-        "get_completeness",
-        "plan_source_disclosure",
-        "get_source_slice",
-        "cancel_source_disclosure_plan",
-        "get_provenance",
-        "get_correlation_neighborhood",
-        "get_request_contract",
-        "get_flow_path"
-      ],
-      "expiry_epoch_seconds": 2000000000,
-      "nonce": "passive-profile-001",
-      "policy_revision": "passive-policy-v1"
-    },
-    "analyses": [
-      {"raw_key": "remote-job", "report_id": "remote-report-id", "analysis_kind": "remote"},
-      {"raw_key": "local-job", "report_id": "local-report-id", "analysis_kind": "local"}
-    ]
-  },
-  "collaboration": {
-    "grant": {
-      "principal_id": "local",
-      "tier": "collaboration-privileged",
-      "analysis_ids": ["remote-job", "local-job"],
-      "permitted_tools": [
-        "create_validation_handoff",
-        "get_collaboration_manifest",
-        "append_validation_evidence",
-        "query_validation_evidence",
-        "append_feedback_assessment",
-        "get_feedback_overlay"
-      ],
-      "expiry_epoch_seconds": 2000000000,
-      "nonce": "collaboration-profile-001",
-      "policy_revision": "collaboration-policy-v1"
-    },
-    "analyses": [
-      {
-        "raw_key": "remote-job",
-        "report_id": "remote-report-id",
-        "analysis_kind": "remote",
-        "scope_claim_ref": "reviewed-remote-scope",
-        "scope_claim_revision": "remote-scope-v1",
-        "allowed_producer_modes": ["passive_observation", "a1_manual"],
-        "local_target_mappings": []
-      },
-      {
-        "raw_key": "local-job",
-        "report_id": "local-report-id",
-        "analysis_kind": "local",
-        "scope_claim_ref": "reviewed-local-scope",
-        "scope_claim_revision": "local-scope-v1",
-        "allowed_producer_modes": ["passive_observation"],
-        "local_target_mappings": [
-          {
-            "selector": {"content_hash": "0000000000000000000000000000000000000000000000000000000000000000"},
-            "target_url": "https://staging.example/static/app.js",
-            "canonical_target_ref": "reviewed-staging-app-js",
-            "observation_mode": "passive_observation",
-            "issued_at": 1700000000,
-            "expires_at": 1999999999
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-The input example intentionally omits `dashboard_analysis_ref` and `expected_analysis_revision`.
-Before signing schema v2, the helper authenticates the owner-authorized exact report HEAD snapshot,
-derives those two commitments, and overwrites any caller-supplied values; the collaboration binding
-receives the identical pair. `report_id: null` carries neither commitment and is a nonselectable
-compatibility row, not a moving "latest" deep-access selector. Schema v1 is rejected with
-`startup payload schema v1 is unsupported; re-sign the profile using v2`. If report semantics are
-replaced under the same ID, the exact signed binding becomes unavailable until it is re-signed.
-Exact HEAD-less legacy reports cannot be newly signed. Pin returned revisions/cursors on every query.
-A local analysis cannot infer a live target: it needs exactly one authenticated mapping selected by
-`raw_asset_id` or `content_hash`. Missing, ambiguous, stale, or expired mappings fail closed.
-
-Register this server next to the Burp MCP that is already configured in the host. The Burp command is
-installation-specific; BundleInspector does not discover or launch it.
-
-```json
-{
-  "mcpServers": {
-    "bundleInspectorPrivileged": {
-      "command": "/absolute/path/to/bundleInspector-mcp-privileged",
-      "args": [
-        "--config", "/private/privileged.json",
-        "--config-key", "/private/bundleinspector-mcp.key"
-      ]
-    },
-    "burp": {
-      "command": "<existing Burp MCP command>",
-      "args": ["<existing Burp MCP arguments>"]
-    }
-  }
-}
-```
-
-No LLM runs inside either BundleInspector MCP process. The host model/client performs the AI
-analysis, chooses each BundleInspector or Burp tool, obtains any required user approval, and owns the
-sequence. Neither server starts `scan`/`analyze`, performs a re-scan, or chooses a next step.
-
-The intended host sequence is:
-
-1. Resolve the dashboard references, read the manifest, and pin `analysis_revision`.
-2. Query findings and bounded context/source/request/flow/provenance evidence.
-3. Call `create_validation_handoff`; it returns structured target and subject bindings but no
-   credential, execution permission, Burp server name, or tool name.
-4. Let the host call its independently authorized Burp MCP. Prefer existing history
-   (`passive_observation`). Use `a1_manual` only when the external tool performs its own per-call user
-   confirmation and scope enforcement.
-5. Copy only the bounded metadata into `append_validation_evidence`, using the exact handoff subject
-   and current evidence parent revision.
-6. Re-query the returned evidence revision, then optionally append and read a cited
-   `supports | refutes | inconclusive` feedback overlay.
-
-`create_validation_handoff`, `append_validation_evidence`, and `append_feedback_assessment`
-preflight their exact typed result inside the locked journal update. If it would exceed 96 KiB, the
-call returns `BUDGET_EXCEEDED` before mutating the journal; reduce the subject or observation batch
-and retry with a valid idempotency key. Collaboration read pages use the same signed, byte-aware
-continuation rules described above.
-
-Current collaboration evidence is deliberately conservative:
-
-- BundleInspector performs zero Burp/target/process I/O. The multi-MCP host does the sequencing.
-- The BundleInspector servers contain no LLM and no autonomous tool loop. A model in the host reads
-  the bounded DTOs and decides whether and how to continue.
-- Imported observations are `caller_asserted_unverified`; comparison is always
-  `comparison_unavailable`. They never rewrite detector findings, scores, or the dashboard report.
-- The collaboration sidecar and privileged audit are sealed and restart-durable, but this runtime has
-  no independent monotonic/OS-keystore anchor to detect rollback to an older valid ciphertext.
-- A write intent is audited before collaboration mutation, but the post-commit audit-success record
-  is not in the journal transaction. If that final audit append fails, an idempotent journal mutation
-  can already be durable while the call reports an error. A durable outbox/shared transaction is
-  still required to close that recovery boundary.
-- The deterministic BundleInspector contracts and mock host-mediated local/remote chaining are
-  repository-tested. The A2 active tier is disabled and unimplemented. A real installed Burp MCP,
-  its live tool schemas, Claude Desktop behavior, and an authorized live target remain
-  `NOT_ASSESSED` until the external certification gate runs; do not describe the mock round trip as
-  that certification.
-- The dashboard remains a self-contained `file://` artifact. Its size never auto-starts either MCP
-  server; the host must explicitly launch the configured stdio processes.
-- A successfully persisted, owned current-format report in the exact configured cache is required.
-  If persistence failed, the cache is ownerless/legacy, or the wrong cache/profile is used, the
-  dashboard HTML can still open while privileged MCP selection remains unavailable.
-
----
+**Boundary.** BundleInspector never calls Burp or the target itself; the host sequences both sessions.
+Stock-host imports stay `caller_asserted_unverified`. A real installed Burp MCP, a live authorized
+target, and A2 attested active execution are **`NOT_ASSESSED`** by repository-local tests. The full
+evidence contract — envelope formats, byte budgets, disclosure profiles, and storage key domains — is
+in the [storage & MCP contract](CONFIG_REFERENCE.md#persistent-storage-and-mcp-contract).
 
 ## 🧭 CLI Reference
 

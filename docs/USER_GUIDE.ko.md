@@ -128,9 +128,11 @@ bundleInspector scan https://target.example.com --job-id acme --resume
 
 ## MCP 서버
 
-shipped MCP adapter는 **로컬 stdio 기반 read-only public report projection**으로 사용할 수
-있습니다. 이 source checkout에서 extra를 설치하고 persisted CLI report를 만든 뒤 MCP client가
-entry point를 실행하도록 설정합니다.
+저장된 scan/analyze 리포트를 MCP 호스트(예: Claude Desktop)에 **로컬 stdio 전용·읽기 전용**
+projection으로 노출합니다. 서버는 이전 CLI 실행이 저장한 것만 제공하며 scan·리포트 쓰기·network
+접근은 하지 않습니다.
+
+**설정**
 
 ```bash
 python -m pip install -e ".[mcp]"
@@ -138,16 +140,9 @@ bundleInspector analyze ./dist --job-id mcp-example
 bundleInspector-mcp
 ```
 
-CLI와 server 기본값은 모두 `~/.bundleInspector/cache`이므로 이를 공유할 때는
-`--cache-dir`를 생략합니다. custom 또는 workspace fallback cache라면 정확히 같은 root를
-전달하세요.
-
-```bash
-bundleInspector-mcp --cache-dir /absolute/path/to/.bundleInspector/cache
-```
-
-다음은 일반적인 client 설정입니다. client OS의 absolute executable/cache path를 사용하고
-기본 cache를 쓸 때는 `args`를 제거하세요.
+MCP client에 등록합니다. 기본 `~/.bundleInspector/cache`를 쓰면 `args`를 생략하고, 그 외에는 scan이
+쓴 것과 **정확히 같은 root**를 전달합니다 — 서버를 다른 cache로 돌리는 지원되는 adoption command도
+없습니다. 경로가 다르면 빈 job 목록만 반환합니다:
 
 ```json
 {
@@ -160,432 +155,40 @@ bundleInspector-mcp --cache-dir /absolute/path/to/.bundleInspector/cache
 }
 ```
 
-| Capability | 계약 |
+**도구 & resource** — 읽기 전용이며 서버가 반환한 opaque ID만 허용합니다:
+
+| 도구 | 반환 |
 |---|---|
-| `list_jobs(limit=50, cursor=null)` | 접근 가능한 persisted job을 opaque ID로 열거 |
-| `get_job_status(job_id)` | persisted report 기반 `completed`, `partial`, `unknown` 상태와 최신 opaque report ID 반환 |
-| `get_report_page(...)` | `findings`, `assets`, `correlations`, `clusters` 조회; 기본 50개, 최대 100개 |
-| `bundleinspector://jobs/{job_id}` | `application/json` MIME의 상태 resource template |
+| `list_jobs(limit=50, cursor=null)` | 접근 가능한 저장 job(opaque ID) |
+| `get_job_status(job_id)` | `completed` / `partial` / `unknown` 상태 + 최신 opaque report ID |
+| `get_report_page(job_id, kind, ...)` | `findings`, `assets`, `correlations`, `clusters` 한 페이지(≤100개) |
 
-Public tool은 direct DTO object를 반환하며 별도 privileged server의 `mcp-ai-1` /
-`mcp-ai-error-1` envelope를 사용하지 않습니다. 현재 worktree는 tool/resource를 추가하지 않고
-의도적인 미출시 **public-v4** payload migration을 적용합니다. `list_jobs`, 각 job row,
-`get_job_status`, status resource, `get_report_page`는 숫자 `schema_version: 4`를 가집니다.
-Finding row는 effective `severity`, `risk_tier`, `risk_score`와 함께 `raw_severity`,
-`raw_risk_tier`, `raw_risk_score`, 정확한 `is_noise`, `confirmed`,
-`likely_false_positive` boolean, `tags_total`, `tags_truncated`를 제공합니다. Report header는
-closed runtime observation state/reason/HTTP(S)-only request count와 raw-free correlation quality counter를
-제공합니다. Runtime count는 unavailable 상태에서만 `null`, not-collected 상태에서 0, 그 밖에는
-strict nonnegative integer입니다. Correlation counter는 unavailable 상태에서만 모두 `null`이며
-complete/truncated 상태에는 모든 counter와 closed 산술 불변식이 필요합니다.
-public-v4/analysis-v7에서 사용하는 runtime, correlation, route-inventory, tag
-count/cardinality는 최대
-`9,007,199,254,740,991`인 strict nonnegative I-JSON integer입니다.
-Boolean/coercible/oversized/non-finite input은 wire precision을 잃는 대신 validation에 실패합니다.
-Public-v4는 v3와 byte/semantic 호환이 아닙니다. 이전 version selector,
-negotiation, fallback, dual serve가 없으므로 pre-v4 cursor를 재사용하지 말고
-pagination을 처음부터 다시 시작하십시오. Public FastMCP tool의 `outputSchema`는 계속
-`additionalProperties: true`인 generic object이므로 direct DTO의 `schema_version`으로 payload
-계약을 구분해야 합니다.
-새 signed cursor body도 숫자 `schema_version: 4`와 `kind: "jobs"` 또는
-`kind: "report"`를 포함합니다. Limit는 1부터 100까지의 strict nominal integer이며 boolean,
-coercion 가능한 numeric 값, 범위 밖 integer는 유효하지 않습니다. Service는 request만으로 알 수
-있는 `request-known-invalid` schema, kind, page kind, limit, cursor context를 opaque ID 해석, repository I/O,
-snapshot-cache lookup, snapshot 구성 전에 거부합니다.
-
-`next_cursor`를 따라갈 때 page kind와 limit를 바꾸지 마세요. cursor는 서명되며 principal,
-request, content revision에 결합됩니다. report/key 변경 뒤에는 pagination을 처음부터 다시
-시작해야 합니다. raw job/report ID는 거부하며 missing/malformed/unauthorized ID는 의도적으로
-`resource unavailable` 한 종류로 처리합니다. 하위 `list_job_ids` 실패도 repository exception이나
-path detail 없이 같은 stable public error로 정규화합니다. Queue `get_job()`의 `OSError`/`ValueError`도
-retained cause/context 없이 같은 고정 error를 사용합니다. Request validation은 별도이므로 invalid
-cursor/page kind/limit는 repository I/O 전에 기존의 구체적 validation error를 유지합니다.
-
-Repository-backed public page와 privileged `query_findings`는 서로 분리된 prepared-snapshot
-weighted LRU를 사용합니다. 각 cache 상한은 32 entry, prepared row 100,000개, logical prepared
-data 64 MiB입니다. 실제 report read는 요청 page만이 아니라 전체 prepared report snapshot을
-원자적으로 admit하므로 한 row report 요청도 그 snapshot이 어느 상한이든 넘으면
-`resource unavailable`을 반환합니다. 준비 전후에는 report HEAD를 인증합니다. 새 process는
-authenticated semantic revision이 같을 때 cursor-compatible report entry를 한 번 재구성할 수
-있고, 다르면 cursor가 stale입니다. 실제 HEAD-less legacy compatibility read는 bounded하며
-의도적으로 cache하지 않습니다.
-
-Admit된 in-process job-list drain은 immutable입니다. Cached drain에는 public encoded row,
-principal-AAD AES-GCM으로 sealed한 job ID, fixed-size HMAC marker commitment만 유지하며 plaintext
-raw job ID나 report-generation token은 없습니다. Continuation마다 반환 예정 row만 즉시
-reauthorize하고 exact keyed marker를 비교하므로 검사는 `O(page size)`입니다. 반환 예정 row가
-권한 회수, 변경, unseal 실패, tamper 상태이면 fail closed합니다. 무관한 off-page 변경은 admit된
-drain을 즉시 stale시키지 않습니다. Cursor-free first page 또는 pagination restart는 전체
-descriptor를 새로 probe하여 새 revision으로 그 변경을 관찰합니다. Eviction 뒤에는 이 in-process
-continuation 보장이 없습니다. Report와 job-list revision은 계속 key/principal에 결속된 소문자
-64자리 hex입니다.
-
-진짜 HEAD-less legacy row 때문에 generation-backed job snapshot을 admit할 수 없으면 `list_jobs`는
-uncached compatibility path를 사용합니다. Authorized enumeration이 주입된 `max_items`를 넘으면 status
-read 전에 거부합니다. Logical-byte admission은 canonical principal/zero-revision context를 먼저
-예약하고, 각 UTF-8 raw job ID를 그 status read 전에, 각 canonical public row를 digest/page 작업 전에
-charge합니다. 경계와 정확히 같은 값은 허용하며 첫 raw-ID 또는 row 초과는 이후 status 작업 없이
-stable `resource unavailable`을 반환하고 모든 cache를 비워 둡니다. 이 결정적 logical accounting은
-Python allocation, heap, RSS가 아닙니다. 이 경로는 uncached이므로 cold first page, restart, 각
-continuation이 모든 authorized job을 다시 열거하고 latest legacy report를 각각 authorize/parse할 수
-있습니다. HEAD-less report page도 generation-backed continuation reuse 없이 요청마다 다시 prepare합니다.
-
-구성 경로는 한 candidate의 결정적 encoded material과 secret-pattern 작업이 logical budget에
-들어갈 수 없다는 점을 확인하는 즉시 중단합니다. 이는 전체 process RSS를 64 MiB로 보장하는
-계약이 아닙니다. 이미 적재된 Pydantic `Report`, repository가 materialize한 job-ID list,
-Python/container overhead, cache + candidate + 동시 in-flight footprint의 합은 보장 범위 밖입니다.
-Public secret matcher 구성에는 독립 hard cap 두 개가 있습니다. Deduplicated retained pattern은 최대
-4,096개이고, 각 raw pattern + normalized selected mask를 합산한 전체 UTF-8 logical work는
-16 KiB입니다. 주입된 cache limit는 각각 `min(max_items, 4,096)` pattern,
-`min(max_bytes, 16 KiB)` work byte로 더 낮출 수만 있습니다. 이 값은 결정적 logical matcher
-input이지 실제 matcher/container heap allocation이나 RSS가 아닙니다.
-
-Retained pattern set에는 중복 제거된 raw/lower/casefold, NFC/NFD/NFKC/NFKD, reversible IDNA,
-compressed/exploded IP 표기가 포함됩니다. Semantic variant 각각과 normalized selected mask는 같은
-4,096-count/16-KiB work limit에 charge되며 normalization family마다 새 예산을 받지 않습니다.
-Projector는 canonical marker 또는 raw secret과 구조적으로 호환되는 mask만 허용합니다. Arbitrary,
-partial/near-raw, incompatible, oversized `masked_value`는 고정 `***redacted***`가 되고 거부된 mask
-자체도 민감한 public text로 처리됩니다. URI replacement는 sanitize 전과 clip 이후 마지막 operation에
-모두 실행됩니다. Text replacement도 모든 sanitizer와 truncation marker 뒤에 실행되어 normalization,
-NUL 제거, URL lowercasing, `...`가 known secret을 재구성하지 못하게 합니다. Secret이 아닌
-internationalized hostname은 일반 IDNA canonicalization으로 투영됩니다. Direct와 bounded projection은
-이 로직을 공유합니다.
-
-Opaque job/report lookup에는 별도 process-local positive-only resolution LRU가 있습니다. HMAC selector
-key는 opaque principal, selector kind, public job ID, optional public report ID를 결속합니다. Value는
-matching AAD 아래 raw selector kind와 raw job/report ID를 AES-GCM으로 seal하고 hidden repr만
-사용합니다. 기본 상한은 32 entry와 logical key+ciphertext 64 KiB입니다. 주입된 snapshot
-`max_entries`, `max_items`, `max_bytes`는 capacity를 더 낮출 수만 있습니다. Explicit report
-selector는 중복된 job entry와 report entry가 아니라 combined job+report entry 하나이고, job-only
-entry는 status/latest lookup을 처리합니다. Hit마다 public ID를 constant-time 재계산하고 current job
-ownership을 확인합니다. Invalid tag/type/context/transplant 또는 revocation은 entry를 evict하고 stable
-`resource unavailable`을 반환하며 exact report generation과 authenticated storage는 downstream
-authority로 남습니다. 동일한 cold explicit-report selector의 동시 요청은 binding을 admit할 수 있을 때
-selector-scoped weak-lock singleflight를 사용하고 다른 selector는 head-of-line block하지 않습니다.
-Oversized binding, cache budget 압력, local sealing RNG 또는 admission 실패는 valid request를 uncached
-serve합니다.
-
-Resolution LRU는 positive-only/process-local입니다. Unknown 또는 evicted selector와 restart 뒤의 모든
-selector는 full authorized job/report scan을 수행하며 negative cache를 주장하지 않습니다. Active
-selector set보다 injected capacity가 작으면 thrash와 bounded per-call rebuild가 발생할 수 있으므로
-universal one-build 보장은 없습니다. 64 KiB logical cap은 enumeration list, in-flight work, Python
-heap/overhead, RSS를 포함하지 않습니다. 또한 `list_jobs` first-page cost는 변하지 않습니다.
-Cursor-free first page/restart는 `materializes every visible status` 동작을 수행하고 각 latest report를
-한 번 authorize/parse할 수 있습니다. `O(returned page)` row reauthorization/exact-marker work는 admit된
-job snapshot continuation에만 적용됩니다.
-
-운영 경계:
-
-- standalone server는 in-process `JobQueue`에 연결되지 않으므로 live scan 진행률이 아니라
-  persisted 상태를 보여 줍니다. report page에는 저장된 report가 필요합니다.
-- built-in `local` principal의 repository ownership이 있는 current job만 보입니다. ownerless
-  legacy job은 자동 채택되지 않고 지원되는 adoption command도 없습니다. fresh current-format
-  job으로 분석을 다시 실행해야 합니다.
-- public DTO는 raw artifact, config, snippet, 임의 metadata를 제외합니다. finding page는 raw
-  및 effective severity/risk와 `is_noise`, `confirmed`, `likely_false_positive`를 보존합니다.
-  completeness page는 stable issue/reason code와 닫힌 collection/resume/runtime/graph-loss
-  counter만 보존하며 field allowlist, bounded pagination, opaque ID, secret/URI redaction을
-  유지합니다.
-- Public report와 job-list revision은 key 및 principal에 결속됩니다. Public local path는
-  `[local-resource]`, HTTP path는 `/[resource]`로 축약되며 이 고정 token은 path 동일성을
-  보존하지 않습니다.
-- read-only는 MCP capability를 뜻하며 filesystem 무쓰기를 뜻하지 않습니다. 최초 초기화 시
-  cache, `.public-view-key`, lock shard를 만들 수 있습니다. key 삭제/교체는 opaque ID를 바꾸고
-  cursor를 무효화합니다.
-- transport는 `stdio`만 지원하고 protocol authentication은 없습니다. client가 실행하는 로컬
-  process로 유지하고 별도 인증/격리 없이 network bridge로 노출하지 마세요.
-- 기존 report를 제공하는 데 Chromium은 필요 없습니다. headless scan으로 report를 만들 때만
-  필요합니다.
+`bundleinspector://jobs/{job_id}` 상태 resource(`application/json`)도 제공합니다. built-in `local`
+principal이 소유한 job만 보입니다. **transport는 `stdio`만 지원**하며(client가 실행하는 로컬 process,
+network bridge 아님) cache는 OS 수준의 비공개 신뢰 경계입니다. 최초 초기화 시 cache,
+`.public-view-key`, lock shard를 만들 수 있으므로 "읽기 전용"은 MCP capability를 뜻하지 filesystem
+무쓰기를 뜻하지 않습니다. 전체 public wire 계약(schema 버전, signed pagination cursor, cache limit)은
+[저장소 · MCP 계약](CONFIG_REFERENCE.md#persistent-storage-and-mcp-contract)에 있습니다.
 
 ### Privileged AI 및 Burp 협업
 
-`bundleInspector-mcp-privileged`는 명시적으로 허가된 AI evidence workflow를 위한 별도
-default-off stdio process입니다. 대시보드가 사용하는 동일한 owned persisted report를 읽지만,
-public 서버의 암묵적 `local` view를 상속하지 않습니다. principal, tool, job, 정확한 report,
-분석 mode, expiry, policy revision을 모두 보호된 signed startup profile에서 가져옵니다.
-Process는 base 도구 13개(`get_capabilities`와 passive 도구 12개)를 등록합니다. 별도로 허가된
-collaboration tier는 6개를 더 등록하므로 완전히 활성화되면 19개이지만, 실제 사용 가능한
-grant-gated definition은 startup profile이 계속 결정합니다.
+더 깊은 AI 분석을 위해 **별도의 기본 비활성** `bundleInspector-mcp-privileged` 서버가 같은 저장
+리포트 위에 grant-gated **evidence 도구**와 선택적 **Burp 협업** tier를 제공합니다. signed startup
+profile과 전용 key 없이는 기동하지 않고, 어떤 기본 런타임도 import하지 않으며, 기본 제공·사용 기능이
+**아닙니다**.
 
-Installed-wheel privileged smoke는 default-off startup의 fail-closed, 등록되고 capability에
-광고된 정확한 nonduplicate 19개 이름, 대표 read-only chain인 `get_capabilities`,
-`list_authorized_analyses`, `get_analysis_manifest`, `get_collaboration_manifest`를
-검증합니다. 해당 호출의 canonical text/structured parity와 protected-data 부재도 확인합니다.
-19개 handler 전부의 exhaustive matrix는 별도 source-level gate이며 installed smoke가 모든
-definition을 호출한다는 의미는 아닙니다.
+**추가되는 것**
 
-대시보드의 **AI analysis reference**와 **AI finding reference**는 CSPRNG로 생성되어 저장되는
-비권한 join label입니다. Owned canonical final report가 성공적으로 commit된 뒤에만 provision되며
-persistence failure와 ownerless output은 presentation-only 상태로 label을 갖지 않습니다. Legacy,
-stale, foreign, presentation-only report에는 fallback label이 없습니다. Presentation-only
-`convert`는 입력에 들어 있던 join context도 폐기하며 새 context를 발급하지 않습니다. 사용 가능한 label은
-`list_authorized_analyses`와 `query_findings`에 전달한 다음 반환된 `analysis_revision`을
-pin해야 합니다. Dashboard reference는 raw ID에서 파생되지 않고 접근 권한이나 browser filter를
-담지 않으며, 재발급되면 keyed projection revision도 바뀝니다. 현재 dashboard
-search/facet/first-party 선택은 전달되지 않으므로 host가 canonical persisted report를 다시
-읽고 모든 query filter를 MCP argument로 명시해야 합니다.
+- **passive evidence 도구 12개** — `list_authorized_analyses`, `get_analysis_manifest`,
+  `query_findings`, `get_finding_context`, `get_completeness`, `plan_source_disclosure`,
+  `get_source_slice`, `cancel_source_disclosure_plan`, `get_provenance`,
+  `get_correlation_neighborhood`, `get_request_contract`, `get_flow_path` — 모든 결과는 bounded·
+  redacted·revision-pinned이며 자격증명은 경계를 넘지 않습니다.
+- **collaboration 도구 6개** — `create_validation_handoff`, `get_collaboration_manifest`,
+  `append_validation_evidence`, `query_validation_evidence`, `append_feedback_assessment`,
+  `get_feedback_overlay` — host가 매개하는 Burp round trip용.
 
-모든 privileged tool은 canonical-equivalent JSON text와 `structuredContent`를 하나의 닫힌
-top-level envelope로 반환합니다. 성공은 `schema_version: "mcp-ai-1"`, 실패는 MCP
-`isError=true`인 `schema_version: "mcp-ai-error-1"`입니다. 정적
-`bundleinspector://capabilities` resource는 예외로 direct canonical
-`CapabilityDocument`를 유지하며 `get_capabilities` tool만 이를 success data로 감쌉니다.
-Capability negotiation은 `mcp-ai-analysis-7`(analysis-v7), `passive-privileged.v7`,
-collaboration-v2 data contract를 광고하고 outer success/error envelope version은 바꾸지
-않습니다. Analysis-v7은 저장된 실제 parser backend, closed correlation quality, aggregate provenance availability, tag projection
-loss를 보고하며 tag filter는 전체 canonical tag set을 검사합니다. Runtime feature는 closed
-state/reason 쌍만 제공하고 public-v4의 `observed_request_count`는 제공하지 않습니다. Host는 이
-필드의 부재로 count를 추론하면 안 됩니다.
-Request-contract structural header/query/body name에는 name-aware sanitize path가 적용됩니다. 일반
-name은 typed slot을 유지하지만 name 안의 detected secret은 projection 전에 mask됩니다. 모든
-material analysis claim에는 exact analysis/projection revision과 scoped evidence digest에 결속된 typed
-`EvidenceRef`가 있으며, 필요한 경우 finding, asset, coordinate space, non-empty span도
-포함합니다. 이는 claim과 함께 반환되는 비권한 인용값이지 별도 resolver tool이나 주변
-finding/asset identity의 대체물이 아닙니다. Host 답변이나 결론을 근거화할 때 반환된 reference를
-그대로 보존하십시오. 이는 이전에 append된 validation event ID를 담는 collaboration
-`cited_evidence_refs`와 다른 계약입니다.
-출력 전에 모든 중첩 string value와 mapping key는 credential redaction과 local-path
-sanitization의 고정점이어야 합니다. 유일한 local-path 예외는 명시적으로 승인된
-`get_source_slice.text` 필드이며, 이 필드도 credential-redaction 고정점이어야 합니다.
-완전한 HTTP(S)와 protocol-relative URL은 path classifier가 원자적으로 보존합니다. Replay
-가능한 HTTP request의 canonicalization은 query나 fragment를 제거할 수 있지만 client-route
-inventory는 `#/admin`, `/admin#settings`, `/search?tab=admin` 같은 route identity를
-보존합니다. Generic scheme으로 해석되는 모호한 `abcD:/...` 형식과 route와 충돌하는
-대소문자 무시 macOS `/users/...` alias는 문서화된 정밀도 한계입니다.
-
-`query_findings`는 `is_noise`, `confirmed`, `likely_false_positive`의 exact boolean filter를
-지원합니다. severity/risk filter와 sort는 effective operational value를 사용하고 각 summary는
-감사용 raw value를 함께 보존합니다. Privileged replacement index 구성은 위 semantic candidate와
-compatible-mask rule을 재사용하되 pattern 4,096개와 logical pattern+mask 16 KiB를 고정 hard ceiling으로
-적용합니다. 경계를 넘으면 secret pattern을 생략하지 않고 원문을 반영하지 않는 고정 privileged
-projection error로 실패합니다. 모든 privileged scalar는 ordinary scalar sanitize/truncate 전에 각 field
-output ceiling을 known-secret replacement에 전달합니다. Source-slice redaction은 candidate의
-`max_utf8_bytes`를 conservative replacement-output ceiling으로 전달한 뒤 완전히 redacted된 결과를
-`...` marker 포함 UTF-8 byte ceiling으로 clip합니다. 이는 forward expansion과 deterministic matcher
-work의 bound이지 matcher/container heap 또는 process RSS 보장이 아닙니다.
-
-Runtime observation은 `runtime-observation-marker-v2`와
-evidence version 2에서 가져옵니다. `available`, `truncated`, `not_collected`, `unavailable`로
-투영하며 malformed/unsupported/integrity-invalid telemetry는 `collector_telemetry_invalid`,
-request/WebSocket retention overflow는 partial 상태의 `headless_runtime_observation_limit`입니다.
-`request_blocked`는 시도됐지만 dispatch되지 않은 request입니다. HTTP evidence는
-`response_absent`, auth outcome, redirect, client/server error, success를 구분하고 WebSocket은
-request sent, handshake confirmed, frame, socket error를 별도로 구분합니다. Analysis kind만으로
-runtime evidence를 추론하지 않으며 수집됐지만 관측 0건인 marker는 `not_collected`와 다릅니다.
-`observed_request_count`는 response-observed HTTP(S) request만 세고 privileged manifest는 count나
-HTTP/WebSocket URL 없이 availability와 safe reason만 공개합니다.
-모든 manifest/context availability row는 명시적입니다. `available`에는 reason이 없고 축소된
-state에는 안정적인 non-empty reason이 있습니다. Collaboration 비활성은
-`collaboration_tier_not_enabled`, 활성화됐지만 journal evidence가 없으면
-`collaboration_evidence_not_collected`입니다. 후자의 경우 external validation을 available로
-추론하지 말고 `get_collaboration_manifest`와 `query_validation_evidence`를 조회하십시오.
-Source-disclosure service가 provision되지 않았으면 `source_disclosure_not_provisioned`,
-provision됐지만 artifact를 resolve하지 못하면 `source_artifact_unavailable`입니다.
-
-Authorized-analysis list, finding query, completeness issue, provenance, correlation neighborhood,
-request-contract field/note, flow step, collaboration handoff history, validation evidence,
-feedback page는 exact total과 revision/context-bound signed cursor를 제공합니다.
-`next_cursor`를 따라갈 때 selector/filter/limit/graph-flow budget을 바꾸지 마십시오. tampered,
-stale, cross-tool, cross-context cursor는 fail-closed입니다. Truncated source slice는 의도적인
-anti-stitching 예외라 continuation cursor가 없고 undisclosed source extent는 tagged unknown
-total입니다.
-Count 한도로 잘린 page는 요청 capacity를 정확히 채웁니다. 반면 byte-aware
-`query_findings`, `get_completeness`, `get_provenance`, `get_correlation_neighborhood`,
-`get_request_contract`, `get_collaboration_manifest`, `query_validation_evidence`,
-`get_feedback_overlay` page는 최종 DTO가 96 KiB 이하인 결정적 최대 prefix를 반환합니다. Byte
-한계 때문에 미반환 row가 남은 채 요청 count를 채우지 못한 truncated page는 signed cursor가
-실제 반환 prefix만큼 전진하고 canonical data가 64 KiB 이상 96 KiB 이하일 때만 유효합니다.
-Terminal page와 count를 채운 page는 더 작을 수 있습니다. Graph
-offset은 실제 node 우선, 이후 edge prefix만큼 전진하므로 cursor 조건을 바꾸지 않고 끝까지
-조회하면 손실이 없습니다. Reason code, analysis stage, completeness issue/capped-pass identity,
-neighborhood edge type, provenance kind/attribute는 계속 닫힌 vocabulary이며 unknown 또는
-component와 맞지 않는 값은 fail-closed입니다.
-Wire는 canonical tool data를 128 KiB에서 preflight하고 완전한 host-visible
-`CallToolResult`가 256 KiB를 넘으면 거부합니다.
-`PRIVILEGED_EFFECTIVE_LIMITS.combined_read_payload_bytes`는 default와 hard maximum을 모두
-`262144`로 광고합니다.
-
-Capability negotiation은 닫힌 `mcp-ai-capabilities-2` document만 사용하며 v1 fallback이 없습니다.
-Public/future profile은 제공되지 않는 artifact, authority aggregate, normalized-line physical
-limit를 `null`로 두되 normative disclosure default/hard maximum(candidate 20개, never-full budget
-10%/64 KiB 대 20%/256 KiB, plan 1/4개, TTL 30/60초)을 공개하고 각 profile에
-`percentage_rounding="floor"`와 `combination="minimum"`을 명시합니다. Privileged profile은 강제되는
-값인 exact artifact당 64 MiB, authority aggregate scan 64 MiB, line 1,000,000개, candidate 20개,
-never-full인 10% 및 64 KiB cap, plan 1개, TTL 30초를 default=hard maximum으로 공개합니다.
-
-`PERF-003: NOT_MET`은 정식 `G2`/`G8` blocker입니다. 현재 whole-envelope AES-GCM reader와 전체 line
-index는 100 MiB artifact에서 bounded range read로 16 KiB slice를 additional RSS 32 MiB 이하로
-제공하지 못합니다. 강제되는 provider 이전 64 MiB cap은 정확한 availability 동작이지 미래
-chunk/range performance gate의 PASS 근거가 아닙니다.
-
-`get_analysis_manifest`는 페이지형이 아니므로 rule registry의 `rule_identities_total`과
-`rule_identities_truncated`를 명시합니다. 반환되는 정렬·중복 제거 prefix는 최대 1,000개이며,
-최종 manifest가 96 KiB producer target 이하가 되도록 필요하면 더 짧아집니다.
-
-Source workflow는 `get_finding_context` -> `plan_source_disclosure` -> `get_source_slice` ->
-`cancel_source_disclosure_plan` 순서입니다. `SECRET` finding을 하나라도 포함한 production
-generation-aware report에는 exact report commit key로 인증된 raw-free source redaction authority가
-필수입니다. Secret finding이 없는 report에는 authority가 필요하지 않습니다. Legacy authority 누락,
-malformed 또는 tampered authentication, 불완전한 recovery, ambiguous proof evidence는 모두 source를
-unavailable로 만듭니다. 이 경우 `get_finding_context`는 anchor를 발급하지 않으며
-`plan_source_disclosure` / `get_source_slice`도 남아 있는 stale anchor나 plan을 ledger reservation
-또는 commit 전에 거부합니다.
-
-Production finding-to-asset 선택은 exact하고 unique합니다. Finding의
-`(evidence.file_url, evidence.file_hash)`가 report asset 하나의
-`(asset.url, asset.content_hash)`와 정확히 일치해야 합니다. 일치 항목이 없거나 중복이면
-unavailable입니다. Source access에 쓰는 artifact family는 인증된 asset의 `normalized_hash`가 있으면
-그 값이고, 없으면 original `content_hash`이며, 인증된 byte size와 함께 사용됩니다.
-
-`get_finding_context`가 반환하는 v4(`BISA4`) anchor는 nonce-randomized AES-GCM opaque token입니다.
-암호화된 payload는 보호된 principal/policy, raw job scope, authority-bound analysis/projection revision,
-normalized-hash source family, 인증된 asset byte size, keyed source revision, finding, line, 그리고
-finding context가 발급한 opaque asset reference에 결속됩니다. Token에는 읽을 수 있는 JSON, raw job,
-artifact hash, size, path, line 값이 없습니다. Bit 변경, 다른 key/context, 이전 transparent
-signed-token 형식은 모두 fail-closed이고 이전 AEAD `BISA3` 형식도 거부됩니다. 의미가 같은 anchor를
-다시 발급해도 unlinkable token이 생성되며, 같은 보호 key를 가진 새 engine은 restart 후에도 token을
-인증할 수 있습니다.
-
-Production reader는 지정된 raw job의 기존 sealed JS entry만 엽니다. Directory/key를 생성하거나
-migrate하지 않고, mutable plaintext metadata redirect를 따르거나 다른 authorized job을 검색하지
-않습니다. Byte를 반환하기 전에 인증된 expected size로 bounded `BIC1` envelope를 제한하고 exact file
-identity를 AAD로 AES-GCM 인증한 뒤 decrypted length와 normalized SHA-256을 검증합니다. Authority
-recovery는 request-local이며 필요한 source family를 각각 한 번만 읽습니다.
-
-`plan_source_disclosure`와 `get_source_slice`에서 마지막 artifact-provider await는 authorization
-snapshot이 아닌 authorization boundary입니다. 그 await 직후 synchronous reserve/commit 전에 fresh
-clock으로 grant를 다시 확인하고 canonical finalization을 요구하며, 지원되는 경우 exact storage
-generation을 비교하고 전체 authority-bound `AnalysisRef`를 재검증합니다. Expiry, overwrite,
-finalization removal, generation drift, authority removal, revision drift가 있으면 ledger는 변하지
-않습니다. 현재 Phase-B 계약은 39개 case로 고정됩니다. Authority construction/recovery와 source
-slicing은 동일한 strict bounded
-`normalized_utf8` byte-coordinate owner를 사용합니다. CRLF는 하나의
-terminator이고 lone CR, LF, U+2028, U+2029도 각각 line을 하나 전진시킵니다. Candidate cap이 2/3/4-byte
-UTF-8 scalar 내부에서 끝나면 replacement text를 내보내지 않고 ledger mutation 전에 거부합니다.
-
-Persisted authority에는 bounded non-secret identity, span, size, hash, domain-separated authentication
-value만 들어 있습니다. 복구된 secret value는 canonical report field, audit log,
-disclosure/collaboration journal, public MCP output에 기록되지 않고, 승인된 slice를 redaction하는 bounded
-request-local replacement index에만 존재합니다.
-
-보안 개선 상태: **현재 저장소 구현에서 REMEDIATED이며 명시된 matrix 범위로
-repository-tested**입니다. 이전 `VAL-039` **percent-encoded partial-slice**와
-**form-urlencoded plus full-slice** disclosure는 original-byte provenance를 유지하는 bounded
-transform-aware decode, interval-first mask, exact/+1 work limit, final output closure로 처리됩니다.
-실제 RuleEngine -> passive service -> FastMCP 경로도 포함합니다. 이 결과는 검증된 encoding과 계약에
-한정되며 미래의 모든 credential 표현을 알고 있다는 보편적 주장이 아닙니다.
-
-Generation-aware persisted report는 cooked JavaScript 및 static-composition secret에
-`SourceRedactionAuthorityV2`를 사용합니다. Raw credential이나 raw credential의 SHA-256을 저장하지
-않습니다. Domain-separated keyed authentication은 decoded coverage에서 normalized-UTF-8
-identity/string-escape/template-escape span으로 이어지는 ordered, multiplicity-preserving recipe를
-결속합니다. Exact artifact recovery는 각 recipe를 request-local replacement와 normalized content
-family별 protected interval로 재생합니다. Interval overlap은 transform matching보다 먼저 mask합니다.
-Missing, malformed, tampered, ambiguous, unsupported, over-budget, unrecoverable authority는 ordinary
-sanitized report intelligence를 유지하면서 provider/ledger effect 전에 source를 unavailable로 만듭니다.
-
-Generationless direct/custom caller에는 authenticated recipe plane이 없습니다. 따라서 실제 RuleEngine
-`static_composed=true` secret, present지만 non-boolean인 `static_composed` marker, 이 경로에서 복구할 수
-없는 exact/subclass v2 authority가 있으면 anchor resolution, provider read, reservation, commit 전에
-source를 거부합니다. Missing/`false`는 legacy contiguous raw secret과 검증된 single cooked literal에
-대한 compatibility allowance입니다. Custom integration은 이 allowance를 persisted-authority와 같다고
-보지 말고 composed 또는 ambiguous provenance를 fail closed해야 합니다.
-
-Canonical storage는 static, manifest, manifest-only attribution에 필요한 deterministic full asset
-discovery provenance를 보존합니다. Public MCP는 sanitized summary를, privileged analysis-v7은 explicit
-availability/truncation을 가진 closed, bounded, redacted projection을 제공합니다. 어느 쪽도 internal
-authority나 raw stored path/header/credential을 노출하지 않습니다. Dashboard는 cooked literal, static
-concatenation, template, repeated/reversed span, noncontiguous composition evidence에 finding-aware decoded
-provenance를 적용합니다. 결과는 offline self-contained `file://` 파일 하나이며 32 MiB threshold는
-telemetry일 뿐 server를 시작하지 않습니다.
-
-Maintained operational pipeline gate는 같은 53 committed case를 direct engine, 4개 local shard,
-4개 real-loopback remote shard와 두 discovery order로 실행해 PASS했습니다. 2026-07-29
-certificate는 2,765 adjudicated prediction과 383 unadjudicated finding, 총 3,148 finding,
-shard별 1,228 / 780 / 537 / 603건, 8 local + 8 remote persisted report를 190.38초에
-검증했습니다. Direct/local/remote semantic SHA-256은
-`e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717`입니다. 또한
-semantic/provenance/completeness/correlation-quality parity, static/manifest/manifest-only discovery,
-authenticated repeated persistence, sanitized `Report` payload equality, trusted
-`dashboard_join_context` structure를 확인합니다. `PublicReportProjector`,
-`PrivilegedAnalysisProjector`, `DashboardReporter`는 실행하지 않으며 dashboard/public/privileged MCP
-동작은 separate synthetic/contract tests로 검증합니다. 이는 53-case dashboard/MCP end-to-end
-certificate가 아닙니다.
-
-383 unadjudicated finding은 labeled FP/FN denominator에 포함되지 않으므로 precision/recall
-비율의 근거가 아닙니다. 이 operational PASS는 기록된 fixture의 deterministic parity를
-인증할 뿐 모든 emitted finding의 진실성, 임의의 외부 JavaScript, route reachability,
-live-target 동작, production-model 분석 품질을 인증하지 않습니다.
-
-이 gate는 `use_headless=False`를 사용합니다. 해당 pytest node는 complete pytest suite와 CI
-branch-coverage command에서 항상 선택됩니다. `no_cover` marker는 wall-clock에 민감한 call phase의
-coverage tracing만 일시 중지하며 test를 skip하지 않습니다. 따라서 그 call path는 aggregate
-coverage percentage에 기여하지 않습니다. Headless Chromium, public Internet, external target,
-Claude Desktop, Burp, production model quality는 이 결과의 범위 밖입니다.
-
-Plan은 서로 다른 anchor 1-20개를 받습니다. `before`/`after`는 50 line으로 clamp되고
-`max_utf8_bytes`는 1-16,384이며 선택적 `purpose_code`는 1-160자의 safe token입니다. 후보
-승인은 atomic합니다. 한 anchor는 accepted plan item에 완전히 포함되거나 `rejected`에 한 번만
-나타나며 두 상태가 겹치지 않습니다. 이전에 commit된 byte와의 overlap도 포함해 중복 byte는
-한 번만 charge됩니다. 같은 idempotency key는 정규화된 anchor, context, byte cap, purpose,
-TTL이 정확히 같을 때만 성공하고 하나라도 바뀌면 fail-closed입니다. Plan ID는 무작위 opaque
-identifier이고 audit record는 source text 대신 canonical candidate fact의 one-way digest에
-결속됩니다.
-
-각 plan item은 최대 16,384 byte인 비어 있지 않은 raw `normalized_utf8` interval입니다. Fetch는
-공개 전에 그 interval을 commit하고 전체 interval의 credential을 mask한 뒤 `...` marker를
-포함한 UTF-8 16,384-byte output 상한을 다시 적용합니다. `byte_start`, `byte_end`,
-`byte_length`, line coordinate, durable budget charge는 계속 raw interval을 나타냅니다.
-`truncated=true`는 raw window cap 또는 redaction 후 output clipping 중 하나라도 발생했음을
-뜻합니다. 32-hex `scoped_digest`는 principal, analysis/source, plan, item, anchor, raw
-coordinate, returned text에 결속된 domain-separated keyed equality token입니다. Content hash가
-아니며 offline source/password 후보 검증에 사용할 수 없습니다.
-Slice의 `EvidenceRef`는 이 digest와 exact finding, 선택적 asset, coordinate space, raw byte span을
-반복합니다. Exact replay와 same-key restart는 이 subject를 보존하고 tamper 또는 asset/finding tuple
-drift만 공개 전에 실패합니다. 명시적인 asset 없는 direct-engine 호출은 `asset_ref=null`을
-유지합니다.
-Candidate `max_utf8_bytes`는 raw interval과 redaction 후 UTF-8 output을 모두 제한하며 merge된
-item은 모든 기여 candidate의 최소 cap을 사용합니다. Schema는 별도로 `text`를 16,384
-character로 제한하고 runtime validation은 encoding을 16,384 UTF-8 byte로 제한합니다. Rejection
-reason은 `INVALID_SPAN`, `PER_CALL_LIMIT`, `BUDGET_EXCEEDED`로 닫혀 있습니다.
-
-크기가 `N` byte인 immutable source asset에 shipped runtime의 정확한 default family budget은
-`max(0, min(64 KiB, N//10, N-1))`입니다. DTO contract는 별도로 gate되는 hard profile
-`max(0, min(256 KiB, N//5, N-1))`도 인식하지만 shipped server는 이 profile을 내보내지 않습니다.
-
-`reserved_bytes`는 plan-local 값으로, 해당 plan에서 아직 commit되지 않은 item interval의
-unique union입니다. 이전 durable commit이나 다른 live plan과 겹칠 수 있으므로 전역 marginal
-charge가 아니며 `committed_bytes`에 더해 잔여량을 계산하면 안 됩니다. `remaining_bytes`가
-principal/content family의 모든 committed 및 live-reserved interval을 union한 뒤 산출한
-authoritative 전역 값입니다.
-Cancel 필드도 plan-local입니다. `released_uncommitted_bytes`는 해당 plan에서 제거된 reservation
-union이며 전역 charge 감소량과 다를 수 있고, `retained_committed_bytes`는 family 전역 합계가
-아니라 해당 plan에서 commit된 item의 union입니다.
-
-Cancel과 exact terminal replay는 원래 plan expiry까지, 최대 60초 동안만 가능합니다. Expiry와
-cancel은 uncommitted reservation 및 bounded replay state만 해제하고, durable committed
-unique-byte charge와 immutable asset size는 cancel, expiry, restart 후에도 유지됩니다. 남은
-source를 복원할 cursor나 caller-selected offset은 없습니다.
-Cancel replay는 전용 keyed digest에 의해 원래 plan과 정확한 idempotency key에 결속되며 key가
-바뀌면 fail-closed입니다. Sealed ledger는 nonblocking process-lifetime exclusive sibling
-lease를 소유합니다. Contention, fork-child reuse, 지원되지 않는 Windows remote storage, WSL
-`9p`/`drvfs` shared path는 fail-closed입니다. Native local Windows와 native POSIX/WSL
-filesystem은 OS lock lifetime을 사용하므로 explicit close 또는 process exit 때 lease가
-해제됩니다.
-
-Request-contract `names_truncated`, `body.fields_truncated`, `notes_truncated`는 page omission이
-아닌 서로 독립적인 복구 불가능 source/policy-loss flag입니다. 원시 note는 앞의 100개까지만
-검사하고 보존합니다. Final page에 cursor가 없어도 name 손실은
-`REQUEST_CONTRACT_NAME_LIMIT`, body-shape 손실은 `REQUEST_CONTRACT_SOURCE_LIMIT`, note 손실은
-`REQUEST_CONTRACT_NOTE_LIMIT`을 각각 추가합니다. 하나라도 있으면 outer envelope는
-`REQUEST_CONTRACT_SOURCE_EXTENT_NOT_COMPUTED` unknown total로 partial/truncated를 유지합니다.
-Field selector는 서로 다른 bounded name을 최대 200개 포함하며 200개 combined header/query
-name과 50개 body-field source cap을 적용하기 전에 정확한 redacted projected name과
-대조합니다. Detector가 제공한 upstream loss는 이 local cap과 독립적이며 upstream
-`notes_truncated=true`는 현재 보이는 note가 first-100 local policy를 넘지 않아도 true로
-유지됩니다.
-
-비공개 key를 만들고 closed startup payload를 서명합니다.
+**기동** — key를 만들고 닫힌 profile을 서명한 뒤 실행합니다:
 
 ```bash
 bundleInspector-mcp-config init-key --key /private/bundleinspector-mcp.key
@@ -595,218 +198,17 @@ bundleInspector-mcp-privileged --config /private/privileged.json \
   --config-key /private/bundleinspector-mcp.key
 ```
 
-저장되는 top-level key domain은 다섯 개입니다. Job별 `.checkpoint-key`, artifact root별
-`.artifact-key`, job별 `.report-head-key`, cache-root `.public-view-key`, 별도 privileged
-`--config-key`이며 서로 대체할 수 없습니다. Startup key의 runtime derived subkey 다섯 개는
-추가 stored domain이 아닙니다. Current report write는 payload -> authenticated exact-report HEAD ->
-authenticated latest-report HEAD 순서이고, read는 HEAD를 인증한 뒤 parse 전에 64 MiB 상한을
-강제합니다. 어느 HEAD든 남아 있을 때 `.report-head-key`가 없거나 틀리거나 교체되면 fail-hard이므로
-대체 key를 만들거나 HEAD를 삭제하지 말고 정확한 key를 복원해야 합니다. `BIC1` AES-GCM과
-path-name AAD는 JS/AST/source-map payload에만 적용됩니다. Asset metadata is not
-`BIC1`-encrypted or authenticated: `redact_tree`를 적용한 sanitized plaintext JSON입니다.
-Writable payload와 metadata access는 artifact root별 `.artifact-key` generation lease를
-공유합니다. Metadata는 8 MiB(8,388,608 bytes) symmetric read/write admission을 적용하고 read에서
-model validation을 수행하며 encrypted-entry migration/preflight에서 제외됩니다. Exact limit is
-accepted; `+1`은 before any target write 시점에 `ValueError`를 냅니다. Artifact root를 private
-local trust boundary 안에 두십시오.
+**Burp workflow (host-mediated).** privileged 서버를 기존 Burp MCP 옆에 등록해 host가 두 세션을
+소유하게 한 뒤 루프를 구동합니다: 대시보드의 analysis/finding reference 해석 → bounded evidence 조회
+→ `create_validation_handoff`(자격증명·Burp 이름 없이 target/subject binding만 반환) → host가 자체
+인가된 Burp MCP 호출 → bounded 결과를 `append_validation_evidence`로 복사 → 재조회, 필요 시 인용된
+feedback overlay append/조회.
 
-**Artifact recovery and lease boundary.** JS/canonical-AST/source-map plaintext write/read는
-67,108,864-byte limit에서 symmetric하고 sealed reader는 exact plaintext 크기와 32-byte `BIC1`
-envelope overhead만 허용합니다. Exact limit is accepted이며 `+1`은 `ValueError`와 no target로
-끝납니다. Missing key 옆 empty cache 또는 fully valid legacy plaintext는 bounded validation 뒤
-key를 만들고 migrate할 수 있습니다. Unverified sealed, invalid, oversized, unsafe candidate는
-`ArtifactKeyUnavailableError`와 no key or payload mutation으로 fail closed합니다. Existing key
-아래 invalid existing entries는 unchanged/isolate되고 unrelated work는 writable합니다.
-Known-plaintext recapture는 requested same-SHA path만 repair합니다. Portable casefold alias는
-startup/late access에서 `ArtifactPathAliasError`를 내고 deep JSON `RecursionError`는
-`ValueError`로 normalize됩니다. 모든 writable live access는 32-byte disk key를 읽고 in-memory
-generation과 `compare_digest`합니다.
-
-Single `.artifact-key` generation lease는 writable store, cleanup, writable `ArtifactStore` read를
-serialize합니다. Real subprocess가 contention, release, commit, readback을 검증했습니다. Pre-set
-cancellation은 lease entry 전에 `AtomicRepairCancelledError`를 내지만, 그 check 뒤 OS file-lock
-call에서 이미 block된 thread는 token으로 interrupt할 수 없습니다. `ExistingArtifactReader`는
-direct bounded path에서 mutation-free이며 outside the lease입니다.
-
-Post-fix operational replay에서 3,227,780-byte TypeScript source가 68,141,120-byte canonical AST를
-만들었습니다. First run과 resume 모두 retryable `ast_persistence_failed`(`retryable=true`)를
-반환하고 checkpoint `normalize`/partial, `parse_complete_assets=0`, `ast_hash=null`, no AST target을
-유지하며 no `AtomicReadLimitError` or hard crash입니다. AST/metadata admission은 complete
-serialization 뒤 실행되므로 stored readability만 보호하며 parser/redaction/serialization peak
-allocation을 제한하지 않습니다. Single lease에서 multi-SHA throughput may be lower이고 no
-throughput or p95 benchmark입니다. OS-lock wait, full-directory portable-alias scan, cleanup
-duration은 no fixed work/time bound입니다. Hostile namespace replacement는 cooperative threat
-model 밖입니다. Backup/migration/rotation 전에는
-[Storage key domains, encryption, and redaction](CONFIG_REFERENCE.md#storage-key-domains-encryption-and-redaction)
-계약을 확인하십시오.
-
-아래 예시는 원격 report 1개와 로컬 report 1개를 정확히 허가합니다. identifier, hash, target,
-scope label, expiry는 cache와 승인 정책에서 검토한 실제 값으로 교체하십시오.
-`grant.analysis_ids` 순서는 analyses 순서와 정확히 같아야 합니다.
-
-```json
-{
-  "schema_version": "bundleinspector.privileged-startup/v2",
-  "cache_dir": "/absolute/path/to/.bundleInspector/cache",
-  "passive": {
-    "grant": {
-      "principal_id": "local",
-      "tier": "passive-privileged",
-      "analysis_ids": ["remote-job", "local-job"],
-      "permitted_tools": [
-        "list_authorized_analyses",
-        "get_analysis_manifest",
-        "query_findings",
-        "get_finding_context",
-        "get_completeness",
-        "plan_source_disclosure",
-        "get_source_slice",
-        "cancel_source_disclosure_plan",
-        "get_provenance",
-        "get_correlation_neighborhood",
-        "get_request_contract",
-        "get_flow_path"
-      ],
-      "expiry_epoch_seconds": 2000000000,
-      "nonce": "passive-profile-001",
-      "policy_revision": "passive-policy-v1"
-    },
-    "analyses": [
-      {"raw_key": "remote-job", "report_id": "remote-report-id", "analysis_kind": "remote"},
-      {"raw_key": "local-job", "report_id": "local-report-id", "analysis_kind": "local"}
-    ]
-  },
-  "collaboration": {
-    "grant": {
-      "principal_id": "local",
-      "tier": "collaboration-privileged",
-      "analysis_ids": ["remote-job", "local-job"],
-      "permitted_tools": [
-        "create_validation_handoff",
-        "get_collaboration_manifest",
-        "append_validation_evidence",
-        "query_validation_evidence",
-        "append_feedback_assessment",
-        "get_feedback_overlay"
-      ],
-      "expiry_epoch_seconds": 2000000000,
-      "nonce": "collaboration-profile-001",
-      "policy_revision": "collaboration-policy-v1"
-    },
-    "analyses": [
-      {
-        "raw_key": "remote-job",
-        "report_id": "remote-report-id",
-        "analysis_kind": "remote",
-        "scope_claim_ref": "reviewed-remote-scope",
-        "scope_claim_revision": "remote-scope-v1",
-        "allowed_producer_modes": ["passive_observation", "a1_manual"],
-        "local_target_mappings": []
-      },
-      {
-        "raw_key": "local-job",
-        "report_id": "local-report-id",
-        "analysis_kind": "local",
-        "scope_claim_ref": "reviewed-local-scope",
-        "scope_claim_revision": "local-scope-v1",
-        "allowed_producer_modes": ["passive_observation"],
-        "local_target_mappings": [
-          {
-            "selector": {"content_hash": "0000000000000000000000000000000000000000000000000000000000000000"},
-            "target_url": "https://staging.example/static/app.js",
-            "canonical_target_ref": "reviewed-staging-app-js",
-            "observation_mode": "passive_observation",
-            "issued_at": 1700000000,
-            "expires_at": 1999999999
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-입력 예시에는 `dashboard_analysis_ref`와 `expected_analysis_revision`을 의도적으로 넣지 않았습니다.
-Schema v2 sign helper가 owner-authorized exact report HEAD snapshot을 인증하고 두 commitment를
-파생해 caller 입력을 덮어쓰며 collaboration binding에도 같은 pair를 복사합니다.
-`report_id: null`에는 두 commitment가 없고 이동하는 "latest" deep-access selector가 아닌
-nonselectable compatibility row입니다. Schema v1은 `startup payload schema v1 is unsupported;
-re-sign the profile using v2`로 거부합니다. 같은 ID 아래 report semantics를 교체하면 다시
-서명할 때까지 exact binding이 unavailable이며 exact HEAD-less legacy report는 새로 서명할 수
-없습니다. 모든 query에서 반환된 revision/cursor를 pin하십시오. 로컬 분석은 live target을
-추정하지 않습니다. `raw_asset_id` 또는 `content_hash` 중 정확히 하나로 선택한 authenticated
-mapping이 필요하며 누락·중복·stale·expired mapping은 fail-closed입니다.
-
-이 서버를 host에 이미 등록된 Burp MCP 옆에 추가합니다. Burp command는 설치마다 다르며
-BundleInspector가 이를 검색하거나 실행하지 않습니다.
-
-```json
-{
-  "mcpServers": {
-    "bundleInspectorPrivileged": {
-      "command": "/absolute/path/to/bundleInspector-mcp-privileged",
-      "args": [
-        "--config", "/private/privileged.json",
-        "--config-key", "/private/bundleinspector-mcp.key"
-      ]
-    },
-    "burp": {
-      "command": "<existing Burp MCP command>",
-      "args": ["<existing Burp MCP arguments>"]
-    }
-  }
-}
-```
-
-어느 BundleInspector MCP process에도 LLM이나 autonomous tool loop가 들어 있지 않습니다.
-Host model/client가 AI 분석, BundleInspector/Burp tool 선택, 필요한 사용자 승인, 전체 순서를
-담당합니다. 두 서버 모두 `scan`/`analyze` 또는 re-scan을 시작하거나 다음 단계를 선택하지
-않습니다.
-
-의도한 host 순서는 다음과 같습니다.
-
-1. Dashboard reference를 해석하고 manifest를 읽어 `analysis_revision`을 pin합니다.
-2. Finding과 bounded context/source/request/flow/provenance evidence를 조회합니다.
-3. `create_validation_handoff`를 호출합니다. 결과에는 structured target/subject binding만 있고
-   credential, 실행 권한, Burp server/tool 이름은 없습니다.
-4. Host가 독립적으로 허가된 Burp MCP를 호출합니다. 기존 history인
-   `passive_observation`을 우선하고, `a1_manual`은 외부 tool이 자체 per-call 사용자 확인과
-   scope enforcement를 수행할 때만 사용합니다.
-5. Exact handoff subject와 현재 evidence parent revision을 사용하여 bounded metadata만
-   `append_validation_evidence`에 전달합니다.
-6. 반환된 evidence revision을 재조회하고 필요하면 인용 기반
-   `supports | refutes | inconclusive` feedback overlay를 append/조회합니다.
-
-`create_validation_handoff`, `append_validation_evidence`, `append_feedback_assessment`는 locked
-journal update 안에서 exact typed result를 preflight합니다. 결과가 96 KiB를 넘으면 journal을
-변경하기 전에 `BUDGET_EXCEEDED`를 반환하므로 subject 또는 observation batch를 줄이고 유효한
-idempotency key로 재시도하십시오. Collaboration read page에는 위 signed byte-aware continuation
-규칙이 동일하게 적용됩니다.
-
-현재 collaboration evidence의 경계는 다음과 같습니다.
-
-- BundleInspector는 Burp/target/process I/O를 전혀 수행하지 않습니다. Multi-MCP host가 순서를
-  중개합니다.
-- Import된 observation은 `caller_asserted_unverified`, comparison은 항상
-  `comparison_unavailable`입니다. Detector finding, score, dashboard report를 변경하지 않습니다.
-- Collaboration sidecar와 privileged audit은 sealed/restart-durable이지만, 이전의 유효한
-  ciphertext로 rollback하는 것을 검출할 독립 monotonic/OS-keystore anchor는 없습니다.
-- Collaboration mutation 전 write intent는 audit하지만 commit 후 audit-success record는 journal과
-  같은 transaction에 있지 않습니다. 마지막 audit append가 실패하면 idempotent journal mutation은
-  이미 durable한데 call은 error를 보고할 수 있습니다. 이 복구 경계를 닫으려면 durable
-  outbox/shared transaction이 아직 필요합니다.
-- Deterministic BundleInspector contract와 mock host-mediated local/remote chaining은
-  repository에서 검증했습니다. A2 active tier는 disabled이며 구현되지 않았습니다. 실제 설치된
-  Burp MCP와 live tool schema, Claude Desktop 동작, 허가된 live target은 external
-  certification gate를 실행하기 전까지 `NOT_ASSESSED`입니다. Mock round trip을 그
-  certification으로 표현하면 안 됩니다.
-- 대시보드는 계속 self-contained `file://` artifact입니다. 크기 때문에 어느 MCP server도
-  자동 기동되지 않으며 host가 configured stdio process를 명시적으로 실행해야 합니다.
-- 정확한 cache에 성공적으로 저장된 owned current-format report가 필요합니다. Persistence 실패,
-  ownerless/legacy cache, 잘못된 cache/profile이면 dashboard HTML은 열려도 privileged MCP 선택은
-  unavailable일 수 있습니다.
-
----
+**경계.** BundleInspector는 Burp나 target을 직접 호출하지 않고 host가 두 세션을 조율합니다. Stock-host
+import는 `caller_asserted_unverified`입니다. 실제 설치된 Burp MCP, 라이브 인가 타겟, A2 attested active
+실행은 repository-local 테스트로 **`NOT_ASSESSED`**입니다. 전체 evidence 계약(envelope 형식, byte
+budget, disclosure profile, 저장소 key 도메인)은
+[저장소 · MCP 계약](CONFIG_REFERENCE.md#persistent-storage-and-mcp-contract)에 있습니다.
 
 ## 🧭 CLI 레퍼런스
 

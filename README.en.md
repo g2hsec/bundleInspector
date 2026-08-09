@@ -129,61 +129,20 @@ documented in the [MCP operations guide](docs/USER_GUIDE.md#mcp-server) and the
 
 ## Verified Current State
 
-| Contract | Current evidence |
+An honest snapshot of what is tested in this repo today — and what is not.
+
+| Area | Status |
 |---|---|
-| Runtime | Source compatibility is Python 3.10-3.13. A final post-Step-45 wheel build/install/real-stdio run, fresh Linux installed-wheel run, and external GitHub Actions run remain release gates and are not implied by the source-level results below |
-| Detection | Public corpus: 53 cases / 2,765 labels; visible frozen governance: 13 cases / 2,744 labels; both pass all 31 release gates with no labeled FP/FN inside those committed denominators |
-| Operational parity (2026-07-29) | 16/16 local and real-loopback lanes PASS in 190.38 seconds over 3,148 findings; shard counts 1,228 / 780 / 537 / 603 and semantic SHA-256 `e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717` |
-| Coverage | CI enforces combined line + branch coverage of at least 80%; no new task-wide coverage percentage is published for the post-Step-45 source state |
-| MCP | Source and contract tests pin exactly three public tools on public-v4 and the privileged `mcp-ai-analysis-7` / `passive-privileged.v7` projection. Final post-change installed-wheel stdio remains a release gate. Signed passive/collaboration contracts and host-mediated **mock** round trips are repository-tested; real Claude Desktop, a real installed Burp MCP, live tool schemas, and a live authorized target remain `NOT_ASSESSED` |
-| Performance | Deterministic 30-run p95/RSS/semantic regression gates are committed for parser, regex, lexical recovery, detector scaling, and correlator scenarios |
+| **Runtime** | Python 3.10–3.13 (source). A final wheel / installed-stdio run and external CI remain separate release gates. |
+| **Detection** | Public corpus: 53 cases / 2,765 labels; visible frozen governance: 13 cases / 2,744 labels; both pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
+| **MCP** | The public three-tool surface and the default-off privileged projection are contract-tested. Real Claude Desktop, an installed Burp MCP, and a live target are **not assessed**. |
+| **Performance** | Deterministic p95 / RSS / semantic regression gates are committed as reproducibility baselines — **not** a before/after speedup claim. |
 
-The frozen governance set is repository-visible and shares a vendor family; it is not an unseen,
-external, statistically independent benchmark. The performance snapshots are the first comparable
-current-reference baselines, so they establish reproducibility and future regression limits, **not
-a before/after speedup percentage**. See [Performance](docs/USER_GUIDE.md#performance) and
+Findings are scanner **evidence**, not exploit proof: `CONFIRMED` does not guarantee the target is
+vulnerable, and route/inventory findings stay `not_assessed` for reachability until a real request
+confirms them. Methodology, exact limits, and the corpus numbers live in the
+[Detection Coverage guide »](docs/USER_GUIDE.md#-detection-coverage) and
 [Frozen Detection Governance](docs/HELDOUT_GOVERNANCE.md).
-
-Source-ordered Axios/XHR analysis tracks callable, created-client, saved, bound, and destructured
-aliases plus `open`/`send`/listener lifecycle and provenance-kill events. Side-effectful receivers and
-computed keys are evaluated once; shadowed, unknown, misordered, removed, or late-listener flows
-abstain. Public configuration is gated as the parent `config` category plus 11 provider subtypes:
-Auth0 domain, Firebase database/storage URL, Google OAuth client, Google service-account marker,
-New Relic browser key, Sentry DSN, SSH public key, Stripe publishable key, Twilio account SID, and
-Twilio API-key SID. The exact 53/2,765 and 13/2,744 results above apply only to the committed labeled
-artifacts, not arbitrary external JavaScript.
-
-`CONFIRMED` is a scanner evidence class used for reporting and triage, not exploit proof or a
-guarantee that the target is vulnerable.
-
-**Verified Step-45 detection closure and residuals.** The bounded static evaluator recognizes
-supported direct/member/constant-alias `atob` forms plus exact decoded-value propagation through
-async/Promise continuations, consumed generators and async generators, source-ordered function
-reassignment, and direct `bind`/`call`/`apply` invocation. These flows recover provider
-credentials, HTTP endpoint literals, and computed DOM sink keys. Unrelated raw literals remain
-findings; dynamic, encrypted, ambiguous, and unsupported flows abstain and stay outside this typed
-closure. Encoded-origin findings carry the safe
-`static-transform-atob` and `encoded-source` tags, while decoded plaintext, raw decoded match text,
-the encoded credential subject, and reconstruction recipes remain absent from public and privileged
-MCP projections. Lexical browser-global ownership now abstains for the reproduced locally shadowed
-`location` case. Canonical flag-key classification retains the 25 real flag findings without
-duplicating them as secret-category findings.
-
-Route detection now emits `client_route`, `route_path`, `chunk_route`, and `nextjs_page` inventory,
-including bounded unused TypeScript enums, static catalogs, transpiled enums, and supported aliases.
-These findings remain useful in route catalogs and fuzzable path wordlists, but route execution is
-`not_assessed`: inventory alone does not prove reachability or an HTTP request. Route/import/
-GraphQL/`ws_message` inventory does not enter HTTP replay, API-map, download, static/runtime, or
-taint projections without a separate positive request finding. A `websocket_url` remains a positive
-network request for network secret proximity and client-side access-control gating, but it is not
-treated as replayable HTTP.
-
-The closure is not universal. Dynamically assembled, encrypted, unsupported transform, and
-runtime-only values can still require runtime evidence, and bounded parser/evaluator/route caps can
-truncate recovery with typed completeness reasons. Arbitrary external JavaScript, route
-reachability, live-target behavior, and production-model analysis quality remain `NOT_ASSESSED`.
-A `complete` report means no recorded bounded-stage loss; it does not guarantee zero false positives
-or false negatives outside the committed labeled corpus.
 
 ## 🛡️ Safety First
 

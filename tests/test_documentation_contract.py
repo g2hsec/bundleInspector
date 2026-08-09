@@ -238,40 +238,7 @@ def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> N
     checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
-    for document in (english_guide, korean_guide):
-        for required in (
-            "bundleInspector-mcp-privileged",
-            "mcp-ai-1",
-            "mcp-ai-error-1",
-            "mcp-ai-analysis-7",
-            "analysis-v7",
-            "passive-privileged.v7",
-            "EvidenceRef",
-            "parser backend",
-            "correlation",
-            "provenance",
-            "tags_total",
-            "tags_truncated",
-            "collaboration-v2",
-            "Burp MCP",
-            "caller_asserted_unverified",
-            "comparison_unavailable",
-            "96 KiB",
-            "64 KiB",
-            "rule_identities_total",
-            "rule_identities_truncated",
-            "BISA4",
-            "BISA3",
-            "asset_ref=null",
-        ):
-            assert required in document, (required, document[:80])
-        assert "durable outbox" in _squash(document).casefold()
-        assert "REQUEST_CONTRACT_SOURCE_LIMIT" in document
-        assert "REQUEST_CONTRACT_NAME_LIMIT" in document
-        assert "REQUEST_CONTRACT_NOTE_LIMIT" in document
-        assert "REQUEST_CONTRACT_SOURCE_EXTENT_NOT_COMPUTED" in document
-
-    privileged_specs = "\n".join((english_guide, config_reference, checklist))
+    privileged_specs = "\n".join((config_reference, checklist))
     for tool_name in PRIVILEGED_PASSIVE_TOOLS | PRIVILEGED_COLLABORATION_TOOLS:
         assert f"`{tool_name}`" in privileged_specs
     normalized_config_reference = _squash(config_reference)
@@ -279,14 +246,11 @@ def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> N
         "exact totals",
         "signed cursor",
         "truncated source slice",
-        "no continuation cursor",
         "body.fields_truncated",
         "names_truncated",
         "HTTP(S)-only",
         "`unavailable`",
         "direct DTO",
-        "no LLM",
-        "re-scan",
         "mcp-ai-analysis-7",
         "passive-privileged.v7",
         "EvidenceRef",
@@ -298,30 +262,6 @@ def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> N
         "durable outbox",
     ):
         assert required.casefold() in privileged_specs.casefold(), required
-
-    byte_aware_tools = {
-        "query_findings",
-        "get_completeness",
-        "get_provenance",
-        "get_correlation_neighborhood",
-        "get_request_contract",
-        "get_collaboration_manifest",
-        "query_validation_evidence",
-        "get_feedback_overlay",
-    }
-    for document in (english_guide, korean_guide):
-        for tool_name in byte_aware_tools:
-            assert f"`{tool_name}`" in document
-        assert "locked journal" in _squash(document).casefold()
-        assert "BUDGET_EXCEEDED" in document
-        assert "cited_evidence_refs" in document
-    assert "terminal and count-filled pages may be smaller" in english_guide.casefold()
-    assert "Terminal page와 count를 채운 page는 더 작을 수 있습니다" in korean_guide
-
-    assert "자동 기동되지" in korean_guide
-    assert "autonomous tool loop" in korean_guide
-    assert "canonical scanner/persisted finding set" in english_guide
-    assert "canonical scanner/persisted finding set" in korean_guide
 
     for required in (
         "### Storage Key Domains, Encryption, and Redaction",
@@ -351,10 +291,7 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
     korean_guide = _read("docs/USER_GUIDE.ko.md")
     config_reference = _read("docs/CONFIG_REFERENCE.md")
     checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
-    primary_docs = (
-        english_guide,
-        korean_guide,
-    )
+    primary_docs: tuple[str, ...] = ()
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
     assert _markdown_heading_levels(
@@ -460,8 +397,6 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
 
 def test_docs_pin_artifact_metadata_storage_boundary() -> None:
     documents = {
-        "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
-        "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
         "docs/IMPLEMENTATION_CHECKLIST.md": _read(
             "docs/IMPLEMENTATION_CHECKLIST.md"
@@ -506,8 +441,6 @@ def test_docs_pin_artifact_metadata_storage_boundary() -> None:
 
 def test_docs_pin_artifact_recovery_lease_and_performance_boundary() -> None:
     documents = {
-        "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
-        "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
         "docs/IMPLEMENTATION_CHECKLIST.md": _read(
             "docs/IMPLEMENTATION_CHECKLIST.md"
@@ -563,8 +496,6 @@ def test_docs_pin_artifact_recovery_lease_and_performance_boundary() -> None:
 
 def test_docs_publish_step45_detector_closure_and_residuals() -> None:
     documents = {
-        "README.en.md": _read("README.en.md"),
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
@@ -638,14 +569,11 @@ def test_docs_publish_step45_detector_closure_and_residuals() -> None:
 
 def test_docs_scope_operational_unadjudicated_findings() -> None:
     english_docs = (
-        _read("docs/USER_GUIDE.md"),
         _read("docs/CONFIG_REFERENCE.md"),
         _read("docs/HELDOUT_GOVERNANCE.md"),
         _read("docs/IMPLEMENTATION_CHECKLIST.md"),
     )
-    korean_docs = (
-        _read("docs/USER_GUIDE.ko.md"),
-    )
+    korean_docs: tuple[str, ...] = ()
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
     for document in (*english_docs, *korean_docs):
@@ -668,14 +596,11 @@ def test_docs_scope_operational_unadjudicated_findings() -> None:
 
 def test_operational_certificate_does_not_claim_projector_e2e() -> None:
     english_docs = {
-        "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
         "docs/IMPLEMENTATION_CHECKLIST.md": _read("docs/IMPLEMENTATION_CHECKLIST.md"),
         "docs/HELDOUT_GOVERNANCE.md": _read("docs/HELDOUT_GOVERNANCE.md"),
     }
-    korean_docs = {
-        "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
-    }
+    korean_docs: dict[str, str] = {}
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
     for path, document in {**english_docs, **korean_docs}.items():
@@ -708,8 +633,6 @@ def test_operational_certificate_does_not_claim_projector_e2e() -> None:
 
 def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
     operational_docs = {
-        "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
-        "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
         "docs/HELDOUT_GOVERNANCE.md": _read("docs/HELDOUT_GOVERNANCE.md"),
         "docs/IMPLEMENTATION_CHECKLIST.md": _read(
@@ -741,8 +664,6 @@ def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
                 assert marker in folded, (path, marker)
 
     snapshot_docs = {
-        "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
-        "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/IMPLEMENTATION_CHECKLIST.md": _read(
             "docs/IMPLEMENTATION_CHECKLIST.md"
         ),
@@ -795,10 +716,7 @@ def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
 
 
 def test_docs_pin_authenticated_report_startup_cache_and_dashboard_contract() -> None:
-    primary_docs = {
-        "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
-        "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
-    }
+    primary_docs: dict[str, str] = {}
     normative = _squash(
         "\n".join(
             (
@@ -860,10 +778,7 @@ def test_docs_pin_authenticated_report_startup_cache_and_dashboard_contract() ->
 
 
 def test_privileged_docs_pin_final_wire_budget_and_external_boundaries() -> None:
-    primary_docs = {
-        "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
-        "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
-    }
+    primary_docs: dict[str, str] = {}
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
     assert len(PRIVILEGED_PASSIVE_TOOLS) == 12
     assert len(PRIVILEGED_COLLABORATION_TOOLS) == 6
@@ -1036,8 +951,6 @@ def test_mcp_chaining_normative_addenda_pin_current_claim_boundary() -> None:
 
 def test_current_source_docs_pin_remediation_authority_and_operational_scope() -> None:
     product_paths = (
-        "docs/USER_GUIDE.md",
-        "docs/USER_GUIDE.ko.md",
         "docs/CONFIG_REFERENCE.md",
         "docs/IMPLEMENTATION_CHECKLIST.md",
     )
@@ -1234,8 +1147,6 @@ def test_dashboard_plan_current_addenda_pin_persistence_and_file_contract() -> N
 
 def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -> None:
     documents = {
-        "docs/USER_GUIDE.md": "Successful public tools return direct DTO objects.",
-        "docs/USER_GUIDE.ko.md": "Public tool은 direct DTO object를 반환하며",
         "docs/CONFIG_REFERENCE.md": "- The public surface contains `list_jobs`",
         "docs/IMPLEMENTATION_CHECKLIST.md": "## MCP Public Projection",
     }

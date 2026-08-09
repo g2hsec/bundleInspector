@@ -129,59 +129,20 @@ workflow를 추가합니다. 설정, 전체 도구 계약, wire limit, 보안 �
 
 ## 현재 검증 상태
 
-| 계약 | 현재 근거 |
+이 저장소에서 지금 실제로 테스트되는 것과 아닌 것을 솔직하게 정리합니다.
+
+| 영역 | 상태 |
 |---|---|
-| Runtime | Source compatibility는 Python 3.10-3.13입니다. 최종 post-Step-45 wheel build/install/real-stdio, fresh Linux installed-wheel, external GitHub Actions 실행은 여전히 release gate이며 아래 source-level 결과가 이를 대신하지 않습니다 |
-| 탐지 | public corpus 53 case / 2,765 label, visible frozen governance 13 case / 2,744 label이 모두 31개 release gate를 통과했고 해당 committed denominator 안의 labeled FP/FN은 0 |
-| Operational parity (2026-07-29) | 16/16 local·real-loopback lane이 190.38초에 3,148 finding으로 PASS. Shard는 1,228 / 780 / 537 / 603이고 semantic SHA-256은 `e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717` |
-| Coverage | CI는 line + branch 결합 coverage 80% 이상을 강제하지만 post-Step-45 source state에 대한 새 task-wide coverage percentage는 아직 게시하지 않습니다 |
-| MCP | Source/contract test는 exactly three public tool의 public-v4와 privileged `mcp-ai-analysis-7` / `passive-privileged.v7` projection을 고정합니다. 최종 post-change installed-wheel stdio는 release gate로 남습니다. Signed passive/collaboration 계약과 host-mediated **mock** round trip은 repository-tested이지만 실제 Claude Desktop, installed Burp MCP, live tool schema, authorized live target은 `NOT_ASSESSED`입니다 |
-| 성능 | parser, regex, lexical recovery, detector scaling, correlator에 대해 deterministic 30-run p95/RSS/semantic 회귀 gate 고정 |
+| **Runtime** | Python 3.10–3.13 (source). 최종 wheel / installed-stdio 실행과 외부 CI는 별도 release gate로 남습니다. |
+| **탐지** | public corpus 53 case / 2,765 label, visible frozen governance 13 case / 2,744 label이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
+| **MCP** | public three-tool 표면과 기본 비활성 privileged projection은 contract-tested입니다. 실제 Claude Desktop, 설치된 Burp MCP, 라이브 타겟은 **평가되지 않았습니다(not assessed)**. |
+| **성능** | deterministic p95 / RSS / semantic 회귀 gate를 재현성 baseline으로 고정합니다 — 전후 속도 개선률 주장이 **아닙니다**. |
 
-frozen governance set은 저장소에 공개되어 있고 같은 vendor family를 공유하므로 unseen/external
-독립 표본이 아닙니다. 성능 snapshot도 수정 후 처음 고정한 current-reference baseline이므로
-재현성과 향후 회귀 한계는 보여 주지만 **전후 속도 개선률을 증명하지 않습니다**.
-[성능](docs/USER_GUIDE.ko.md#성능)과
-[Frozen Detection Governance](docs/HELDOUT_GOVERNANCE.md)를 참고하세요.
-
-Source-ordered Axios/XHR 분석은 callable/created client/saved/bound/destructured alias와
-`open`/`send`/listener lifecycle, provenance kill을 추적합니다. Side effect가 있는 receiver와
-computed key는 한 번만 평가하며 shadowed, unknown, misordered, removed, late-listener flow는
-abstain합니다. Public config gate는 parent `config`와 11개 provider subtype으로 구성됩니다.
-Auth0 domain, Firebase database/storage URL, Google OAuth client, Google service-account marker,
-New Relic browser key, Sentry DSN, SSH public key, Stripe publishable key, Twilio account SID,
-Twilio API-key SID입니다. 위 53/2,765 및 13/2,744 결과는 committed labeled artifact에만 해당하며
-임의의 외부 JavaScript 정확도 주장이 아닙니다.
-
-`CONFIRMED`는 reporting과 triage에 쓰이는 scanner evidence class이며 exploit proof나 타겟이
-취약하다는 보장이 아닙니다.
-
-**검증된 Step-45 탐지 수정과 잔여 경계.** Bounded static evaluator는 지원되는
-direct/member/constant-alias `atob` 형태와 async/Promise continuation, 실제 소비된
-generator/async generator, source-order가 확정된 함수 재할당, direct `bind`/`call`/`apply`
-호출을 통한 정확한 decoded-value propagation을 인식합니다. 이 흐름에서 provider credential,
-HTTP endpoint literal, computed DOM sink key를 복원합니다. 무관한 raw literal은 finding으로
-유지하고, dynamic/encrypted/ambiguous/unsupported 흐름은 abstain하여 이 typed closure 밖에
-남깁니다. Encoded-origin finding에는 안전한 `static-transform-atob`와
-`encoded-source` tag가 붙지만 decoded plaintext, raw decoded match text, encoded credential subject,
-reconstruction recipe는 public/privileged MCP projection에 포함되지 않습니다. Lexical browser-global
-ownership은 재현된 local `location` shadow에서 abstain합니다. Canonical flag-key 분류는 실제 flag
-finding 25개를 유지하면서 secret-category duplicate는 제거합니다.
-
-Route 탐지는 bounded unused TypeScript enum, static catalog, transpiled enum, 지원되는 alias를 포함해
-`client_route`, `route_path`, `chunk_route`, `nextjs_page` inventory를 생성합니다. 이 finding은 route
-catalog와 fuzzable path wordlist에서 유지되지만 실행 상태는 `not_assessed`입니다. Inventory만으로
-reachability나 HTTP request를 증명하지 않습니다. Route/import/GraphQL/`ws_message` inventory는 별도
-positive request finding 없이 HTTP replay, API map, download, static/runtime, taint projection으로
-들어가지 않습니다. `websocket_url`은 실제 network request로서 network secret proximity와
-client-side access-control gating에는 남지만 HTTP-only projection에는 들어가지 않습니다.
-
-이 수정은 보편적이지 않습니다. 동적으로 조합되거나 암호화된 값, 지원하지 않는 transform,
-runtime-only 값은 여전히 runtime evidence가 필요할 수 있고 bounded parser/evaluator/route cap은
-typed completeness reason과 함께 recovery를 truncate할 수 있습니다. 임의의 외부 JavaScript,
-route reachability, live-target 동작, production-model 분석 품질은 `NOT_ASSESSED`입니다.
-`complete` report는 기록된 bounded-stage loss가 없다는 뜻이며 committed labeled corpus 밖의 zero
-false-positive/false-negative를 보장하지 않습니다.
+발견은 exploit 증명이 아니라 scanner **evidence**입니다. `CONFIRMED`는 타겟이 취약하다는 보장이
+아니며, route/inventory 발견은 실제 요청으로 확인되기 전까지 reachability가 `not_assessed`입니다.
+방법론·정확한 한계·corpus 수치는
+[탐지 커버리지 가이드 »](docs/USER_GUIDE.ko.md#-탐지-커버리지)와
+[Frozen Detection Governance](docs/HELDOUT_GOVERNANCE.md)에 있습니다.
 
 ## 🛡️ 안전이 먼저
 
