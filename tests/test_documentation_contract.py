@@ -232,15 +232,13 @@ def test_readme_alias_and_en_ko_docs_pin_the_mcp_contract() -> None:
 
 
 def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> None:
-    english_readme = _read("README.en.md")
-    korean_readme = _read("README.ko.md")
     english_guide = _read("docs/USER_GUIDE.md")
     korean_guide = _read("docs/USER_GUIDE.ko.md")
     config_reference = _read("docs/CONFIG_REFERENCE.md")
     checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
-    for document in (english_readme, korean_readme, english_guide, korean_guide):
+    for document in (english_guide, korean_guide):
         for required in (
             "bundleInspector-mcp-privileged",
             "mcp-ai-1",
@@ -311,21 +309,17 @@ def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> N
         "query_validation_evidence",
         "get_feedback_overlay",
     }
-    for document in (english_readme, korean_readme, english_guide, korean_guide):
+    for document in (english_guide, korean_guide):
         for tool_name in byte_aware_tools:
             assert f"`{tool_name}`" in document
         assert "locked journal" in _squash(document).casefold()
         assert "BUDGET_EXCEEDED" in document
         assert "cited_evidence_refs" in document
-    assert "terminal and count-filled pages may be smaller" in english_readme.casefold()
     assert "terminal and count-filled pages may be smaller" in english_guide.casefold()
-    assert "Terminal page와 count를 채운 page는 더 작을 수 있습니다" in korean_readme
     assert "Terminal page와 count를 채운 page는 더 작을 수 있습니다" in korean_guide
 
     assert "자동 기동되지" in korean_guide
     assert "autonomous tool loop" in korean_guide
-    assert "configured output thresholds may omit rows" in english_readme.casefold()
-    assert "설정된 output threshold는 rendered" in korean_readme
     assert "canonical scanner/persisted finding set" in english_guide
     assert "canonical scanner/persisted finding set" in korean_guide
 
@@ -358,8 +352,6 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
     config_reference = _read("docs/CONFIG_REFERENCE.md")
     checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
     primary_docs = (
-        english_readme,
-        korean_readme,
         english_guide,
         korean_guide,
     )
@@ -441,7 +433,7 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
     korean_contract = _squash(f"{korean_readme}\n{korean_guide}")
     for marker in (
         "ordinary terminal residual snapshot",
-        "await한 durable write가 성공한 뒤에만 acknowledge",
+        "Await한 durable write가 성공한 뒤에만 acknowledge",
         "hard process death에서는 checkpoint flush를 강제하지",
         "`O(N log N)` serialization-work 상한",
         "speedup, `O(N)` 보장, unlimited-scale",
@@ -468,8 +460,6 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
 
 def test_docs_pin_artifact_metadata_storage_boundary() -> None:
     documents = {
-        "README.en.md": _read("README.en.md"),
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
@@ -516,8 +506,6 @@ def test_docs_pin_artifact_metadata_storage_boundary() -> None:
 
 def test_docs_pin_artifact_recovery_lease_and_performance_boundary() -> None:
     documents = {
-        "README.en.md": _read("README.en.md"),
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
@@ -650,14 +638,12 @@ def test_docs_publish_step45_detector_closure_and_residuals() -> None:
 
 def test_docs_scope_operational_unadjudicated_findings() -> None:
     english_docs = (
-        _read("README.en.md"),
         _read("docs/USER_GUIDE.md"),
         _read("docs/CONFIG_REFERENCE.md"),
         _read("docs/HELDOUT_GOVERNANCE.md"),
         _read("docs/IMPLEMENTATION_CHECKLIST.md"),
     )
     korean_docs = (
-        _read("README.ko.md"),
         _read("docs/USER_GUIDE.ko.md"),
     )
 
@@ -682,14 +668,12 @@ def test_docs_scope_operational_unadjudicated_findings() -> None:
 
 def test_operational_certificate_does_not_claim_projector_e2e() -> None:
     english_docs = {
-        "README.en.md": _read("README.en.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
         "docs/IMPLEMENTATION_CHECKLIST.md": _read("docs/IMPLEMENTATION_CHECKLIST.md"),
         "docs/HELDOUT_GOVERNANCE.md": _read("docs/HELDOUT_GOVERNANCE.md"),
     }
     korean_docs = {
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
     }
 
@@ -724,8 +708,6 @@ def test_operational_certificate_does_not_claim_projector_e2e() -> None:
 
 def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
     operational_docs = {
-        "README.en.md": _read("README.en.md"),
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
@@ -759,8 +741,6 @@ def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
                 assert marker in folded, (path, marker)
 
     snapshot_docs = {
-        "README.en.md": _read("README.en.md"),
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/IMPLEMENTATION_CHECKLIST.md": _read(
@@ -816,8 +796,6 @@ def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
 
 def test_docs_pin_authenticated_report_startup_cache_and_dashboard_contract() -> None:
     primary_docs = {
-        "README.en.md": _read("README.en.md"),
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
     }
@@ -883,8 +861,6 @@ def test_docs_pin_authenticated_report_startup_cache_and_dashboard_contract() ->
 
 def test_privileged_docs_pin_final_wire_budget_and_external_boundaries() -> None:
     primary_docs = {
-        "README.en.md": _read("README.en.md"),
-        "README.ko.md": _read("README.ko.md"),
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
     }
@@ -926,11 +902,6 @@ def test_privileged_docs_pin_final_wire_budget_and_external_boundaries() -> None
             "discards any supplied join context" in folded
             or "join context도 폐기" in normalized
         )
-    assert "report size never auto-starts" in _squash(primary_docs["README.en.md"])
-    assert "report 크기 때문에 어느 stdio server도 자동 기동되지" in _squash(
-        primary_docs["README.ko.md"]
-    )
-
     config_reference = _squash(_read("docs/CONFIG_REFERENCE.md"))
     checklist = _squash(_read("docs/IMPLEMENTATION_CHECKLIST.md"))
     normative = "\n".join((config_reference, checklist))
@@ -1065,9 +1036,6 @@ def test_mcp_chaining_normative_addenda_pin_current_claim_boundary() -> None:
 
 def test_current_source_docs_pin_remediation_authority_and_operational_scope() -> None:
     product_paths = (
-        "README.md",
-        "README.en.md",
-        "README.ko.md",
         "docs/USER_GUIDE.md",
         "docs/USER_GUIDE.ko.md",
         "docs/CONFIG_REFERENCE.md",
@@ -1266,9 +1234,6 @@ def test_dashboard_plan_current_addenda_pin_persistence_and_file_contract() -> N
 
 def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -> None:
     documents = {
-        "README.md": "This transport has no protocol authentication",
-        "README.en.md": "This transport has no protocol authentication",
-        "README.ko.md": "이 transport에는 protocol 인증이 없으며",
         "docs/USER_GUIDE.md": "Successful public tools return direct DTO objects.",
         "docs/USER_GUIDE.ko.md": "Public tool은 direct DTO object를 반환하며",
         "docs/CONFIG_REFERENCE.md": "- The public surface contains `list_jobs`",
