@@ -284,6 +284,14 @@ def test_only_verified_html_sanitizers_kill_taint():
             'function helper(p){ $("#x").html(p); }\nsomeObject.helper(location.hash);',
         ),
         (
+            "computed cross-object mis-resolution",
+            'function helper(p){ $("#x").html(p); }\nsomeObject["helper"](location.hash);',
+        ),
+        (
+            "computed method key remains case-sensitive",
+            'const o={Render(x){el.innerHTML=x}};o["render"](location.hash);',
+        ),
+        (
             "cross-object return",
             'var c={build:function(x){return document.cookie;}};\nfunction d(w){ var h=w.build("s"); w.el.innerHTML=h; }',
         ),
@@ -808,6 +816,11 @@ def test_execution_timing_and_path_correlation_false_positive_regressions(src):
         ('let f;f=x=>x;el.innerHTML=f(location.hash)', "confirmed"),
         ('function f(x){return x}let g=f;el.innerHTML=g(location.hash)', "confirmed"),
         ('let f=x=>"safe";f=x=>x;el.innerHTML=f(location.hash)', "confirmed"),
+        ('const o={render(x){el.innerHTML=x}};o["render"](location.hash)', "confirmed"),
+        (
+            'const key="render";const o={render(x){el.innerHTML=x}};o[key](location.hash)',
+            "confirmed",
+        ),
         (
             'function outer(){let y=location.hash;return ()=>y}'
             'let f=outer();el.innerHTML=f()',

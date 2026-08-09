@@ -161,6 +161,7 @@ _GRAPH_FIELDS = frozenset({
     "permutation_invariant",
 })
 _CONTRACT_FIELDS = frozenset({"method", "headers", "auth", "query_params", "body"})
+_CONTRACT_METRIC_KEYS = frozenset(f"contract/{field}" for field in _CONTRACT_FIELDS)
 _AUTH_FIELDS = frozenset({"scheme", "in"})
 _BODY_FIELDS = frozenset({"kind", "shape"})
 _GATE_FIELDS = frozenset({
@@ -890,10 +891,11 @@ def load_manifest(corpus_root: Path, manifest_path: Path | None = None) -> list[
                     f"{location}.negative_opportunities contains duplicate normalized key "
                     f"{normalized_key!r}"
                 )
-            _split_metric_key(
-                normalized_key,
-                f"{location}.negative_opportunities.{key}",
-            )
+            if normalized_key not in _CONTRACT_METRIC_KEYS:
+                _split_metric_key(
+                    normalized_key,
+                    f"{location}.negative_opportunities.{key}",
+                )
             negative[normalized_key] = _non_negative_int(
                 value,
                 f"{location}.negative_opportunities.{key}",
@@ -909,7 +911,11 @@ def load_manifest(corpus_root: Path, manifest_path: Path | None = None) -> list[
         categories = set(normalized_categories)
         categories.update(item.category for item in labels)
         categories.update(item.category for item in forbidden)
-        categories.update(key.split("/", 1)[0] for key in negative)
+        categories.update(
+            key.split("/", 1)[0]
+            for key in negative
+            if key not in _CONTRACT_METRIC_KEYS
+        )
         if not categories:
             raise CorpusError(f"{location}: case evaluates no categories")
         unsupported_categories = sorted(categories - SUPPORTED_CATEGORIES)
@@ -952,6 +958,8 @@ def load_manifest(corpus_root: Path, manifest_path: Path | None = None) -> list[
                 )
             evaluated_subtypes[normalized_category] = normalized_values
         for key in negative:
+            if key in _CONTRACT_METRIC_KEYS:
+                continue
             category, subtype, _state = _split_metric_key(
                 key,
                 f"{location}.negative_opportunities.{key}",
@@ -1445,9 +1453,15 @@ def _record_contract_metrics(
     metrics: dict[str, DetectionMetric],
     labels: Sequence[ExpectedItem],
     predictions: Sequence[Prediction],
+    negative_opportunities: Mapping[str, int],
 ) -> None:
     contract_labels = [label for label in labels if label.method or label.contract]
-    if not contract_labels:
+    explicitly_evaluated_fields = {
+        metric_key.removeprefix("contract/")
+        for metric_key, count in negative_opportunities.items()
+        if count > 0 and metric_key in _CONTRACT_METRIC_KEYS
+    }
+    if not contract_labels and not explicitly_evaluated_fields:
         return
     matching = _prefer_exact_contract_matching(contract_labels, predictions)
     matched_predictions = set(matching.values())
@@ -1456,6 +1470,7 @@ def _record_contract_metrics(
         for label in contract_labels
         for key in label.contract
     }
+    evaluated_fields.update(explicitly_evaluated_fields)
     if any(label.method for label in contract_labels):
         evaluated_fields.add("method")
 
@@ -1468,6 +1483,9 @@ def _record_contract_metrics(
             if prediction is not None
             else {}
         )
+        positive_fields = set(label.contract)
+        if label.method:
+            positive_fields.add("method")
         if label.method:
             _record_contract_field(
                 metrics,
@@ -1489,6 +1507,10 @@ def _record_contract_metrics(
                 actual_present=actual_present,
                 actual=actual_view.get(key),
             )
+        if prediction is not None:
+            for key in explicitly_evaluated_fields - positive_fields:
+                if key in actual_view:
+                    _metric(metrics, f"contract/{key}").fp += 1
 
     for prediction_index, prediction in enumerate(predictions):
         if prediction_index in matched_predictions:
@@ -2171,7 +2193,12 @@ def run_corpus(
         for prediction_index, prediction in enumerate(predictions):
             if prediction_index not in matched_predictions:
                 _record_fp(metrics, prediction)
-        _record_contract_metrics(metrics, case.labels, predictions)
+        _record_contract_metrics(
+            metrics,
+            case.labels,
+            predictions,
+            case.negative_opportunities,
+        )
         _record_location_metrics(metrics, case.labels, predictions)
         for forbidden in case.forbidden:
             for prediction in predictions:

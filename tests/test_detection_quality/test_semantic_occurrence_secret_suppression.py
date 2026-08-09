@@ -5182,7 +5182,7 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_endpoint", "expected_candidates"),
+    ("source", "expected_endpoint", "expected_candidates", "expected_potentials"),
     [
         (
             "function decode({value,other:{[globalThis.key]:nested}})"
@@ -5190,18 +5190,28 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
             f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:{{}}}}));',
             "${dynamic}",
             (),
+            (_CARRIER_A_ENCODED,),
         ),
         (
             "function decode({value,other:{nested=0}}){return atob(value)}"
             f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:{{}}}}));',
             _CARRIER_A_ENDPOINT,
             (_CARRIER_A_ENDPOINT,),
+            (),
+        ),
+        (
+            'function decode({value="fallback"}){return atob(value)}'
+            f'fetch(decode({{value:"{_CARRIER_A_ENCODED}"}}));',
+            _CARRIER_A_ENDPOINT,
+            (_CARRIER_A_ENDPOINT,),
+            (),
         ),
         (
             "function decode({value,other:{...rest}}){return atob(value)}"
             f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:{{}}}}));',
             "${dynamic}",
             (),
+            (_CARRIER_A_ENCODED,),
         ),
         (
             "function decode({value,other:{nested:first,nested:second}})"
@@ -5209,17 +5219,20 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
             f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:{{nested:1}}}}));',
             _CARRIER_A_ENDPOINT,
             (_CARRIER_A_ENDPOINT,),
+            (),
         ),
         (
             "function decode({value:shared,other:shared}){return atob(shared)}"
             f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:"!"}}));',
             "${dynamic}",
             (),
+            (_CARRIER_A_ENCODED,),
         ),
     ],
     ids=[
         "nested-computed",
         "nested-default",
+        "selected-literal-default",
         "nested-rest",
         "nested-duplicate-key",
         "duplicate-binding-name",
@@ -5230,6 +5243,7 @@ def test_eafn_object_pattern_unsupported_shape_fails_open(
     source: str,
     expected_endpoint: str,
     expected_candidates: tuple[str, ...],
+    expected_potentials: tuple[str, ...],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -5241,10 +5255,10 @@ def test_eafn_object_pattern_unsupported_shape_fails_open(
     _assert_eafn_exact_semantic_multisets(
         findings,
         endpoints=(expected_endpoint,),
-        potentials=(_CARRIER_A_ENCODED,),
+        potentials=expected_potentials,
     )
-    assert _eafn_carrier_potential_occurrences(findings) == (
-        _eafn_quoted_occurrence(source, _CARRIER_A_ENCODED),
+    assert _eafn_carrier_potential_occurrences(findings) == tuple(
+        _eafn_quoted_occurrence(source, value) for value in expected_potentials
     )
     assert context.metadata.get("analysis_incomplete", []) == []
 

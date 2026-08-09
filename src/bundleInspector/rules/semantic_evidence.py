@@ -4703,7 +4703,15 @@ class _SemanticEvidenceAnalyzer:
                 ):
                     return binding, remaining
                 return None
-            if current_type in {"AssignmentPattern", "RestElement"}:
+            if current_type == "AssignmentPattern":
+                left = current.get("left")
+                if remaining or not isinstance(left, dict):
+                    return None
+                # The selected member path proves that this occurrence supplies the value, so the
+                # already-validated literal default is not evaluated for this carrier invocation.
+                current = left
+                continue
+            if current_type == "RestElement":
                 return None
             if current_type not in {"ObjectPattern", "ArrayPattern"} or not remaining:
                 return None
@@ -4739,7 +4747,7 @@ class _SemanticEvidenceAnalyzer:
                         key is None
                         or key in seen_keys
                         or not isinstance(value, dict)
-                        or value.get("type") in {"AssignmentPattern", "RestElement"}
+                        or value.get("type") == "RestElement"
                     ):
                         return None
                     seen_keys.add(key)
@@ -4796,11 +4804,28 @@ class _SemanticEvidenceAnalyzer:
                     return False
                 binding_names.add(name)
                 continue
+            if current_type == "AssignmentPattern":
+                left = current.get("left")
+                right = current.get("right")
+                if (
+                    not isinstance(left, dict)
+                    or not isinstance(right, dict)
+                    or right.get("type")
+                    not in {
+                        "BooleanLiteral",
+                        "Literal",
+                        "NullLiteral",
+                        "NumericLiteral",
+                        "StringLiteral",
+                    }
+                ):
+                    return False
+                pending.append((left, depth + 1))
+                continue
             if current_type == "ObjectPattern":
                 properties = current.get("properties")
                 if not isinstance(properties, list):
                     return False
-                property_keys: set[str] = set()
                 for property_node in reversed(properties):
                     if not isinstance(property_node, dict) or not self._spend_relation_work():
                         return False
@@ -4813,9 +4838,8 @@ class _SemanticEvidenceAnalyzer:
                         return False
                     key = self._static_property_key(property_node)
                     value = property_node.get("value")
-                    if key is None or key in property_keys or not isinstance(value, dict):
+                    if key is None or not isinstance(value, dict):
                         return False
-                    property_keys.add(key)
                     pending.append((value, depth + 1))
                 continue
             if current_type == "ArrayPattern":

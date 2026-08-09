@@ -152,6 +152,19 @@ def test_commonjs_enum_dynamic_mutation_or_escape_never_publishes_stale_state(
     assert "route_catalog_dynamic_mutation" in _incomplete_reasons(context)
 
 
+def test_commonjs_enum_finite_noncolliding_dynamic_key_preserves_proven_members() -> None:
+    source = (
+        _standard_cjs_enum()
+        + "const flag=location.hash.length>0;"
+        + 'const dynamicKey=flag?"Other":"Extra";'
+        + 'Pages[dynamicKey]="/dynamic";'
+    )
+    results, context = _analyze(source)
+
+    assert _catalog_values(results) == {"/", "/admin"}
+    assert "route_catalog_dynamic_mutation" in _incomplete_reasons(context)
+
+
 @pytest.mark.parametrize(
     ("source", "declaration_name"),
     [
@@ -251,6 +264,76 @@ def test_static_member_catalog_dynamic_mutation_or_escape_abstains(
 
     assert _catalog_values(results) == set()
     assert "route_catalog_dynamic_mutation" in _incomplete_reasons(context)
+
+
+def test_static_member_catalog_finite_dynamic_key_drops_only_possible_collision() -> None:
+    source = (
+        'const App={};App.ROUTES={Home:"/",Admin:"/admin",Billing:"/billing"};'
+        "const flag=location.hash.length>0;"
+        'const dynamicKey=flag?"Admin":"Other";'
+        'App.ROUTES[dynamicKey]="/dynamic";'
+    )
+    results, context = _analyze(source)
+
+    assert _catalog_values(results) == {"/", "/billing"}
+    assert "route_catalog_dynamic_mutation" in _incomplete_reasons(context)
+
+
+@pytest.mark.parametrize("integrity", ["seal", "preventExtensions"])
+def test_nonextensible_catalog_finite_key_drops_possible_existing_collision(
+    integrity: str,
+) -> None:
+    source = (
+        f'const Pages=Object.{integrity}({{Admin:"/stale",Settings:"/settings"}});'
+        "const flag=location.hash.length>0;"
+        'const dynamicKey=flag?"Admin":"Other";'
+        'Pages[dynamicKey]="/dynamic";'
+    )
+    results, context = _analyze(source)
+
+    assert _catalog_values(results) == {"/settings"}
+    assert "route_catalog_dynamic_mutation" in _incomplete_reasons(context)
+
+
+def test_numeric_finite_key_abstains_without_python_property_coercion() -> None:
+    source = (
+        'const Pages={"1e+21":"/stale",Settings:"/settings"};'
+        "const flag=location.hash.length>0;"
+        "const dynamicKey=flag?1e21:2e21;"
+        'Pages[dynamicKey]="/dynamic";'
+    )
+    results, context = _analyze(source)
+
+    assert _catalog_values(results) == set()
+    assert "route_catalog_dynamic_mutation" in _incomplete_reasons(context)
+
+
+def test_finite_dynamic_key_helper_consumes_global_static_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = (
+        'const Pages={Home:"/",Admin:"/admin"};'
+        "const flag=location.hash.length>0;"
+        'const dynamicKey=flag?"Other":"Extra";'
+        'Pages[dynamicKey]="/dynamic";'
+    )
+    ir, context = _inputs(source)
+    detector = RouteDetector()
+    list(detector.match(ir, context))
+    assignment = ir.raw_ast["body"][-1]["expression"]
+    member = assignment["left"]
+    work_before = detector._static_work
+    monkeypatch.setattr(route_module, "_MAX_ROUTE_STATIC_WORK", work_before)
+
+    assert (
+        detector._finite_static_member_candidates(
+            member,
+            evaluation_order=detector._read_order(assignment, None),
+        )
+        is None
+    )
+    assert detector._static_work == work_before + 1
+    assert "route_static_resolution_budget_exhausted" in _incomplete_reasons(context)
 
 
 @pytest.mark.parametrize(

@@ -104,6 +104,24 @@ class TestSecretDetector:
         # Should not detect placeholders
         assert all("placeholder" not in f.extracted_value.lower() for f in findings)
 
+    def test_password_help_prose_is_not_a_secret_but_a_passphrase_is(self, detector, context):
+        source = """
+        const errors = { password: "Password must contain at least 8 characters" };
+        const password = "Password must be correct horse battery staple";
+        """
+
+        findings = self._analyze(source, detector, context)
+
+        assert not any(
+            finding.extracted_value == "Password must contain at least 8 characters"
+            for finding in findings
+        )
+        assert any(
+            finding.value_type == "generic_secret"
+            and finding.extracted_value == "Password must be correct horse battery staple"
+            for finding in findings
+        )
+
     def test_detect_database_url(self, detector, context):
         """Test detection of database connection string."""
         source = """

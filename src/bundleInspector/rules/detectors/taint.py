@@ -9254,6 +9254,7 @@ class TaintFlowDetector(BaseRule):
             "FunctionDeclaration",
         ):
             return callee, dict(env or {})
+        exact_computed_name: str | None = None
         if callee.get("type") == "Identifier":
             exact_name = callee.get("name") or ""
             if scope is not None:
@@ -9273,13 +9274,32 @@ class TaintFlowDetector(BaseRule):
                 ]
                 return (definitions[0], dict(env or {})) if len(definitions) == 1 else None
             name = exact_name.lower()
-        elif callee.get("type") == "MemberExpression" and not callee.get("computed"):
+        elif callee.get("type") == "MemberExpression":
             obj = callee.get("object") or {}
+            if scope is not None and env is not None:
+                name = self._resolved_property_name(callee, scope, env)
+                if callee.get("computed"):
+                    known, value = self._const_value(callee.get("property"), scope, env)
+                    exact_computed_name = value if known and isinstance(value, str) else None
+            else:
+                name = _prop_name(callee) if not callee.get("computed") else ""
+            # Computed calls are resolved only when the key is a proven constant.  The receiver
+            # checks below still require an exact heap/class identity, so this does not reintroduce
+            # name-only dispatch across arbitrary objects.
+            if not name:
+                return None
             if scope is not None and env is not None:
                 if obj.get("type") == "Identifier":
                     static_definitions = self._static_class_methods.get(
                         self._binding(obj.get("name", ""), scope), {}
-                    ).get(_prop_name(callee), [])
+                    ).get(name, [])
+                    if exact_computed_name is not None:
+                        static_definitions = [
+                            definition
+                            for definition in static_definitions
+                            if self._callable_property_names.get(id(definition))
+                            == exact_computed_name
+                        ]
                     if len(static_definitions) == 1:
                         return static_definitions[0], dict(env)
                 heap_key = self._heap_key(callee, scope, env)
@@ -9292,17 +9312,29 @@ class TaintFlowDetector(BaseRule):
             if obj.get("type") == "ThisExpression" or (
                 obj.get("type") == "Identifier" and (obj.get("name") or "").lower() in _THIS_ALIASES
             ):
-                name = _prop_name(callee)
+                pass
             elif scope is not None and env is not None:
                 root = self._object_root(obj, scope, env)
                 methods = self._instance_methods.get(root) if root is not None else None
-                definitions = methods.get(_prop_name(callee), []) if methods else []
+                definitions = methods.get(name, []) if methods else []
+                if exact_computed_name is not None:
+                    definitions = [
+                        definition
+                        for definition in definitions
+                        if self._callable_property_names.get(id(definition)) == exact_computed_name
+                    ]
                 return (definitions[0], dict(env)) if len(definitions) == 1 else None
             else:
                 return None
         else:
             return None
         defs = self._func_by_name.get(name)
+        if defs and exact_computed_name is not None:
+            defs = [
+                definition
+                for definition in defs
+                if self._callable_property_names.get(id(definition)) == exact_computed_name
+            ]
         return (defs[0], dict(env or {})) if defs and len(defs) == 1 else None
 
     def _scope_descends_from(self, scope_id: int, ancestor_id: int) -> bool:

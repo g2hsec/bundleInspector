@@ -37,8 +37,8 @@ def test_internal_suffix_still_identifies_a_host_without_url_syntax() -> None:
 
 def test_environment_prefix_requires_and_accepts_url_or_host_provenance() -> None:
     findings = _detect(
-        'const stagingHost = "staging.api.example.com";\n'
-        'fetch("https://test.api.example.com/v1/profile");'
+        'const stagingHost = "staging.api.acme-services.com";\n'
+        'fetch("https://test.api.acme-services.com/v1/profile");'
     )
 
     assert {
@@ -46,6 +46,22 @@ def test_environment_prefix_requires_and_accepts_url_or_host_provenance() -> Non
         for item in findings
         if item.value_type == "staging_domain"
     } == {
-        ("staging_domain", "staging.api.example.com"),
-        ("staging_domain", "test.api.example.com"),
+        ("staging_domain", "staging.api.acme-services.com"),
+        ("staging_domain", "test.api.acme-services.com"),
     }
+
+
+def test_reserved_example_domain_is_not_a_staging_host() -> None:
+    findings = _detect('const exampleHost = "test.example.com";')
+
+    assert not findings
+
+
+def test_documentation_example_private_ip_is_not_runtime_infrastructure() -> None:
+    findings = _detect(
+        'const help = "Example proxy address: 10.23.45.67; '
+        'active proxy address: 10.23.45.68";'
+    )
+
+    assert not any(item.extracted_value == "10.23.45.67" for item in findings)
+    assert any(item.extracted_value == "10.23.45.68" for item in findings)

@@ -72,6 +72,11 @@ class DomainDetector(BaseRule):
         \b(?:url|uri|host|hostname|domain|origin|endpoint|server|gateway|dsn)\s*:
         """
     )
+    _RESERVED_EXAMPLE_SUFFIXES = ("example", "example.com", "example.net", "example.org")
+    _DOCUMENTATION_EXAMPLE = re.compile(
+        r"(?i)(?:\b(?:example|sample|placeholder)\b|\bfor\s+example\b|\be\.g\.)"
+    )
+    _IPV4_TOKEN = re.compile(r"\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b")
 
     # File extensions that mark a value as a filename/asset, not a hostname (DQ-D03).
     _NON_DOMAIN_EXTS = (
@@ -176,6 +181,42 @@ class DomainDetector(BaseRule):
             yield host, match.start()
 
     @classmethod
+    def _is_reserved_example_host(cls, host: str) -> bool:
+        return any(
+            host == suffix or host.endswith(f".{suffix}")
+            for suffix in cls._RESERVED_EXAMPLE_SUFFIXES
+        )
+
+    @classmethod
+    def _private_ip_is_documentation_example(
+        cls,
+        value: str,
+        start: int,
+        end: int,
+    ) -> bool:
+        left = max(value.rfind(separator, 0, start) + 1 for separator in (";", "\n", "\r", "|"))
+        right_candidates = [
+            position
+            for separator in (";", "\n", "\r", "|")
+            for position in (value.find(separator, end),)
+            if position >= 0
+        ]
+        right = min(right_candidates, default=len(value))
+
+        previous_ip = None
+        for candidate in cls._IPV4_TOKEN.finditer(value, left, start):
+            previous_ip = candidate
+        if previous_ip is not None:
+            left = max(left, previous_ip.end())
+        next_ip = cls._IPV4_TOKEN.search(value, end, right)
+        if next_ip is not None:
+            right = min(right, next_ip.start())
+
+        left = max(left, start - 96)
+        right = min(right, end + 96)
+        return bool(cls._DOCUMENTATION_EXAMPLE.search(value[left:right]))
+
+    @classmethod
     def _environment_host_has_provenance(
         cls,
         value: str,
@@ -213,6 +254,8 @@ class DomainDetector(BaseRule):
 
             # Check internal domain patterns
             for domain, offset in self._iter_hosts(value):
+                if self._is_reserved_example_host(domain):
+                    continue
                 for pattern, domain_type in self.INTERNAL_PATTERNS:
                     if not re.search(pattern, domain, re.IGNORECASE):
                         continue
@@ -257,6 +300,14 @@ class DomainDetector(BaseRule):
                     # Validate octets are <= 255
                     parts = ip.split(".")
                     if any(int(p) > 255 for p in parts):
+                        continue
+                    if ip_type.startswith(
+                        "private_ip_"
+                    ) and self._private_ip_is_documentation_example(
+                        value,
+                        match.start(),
+                        match.end(),
+                    ):
                         continue
                     sig = ("ip", ip, literal.line)
                     if sig in seen_values:

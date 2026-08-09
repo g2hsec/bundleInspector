@@ -485,6 +485,19 @@ class SecretDetector(BaseRule):
     _PATH_CREDENTIAL_WORDS = frozenset(
         {"key", "keys", "pass", "passwd", "password", "secret", "secrets", "token", "tokens"}
     )
+    _CREDENTIAL_HELP_TEXT = re.compile(
+        r"""(?ix)^\s*(?:
+        (?:password|passwd|passcode|token|secret|credential)s?\s+
+          (?:must|should|needs?\s+to|has\s+to|is\s+(?:required|invalid|too\s+(?:short|long|weak))|cannot|can't|does(?:n't|\s+not))
+        |
+        (?:enter|provide|choose|create|confirm|reset|update)\s+
+          (?:(?:your|a|the)\s+)?(?:password|passwd|passcode|token|secret|credential)s?
+        )\b"""
+    )
+    _CREDENTIAL_POLICY_REQUIREMENT = re.compile(
+        r"(?ix)(?:\b\d+\b|\b(?:at\s+least|at\s+most|minimum|maximum|min|max)\b|"
+        r"\b(?:characters?|digits?|numbers?|letters?|symbols?|uppercase|lowercase|length)\b)"
+    )
 
     def __init__(self, entropy_threshold: float = 3.5):
         self.entropy_threshold = entropy_threshold
@@ -1376,6 +1389,15 @@ class SecretDetector(BaseRule):
         for pattern in self.EXCLUDE_PATTERNS:
             if re.match(pattern, value, re.IGNORECASE):
                 return True
+
+        # Exact secret assignments also occur in form-validation/help text. Require a narrow
+        # credential-noun + instructional grammar so ordinary multi-word passphrases remain visible.
+        if (
+            source_value_is_plaintext
+            and self._CREDENTIAL_HELP_TEXT.match(value)
+            and self._CREDENTIAL_POLICY_REQUIREMENT.search(value)
+        ):
+            return True
 
         # Exclude scheme URLs without embedded credentials -- re-reported by the Domain/
         # Endpoint detectors, never a secret. Credential-bearing URLs (token=, user:pass@)

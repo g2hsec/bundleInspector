@@ -235,6 +235,90 @@ def test_request_contract_mismatch_is_attributed_per_field(tmp_path: Path) -> No
     assert result.metrics["contract/method"].fn == 1
 
 
+def test_request_contract_negative_opportunity_rejects_unexpected_field(
+    tmp_path: Path,
+) -> None:
+    case = _write_case(
+        tmp_path,
+        case_id="unexpected-method",
+        source='fetch("/api/a", {method: "POST"});',
+        labels=[{"category": "endpoint", "value": "/api/a"}],
+    )
+    case["negative_opportunities"] = {"contract/method": 1}
+    _write_manifest(tmp_path, [case])
+
+    result = run_corpus(tmp_path)
+
+    assert result.metrics["contract/method"].fp == 1
+    assert result.metrics["contract/method"].tn == 0
+
+
+def test_matched_method_positive_still_rejects_explicit_negative_auth(
+    tmp_path: Path,
+) -> None:
+    case = _write_case(
+        tmp_path,
+        case_id="matched-method-unexpected-auth",
+        source=(
+            'fetch("/api/a",{method:"POST",'
+            'headers:{Authorization:"Bearer synthetic"}});'
+        ),
+        labels=[{"category": "endpoint", "value": "/api/a", "method": "POST"}],
+    )
+    case["negative_opportunities"] = {"contract/auth": 1}
+    _write_manifest(tmp_path, [case])
+
+    result = run_corpus(tmp_path)
+
+    assert result.metrics["contract/method"].tp == 1
+    assert result.metrics["contract/auth"].fp == 1
+    assert result.metrics["contract/auth"].tn == 0
+
+
+def test_matched_method_positive_records_clean_explicit_negative_auth_tn(
+    tmp_path: Path,
+) -> None:
+    case = _write_case(
+        tmp_path,
+        case_id="matched-method-clean-auth",
+        source='fetch("/api/a",{method:"POST"});',
+        labels=[{"category": "endpoint", "value": "/api/a", "method": "POST"}],
+    )
+    case["negative_opportunities"] = {"contract/auth": 1}
+    _write_manifest(tmp_path, [case])
+
+    result = run_corpus(tmp_path)
+
+    assert result.metrics["contract/method"].tp == 1
+    assert result.metrics["contract/auth"].fp == 0
+    assert result.metrics["contract/auth"].tn == 1
+
+
+def test_request_contract_negative_opportunities_cover_all_five_fields(
+    tmp_path: Path,
+) -> None:
+    case = _write_case(
+        tmp_path,
+        case_id="unexpected-complete-contract",
+        source=(
+            'fetch("/api/a?mode=full",{method:"POST",headers:{'
+            'Authorization:"Bearer synthetic","X-Trace":"1"},'
+            'body:JSON.stringify({name:"x"})});'
+        ),
+        labels=[{"category": "endpoint", "value": "/api/a?mode=full"}],
+    )
+    fields = ("method", "headers", "auth", "query_params", "body")
+    case["negative_opportunities"] = {f"contract/{field}": 1 for field in fields}
+    _write_manifest(tmp_path, [case])
+
+    result = run_corpus(tmp_path)
+
+    for field in fields:
+        metric = result.metrics[f"contract/{field}"]
+        assert metric.fp == 1
+        assert metric.tn == 0
+
+
 def test_location_accuracy_is_reported_separately(tmp_path: Path) -> None:
     case = _write_case(
         tmp_path,

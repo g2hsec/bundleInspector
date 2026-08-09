@@ -7385,6 +7385,82 @@ class RouteDetector(BaseRule):
                 return str(literal)
         return ""
 
+    def _finite_static_member_candidates(
+        self,
+        member: Any,
+        evaluation_order: int | None = None,
+    ) -> set[str] | None:
+        """Return a small, string-literal key set for an unresolved computed member.
+
+        This deliberately accepts only conditional trees whose leaves are string literals.  It
+        is used to preserve catalog members that provably cannot be overwritten; it must never
+        guess at JavaScript ToPropertyKey coercion or execute arbitrary key expressions.
+        """
+        if (
+            not isinstance(member, dict)
+            or member.get("type") != "MemberExpression"
+            or not member.get("computed")
+        ):
+            return None
+        if not self._spend_static_work():
+            return None
+        resolved = self._resolve_node(
+            member.get("property"),
+            evaluation_order=self._read_order(member, evaluation_order),
+        )
+
+        def inert_test(node: Any, depth: int = 0) -> bool:
+            if not isinstance(node, dict) or depth > 8 or not self._spend_static_work():
+                return False
+            while node.get("type") in {
+                "ParenthesizedExpression",
+                "TSAsExpression",
+                "TSNonNullExpression",
+                "TSSatisfiesExpression",
+            }:
+                node = node.get("expression")
+                if not isinstance(node, dict) or not self._spend_static_work():
+                    return False
+            if node.get("type") == "Literal":
+                return True
+            if node.get("type") == "Identifier":
+                name = node.get("name")
+                return bool(
+                    isinstance(name, str)
+                    and self._route_scope_for(node).resolve(name) is not None
+                )
+            return False
+
+        def collect(node: Any, depth: int = 0) -> set[str] | None:
+            if not isinstance(node, dict) or depth > 8 or not self._spend_static_work():
+                return None
+            while node.get("type") in {
+                "ParenthesizedExpression",
+                "TSAsExpression",
+                "TSNonNullExpression",
+                "TSSatisfiesExpression",
+            }:
+                node = node.get("expression")
+                if not isinstance(node, dict) or not self._spend_static_work():
+                    return None
+            if node.get("type") == "Literal":
+                value = node.get("value")
+                if isinstance(value, str):
+                    return {value}
+                return None
+            if node.get("type") != "ConditionalExpression" or not inert_test(
+                node.get("test"), depth + 1
+            ):
+                return None
+            consequent = collect(node.get("consequent"), depth + 1)
+            alternate = collect(node.get("alternate"), depth + 1)
+            if consequent is None or alternate is None:
+                return None
+            candidates = consequent | alternate
+            return candidates if 0 < len(candidates) <= 16 else None
+
+        return collect(resolved)
+
     def _static_member_path(
         self,
         node: Any,
@@ -8126,8 +8202,10 @@ class RouteDetector(BaseRule):
         state: _RouteCatalogState,
         node: dict[str, Any],
         mutation_kind: str,
+        *,
+        invalidate_atomic: bool = True,
     ) -> None:
-        if state.atomic_inventory:
+        if state.atomic_inventory and invalidate_atomic:
             state.atomic_inventory_valid = False
         location = (node.get("loc") or {}).get("start", {})
         self._note_incomplete(
@@ -19599,9 +19677,34 @@ class RouteDetector(BaseRule):
                     if self._catalog_is_strict(node):
                         self._mark_catalog_abrupt(node)
                     continue
-                if state.integrity in {"nonextensible", "sealed"} and (
-                    not member or member not in state.members
-                ):
+                evaluation_order = self._read_order(node, None) if not member else None
+                candidates = (
+                    self._finite_static_member_candidates(
+                        left,
+                        evaluation_order=evaluation_order,
+                    )
+                    if not member
+                    else None
+                )
+                literal_write = bool(
+                    assignment_operator == "="
+                    and isinstance(right, dict)
+                    and right.get("type") == "Literal"
+                )
+                sealed_new_member = bool(
+                    state.integrity in {"nonextensible", "sealed"}
+                    and (
+                        (member and member not in state.members)
+                        or (
+                            not member
+                            and literal_write
+                            and candidates is not None
+                            and "__proto__" not in candidates
+                            and candidates.isdisjoint(state.members)
+                        )
+                    )
+                )
+                if sealed_new_member:
                     if self._catalog_is_strict(node):
                         self._mark_catalog_abrupt(node)
                     continue
@@ -19627,9 +19730,39 @@ class RouteDetector(BaseRule):
                 if not member:
                     self._static_member_name(
                         left,
-                        evaluation_order=self._read_order(node, None),
+                        evaluation_order=evaluation_order,
                         report_dynamic_dependency=True,
                     )
+                    candidate_setter = bool(
+                        candidates is not None
+                        and any(
+                            isinstance(state.member_setters.get(candidate), dict)
+                            for candidate in candidates
+                        )
+                    )
+                    if (
+                        literal_write
+                        and candidates is not None
+                        and "__proto__" not in candidates
+                        and not candidate_setter
+                        and not state.sequence_like
+                    ):
+                        for candidate in candidates:
+                            state.members.pop(candidate, None)
+                            state.member_configurable.pop(candidate, None)
+                            state.member_enumerable.pop(candidate, None)
+                            state.member_getters.pop(candidate, None)
+                            state.member_kinds.pop(candidate, None)
+                            state.member_setters.pop(candidate, None)
+                            state.member_writable.pop(candidate, None)
+                        state.whole_state = "container"
+                        self._note_catalog_dynamic(
+                            state,
+                            node,
+                            "finite_computed_member_assignment",
+                            invalidate_atomic=False,
+                        )
+                        continue
                     state.members.clear()
                     state.whole_state = "container"
                     self._note_catalog_dynamic(
