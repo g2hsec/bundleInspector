@@ -596,6 +596,7 @@ class HeadlessCollector(BaseCollector):
         self._collection_finished: bool = False
         self._progress_tasks: set[asyncio.Task[None]] = set()
         self._response_body_tasks: set[asyncio.Task[None]] = set()
+        self._response_body_expected_cancellations: set[asyncio.Task[None]] = set()
         self._response_body_failure: BaseException | None = None
         self._logged_progress_task_ids: set[int] = set()
         self._progress_failure: BaseException | None = None
@@ -686,7 +687,10 @@ class HeadlessCollector(BaseCollector):
         """Close browser."""
         try:
             if self._browser:
-                await self._browser.close()
+                await asyncio.wait_for(
+                    self._browser.close(),
+                    timeout=self._response_body_drain_timeout(),
+                )
         finally:
             try:
                 await self._close_socks_proxy()
@@ -696,7 +700,10 @@ class HeadlessCollector(BaseCollector):
                 # subprocess leaks.
                 try:
                     if self._playwright:
-                        await self._playwright.stop()
+                        await asyncio.wait_for(
+                            self._playwright.stop(),
+                            timeout=self._response_body_drain_timeout(),
+                        )
                 finally:
                     self._browser = None
                     self._playwright = None
@@ -877,7 +884,10 @@ class HeadlessCollector(BaseCollector):
                 self._active_page = None
                 self._active_context = None
                 try:
-                    await context.close()
+                    await asyncio.wait_for(
+                        context.close(),
+                        timeout=self._response_body_drain_timeout(),
+                    )
                 except BaseException as exc:
                     cleanup_failure = exc
             if active_failure is None:
@@ -1113,6 +1123,18 @@ class HeadlessCollector(BaseCollector):
         self._response_body_cap_reported_admitted = 0
         self._response_body_cap_reported_dropped = 0
         self._response_body_first_dropped_url = ""
+        self._response_body_expected_cancellations.clear()
+
+    def _response_body_capture_timeout(self) -> float:
+        """Return the finite deadline for one browser body capture and seal."""
+        return max(0.1, float(self.config.request_timeout))
+
+    def _response_body_drain_timeout(self) -> float:
+        """Return a fixed global deadline for body drain and browser cleanup."""
+        return max(
+            self._response_body_capture_timeout(),
+            float(self.config.page_timeout),
+        )
 
     def _start_response_body_workers(self) -> None:
         """Run a fixed number of workers over the bounded response-body queue."""
@@ -1135,12 +1157,49 @@ class HeadlessCollector(BaseCollector):
         while not self._response_body_queue.empty():
             response, ref = await self._response_body_queue.get()
             try:
-                await self._capture_and_register_response(response, ref)
+                await asyncio.wait_for(
+                    self._capture_and_register_response(response, ref),
+                    timeout=self._response_body_capture_timeout(),
+                )
+            except asyncio.TimeoutError:
+                self._record_retryable_failure(
+                    ref.url,
+                    "browser response body capture timed out",
+                )
             except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task in self._response_body_expected_cancellations:
+                    self._record_retryable_failure(
+                        ref.url,
+                        "browser response body capture timed out",
+                    )
                 raise
             except BaseException as exc:
                 if self._response_body_failure is None:
                     self._response_body_failure = exc
+            finally:
+                self._response_body_queue.task_done()
+
+    async def _cancel_response_body_workers(self) -> None:
+        """Cancel timed-out workers and account for every body not yet captured."""
+        pending = [task for task in self._response_body_tasks if not task.done()]
+        self._response_body_expected_cancellations.update(pending)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._response_body_tasks.difference_update(pending)
+
+        while True:
+            try:
+                _response, ref = self._response_body_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            try:
+                self._record_retryable_failure(
+                    ref.url,
+                    "browser response body capture timed out",
+                )
             finally:
                 self._response_body_queue.task_done()
 
@@ -1185,7 +1244,14 @@ class HeadlessCollector(BaseCollector):
         self._response_body_failure = None
         if not self._response_body_queue.empty():
             self._start_response_body_workers()
-        await self._response_body_queue.join()
+        try:
+            await asyncio.wait_for(
+                self._response_body_queue.join(),
+                timeout=self._response_body_drain_timeout(),
+            )
+        except asyncio.TimeoutError:
+            logger.warning("timed out draining browser response bodies")
+            await self._cancel_response_body_workers()
         while self._response_body_tasks:
             pending = list(self._response_body_tasks)
             results = await asyncio.gather(*pending, return_exceptions=True)
@@ -2109,6 +2175,9 @@ class HeadlessCollector(BaseCollector):
         self._response_body_tasks.discard(task)
         failure: BaseException | None = None
         if task.cancelled():
+            if task in self._response_body_expected_cancellations:
+                self._response_body_expected_cancellations.discard(task)
+                return
             try:
                 task.exception()
             except BaseException as exc:

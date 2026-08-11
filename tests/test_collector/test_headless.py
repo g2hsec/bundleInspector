@@ -3211,6 +3211,63 @@ async def test_response_body_failure_is_retryable_coverage_loss(
 
 
 @pytest.mark.asyncio
+async def test_hanging_response_body_has_bounded_drain_and_preserves_completed_body(
+    _enable_headless,
+):
+    hanging_cancelled = asyncio.Event()
+
+    class _BodyResponse(_FakeResponse):
+        def __init__(self, url: str, body: bytes | None):
+            super().__init__(url, resource_type="script")
+            self._body = body
+
+        async def body(self):
+            if self._body is not None:
+                return self._body
+            try:
+                await asyncio.Event().wait()
+            finally:
+                hanging_cancelled.set()
+
+    completed_url = "https://example.com/static/completed.js"
+    active_url = "https://example.com/static/hanging.js"
+    queued_url = "https://example.com/static/queued.js"
+    body = b"const completed = true;"
+    collector = HeadlessCollector(
+        CrawlerConfig(
+            explore_routes=False,
+            max_concurrent=1,
+            request_timeout=0.01,
+            page_timeout=0.1,
+        )
+    )
+    for response in (
+        _BodyResponse(completed_url, body),
+        _BodyResponse(active_url, None),
+        _BodyResponse(queued_url, None),
+    ):
+        collector._on_response(response, "https://example.com", _scope())
+
+    await asyncio.wait_for(collector._wait_for_response_bodies(), timeout=1)
+
+    assert hanging_cancelled.is_set()
+    assert [(ref.url, ref.captured_content) for ref in collector._discovered_refs] == [
+        (completed_url, body)
+    ]
+    assert {failure["url"] for failure in collector.retryable_failures} == {
+        active_url,
+        queued_url,
+    }
+    assert all(
+        failure["reason"] == "browser response body capture timed out"
+        for failure in collector.retryable_failures
+    )
+    assert collector._response_body_tasks == set()
+    assert collector._response_body_queue.empty()
+    await asyncio.wait_for(collector._response_body_queue.join(), timeout=0.1)
+
+
+@pytest.mark.asyncio
 async def test_completed_response_body_base_exception_is_observed_exactly_once(
     _enable_headless,
 ):

@@ -218,6 +218,35 @@ _AssetAnalysisResult = tuple[
     list[dict[str, Any]],
 ]
 
+_ParseWorkerPayload = tuple[int, bytes, Any, Config]
+_ParseWorkerResult = tuple[int, ParseResult]
+_PARSE_WORKER: JSParser | None = None
+
+
+def _init_parse_worker(config: Config) -> None:
+    """Build one parser per isolated parse worker process."""
+    global _PARSE_WORKER
+    _PARSE_WORKER = JSParser.from_parser_config(
+        config.parser,
+        temp_dir=config.temp_dir,
+    )
+
+
+def _parse_asset_task(payload: _ParseWorkerPayload) -> _ParseWorkerResult:
+    """Parse one asset entirely inside a killable worker process."""
+    global _PARSE_WORKER
+    index, content, language_hint, config = payload
+    if _PARSE_WORKER is None:
+        _init_parse_worker(config)
+    assert _PARSE_WORKER is not None
+    return (
+        index,
+        _PARSE_WORKER.parse(
+            decode_js_bytes(content),
+            language_hint=language_hint,
+        ),
+    )
+
 
 def _terminate_process_pool(pool: ProcessPoolExecutor) -> None:
     """Terminate active workers before non-waiting shutdown after a bounded timeout."""
@@ -245,6 +274,83 @@ def _parallel_workers() -> int:
         return max(1, int(raw))
     except ValueError:
         return 1
+
+
+async def _run_bounded_process_batches(
+    task: Callable[[Any], Any],
+    payloads: list[Any],
+    *,
+    workers: int,
+    timeout: float,
+    initializer: Callable[..., None],
+    initargs: tuple[Any, ...],
+) -> list[Any | BaseException]:
+    """Run killable worker batches without timing work queued behind another asset.
+
+    At most ``workers`` payloads are submitted at once.  A timeout therefore measures a
+    payload that has an available worker slot, rather than time spent in an unbounded executor
+    queue.  A timed-out batch is terminated before later payloads continue in a fresh pool.
+    """
+    if not payloads:
+        return []
+
+    loop = asyncio.get_running_loop()
+    batch_size = max(1, min(workers, len(payloads)))
+    payload_iter = iter(payloads)
+    results: list[Any | BaseException] = []
+    pool: ProcessPoolExecutor | None = None
+
+    try:
+        while True:
+            batch = list(islice(payload_iter, batch_size))
+            if not batch:
+                break
+            if pool is None:
+                pool = ProcessPoolExecutor(
+                    max_workers=batch_size,
+                    initializer=initializer,
+                    initargs=initargs,
+                )
+
+            try:
+                futures = [loop.run_in_executor(pool, task, payload) for payload in batch]
+            except BaseException as exc:
+                doomed_pool, pool = pool, None
+                await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                results.extend(exc for _ in batch)
+                continue
+
+            try:
+                done, pending = await asyncio.wait(futures, timeout=timeout)
+            except BaseException:
+                doomed_pool, pool = pool, None
+                await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                raise
+
+            for future in futures:
+                if future in pending:
+                    future.cancel()
+                    results.append(
+                        TimeoutError(f"asset work exceeded {timeout:.3f}s")
+                    )
+                    continue
+                try:
+                    results.append(future.result())
+                except BaseException as exc:
+                    results.append(exc)
+
+            if pending:
+                doomed_pool, pool = pool, None
+                await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+    finally:
+        if pool is not None:
+            await asyncio.to_thread(
+                pool.shutdown,
+                wait=True,
+                cancel_futures=True,
+            )
+
+    return results
 
 
 _STAGE_ORDER = [
@@ -6180,7 +6286,49 @@ class Orchestrator:
         pending_attempts = len(assets) - restored_count
         completed_attempts = 0
 
-        for asset in assets:
+        parse_payloads: list[_ParseWorkerPayload] = [
+            (
+                index,
+                asset.content,
+                asset.language_hint,
+                self.config,
+            )
+            for index, asset in enumerate(assets)
+            if asset.content_hash not in restored_hashes
+            and not (
+                asset.content_hash in self._resume_missing_ast_hashes
+                and not self._asset_parse_source_available(asset)
+            )
+        ]
+        # Instance-level parser overrides are an explicit dependency injection hook used by
+        # callers/tests. Production parsers keep ``parse`` on the class and always take the
+        # killable process path below.
+        if "parse" in vars(self.parser):
+            parse_outcomes: list[_ParseWorkerResult | BaseException] = [
+                (
+                    index,
+                    self.parser.parse(
+                        decode_js_bytes(content),
+                        language_hint=language_hint,
+                    ),
+                )
+                for index, content, language_hint, _config in parse_payloads
+            ]
+        else:
+            parse_outcomes = await _run_bounded_process_batches(
+                _parse_asset_task,
+                parse_payloads,
+                workers=_parallel_workers(),
+                timeout=self.config.parser.analysis_worker_timeout,
+                initializer=_init_parse_worker,
+                initargs=(self.config,),
+            )
+        outcome_by_index = {
+            payload[0]: outcome
+            for payload, outcome in zip(parse_payloads, parse_outcomes, strict=True)
+        }
+
+        for index, asset in enumerate(assets):
             if asset.content_hash in restored_hashes:
                 self.progress.update(1)
                 continue
@@ -6203,13 +6351,45 @@ class Orchestrator:
                     affected_count=1,
                 )
             else:
-                content = decode_js_bytes(asset.content)
-                result = self.parser.parse(
-                    content,
-                    language_hint=asset.language_hint,
-                )
-                if await self._store_parse_result(asset, result):
-                    processed.add(asset.content_hash)
+                outcome = outcome_by_index[index]
+                if isinstance(outcome, BaseException):
+                    timed_out = isinstance(outcome, TimeoutError)
+                    timeout = self.config.parser.analysis_worker_timeout
+                    error = (
+                        f"parse timed out after {timeout:.3f}s"
+                        if timed_out
+                        else f"parse worker failed: {type(outcome).__name__}"
+                    )
+                    asset.parse_success = False
+                    asset.parser_used = None
+                    asset.ast_hash = None
+                    if error not in asset.parse_errors:
+                        asset.parse_errors.append(error)
+                    self._retry_barriers.add(PipelineStage.NORMALIZE.value)
+                    logger.warning(
+                        "asset_parse_worker_failed",
+                        url=asset.url[:120],
+                        timeout=timed_out,
+                        exception_type=type(outcome).__name__,
+                    )
+                    self._add_completeness_issue(
+                        code=("parse_worker_timeout" if timed_out else "parse_worker_failed"),
+                        stage=PipelineStage.PARSE.value,
+                        message=(
+                            "A JavaScript asset was not fully parsed before the worker timeout"
+                            if timed_out
+                            else "A JavaScript asset was not fully parsed because its worker failed"
+                        ),
+                        retryable=True,
+                        affected_count=1,
+                        details={"timeout_seconds": timeout} if timed_out else {},
+                    )
+                else:
+                    result_index, result = outcome
+                    if result_index != index:
+                        raise RuntimeError("parse worker returned an unexpected asset index")
+                    if await self._store_parse_result(asset, result):
+                        processed.add(asset.content_hash)
 
             completed_attempts += 1
             is_terminal_attempt = completed_attempts == pending_attempts
@@ -6458,14 +6638,27 @@ class Orchestrator:
             if asset.content_hash not in processed
             and asset.content_hash not in unavailable_resume_hashes
         ]
-        # >= 1 (not > 1): in parallel mode _stage_parse deferred parsing, so a lone asset
-        # would fall into the serial loop below and be skipped (parse_success is False,
-        # _parse_results empty) -- silently dropping all of its findings.
-        if workers > 1 and len(to_analyze) >= 1:
-            # Fused parallel parse+analyze: each worker parses its asset and runs the full
-            # per-asset pipeline, returning only the small findings list (the AST stays inside
-            # the worker). Results are reassembled in asset order, so the aggregate findings
-            # list -- and therefore the correlation graph -- is byte-identical to serial.
+        injected_serial_collaborator = workers == 1 and any(
+            method in vars(collaborator)
+            for collaborator, methods in (
+                (self.parser, ("parse",)),
+                (self.ir_builder, ("build",)),
+                (self.rule_engine, ("analyze", "register_defaults")),
+                (
+                    self._analyzer,
+                    (
+                        "analyze_asset_standalone",
+                        "_analyze_virtual_sources",
+                        "_annotate_finding_metadata",
+                    ),
+                ),
+            )
+            for method in methods
+        )
+        if len(to_analyze) >= 1 and not injected_serial_collaborator:
+            # The production serial path uses the same process boundary as parallel mode. The
+            # worker parses and analyzes its asset, keeping the large AST inside the killable
+            # process. Results are consumed in asset order for deterministic output.
             skipped = len(assets) - len(to_analyze)
             if skipped:
                 self.progress.update(skipped)
@@ -6479,70 +6672,55 @@ class Orchestrator:
                 )
                 for idx, asset in enumerate(to_analyze)
             ]
-            loop = asyncio.get_running_loop()
-            pool = ProcessPoolExecutor(
-                max_workers=workers,
+            results = await _run_bounded_process_batches(
+                analyze_asset_task_with_telemetry,
+                payloads,
+                workers=workers,
+                timeout=self.config.parser.analysis_worker_timeout,
                 initializer=init_worker,
                 initargs=(self.config,),
             )
-            futures = [
-                    loop.run_in_executor(pool, analyze_asset_task_with_telemetry, payload)
-                    for payload in payloads
-                ]
-            pool_completed = False
-            try:
-                timeout = self.config.parser.analysis_worker_timeout
-                done, pending = await asyncio.wait(futures, timeout=timeout)
-                results: list[_AssetAnalysisResult | BaseException] = []
-                for future in futures:
-                    if future in pending:
-                        future.cancel()
-                        results.append(TimeoutError(
-                            f"parallel analysis exceeded {timeout:.3f}s"
-                        ))
-                        continue
-                    try:
-                        results.append(future.result())
-                    except BaseException as exc:
-                        results.append(exc)
-                pool_completed = not pending
-            finally:
-                if pool_completed:
-                    pool.shutdown(wait=True, cancel_futures=True)
-                else:
-                    await asyncio.to_thread(_terminate_process_pool, pool)
-            # A worker that dies (OOM/segfault -> BrokenProcessPool) must not wipe the
-            # whole batch's findings. Re-run any failed payload serially in-process so
-            # its findings are still recovered; a genuine per-asset failure yields an
-            # empty result and is logged -- never a silent whole-batch loss + crash.
             recovered: list[_AssetAnalysisResult] = []
             for payload, res in zip(payloads, results, strict=True):
                 if isinstance(res, BaseException):
                     url = payload[1].url[:120]
-                    logger.warning("parallel_worker_failed", url=url, error=str(res))
-                    if isinstance(res, TimeoutError):
+                    timed_out = isinstance(res, TimeoutError)
+                    logger.warning(
+                        "analysis_worker_failed",
+                        url=url,
+                        timeout=timed_out,
+                        exception_type=type(res).__name__,
+                    )
+                    if timed_out:
                         self._add_completeness_issue(
-                            code="parallel_worker_timeout",
+                            code=(
+                                "parallel_worker_timeout"
+                                if workers > 1
+                                else "asset_analysis_timeout"
+                            ),
                             stage=PipelineStage.ANALYZE.value,
-                            message="Parallel asset analysis exceeded its configured worker timeout",
+                            message="Asset analysis exceeded its configured worker timeout",
+                            retryable=True,
                             affected_count=1,
                             details={
                                 "timeout_seconds": self.config.parser.analysis_worker_timeout,
                             },
                         )
-                    try:
-                        res = analyze_asset_task_with_telemetry(payload)
-                    except Exception as e:
-                        logger.warning("serial_fallback_failed", url=url, error=str(e))
-                        res = (
-                            payload[0],
-                            False,
-                            [f"analyze failed: {e}"],
-                            None,
-                            None,
-                            [],
-                            [],
-                        )
+                    res = (
+                        payload[0],
+                        False,
+                        [
+                            (
+                                "analysis timed out"
+                                if timed_out
+                                else f"analysis worker failed: {type(res).__name__}"
+                            )
+                        ],
+                        None,
+                        None,
+                        [],
+                        [],
+                    )
                 recovered.append(res)
             for (
                 idx,
@@ -6573,10 +6751,7 @@ class Orchestrator:
                     self._add_completeness_issue(
                         code="asset_analysis_failed",
                         stage=PipelineStage.ANALYZE.value,
-                        message=(
-                            "A JavaScript asset failed during parallel "
-                            "analysis and serial recovery"
-                        ),
+                        message="A JavaScript asset failed during isolated analysis",
                         retryable=True,
                         affected_count=1,
                     )
