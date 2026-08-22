@@ -4,6 +4,13 @@
   var el = BI.fmt.el;
   var V = BI.vtable = BI.vtable || {};
   var OVERSCAN = 6;
+  function msg(key, fallback) {
+    return BI.i18n ? BI.i18n.message(key, fallback) : fallback;
+  }
+  function bindAttr(node, name, message) {
+    if (BI.i18n && BI.i18n.bindAttrMessage) { BI.i18n.bindAttrMessage(node, name, message); }
+    else { node.setAttribute(name, String(message)); }
+  }
 
   V.create = function (opts) {
     opts = opts || {};
@@ -22,7 +29,7 @@
 
     var wrap = el("div", "bi-vt-wrap");
     wrap.setAttribute("role", "grid");
-    wrap.setAttribute("aria-label", opts.label || "Findings");
+    bindAttr(wrap, "aria-label", opts.label || msg("nav.findings", "Findings"));
     wrap.setAttribute("aria-colcount", String(columns.length));
 
     var xscroll = el("div", "bi-vt-x");
@@ -72,7 +79,8 @@
     var body = el("div", "bi-vt-body");
     body.setAttribute("role", "rowgroup");
     var win = el("div", "bi-vt-win");
-    var empty = el("div", "bi-vt-empty", opts.empty || "No findings match the current filters.");
+    var empty = el("div", "bi-vt-empty",
+      opts.empty || msg("empty.filter_matches", "No findings match the current filters."));
     empty.setAttribute("role", "status");
     empty.setAttribute("aria-live", "polite");
     empty.setAttribute("data-testid", "findings-empty");
@@ -125,6 +133,9 @@
         cell.setAttribute("aria-colindex", String(ci + 1));
         var value = column.cell(dataIdx);
         if (value && value.nodeType) { cell.appendChild(value); }
+        else if (BI.i18n && BI.i18n.isMessage && BI.i18n.isMessage(value)) {
+          BI.i18n.bindMessage(cell, value);
+        }
         else { cell.textContent = value == null ? "" : String(value); }
         row.appendChild(cell);
       });

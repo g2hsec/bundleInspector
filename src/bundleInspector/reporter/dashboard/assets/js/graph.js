@@ -11,6 +11,16 @@
 
   var el = BI.fmt.el;
   var G = BI.graph = BI.graph || {};
+  function tr(keyName, fallback, params, count) {
+    return BI.i18n ? BI.i18n.t(keyName, params, count, fallback) : fallback;
+  }
+  function msg(keyName, fallback, params, count) {
+    return BI.i18n ? BI.i18n.message(keyName, fallback, params, count) : fallback;
+  }
+  function bindAttr(node, name, message) {
+    if (BI.i18n && BI.i18n.bindAttrMessage) { BI.i18n.bindAttrMessage(node, name, message); }
+    else { node.setAttribute(name, String(message)); }
+  }
   var CAT_COLOR = {
     endpoint: "#6d5ae6", secret: "#c0556f", config: "#3f7f6f", domain: "#4f8a9e",
     sink: "#c07a4f", upload: "#5a9e78", flag: "#b09a4f", debug: "#8a8a93", file: "#8a8a93",
@@ -421,7 +431,8 @@
 
     var wrap = el("div", "bi-graph-wrap");
     if (!nodes.length || !edges.length) {
-      wrap.appendChild(el("div", "bi-empty", opts.empty || "No correlations to graph."));
+      wrap.appendChild(el("div", "bi-empty",
+        opts.empty || msg("empty.graph", "No correlations to graph.")));
       return { element: wrap, destroy: function () {}, setFirstPartyOnly: function () {} };
     }
 
@@ -442,12 +453,15 @@
     canvas.className = "bi-graph-canvas";
     canvas.tabIndex = 0;
     canvas.setAttribute("role", "application");
-    canvas.setAttribute("aria-label", "Interactive finding graph with " + nodes.length
-      + " connected nodes and " + edges.length + " relations. Use arrow keys to move between related findings and Enter to open one.");
+    bindAttr(canvas, "aria-label", msg("aria.graph",
+      "Interactive finding graph with {nodes} connected nodes and {relations} relations. "
+        + "Use arrow keys to move between related findings and Enter to open one.",
+      { nodes: BI.fmt.num(nodes.length), relations: BI.fmt.num(edges.length) }));
     canvas.style.touchAction = "none";
     var ctx = canvas.getContext("2d");
     if (!ctx) {
-      wrap.appendChild(el("div", "bi-empty", "Canvas rendering is unavailable in this browser."));
+      wrap.appendChild(el("div", "bi-empty", msg("empty.canvas",
+        "Canvas rendering is unavailable in this browser.")));
       return { element: wrap, destroy: function () {}, setFirstPartyOnly: function () {} };
     }
 
@@ -461,22 +475,24 @@
     var liveText = el("span", null, "");
     status.appendChild(liveText);
     var controls = el("div", "bi-graph-controls");
-    var firstPartyButton = el("button", "bi-btn", "First-party only");
+    var firstPartyButton = el("button", "bi-btn", msg("graph.first_party_only", "First-party only"));
     firstPartyButton.type = "button";
-    var fitButton = el("button", "bi-btn", "Fit");
+    firstPartyButton.setAttribute("data-testid", "graph-first-party-toggle");
+    var fitButton = el("button", "bi-btn", msg("graph.fit", "Fit"));
     fitButton.type = "button";
     controls.appendChild(firstPartyButton);
     controls.appendChild(fitButton);
 
     var typeButtons = {};
     if (edgeTypes.length) {
-      var filterLabel = el("span", "bi-legend-item", "Relations:");
+      var filterLabel = el("span", "bi-legend-item", msg("graph.relations", "Relations:"));
       controls.appendChild(filterLabel);
       edgeTypes.forEach(function (type) {
         var button = el("button", "bi-btn bi-edge-filter", type);
         button.type = "button";
         button.setAttribute("aria-pressed", "true");
-        button.title = "Toggle " + type + " relations";
+        bindAttr(button, "title", msg("aria.toggle_relations",
+          "Toggle {type} relations", { type: type }));
         controls.appendChild(button);
         typeButtons[key(type)] = button;
       });
@@ -657,7 +673,9 @@
       var parts = [edge.types.join(", ")];
       if (edge.confidences.length) { parts.push("confidence " + edge.confidences.join(", ")); }
       if (edge.reasons.length) { parts.push(edge.reasons.join("; ")); }
-      if (edge.w > 1) { parts.push(edge.w + " relations"); }
+      if (edge.w > 1) {
+        parts.push(tr("count.relations", "{count} relations", null, edge.w));
+      }
       return parts.join(" | ");
     }
     function nodeLabel(node) {
@@ -756,7 +774,8 @@
         drawLabel(nodeLabel(highlighted), highlightedScreen.x, highlightedScreen.y, ink);
       } else if (hoveredGroup && groupVisible(hoveredGroup)) {
         var groupScreen = screenPoint(hoveredGroup);
-        drawLabel(hoveredGroup.label + " | " + hoveredGroup.nodes.length + " findings",
+        drawLabel(tr("graph.group_findings", "{label} | {count} findings",
+          { label: hoveredGroup.label }, hoveredGroup.nodes.length),
           groupScreen.x, groupScreen.y, ink);
       } else if (hoveredEdge) {
         drawLabel(edgeSummary(hoveredEdge), hoverPoint.x, hoverPoint.y, ink);
@@ -802,23 +821,43 @@
     }
     function updateStatus(message) {
       status.setAttribute("data-settled", settled || reducedMotion ? "true" : "false");
-      if (message) { liveText.textContent = message; return; }
+      if (message) {
+        if (BI.i18n && BI.i18n.bindMessage) { BI.i18n.bindMessage(liveText, message); }
+        else { liveText.textContent = String(message); }
+        return;
+      }
       var visibleNodes = firstPartyOnly
         ? nodes.filter(function (node) { return node.first_party; }).length : nodes.length;
       var enabledRelations = edges.filter(edgeVisible).length;
-      var prefix = densityMode
-        ? "Density view: " + visibleNodes + " connected findings in " + groups.length
-          + " semantic groups. Zoom to inspect nodes; keyboard navigation always covers individual findings. "
-        : visibleNodes + " connected findings. ";
-      liveText.textContent = prefix + enabledRelations + " visible relations"
-        + (settled || reducedMotion ? "." : "; layout refining.");
+      var stable = settled || reducedMotion;
+      var statusMessage = densityMode
+        ? msg(stable ? "graph.status_density" : "graph.status_density_refining",
+          stable
+            ? "Density view: {nodes} connected findings in {groups} semantic groups. "
+              + "Zoom to inspect nodes; keyboard navigation always covers individual findings. "
+              + "{relations} visible relations."
+            : "Density view: {nodes} connected findings in {groups} semantic groups. "
+              + "Zoom to inspect nodes; keyboard navigation always covers individual findings. "
+              + "{relations} visible relations; layout refining.",
+          { nodes: BI.fmt.num(visibleNodes), groups: BI.fmt.num(groups.length),
+            relations: BI.fmt.num(enabledRelations) })
+        : msg(stable ? "graph.status" : "graph.status_refining",
+          stable
+            ? "{nodes} connected findings. {relations} visible relations."
+            : "{nodes} connected findings. {relations} visible relations; layout refining.",
+          { nodes: BI.fmt.num(visibleNodes), relations: BI.fmt.num(enabledRelations) });
+      if (BI.i18n && BI.i18n.bindMessage) { BI.i18n.bindMessage(liveText, statusMessage); }
+      else { liveText.textContent = String(statusMessage); }
     }
     function setFocused(node, announce) {
       if (!node || !nodeVisible(node)) { return; }
       focusedNode = node;
-      canvas.setAttribute("aria-label", "Focused " + nodeLabel(node)
-        + ". Use arrow keys for related findings and Enter to open.");
-      if (announce) { updateStatus("Focused " + nodeLabel(node)); }
+      bindAttr(canvas, "aria-label", msg("aria.graph_focused",
+        "Focused {node}. Use arrow keys for related findings and Enter to open.",
+        { node: nodeLabel(node) }));
+      if (announce) {
+        updateStatus(msg("graph.focused", "Focused {node}", { node: nodeLabel(node) }));
+      }
       draw();
     }
     function nextVisibleNode(current, direction) {
@@ -1000,6 +1039,7 @@
     });
     addEvent(canvas, "blur", function () { hoveredNode = null; hoveredGroup = null; hoveredEdge = null; draw(); });
     addEvent(window, "resize", scheduleResize);
+    addEvent(window, "bundleinspector:localechange", function () { updateStatus(); draw(); });
 
     var removeReducedListener = mediaListen(reducedQuery, function (event) {
       reducedMotion = !!event.matches;

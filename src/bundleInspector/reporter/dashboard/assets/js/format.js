@@ -8,11 +8,18 @@
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   };
-  F.num = function (n) { return (typeof n === "number" && isFinite(n)) ? String(n) : "0"; };
+  F.num = function (n) {
+    if (BI.i18n && BI.i18n.number) { return BI.i18n.number(n); }
+    return (typeof n === "number" && isFinite(n)) ? String(n) : "0";
+  };
   F.el = function (tag, cls, text) {
     var n = document.createElement(tag);
     if (cls) { n.className = cls; }
-    if (text != null) { n.textContent = String(text); }
+    if (text != null) {
+      if (BI.i18n && BI.i18n.isMessage && BI.i18n.isMessage(text)) {
+        BI.i18n.bindMessage(n, text);
+      } else { n.textContent = String(text); }
+    }
     return n;
   };
   F.bytes = function (b) {
@@ -29,6 +36,7 @@
   };
   F.date = function (iso) {
     if (!iso || typeof iso !== "string") { return "-"; }
+    if (BI.i18n && BI.i18n.date) { return BI.i18n.date(iso); }
     return iso.replace("T", " ").replace(/\.\d+.*$/, "").replace(/Z$/, " UTC");
   };
   F.truncate = function (s, n) {

@@ -13,7 +13,7 @@ import sys
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from time import perf_counter
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import click
 import structlog
@@ -32,6 +32,7 @@ from bundleInspector.config import (
     CrawlerConfig,
     LogLevel,
     OutputFormat,
+    normalize_output_locale,
 )
 from bundleInspector.core.asset_analysis import _build_analyzer
 from bundleInspector.core.asset_analyzer import _virtual_event_summary
@@ -404,6 +405,19 @@ def main() -> None:
     _silence_proactor_shutdown_noise()
 
 
+def _normalize_locale_option(
+    _ctx: click.Context,
+    _param: click.Parameter,
+    value: str | None,
+) -> str | None:
+    if value is None:
+        return None
+    try:
+        return normalize_output_locale(value)
+    except ValueError as exc:
+        raise click.BadParameter(str(exc)) from exc
+
+
 @main.command()
 @click.pass_context
 @click.argument("urls", nargs=-1, required=True)
@@ -453,6 +467,12 @@ def main() -> None:
     type=click.Choice(["json", "html", "sarif"]),
     default="html",
     help="Output format; html renders the self-contained dashboard (default: html)",
+)
+@click.option(
+    "--locale",
+    callback=_normalize_locale_option,
+    default=None,
+    help="Dashboard locale: en, ko, auto, or a matching language tag",
 )
 @click.option(
     "--verbose", "-v",
@@ -566,6 +586,7 @@ def scan(
     no_headless: bool,
     output: str | None,
     format: str,
+    locale: str | None,
     verbose: bool,
     debug: bool,
     quiet: bool,
@@ -630,6 +651,7 @@ def scan(
         job_id=job_id,
         rules_file=rules_file,
         allow_private_ips=allow_private_ips,
+        locale=locale,
     )
 
     quiet = config.quiet
@@ -875,6 +897,7 @@ def _build_config(
     job_id: str | None = None,
     rules_file: str | None = None,
     allow_private_ips: bool = False,
+    locale: str | None = None,
 ) -> Config:
     """Build configuration from CLI options."""
     config = base_config.model_copy(deep=True) if base_config else Config()
@@ -933,6 +956,10 @@ def _build_config(
         config.crawler.use_headless = headless
     if _param_supplied(ctx, "format"):
         config.output.format = OutputFormat(output_format)
+    if _param_supplied(ctx, "locale") and locale is not None:
+        config.output.locale = cast(
+            Literal["en", "ko", "auto"], normalize_output_locale(locale)
+        )
     if _param_supplied(ctx, "output"):
         config.output.output_file = Path(output_file) if output_file else None
     if _param_supplied(ctx, "verbose"):
@@ -976,12 +1003,17 @@ def _build_local_config(
     resume: bool = False,
     job_id: str | None = None,
     rules_file: str | None = None,
+    locale: str | None = None,
 ) -> Config:
     """Build local-analysis configuration from CLI options."""
     config = base_config.model_copy(deep=True) if base_config else Config()
 
     if _param_supplied(ctx, "format"):
         config.output.format = OutputFormat(output_format)
+    if _param_supplied(ctx, "locale") and locale is not None:
+        config.output.locale = cast(
+            Literal["en", "ko", "auto"], normalize_output_locale(locale)
+        )
     if _param_supplied(ctx, "output"):
         config.output.output_file = Path(output_file) if output_file else None
     if _param_supplied(ctx, "verbose"):
@@ -1034,6 +1066,7 @@ def _build_reporter(config: Config) -> BaseReporter:
         return DashboardReporter(
             mask_secrets=config.rules.mask_secrets,
             secret_visible_chars=config.rules.secret_visible_chars,
+            locale=config.output.locale,
         )
     if report_format == "sarif":
         return SARIFReporter(
@@ -1337,6 +1370,12 @@ def _format_cli_finding_line(finding: Finding) -> str:
     help="Output format; html renders the self-contained dashboard (default: html)",
 )
 @click.option(
+    "--locale",
+    callback=_normalize_locale_option,
+    default=None,
+    help="Dashboard locale: en, ko, auto, or a matching language tag",
+)
+@click.option(
     "--verbose", "-v",
     is_flag=True,
     help="Verbose output",
@@ -1410,6 +1449,7 @@ def analyze(
     include_json: bool,
     output: str | None,
     format: str,
+    locale: str | None,
     verbose: bool,
     debug: bool,
     quiet: bool,
@@ -1451,6 +1491,7 @@ def analyze(
         resume=resume,
         job_id=job_id,
         rules_file=rules_file,
+        locale=locale,
     )
 
     quiet = config.quiet
@@ -1775,17 +1816,31 @@ async def _run_local_analysis(
     async def _store_report(report: Report) -> bool:
         if not finding_store:
             return False
-        for finding in report.findings:
+
+        async def _store_finding(finding: Finding) -> AtomicCommitError | UnsafePathError | None:
             try:
                 await finding_store.store_finding(finding)
-            except (AtomicCommitError, UnsafePathError):
-                raise
+            except (AtomicCommitError, UnsafePathError) as exc:
+                return exc
             except Exception as e:
                 logger.warning(
                     "local_finding_store_error",
                     finding_id=finding.id,
                     error=str(e),
                 )
+            return None
+
+        finding_batch_size = 16
+        for offset in range(0, len(report.findings), finding_batch_size):
+            errors = await asyncio.gather(
+                *(
+                    _store_finding(finding)
+                    for finding in report.findings[offset : offset + finding_batch_size]
+                )
+            )
+            for error in errors:
+                if error is not None:
+                    raise error
         try:
             await finding_store.store_report(report)
         except (AtomicCommitError, UnsafePathError):
@@ -2766,7 +2821,13 @@ async def _try_resume_local_report(
     type=click.Path(),
     help="Output file path",
 )
-def convert(report_file: str, format: str, output: str | None) -> None:
+@click.option(
+    "--locale",
+    callback=_normalize_locale_option,
+    default=None,
+    help="Dashboard locale: en, ko, auto, or a matching language tag",
+)
+def convert(report_file: str, format: str, output: str | None, locale: str | None) -> None:
     """Convert report between formats.
 
     Example:
@@ -2785,7 +2846,16 @@ def convert(report_file: str, format: str, output: str | None) -> None:
     # Generate output. The `html` format renders the self-contained enterprise dashboard.
     reporter: BaseReporter
     if format == "html":
-        reporter = DashboardReporter()
+        configured_locale: object = None
+        if isinstance(report.config, dict):
+            configured_output = report.config.get("output")
+            if isinstance(configured_output, dict):
+                configured_locale = configured_output.get("locale")
+        try:
+            report_locale = normalize_output_locale(configured_locale)
+        except ValueError:
+            report_locale = "en"
+        reporter = DashboardReporter(locale=locale or report_locale)
     else:
         reporter = JSONReporter()
 

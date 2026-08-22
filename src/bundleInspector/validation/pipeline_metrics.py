@@ -64,15 +64,15 @@ PIPELINE_PROFILE = "bundleinspector-operational-pipeline-v1"
 PIPELINE_RESULT_SCHEMA_VERSION = 1
 PIPELINE_CANONICALIZER_VERSION = 2
 
-EXPECTED_CORPUS_FINGERPRINT = "92169693a8ecdfaba420f2c5862183df40b68d974c17adac0b6ea10abe350f14"
+EXPECTED_CORPUS_FINGERPRINT = "bae85387600aeaac23aab72b511c91221131dbe96cf09768477147940f4ed019"
 EXPECTED_CASE_COUNT = 53
-EXPECTED_LABEL_COUNT = 2_765
-EXPECTED_ALL_FINDING_COUNT = 3_148
-EXPECTED_UNADJUDICATED_COUNT = 383
-EXPECTED_SHARD_BYTES = (117_505, 117_481, 117_490, 117_474)
-EXPECTED_SHARD_FINDINGS = (1_228, 780, 537, 603)
-EXPECTED_SHARD_ADJUDICATED = (953, 780, 454, 578)
-EXPECTED_SHARD_UNADJUDICATED = (275, 0, 83, 25)
+EXPECTED_LABEL_COUNT = 2_793
+EXPECTED_ALL_FINDING_COUNT = 3_180
+EXPECTED_UNADJUDICATED_COUNT = 387
+EXPECTED_SHARD_BYTES = (118_220, 118_239, 118_232, 118_350)
+EXPECTED_SHARD_FINDINGS = (1_332, 541, 542, 765)
+EXPECTED_SHARD_ADJUDICATED = (1_032, 541, 455, 765)
+EXPECTED_SHARD_UNADJUDICATED = (300, 0, 87, 0)
 EXPECTED_CAP_AFFECTED = (201_850, 57_025, 42_878, 58_150)
 EXPECTED_CAP_PASSES = (7, 8, 6, 6)
 EXPECTED_REMOTE_CAP_AFFECTED = (201_854, 57_029, 42_882, 58_152)
@@ -82,9 +82,9 @@ EXPECTED_SUPPORT_MODULE_REQUEST_COUNT = 100
 EXPECTED_STATIC_DISCOVERY_COUNT = 98
 EXPECTED_MANIFEST_DISCOVERY_COUNT = 16
 EXPECTED_MANIFEST_ONLY_DISCOVERY_COUNT = 8
-EXPECTED_DIRECT_SEMANTIC_SHA256 = "e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717"
+EXPECTED_DIRECT_SEMANTIC_SHA256 = "184d97934ec885df73cba74ff66a6fd42b68cca97c88f96737eea1a7aed0fc9b"
 EXPECTED_GATE_PROFILE_FINGERPRINT = (
-    "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a"
+    "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
 )
 EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
     str,
@@ -98,6 +98,24 @@ EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
             "declaration_name": "AppNavigation",
             "mutation_kind": "computed_member_assignment",
             "line": 502,
+        },
+    ),
+    "flow-probable-positive": (
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 64,
+        },
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 32,
         },
     ),
 }
@@ -384,7 +402,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "9e573782a3903fa7b3d8c629ab7cb04a7f39dc603622f35ef16a10f2df4216b0"
+    "594e18cfb42dfb0e32a3a33c66753a5b11f263f5dc73f78e0bed2c80169ce45c"
 )
 
 

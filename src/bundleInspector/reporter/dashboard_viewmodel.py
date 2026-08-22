@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from bundleInspector.core.correlation_quality import correlation_quality_marker
@@ -33,7 +33,14 @@ from bundleInspector.core.triage import (
 from bundleInspector.correlator.api_map import build_api_map
 from bundleInspector.correlator.dormant import _split as split_runtime_endpoint
 from bundleInspector.reporter.chain_view import build_chains
-from bundleInspector.reporter.explain import explain_finding, flow_steps, highlight_snippet
+from bundleInspector.reporter.dashboard_i18n import build_i18n_contract
+from bundleInspector.reporter.explain import (
+    explain_finding,
+    explanation_key,
+    explanation_params,
+    flow_steps,
+    highlight_snippet,
+)
 from bundleInspector.reporter.poc import build_poc
 from bundleInspector.reporter.public_view import (
     PublicAsset,
@@ -52,6 +59,13 @@ from bundleInspector.storage.models import (
     JSAsset,
     Report,
 )
+
+if TYPE_CHECKING:
+    from bundleInspector.core.ownership_migration_canary import (
+        OwnershipMigrationCanaryResultV1,
+        OwnershipMigrationFindingV1,
+        OwnershipMigrationRollupV1,
+    )
 
 _SEV_NAMES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 _SEV_RANK: dict[str, int] = {name: rank for rank, name in enumerate(_SEV_NAMES)}
@@ -140,6 +154,32 @@ def _metadata(finding: Finding) -> dict[str, Any]:
     return finding.metadata if isinstance(finding.metadata, dict) else {}
 
 
+def _active_ownership_migration(
+    report: Report,
+    result: OwnershipMigrationCanaryResultV1 | None,
+) -> tuple[dict[str, OwnershipMigrationFindingV1] | None, OwnershipMigrationRollupV1 | None]:
+    """Accept only one complete, already-validated canary result for this report copy."""
+
+    if result is None:
+        return None, None
+    from bundleInspector.core.ownership_migration_canary import (
+        OwnershipMigrationCanaryResultV1,
+        OwnershipMigrationCanaryStatus,
+        OwnershipMigrationRollupV1,
+    )
+
+    if (
+        type(result) is not OwnershipMigrationCanaryResultV1
+        or result.telemetry.status is not OwnershipMigrationCanaryStatus.ACTIVE
+        or type(result.rollup) is not OwnershipMigrationRollupV1
+    ):
+        return None, None
+    finding_ids = tuple(finding.id for finding in report.findings)
+    if tuple(item.finding_id for item in result.findings) != finding_ids:
+        return None, None
+    return {item.finding_id: item for item in result.findings}, result.rollup
+
+
 def _is_runtime(finding: Finding) -> bool:
     md = _metadata(finding)
     return bool(
@@ -193,11 +233,207 @@ def _add_index(index_map: dict[str, list[int]], key: str, i: int) -> None:
     index_map.setdefault(key, []).append(i)
 
 
+def _party_state(
+    finding: Finding,
+    canonical: OwnershipMigrationFindingV1 | None = None,
+) -> str:
+    if canonical is not None:
+        return canonical.asset_party.value.replace("_", "-")
+    metadata = _metadata(finding)
+    explicit = metadata.get("is_first_party")
+    if type(explicit) is bool:
+        return "first-party" if explicit else "third-party"
+    third_party_file = metadata.get("third_party_file")
+    if type(third_party_file) is str and third_party_file.strip():
+        return "third-party"
+    return "unknown"
+
+
+def _review_state(
+    finding: Finding,
+    canonical: OwnershipMigrationFindingV1 | None = None,
+) -> str:
+    if canonical is not None:
+        return canonical.review_state
+    metadata = _metadata(finding)
+    if metadata.get("confirmed") is True:
+        return "confirmed_signal"
+    if is_noise(finding):
+        return "likely_noise"
+    return "needs_review"
+
+
+def _presentation_severity(
+    finding: Finding,
+    canonical: OwnershipMigrationFindingV1 | None,
+) -> str:
+    return finding.severity.value if canonical is not None else finding_effective_severity(finding)
+
+
+def _presentation_risk_tier(
+    finding: Finding,
+    canonical: OwnershipMigrationFindingV1 | None,
+) -> str | None:
+    if canonical is not None:
+        return finding.risk_tier.value if finding.risk_tier else None
+    return finding_effective_risk_tier(finding)
+
+
+def _presentation_risk_score(
+    finding: Finding,
+    canonical: OwnershipMigrationFindingV1 | None,
+) -> float:
+    if canonical is not None:
+        return float(finding.risk_score or 0.0)
+    return finding_effective_risk_score(finding)
+
+
+def _stable_reason_code(value: Any) -> str:
+    if type(value) is not str or not value or value != value.lower():
+        return ""
+    compact = value.replace("_", "")
+    return value if compact.isalnum() and not compact[0].isdigit() else ""
+
+
+def _valid_secret_group_id(value: Any) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 9
+        and value.startswith("sv-")
+        and value[3:].isdigit()
+    )
+
+
+def _build_occurrence_groups(
+    findings: list[Finding],
+    secret_group_refs: dict[int, str] | None,
+    ownership_by_finding_id: dict[str, OwnershipMigrationFindingV1] | None = None,
+) -> tuple[dict[str, list[Any]], dict[int, dict[str, Any]], dict[str, int]]:
+    supplied_refs = secret_group_refs or {}
+    used_secret_ids = {
+        group_id for group_id in supplied_refs.values() if _valid_secret_group_id(group_id)
+    }
+    next_secret_ordinal = 1
+    next_public_ordinal = 1
+    next_occurrence_ordinal = 1
+    public_ids: dict[tuple[str, str, str], str] = {}
+    groups_by_id: dict[str, dict[str, Any]] = {}
+    ordered_groups: list[dict[str, Any]] = []
+    finding_group_ids: dict[int, str] = {}
+
+    def allocate_secret_id() -> str:
+        nonlocal next_secret_ordinal
+        while True:
+            group_id = f"sv-{next_secret_ordinal:06d}"
+            next_secret_ordinal += 1
+            if group_id not in used_secret_ids:
+                used_secret_ids.add(group_id)
+                return group_id
+
+    for index, finding in enumerate(findings):
+        category = _enum_value(finding.category, "unknown")
+        value_type = finding.value_type or ""
+        display_value: str | None = None
+        if finding.category == Category.SECRET:
+            supplied = supplied_refs.get(index)
+            group_id = (
+                supplied
+                if isinstance(supplied, str) and _valid_secret_group_id(supplied)
+                else allocate_secret_id()
+            )
+            group_kind = "secret_value"
+        elif finding.category in {Category.ENDPOINT, Category.FLAG}:
+            display_value = finding.extracted_value
+            public_key = (category, value_type, display_value)
+            group_id = public_ids.get(public_key, "")
+            if not group_id:
+                group_id = f"pv-{next_public_ordinal:06d}"
+                next_public_ordinal += 1
+                public_ids[public_key] = group_id
+            group_kind = "public_value"
+        else:
+            group_id = f"oc-{next_occurrence_ordinal:06d}"
+            next_occurrence_ordinal += 1
+            group_kind = "occurrence"
+
+        group = groups_by_id.get(group_id)
+        if group is None:
+            group = {
+                "id": group_id,
+                "kind": group_kind,
+                "category": category,
+                "value_type": value_type,
+                "occurrence_indexes": [],
+            }
+            if display_value is not None:
+                group["display_value"] = display_value
+            groups_by_id[group_id] = group
+            ordered_groups.append(group)
+        group["occurrence_indexes"].append(index)
+        finding_group_ids[index] = group_id
+
+    finding_refs: dict[int, dict[str, Any]] = {}
+    group_indexes: dict[str, int] = {}
+    for group_index, group in enumerate(ordered_groups):
+        occurrence_count = len(group["occurrence_indexes"])
+        group["occurrence_count"] = occurrence_count
+        group_indexes[group["id"]] = group_index
+        for index in group["occurrence_indexes"]:
+            finding_refs[index] = {
+                "group_id": group["id"],
+                "group_kind": group["kind"],
+                "group_occurrence_count": occurrence_count,
+            }
+
+    review_states = tuple(
+        _review_state(
+            finding,
+            ownership_by_finding_id.get(finding.id) if ownership_by_finding_id else None,
+        )
+        for finding in findings
+    )
+    raw_occurrences = len(review_states)
+    confirmed_occurrences = review_states.count("confirmed_signal")
+    demoted_occurrences = review_states.count("likely_noise")
+    effective_candidate_occurrences = review_states.count("needs_review")
+    summary = {
+        "raw_occurrences": raw_occurrences,
+        "confirmed_occurrences": confirmed_occurrences,
+        "effective_candidate_occurrences": effective_candidate_occurrences,
+        "demoted_occurrences": demoted_occurrences,
+        # Compatibility alias for one deprecation period. Despite its historical name, this is the
+        # raw detector inventory rather than the effective candidate count.
+        "candidate_occurrences": raw_occurrences,
+        "unique_public_values": sum(
+            1 for group in ordered_groups if group["kind"] == "public_value"
+        ),
+        "secret_value_groups": sum(
+            1 for group in ordered_groups if group["kind"] == "secret_value"
+        ),
+        "review_needed_occurrences": effective_candidate_occurrences,
+        "group_occurrence_total": sum(group["occurrence_count"] for group in ordered_groups),
+    }
+    columnar_groups: dict[str, list[Any]] = {
+        "group_ids": [group["id"] for group in ordered_groups],
+        "group_kinds": [group["kind"] for group in ordered_groups],
+        "categories": [group["category"] for group in ordered_groups],
+        "value_types": [group["value_type"] for group in ordered_groups],
+        "display_values": [group.get("display_value") for group in ordered_groups],
+        "occurrence_counts": [group["occurrence_count"] for group in ordered_groups],
+        "finding_group_indexes": [
+            group_indexes[finding_group_ids[index]] for index in range(len(findings))
+        ],
+    }
+    return columnar_groups, finding_refs, summary
+
+
 def _build_facets_and_fragments(
     report: Report,
     findings: list[Finding],
     errors: list[dict[str, str]],
     join_references: DashboardJoinReferences | None,
+    finding_group_refs: dict[int, dict[str, Any]],
+    ownership_by_finding_id: dict[str, OwnershipMigrationFindingV1] | None = None,
 ) -> tuple[dict[str, dict[str, list[int]]], dict[str, dict[str, Any]]]:
     """Build the finding-index facet map (for bitset filtering in the browser) and the per-finding
     presentation fragments (the tested explain.* outputs). Both inherit the reporter's selected
@@ -212,37 +448,53 @@ def _build_facets_and_fragments(
         "value_type": {},
         "party": {},
         "status": {},
+        "review_state": {},
         "tag": {},
         "first_party": {},
         "confirmed": {},
         "static_runtime": {},
         "sensitive_hidden": {},
     }
+    if ownership_by_finding_id is not None:
+        facets.update({"asset_party": {}, "code_origin": {}, "triage_state": {}})
     fragments: dict[str, dict[str, Any]] = {}
     for i, finding in enumerate(findings):
         md = _metadata(finding)
+        canonical = (
+            ownership_by_finding_id.get(finding.id) if ownership_by_finding_id else None
+        )
         _add_index(
-            facets["severity"], finding_effective_severity(finding), i
+            facets["severity"], _presentation_severity(finding, canonical), i
         )
         _add_index(
             facets["confidence"], getattr(getattr(finding, "confidence", None), "value", "low"), i
         )
-        tier = finding_effective_risk_tier(finding) or "untiered"
+        tier = _presentation_risk_tier(finding, canonical) or "untiered"
         _add_index(facets["tier"], tier, i)
         _add_index(facets["risk_tier"], tier, i)
         _add_index(facets["category"], getattr(getattr(finding, "category", None), "value", "?"), i)
         _add_index(facets["value_type"], finding.value_type or "?", i)
-        third_party = bool(md.get("third_party_file"))
-        _add_index(facets["party"], "vendor" if third_party else "first-party", i)
-        _add_index(facets["first_party"], "third-party" if third_party else "first-party", i)
-        if md.get("confirmed"):
+        party = _party_state(finding, canonical)
+        _add_index(
+            facets["party"],
+            "vendor" if canonical is None and party == "third-party" else party,
+            i,
+        )
+        _add_index(facets["first_party"], party, i)
+        review_state = _review_state(finding, canonical)
+        _add_index(facets["review_state"], review_state, i)
+        if canonical is not None:
+            _add_index(facets["asset_party"], canonical.asset_party.value, i)
+            _add_index(facets["code_origin"], canonical.code_origin.value, i)
+            _add_index(facets["triage_state"], canonical.triage_state.value, i)
+        if review_state == "confirmed_signal":
             _add_index(facets["status"], "confirmed", i)
             _add_index(facets["confirmed"], "confirmed", i)
         else:
             _add_index(facets["confirmed"], "candidate", i)
-        if is_noise(finding):
+        if review_state == "likely_noise":
             _add_index(facets["status"], "demoted", i)
-        elif not md.get("confirmed"):
+        elif review_state == "needs_review":
             _add_index(facets["status"], "candidate", i)
         if not _is_runtime_only(finding):
             _add_index(facets["static_runtime"], "static", i)
@@ -269,26 +521,70 @@ def _build_facets_and_fragments(
             explanation = {"why": "", "impact": "", "fix": ""}
             snippet_html = ""
             flow = []
+        reason = (
+            md.get("fp_reason")
+            if canonical is None and type(md.get("fp_reason")) is str
+            else ""
+        )
+        reason_code = _stable_reason_code(md.get("fp_reason_code")) or _stable_reason_code(reason)
         fragment = {
             "snippet_html": snippet_html,
             "why": explanation["why"],
             "impact": explanation["impact"],
             "fix": explanation["fix"],
             "flow": flow,
-            "confirmed": bool(md.get("confirmed")),
-            "noise": is_noise(finding),
+            "confirmed": (
+                canonical.review_state == "confirmed_signal"
+                if canonical is not None
+                else bool(md.get("confirmed"))
+            ),
+            "noise": (
+                canonical.review_state == "likely_noise"
+                if canonical is not None
+                else is_noise(finding)
+            ),
             "likely_fp": bool(md.get("likely_fp")),
             "fp_reason": md.get("fp_reason") or "",
             "third_party": md.get("third_party_file") or "",
             "raw_severity": finding.severity.value,
-            "effective_severity": finding_effective_severity(finding),
+            "effective_severity": _presentation_severity(finding, canonical),
             "raw_risk_tier": finding.risk_tier.value if finding.risk_tier else None,
-            "effective_risk_tier": finding_effective_risk_tier(finding),
+            "effective_risk_tier": _presentation_risk_tier(finding, canonical),
             "raw_risk_score": float(finding.risk_score or 0.0),
-            "effective_risk_score": finding_effective_risk_score(finding),
+            "effective_risk_score": _presentation_risk_score(finding, canonical),
             "danger_value": md.get("sink_source") or "",
             "download": md.get("download_surface") or None,
         }
+        descriptor_key = explanation_key(finding)
+        conventional_key = (
+            f"finding.explanation.{finding.value_type}" if finding.value_type else None
+        )
+        if descriptor_key is not None and descriptor_key != conventional_key:
+            fragment["explanation_key"] = descriptor_key
+            descriptor_params = explanation_params(finding)
+            if descriptor_params:
+                fragment["explanation_params"] = descriptor_params
+        if canonical is not None:
+            fragment.update(
+                {
+                    "party": party,
+                    "asset_party": canonical.asset_party.value,
+                    "code_origin": canonical.code_origin.value,
+                    "triage_state": canonical.triage_state.value,
+                    "review_state": review_state,
+                }
+            )
+        elif party != "unknown":
+            fragment["party"] = party
+        if canonical is None and review_state != "needs_review":
+            fragment["review_state"] = review_state
+        if reason_code:
+            fragment["review_reason_code"] = reason_code
+        if reason:
+            fragment["review_reason"] = reason
+        group_ref = finding_group_refs[i]
+        if finding.category == Category.SECRET or group_ref["group_occurrence_count"] > 1:
+            fragment.update(group_ref)
         if join_references is not None:
             fragment["ai_finding_ref"] = join_references.finding_refs[i]
         # Endpoint replayable PoC (enh3): built from the already-redacted request_contract, so the
@@ -894,7 +1190,11 @@ def _secret_provider_group(finding: Finding) -> str:
     return "other"
 
 
-def _build_secret_views(report: Report, errors: list[dict[str, str]]) -> dict[str, Any]:
+def _build_secret_views(
+    report: Report,
+    errors: list[dict[str, str]],
+    finding_group_refs: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
     provider_groups: dict[str, list[dict[str, Any]]] = {
         name: []
         for name in (
@@ -930,6 +1230,7 @@ def _build_secret_views(report: Report, errors: list[dict[str, str]]) -> dict[st
                 "file": finding.evidence.file_url or "",
                 "line": finding.evidence.line,
                 "tags": sorted(set(tags)),
+                **finding_group_refs[index],
             }
             if (
                 finding.value_type in _GENERIC_SECRET_TYPES
@@ -1403,7 +1704,13 @@ def _build_access_scope(report: Report, errors: list[dict[str, str]]) -> dict[st
         return {"available": False, "kinds": [], "transforms": [], "withheld_classes": []}
 
 
-def build_view_model(report: Report) -> dict[str, Any]:
+def build_view_model(
+    report: Report,
+    *,
+    secret_group_refs: dict[int, str] | None = None,
+    default_locale: str = "en",
+    ownership_migration_canary: OwnershipMigrationCanaryResultV1 | None = None,
+) -> dict[str, Any]:
     """Return the precomputed view model for the dashboard's second JSON island."""
     findings = report.findings
     join_references = dashboard_join_references(report)
@@ -1411,6 +1718,10 @@ def build_view_model(report: Report) -> dict[str, Any]:
     # computes its copied report summary, but builders and tests are also valid standalone consumers.
     summary = report.model_copy(deep=False).compute_summary()
     derived_errors: list[dict[str, str]] = []
+    ownership_by_finding_id, ownership_rollup = _active_ownership_migration(
+        report,
+        ownership_migration_canary,
+    )
 
     first_party_sev: dict[str, int] = {}
     demoted_sev: dict[str, int] = {}
@@ -1426,12 +1737,19 @@ def build_view_model(report: Report) -> dict[str, Any]:
     first_party = 0
     demoted = 0
     for finding in findings:
-        sev = finding_effective_severity(finding)
+        canonical = (
+            ownership_by_finding_id.get(finding.id) if ownership_by_finding_id else None
+        )
+        sev = _presentation_severity(finding, canonical)
         effective_severity_counts[sev] = effective_severity_counts.get(sev, 0) + 1
-        tier = finding_effective_risk_tier(finding)
+        tier = _presentation_risk_tier(finding, canonical)
         if tier is not None:
             effective_tier_counts[tier] = effective_tier_counts.get(tier, 0) + 1
-        noisy = is_noise(finding)
+        noisy = (
+            canonical.triage_state.value == "demoted"
+            if canonical is not None
+            else is_noise(finding)
+        )
         bucket = demoted_sev if noisy else first_party_sev
         bucket[sev] = bucket.get(sev, 0) + 1
         cat = getattr(getattr(finding, "category", None), "value", None)
@@ -1442,29 +1760,39 @@ def build_view_model(report: Report) -> dict[str, Any]:
         else:
             first_party += 1
 
-    severity_split = [
-        {
+    severity_split = []
+    for sev in _SEV_NAMES:
+        focused_count = first_party_sev.get(sev, 0)
+        demoted_count = demoted_sev.get(sev, 0)
+        if focused_count + demoted_count <= 0:
+            continue
+        row = {
             "sev": sev,
-            "first_party": first_party_sev.get(sev, 0),
-            "demoted": demoted_sev.get(sev, 0),
-            "total": first_party_sev.get(sev, 0) + demoted_sev.get(sev, 0),
+            "demoted": demoted_count,
+            "total": focused_count + demoted_count,
         }
-        for sev in _SEV_NAMES
-        if (first_party_sev.get(sev, 0) + demoted_sev.get(sev, 0)) > 0
-    ]
+        row["primary" if ownership_rollup is not None else "first_party"] = focused_count
+        severity_split.append(row)
 
     assets_total = len(report.assets)
     assets_parsed = sum(1 for asset in report.assets if getattr(asset, "parse_success", False))
     parse_rate = (assets_parsed / assets_total) if assets_total else None
 
+    finding_groups, finding_group_refs, occurrence_summary = _build_occurrence_groups(
+        findings,
+        secret_group_refs,
+        ownership_by_finding_id,
+    )
     facets, fragments = _build_facets_and_fragments(
         report,
         findings,
         derived_errors,
         join_references,
+        finding_group_refs,
+        ownership_by_finding_id,
     )
     catalogs = _build_catalogs(report, fragments, derived_errors)
-    secret_views = _build_secret_views(report, derived_errors)
+    secret_views = _build_secret_views(report, derived_errors, finding_group_refs)
     infrastructure = _build_infrastructure(report, derived_errors)
     static_runtime = _build_static_runtime(report, derived_errors)
     fuzzing = _build_fuzzing(report, derived_errors)
@@ -1503,10 +1831,59 @@ def build_view_model(report: Report) -> dict[str, Any]:
     if join_references is not None:
         meta["ai_analysis_ref"] = join_references.analysis_ref
 
+    rollups: dict[str, Any] = {
+        "by_severity": effective_severity_counts,
+        "by_effective_severity": dict(effective_severity_counts),
+        "by_raw_severity": dict(summary.findings_by_severity),
+        "by_category": dict(summary.findings_by_category),
+        "by_tier": effective_tier_counts,
+        "counts": counts,
+    }
+    if ownership_rollup is None:
+        rollups["first_party_vs_demoted"] = {
+            "first_party": first_party,
+            "demoted": demoted,
+        }
+    else:
+        rollups.update(
+            {
+                "primary_vs_demoted": {"primary": first_party, "demoted": demoted},
+                "by_asset_party": dict(ownership_rollup.by_asset_party),
+                "by_code_origin": dict(ownership_rollup.by_code_origin),
+                "by_triage_state": dict(ownership_rollup.by_triage_state),
+                "ownership_triage_cross_tab": [
+                    {
+                        "asset_party": party,
+                        "code_origin": origin,
+                        "triage_state": triage,
+                        "count": count,
+                    }
+                    for party, origin, triage, count in (
+                        ownership_rollup.ownership_triage_cross_tab
+                    )
+                ],
+                "ownership_reconciliation": {
+                    "canonical_total": ownership_rollup.canonical_finding_count,
+                    "delta": ownership_rollup.reconciliation_delta,
+                },
+            }
+        )
+    rollups.update(
+        {
+            "assets_total": assets_total,
+            "assets_parsed": assets_parsed,
+            "parse_success_rate": parse_rate,
+            "severity_split": severity_split,
+        }
+    )
+
     model: dict[str, Any] = {
         "schema": 1,
+        "i18n": build_i18n_contract(default_locale),
         "facets": facets,
         "fragments": fragments,
+        "finding_groups": finding_groups,
+        "occurrences": occurrence_summary,
         "api_map": _build_api_map(report, derived_errors),
         "chains": _build_taint_chains(report, derived_errors),
         "graph": graph,
@@ -1522,17 +1899,7 @@ def build_view_model(report: Report) -> dict[str, Any]:
         "correlation_quality": _build_correlation_quality(report),
         "derived_errors": derived_errors,
         "meta": meta,
-        "rollups": {
-            "by_severity": effective_severity_counts,
-            "by_category": dict(summary.findings_by_category),
-            "by_tier": effective_tier_counts,
-            "counts": counts,
-            "first_party_vs_demoted": {"first_party": first_party, "demoted": demoted},
-            "assets_total": assets_total,
-            "assets_parsed": assets_parsed,
-            "parse_success_rate": parse_rate,
-            "severity_split": severity_split,
-        },
+        "rollups": rollups,
     }
     _apply_size_telemetry(model)
     return model

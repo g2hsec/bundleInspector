@@ -98,3 +98,4 @@ function localParams048(){class URLSearchParams{get(){return "safe"}}target.inne
 function localXhr048(){class XMLHttpRequest{send(){}get responseText(){return "safe"}}const xhr048=new XMLHttpRequest();xhr048.send();target.innerHTML=xhr048.responseText;}
 function localParams049(){class URLSearchParams{get(){return "safe"}}target.innerHTML=new URLSearchParams(location.hash).get("q");}
 function localXhr049(){class XMLHttpRequest{send(){}get responseText(){return "safe"}}const xhr049=new XMLHttpRequest();xhr049.send();target.innerHTML=xhr049.responseText;}
+(function(location){target.innerHTML=location.hash;})({hash:"safe"});

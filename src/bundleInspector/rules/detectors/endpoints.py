@@ -6,10 +6,13 @@ Extracts API paths, methods, and parameters from JS.
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import re
+import threading
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, TypeVar, cast
@@ -47,6 +50,7 @@ from bundleInspector.storage.models import (
 )
 
 _BLOCKED_STRING = "__JSFINDER_BLOCKED__"
+_UNKNOWN_HTTP_METHOD = "UNKNOWN"
 _NULLISH_STATIC = object()
 
 logger = structlog.get_logger(__name__)
@@ -60,6 +64,7 @@ logger = structlog.get_logger(__name__)
 _MAX_RESOLVE_DEPTH = 250
 _MAX_HTTP_FLOW_DEPTH = 500
 _MAX_HTTP_FLOW_PATHS = 32
+_MAX_WEBSOCKET_URL_VARIANTS_PER_LOCATION = 32
 _MAX_HTTP_PROTOTYPE_DEPTH = 32
 _MAX_FLOW_STATE_COMPARE_NODES = 4_096
 _MAX_HTTP_FLOW_OCCURRENCES = 4_096
@@ -70,6 +75,7 @@ _MAX_CALLABLE_SUMMARY_CALL_DEPTH = 32
 _MAX_CALLABLE_SUMMARY_KEY_DEPTH = 32
 _MAX_CALLABLE_SUMMARY_LOOP_ITERATIONS = 64
 _MAX_CALLABLE_SUMMARY_STEPS = 65_536
+_MAX_CALLABLE_SUMMARY_CALLBACK_WORK = 4_096
 _MAX_FLOW_INDEXED_STATE_ENTRIES = 4_096
 _MAX_FLOW_LITERAL_BIGINT_DIGITS = 1_024
 
@@ -78,6 +84,53 @@ _MAX_FLOW_LITERAL_BIGINT_DIGITS = 1_024
 # Fibonacci backtracking an overlapping bare `.` causes on an unterminated quote + backslash run.
 _DOC_MASK_RE = re.compile(r"""(["\'`])(?:\\.|(?!\1)[^\\])*\1""")
 _FlowCloneT = TypeVar("_FlowCloneT")
+
+
+class _FlowGCCoalescer:
+    """Process-wide ownership for one bounded cyclic-GC suspension window."""
+
+    lock = threading.RLock()
+    depth = 0
+    restore_enabled = False
+
+
+@contextmanager
+def _coalesced_flow_gc() -> Iterator[None]:
+    """Collect clone cycles once after nested/concurrent HTTP provenance analysis."""
+    with _FlowGCCoalescer.lock:
+        if _FlowGCCoalescer.depth == 0:
+            _FlowGCCoalescer.restore_enabled = gc.isenabled()
+            if _FlowGCCoalescer.restore_enabled:
+                gc.disable()
+        _FlowGCCoalescer.depth += 1
+    try:
+        yield
+    finally:
+        with _FlowGCCoalescer.lock:
+            _FlowGCCoalescer.depth -= 1
+            if _FlowGCCoalescer.depth == 0:
+                restore_enabled = _FlowGCCoalescer.restore_enabled
+                _FlowGCCoalescer.restore_enabled = False
+                if restore_enabled:
+                    try:
+                        gc.collect(0)
+                    finally:
+                        gc.enable()
+
+
+_FLOW_CLONE_SHARED_LEAF_TYPES = frozenset(
+    {
+        type(None),
+        bool,
+        int,
+        float,
+        complex,
+        str,
+        bytes,
+        tuple,
+        frozenset,
+    }
+)
 
 
 def _clone_flow_graph(value: _FlowCloneT) -> _FlowCloneT:
@@ -89,28 +142,45 @@ def _clone_flow_graph(value: _FlowCloneT) -> _FlowCloneT:
     stack. This explicit-stack clone retains the same shared-container identity semantics without
     recursion; scalar and other immutable leaves are safe to share.
     """
-    if not isinstance(value, (dict, list)):
-        return value
-
-    root: dict[Any, Any] | list[Any]
-    if isinstance(value, dict):
+    value_type = type(value)
+    if value_type is dict:
+        root: dict[Any, Any] | list[Any] = {}
+    elif value_type is list:
+        root = [None] * len(cast(list[Any], value))
+    elif isinstance(value, dict):
         root = {}
-    else:
+    elif isinstance(value, list):
         root = [None] * len(value)
+    else:
+        return value
     memo: dict[int, dict[Any, Any] | list[Any]] = {id(value): root}
-    pending: list[tuple[dict[Any, Any] | list[Any], dict[Any, Any] | list[Any]]] = [(value, root)]
+    pending: list[tuple[dict[Any, Any] | list[Any], dict[Any, Any] | list[Any]]] = [
+        (cast(dict[Any, Any] | list[Any], value), root)
+    ]
 
     while pending:
         source, target = pending.pop()
         if isinstance(source, dict):
             assert isinstance(target, dict)
             for key, item in source.items():
-                if not isinstance(item, (dict, list)):
+                item_type = type(item)
+                if item_type in _FLOW_CLONE_SHARED_LEAF_TYPES:
+                    target[key] = item
+                    continue
+                if item_type is dict:
+                    item_is_dict = True
+                elif item_type is list:
+                    item_is_dict = False
+                elif isinstance(item, dict):
+                    item_is_dict = True
+                elif isinstance(item, list):
+                    item_is_dict = False
+                else:
                     target[key] = item
                     continue
                 cloned = memo.get(id(item))
                 if cloned is None:
-                    cloned = {} if isinstance(item, dict) else [None] * len(item)
+                    cloned = {} if item_is_dict else [None] * len(item)
                     memo[id(item)] = cloned
                     pending.append((item, cloned))
                 target[key] = cloned
@@ -118,12 +188,24 @@ def _clone_flow_graph(value: _FlowCloneT) -> _FlowCloneT:
 
         assert isinstance(target, list)
         for index, item in enumerate(source):
-            if not isinstance(item, (dict, list)):
+            item_type = type(item)
+            if item_type in _FLOW_CLONE_SHARED_LEAF_TYPES:
+                target[index] = item
+                continue
+            if item_type is dict:
+                item_is_dict = True
+            elif item_type is list:
+                item_is_dict = False
+            elif isinstance(item, dict):
+                item_is_dict = True
+            elif isinstance(item, list):
+                item_is_dict = False
+            else:
                 target[index] = item
                 continue
             cloned = memo.get(id(item))
             if cloned is None:
-                cloned = {} if isinstance(item, dict) else [None] * len(item)
+                cloned = {} if item_is_dict else [None] * len(item)
                 memo[id(item)] = cloned
                 pending.append((item, cloned))
             target[index] = cloned
@@ -175,6 +257,14 @@ class _FlowLexicalScopeToken:
     """Identity shared only by clones of one executable lexical activation."""
 
     __slots__ = ()
+
+
+class _FlowDegradedStaticAtobWorkSaturated(Exception):
+    """Abort one authenticated degraded static-atob validation transaction."""
+
+    def __init__(self, root: tuple[int, int]) -> None:
+        super().__init__()
+        self.root = root
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +343,7 @@ class _FlowCallableWriteSummary:
     free_writes: frozenset[str]
     unknown_parameter_write: bool = False
     unknown_free_write: bool = False
+    exhausted_callable_node_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +397,9 @@ class _FlowSummaryAggregate:
     tail_start: int | None = None
     tail_value: _FlowSummaryValue | None = None
     unknown_length: bool = False
+    sparse_elements: tuple[tuple[int, _FlowSummaryProperty], ...] = ()
+    logical_length: int | None = None
+    indexed_unknown: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -572,6 +666,20 @@ class _FlowCallableWriteInterpreter:
                         )
                         for descriptor in aggregate.elements[:64]
                     ),
+                    len(aggregate.sparse_elements),
+                    tuple(
+                        (
+                            index,
+                            self._descriptor_key(
+                                descriptor,
+                                state,
+                                aggregate_depth=aggregate_depth,
+                                seen_aggregates=nested_seen,
+                                seen_callables=seen_callables,
+                            ),
+                        )
+                        for index, descriptor in aggregate.sparse_elements[:64]
+                    ),
                     len(aggregate.properties),
                     tuple(
                         (
@@ -601,6 +709,8 @@ class _FlowCallableWriteInterpreter:
                     if isinstance(aggregate.tail_value, _FlowSummaryValue)
                     else None,
                     aggregate.unknown_length,
+                    aggregate.logical_length,
+                    aggregate.indexed_unknown,
                 )
         callable_keys = tuple(
             self._callable_key(
@@ -1140,6 +1250,14 @@ class _FlowCallableWriteInterpreter:
             return aggregate.tail_start, aggregate.tail_value, aggregate.unknown_length
         return None
 
+    @staticmethod
+    def _array_logical_length(aggregate: _FlowSummaryAggregate) -> int:
+        return (
+            aggregate.logical_length
+            if isinstance(aggregate.logical_length, int)
+            else len(aggregate.elements)
+        )
+
     def _array_values_for_demand(
         self,
         value: _FlowSummaryValue,
@@ -1150,12 +1268,13 @@ class _FlowCallableWriteInterpreter:
         if elements is None:
             return None
         values = list(elements)
-        tail = self._aggregate_tail(value, state)
-        if tail is None:
-            return tuple(values)
-        tail_start, tail_value, _unknown_length = tail
         while len(values) < max(0, demand):
-            values.append(tail_value if len(values) >= tail_start else self._UNDEFINED)
+            descriptor = self._member_descriptor(value, str(len(values)), state)
+            values.append(
+                self._descriptor_value(descriptor, state)
+                if isinstance(descriptor, _FlowSummaryProperty)
+                else self._UNKNOWN
+            )
         return tuple(values)
 
     def _callable_argument_demand(self, value: _FlowSummaryValue) -> int:
@@ -1207,11 +1326,26 @@ class _FlowCallableWriteInterpreter:
                     if descriptor.present
                 }
             if aggregate.kind == "array":
-                return {
+                properties = {
                     str(index): descriptor
                     for index, descriptor in enumerate(aggregate.elements)
                     if descriptor.present
                 }
+                properties.update(
+                    {
+                        str(index): descriptor
+                        for index, descriptor in aggregate.sparse_elements
+                        if descriptor.present
+                    }
+                )
+                properties.update(
+                    {
+                        name: descriptor
+                        for name, descriptor in aggregate.properties
+                        if descriptor.present
+                    }
+                )
+                return properties
         if value.kind == "object":
             return {name: _FlowSummaryProperty(member) for name, member in value.properties}
         return None
@@ -1230,18 +1364,31 @@ class _FlowCallableWriteInterpreter:
                 return _FlowSummaryProperty(
                     self._UNKNOWN
                     if aggregate.unknown_length
-                    else _FlowSummaryValue("number", len(aggregate.elements))
+                    else _FlowSummaryValue(
+                        "number",
+                        self._array_logical_length(aggregate),
+                    )
                 )
-            try:
-                index = int(name)
-            except ValueError:
-                return None
-            if 0 <= index < len(aggregate.elements):
+            index = self.detector._flow_array_index(name)
+            if index is None:
+                descriptor = dict(aggregate.properties).get(name)
+                if isinstance(descriptor, _FlowSummaryProperty):
+                    return (
+                        descriptor
+                        if descriptor.present
+                        else _FlowSummaryProperty(self._UNDEFINED)
+                    )
+                return _FlowSummaryProperty(self._UNDEFINED)
+            if index < len(aggregate.elements):
                 descriptor = aggregate.elements[index]
                 return descriptor if descriptor.present else _FlowSummaryProperty(self._UNDEFINED)
+            descriptor = dict(aggregate.sparse_elements).get(index)
+            if isinstance(descriptor, _FlowSummaryProperty):
+                return descriptor if descriptor.present else _FlowSummaryProperty(self._UNDEFINED)
+            if aggregate.indexed_unknown:
+                return _FlowSummaryProperty(self._UNKNOWN)
             if (
-                index >= 0
-                and isinstance(aggregate.tail_start, int)
+                isinstance(aggregate.tail_start, int)
                 and index >= aggregate.tail_start
                 and isinstance(aggregate.tail_value, _FlowSummaryValue)
             ):
@@ -1251,9 +1398,8 @@ class _FlowCallableWriteInterpreter:
         if elements is not None:
             if name == "length":
                 return _FlowSummaryProperty(_FlowSummaryValue("number", len(elements)))
-            try:
-                index = int(name)
-            except ValueError:
+            index = self.detector._flow_array_index(name)
+            if index is None:
                 return None
             return (
                 _FlowSummaryProperty(elements[index])
@@ -1480,6 +1626,7 @@ class _FlowCallableWriteInterpreter:
                                         _FlowSummaryProperty(item)
                                         for item in (source_elements or ())[index:]
                                     ),
+                                    logical_length=len((source_elements or ())[index:]),
                                 ),
                             )
                             if source_elements is not None
@@ -1717,6 +1864,81 @@ class _FlowCallableWriteInterpreter:
             )
         return references
 
+    def _store_array_descriptor(
+        self,
+        aggregate: _FlowSummaryAggregate,
+        index: int,
+        descriptor: _FlowSummaryProperty,
+        *,
+        extend_length: bool,
+    ) -> _FlowSummaryAggregate:
+        elements = aggregate.elements
+        sparse_elements = dict(aggregate.sparse_elements)
+        current_length = self._array_logical_length(aggregate)
+        logical_length = max(current_length, index + 1) if extend_length else current_length
+
+        if index < len(elements):
+            updated_elements = list(elements)
+            updated_elements[index] = descriptor
+            return _FlowSummaryAggregate(
+                "array",
+                elements=tuple(updated_elements),
+                properties=aggregate.properties,
+                version=aggregate.version + 1,
+                tail_start=aggregate.tail_start,
+                tail_value=aggregate.tail_value,
+                unknown_length=aggregate.unknown_length,
+                sparse_elements=aggregate.sparse_elements,
+                logical_length=logical_length,
+                indexed_unknown=aggregate.indexed_unknown,
+            )
+
+        if index in sparse_elements:
+            sparse_elements[index] = descriptor
+        elif len(elements) + len(sparse_elements) >= _MAX_FLOW_INDEXED_STATE_ENTRIES:
+            if not aggregate.indexed_unknown:
+                self._budget(_MAX_FLOW_INDEXED_STATE_ENTRIES)
+            return _FlowSummaryAggregate(
+                "array",
+                elements=elements,
+                properties=aggregate.properties,
+                version=aggregate.version + 1,
+                tail_start=aggregate.tail_start,
+                tail_value=aggregate.tail_value,
+                unknown_length=aggregate.unknown_length,
+                sparse_elements=aggregate.sparse_elements,
+                logical_length=logical_length,
+                indexed_unknown=True,
+            )
+        elif index == len(elements):
+            return _FlowSummaryAggregate(
+                "array",
+                elements=(*elements, descriptor),
+                properties=aggregate.properties,
+                version=aggregate.version + 1,
+                tail_start=aggregate.tail_start,
+                tail_value=aggregate.tail_value,
+                unknown_length=aggregate.unknown_length,
+                sparse_elements=aggregate.sparse_elements,
+                logical_length=logical_length,
+                indexed_unknown=aggregate.indexed_unknown,
+            )
+        else:
+            sparse_elements[index] = descriptor
+
+        return _FlowSummaryAggregate(
+            "array",
+            elements=elements,
+            properties=aggregate.properties,
+            version=aggregate.version + 1,
+            tail_start=aggregate.tail_start,
+            tail_value=aggregate.tail_value,
+            unknown_length=aggregate.unknown_length,
+            sparse_elements=tuple(sparse_elements.items()),
+            logical_length=logical_length,
+            indexed_unknown=aggregate.indexed_unknown,
+        )
+
     def _write_member(
         self,
         owner: _FlowSummaryValue,
@@ -1784,30 +2006,30 @@ class _FlowCallableWriteInterpreter:
                 and isinstance(name, str)
             ):
                 if aggregate.kind == "array":
-                    try:
-                        index = int(name)
-                    except ValueError:
-                        index = -1
-                    if index >= 0:
-                        elements = list(aggregate.elements)
-                        while len(elements) <= index:
-                            tail_member = (
-                                aggregate.tail_value
-                                if isinstance(aggregate.tail_start, int)
-                                and len(elements) >= aggregate.tail_start
-                                and isinstance(aggregate.tail_value, _FlowSummaryValue)
-                                else self._UNDEFINED
+                    index = self.detector._flow_array_index(name)
+                    if index is not None:
+                        candidate_state.aggregates[aggregate_id] = (
+                            self._store_array_descriptor(
+                                aggregate,
+                                index,
+                                _FlowSummaryProperty(value),
+                                extend_length=True,
                             )
-                            elements.append(_FlowSummaryProperty(tail_member))
-                        elements[index] = _FlowSummaryProperty(value)
+                        )
+                    elif name != "length":
+                        properties = dict(aggregate.properties)
+                        properties[name] = _FlowSummaryProperty(value)
                         candidate_state.aggregates[aggregate_id] = _FlowSummaryAggregate(
                             "array",
-                            elements=tuple(elements),
-                            properties=aggregate.properties,
+                            elements=aggregate.elements,
+                            properties=tuple(properties.items()),
                             version=aggregate.version + 1,
                             tail_start=aggregate.tail_start,
                             tail_value=aggregate.tail_value,
                             unknown_length=aggregate.unknown_length,
+                            sparse_elements=aggregate.sparse_elements,
+                            logical_length=aggregate.logical_length,
+                            indexed_unknown=aggregate.indexed_unknown,
                         )
                 else:
                     properties = dict(aggregate.properties)
@@ -1819,8 +2041,12 @@ class _FlowCallableWriteInterpreter:
                         tail_start=aggregate.tail_start,
                         tail_value=aggregate.tail_value,
                         unknown_length=aggregate.unknown_length,
+                        sparse_elements=aggregate.sparse_elements,
+                        logical_length=aggregate.logical_length,
+                        indexed_unknown=aggregate.indexed_unknown,
                     )
-                candidate_state.heap_version += 1
+                if candidate_state.aggregates.get(aggregate_id) is not aggregate:
+                    candidate_state.heap_version += 1
                 exits.append(_FlowSummaryExpressionExit("normal", candidate_state, value))
                 continue
             exits.append(_FlowSummaryExpressionExit("normal", candidate_state, value))
@@ -1848,41 +2074,49 @@ class _FlowCallableWriteInterpreter:
                 and isinstance(name, str)
             ):
                 if aggregate.kind == "array":
-                    try:
-                        index = int(name)
-                    except ValueError:
-                        index = -1
+                    index = self.detector._flow_array_index(name)
+                    sparse_elements = dict(aggregate.sparse_elements)
                     tail_index = bool(
-                        index >= 0
+                        index is not None
                         and isinstance(aggregate.tail_start, int)
                         and index >= aggregate.tail_start
                         and isinstance(aggregate.tail_value, _FlowSummaryValue)
                     )
-                    if 0 <= index < len(aggregate.elements) or tail_index:
-                        elements = list(aggregate.elements)
-                        while len(elements) <= index:
-                            tail_member = (
-                                aggregate.tail_value
-                                if isinstance(aggregate.tail_start, int)
-                                and len(elements) >= aggregate.tail_start
-                                and isinstance(aggregate.tail_value, _FlowSummaryValue)
-                                else self._UNDEFINED
+                    if index is not None and (
+                        index < len(aggregate.elements)
+                        or index in sparse_elements
+                        or tail_index
+                        or aggregate.indexed_unknown
+                    ):
+                        candidate_state.aggregates[aggregate_id] = (
+                            self._store_array_descriptor(
+                                aggregate,
+                                index,
+                                _FlowSummaryProperty(
+                                    value=self._UNDEFINED,
+                                    present=False,
+                                ),
+                                extend_length=False,
                             )
-                            elements.append(_FlowSummaryProperty(tail_member))
-                        elements[index] = _FlowSummaryProperty(
-                            value=self._UNDEFINED,
-                            present=False,
-                        )
-                        candidate_state.aggregates[aggregate_id] = _FlowSummaryAggregate(
-                            "array",
-                            elements=tuple(elements),
-                            properties=aggregate.properties,
-                            version=aggregate.version + 1,
-                            tail_start=aggregate.tail_start,
-                            tail_value=aggregate.tail_value,
-                            unknown_length=aggregate.unknown_length,
                         )
                         changed = True
+                    elif index is None and name != "length":
+                        properties = dict(aggregate.properties)
+                        if name in properties:
+                            properties.pop(name)
+                            candidate_state.aggregates[aggregate_id] = _FlowSummaryAggregate(
+                                "array",
+                                elements=aggregate.elements,
+                                properties=tuple(properties.items()),
+                                version=aggregate.version + 1,
+                                tail_start=aggregate.tail_start,
+                                tail_value=aggregate.tail_value,
+                                unknown_length=aggregate.unknown_length,
+                                sparse_elements=aggregate.sparse_elements,
+                                logical_length=aggregate.logical_length,
+                                indexed_unknown=aggregate.indexed_unknown,
+                            )
+                            changed = True
                 else:
                     properties = dict(aggregate.properties)
                     try:
@@ -1910,6 +2144,9 @@ class _FlowCallableWriteInterpreter:
                             tail_start=aggregate.tail_start,
                             tail_value=aggregate.tail_value,
                             unknown_length=aggregate.unknown_length,
+                            sparse_elements=aggregate.sparse_elements,
+                            logical_length=aggregate.logical_length,
+                            indexed_unknown=aggregate.indexed_unknown,
                         )
                         changed = True
             if changed:
@@ -2493,15 +2730,23 @@ class _FlowCallableWriteInterpreter:
                 break
         exits: list[_FlowSummaryExpressionExit] = []
         for outcome, active_state, values, tail_start, tail_value, unknown_length in paths:
+            indexed_unknown = len(values) > _MAX_FLOW_INDEXED_STATE_ENTRIES
+            if indexed_unknown:
+                self._budget(_MAX_FLOW_INDEXED_STATE_ENTRIES)
+            tracked_values = values[:_MAX_FLOW_INDEXED_STATE_ENTRIES]
             value = (
                 self._aggregate_value(
                     active_state,
                     _FlowSummaryAggregate(
                         "array",
-                        elements=tuple(_FlowSummaryProperty(element) for element in values),
+                        elements=tuple(
+                            _FlowSummaryProperty(element) for element in tracked_values
+                        ),
                         tail_start=tail_start,
                         tail_value=tail_value,
                         unknown_length=unknown_length,
+                        logical_length=len(values),
+                        indexed_unknown=indexed_unknown,
                     ),
                 )
                 if outcome == "normal"
@@ -2812,43 +3057,60 @@ class _FlowCallableWriteInterpreter:
         seen_aggregates: frozenset[int] = frozenset(),
     ) -> list[_FlowSummaryValue]:
         callbacks: list[_FlowSummaryValue] = []
+        visited_aggregates = set(seen_aggregates)
+        visited_values = {id(value)}
+
+        def descriptor_values(
+            descriptor: _FlowSummaryProperty,
+        ) -> Iterable[_FlowSummaryValue]:
+            for member in (descriptor.value, descriptor.getter, descriptor.setter):
+                if isinstance(member, _FlowSummaryValue):
+                    yield member
+
+        def nested_values(current: _FlowSummaryValue) -> Iterable[_FlowSummaryValue]:
+            values = current.alternatives if current.kind == "union" else (current,)
+            for candidate in values:
+                aggregate = self._aggregate(candidate, state)
+                aggregate_id = candidate.aggregate_id
+                if isinstance(aggregate_id, int):
+                    if aggregate_id in visited_aggregates:
+                        continue
+                    visited_aggregates.add(aggregate_id)
+                if isinstance(aggregate, _FlowSummaryAggregate):
+                    for descriptor in aggregate.elements:
+                        yield from descriptor_values(descriptor)
+                    for _index, descriptor in aggregate.sparse_elements:
+                        yield from descriptor_values(descriptor)
+                    for _name, descriptor in aggregate.properties:
+                        yield from descriptor_values(descriptor)
+                    if isinstance(aggregate.tail_value, _FlowSummaryValue):
+                        yield aggregate.tail_value
+                    continue
+                yield from candidate.elements
+                for _name, member in candidate.properties:
+                    yield member
+
         if self._callables(value) or self._symbols(value):
             callbacks.append(value)
-        values = value.alternatives if value.kind == "union" else (value,)
-        for candidate in values:
-            aggregate = self._aggregate(candidate, state)
-            aggregate_id = candidate.aggregate_id
-            if isinstance(aggregate_id, int) and aggregate_id in seen_aggregates:
+        pending = [iter(nested_values(value))]
+        work = 0
+        while pending:
+            try:
+                current = next(pending[-1])
+            except StopIteration:
+                pending.pop()
                 continue
-            nested_seen = (
-                seen_aggregates | {aggregate_id}
-                if isinstance(aggregate_id, int)
-                else seen_aggregates
-            )
-            descriptors = (
-                (
-                    *aggregate.elements,
-                    *(descriptor for _name, descriptor in aggregate.properties),
-                    *(
-                        (_FlowSummaryProperty(aggregate.tail_value),)
-                        if isinstance(aggregate.tail_value, _FlowSummaryValue)
-                        else ()
-                    ),
-                )
-                if isinstance(aggregate, _FlowSummaryAggregate)
-                else tuple(_FlowSummaryProperty(element) for element in candidate.elements)
-                + tuple(_FlowSummaryProperty(member) for _name, member in candidate.properties)
-            )
-            for descriptor in descriptors:
-                for member in (descriptor.value, descriptor.getter, descriptor.setter):
-                    if isinstance(member, _FlowSummaryValue):
-                        callbacks.extend(
-                            self._callback_values(
-                                member,
-                                state,
-                                seen_aggregates=nested_seen,
-                            )
-                        )
+            work += 1
+            if work > _MAX_CALLABLE_SUMMARY_CALLBACK_WORK:
+                self._budget(_MAX_CALLABLE_SUMMARY_CALLBACK_WORK)
+                break
+            identity = id(current)
+            if identity in visited_values:
+                continue
+            visited_values.add(identity)
+            if self._callables(current) or self._symbols(current):
+                callbacks.append(current)
+            pending.append(iter(nested_values(current)))
         return callbacks
 
     def _record_direct_eval(self, argument: Any) -> None:
@@ -3275,25 +3537,25 @@ class _FlowCallableWriteInterpreter:
                     if isinstance(aggregate, _FlowSummaryAggregate) and isinstance(
                         aggregate_id, int
                     ):
-                        elements = [*aggregate.elements]
-                        elements.extend(
-                            _FlowSummaryProperty(argument) for argument in effective_arguments
-                        )
-                        argument_state.aggregates[aggregate_id] = _FlowSummaryAggregate(
-                            "array",
-                            elements=tuple(elements),
-                            properties=aggregate.properties,
-                            version=aggregate.version + 1,
-                            tail_start=aggregate.tail_start,
-                            tail_value=aggregate.tail_value,
-                            unknown_length=aggregate.unknown_length,
-                        )
-                        argument_state.heap_version += 1
+                        updated = aggregate
+                        for argument in effective_arguments:
+                            updated = self._store_array_descriptor(
+                                updated,
+                                self._array_logical_length(updated),
+                                _FlowSummaryProperty(argument),
+                                extend_length=True,
+                            )
+                        if updated is not aggregate:
+                            argument_state.aggregates[aggregate_id] = updated
+                            argument_state.heap_version += 1
                         final_exits.append(
                             _FlowSummaryExpressionExit(
                                 "normal",
                                 argument_state,
-                                _FlowSummaryValue("number", len(elements)),
+                                _FlowSummaryValue(
+                                    "number",
+                                    self._array_logical_length(updated),
+                                ),
                             )
                         )
                     else:
@@ -3399,7 +3661,7 @@ class _FlowCallableWriteInterpreter:
                     continue
                 template = self._aggregate_value(
                     argument_state,
-                    _FlowSummaryAggregate("array"),
+                    _FlowSummaryAggregate("array", logical_length=0),
                 )
                 exits.extend(
                     self._invoke_value(
@@ -3494,6 +3756,7 @@ class _FlowCallableWriteInterpreter:
                 tail_start=tail_start,
                 tail_value=tail_value,
                 unknown_length=unknown_length,
+                logical_length=len(descriptors),
             ),
         )
         self._new_cell(
@@ -3607,6 +3870,7 @@ class _FlowCallableWriteInterpreter:
                             ),
                             tail_value=tail_value,
                             unknown_length=unknown_length,
+                            logical_length=len(supplied_arguments[index:]),
                         ),
                     )
                     if isinstance(parameter, dict) and parameter.get("type") == "RestElement"
@@ -4920,6 +5184,7 @@ class _FlowCallableWriteInterpreter:
             frozenset(self.free_writes),
             self.unknown_parameter_write,
             self.unknown_free_write,
+            frozenset(self.nodes) if self.budget_reported else frozenset(),
         )
 
 
@@ -5046,6 +5311,57 @@ class EndpointDetector(BaseRule):
             if self._static_atob_values.get(expression_range) == decoded_value:
                 protected_by_range[expression_range] = source_ranges
         return protected_by_range
+
+    def _build_static_atob_contextual_values(
+        self,
+        static_analysis: Any,
+        context: AnalysisContext,
+    ) -> dict[
+        tuple[tuple[int, int], str],
+        tuple[str, tuple[tuple[int, int], ...]],
+    ]:
+        """Project exact encoded call contexts without sharing ambiguous body ranges."""
+        candidates_by_context: dict[
+            tuple[tuple[int, int], str],
+            set[tuple[str, tuple[tuple[int, int], ...]]],
+        ] = {}
+        blocked_ranges = frozenset(static_analysis.blocked_atob_expression_ranges)
+        for candidate in static_analysis.atob_candidates:
+            if (
+                not candidate.result_expression_ranges
+                or candidate.source_file_hash != context.file_hash
+                or candidate.decoded_source_spans is None
+            ):
+                continue
+            source_ranges = self._normalize_source_protection_ranges(
+                tuple(
+                    (span.source_start, span.source_end)
+                    for span in candidate.decoded_source_spans
+                ),
+                source_length=len(context.source_content),
+            )
+            if not source_ranges:
+                continue
+            ranges = {
+                candidate.expression_range,
+                *candidate.result_expression_ranges,
+            }
+            if candidate.expression_range in blocked_ranges and any(
+                result_range != candidate.expression_range
+                for result_range in candidate.result_expression_ranges
+            ):
+                ranges.discard(candidate.expression_range)
+            occurrence = (candidate.decoded_value, source_ranges)
+            for expression_range in ranges:
+                candidates_by_context.setdefault(
+                    (expression_range, candidate.encoded_value),
+                    set(),
+                ).add(occurrence)
+        return {
+            context_key: next(iter(candidates))
+            for context_key, candidates in candidates_by_context.items()
+            if len(candidates) == 1
+        }
 
     @staticmethod
     def _redact_source_line_intervals(
@@ -5189,6 +5505,7 @@ class EndpointDetector(BaseRule):
         "eval": "direct_eval",
         "fetch": "fetch",
         "Promise": "promise_constructor",
+        "Proxy": "proxy_constructor",
         "Request": "request_constructor",
         "URL": "url_constructor",
         "XMLHttpRequest": "xhr_constructor",
@@ -5216,10 +5533,16 @@ class EndpointDetector(BaseRule):
     _FLOW_LEXICAL_CAPTURE_TOKEN = "lexical_capture_token"
     _FLOW_SCOPE_TOKEN = "scope_token"
     _FLOW_STATIC_ATOB_AUTHORITY_SAFE = "static_atob_authority_safe"
+    _FLOW_STATIC_ATOB_UNKNOWN_AWAIT_NORMAL = "static_atob_unknown_await_normal"
     _FLOW_STATIC_ATOB_GLOBAL_TAINT = "static_atob_global_taint"
     _FLOW_STATIC_ATOB_CAPTURE_PROOF = "static_atob_capture_proof"
     _FLOW_STATIC_ATOB_CAPTURE_STABILITY = "static_atob_capture_stability"
     _FLOW_STATIC_ATOB_MUTABLE_CAPTURE_INVALIDATED = "static_atob_mutable_capture_invalidated"
+    _FLOW_STATIC_ATOB_PROXY_GET_UNTRUSTED = "static_atob_proxy_get_untrusted"
+    _FLOW_STATIC_ATOB_PROXY_TARGET = "static_atob_proxy_target"
+    _FLOW_STATIC_ATOB_REPLACED_BY_CUSTOM = "static_atob_replaced_by_custom"
+    _FLOW_STATIC_ATOB_UNPUBLISHED_RESULT = "static_atob_unpublished_result"
+    _FLOW_PROMISE_CONTINUATION_ENV = "promise_continuation_env"
     _FLOW_OBSERVABLE_MEMBER_GET = "observable_member_get"
     _FLOW_OBJECT_INTRINSIC_MEMBERS = {
         "assign": "object_assign",
@@ -5276,6 +5599,7 @@ class EndpointDetector(BaseRule):
             "object_seal",
             "prototype_object",
             "promise_constructor",
+            "proxy_constructor",
             "promise_executor_reject",
             "promise_executor_resolve",
             "promise_reaction",
@@ -5465,9 +5789,18 @@ class EndpointDetector(BaseRule):
         "getadapter",
     }
 
+    # Root configuration resources are endpoints when they stand alone, but a direct literal
+    # component of an authenticated static composition is only a suffix of the resolved value.
+    _CONFIG_FAMILY_API_PATTERN = (
+        r"^/(?:api/)?"
+        r"(?:(?:feature[-_]?)?flags?|config(?:uration)?s?|experiments?|settings|toggles?|variants?)"
+        r"(?:[/?#]|$)"
+    )
+
     # URL patterns
     API_PATTERNS = [
         r"^/api/",
+        _CONFIG_FAMILY_API_PATTERN,
         r"^/v\d+/",
         r"^/graphql",
         r"^/rest/",
@@ -5882,6 +6215,155 @@ class EndpointDetector(BaseRule):
             exact_argument_index,
         )
 
+    def _http_provenance_can_skip_static_freeze(
+        self,
+        ast: dict[str, Any],
+        function_calls: tuple[FunctionCall, ...],
+        *,
+        authority_valid: bool,
+        source_bound_partial: bool,
+    ) -> bool:
+        """Prove one literal-only native Object.freeze cannot produce HTTP evidence."""
+        if (
+            not authority_valid
+            or source_bound_partial
+            or ast.get("partial")
+            or ast.get("regex_fallback")
+            or len(function_calls) != 1
+            or function_calls[0].full_name != "Object.freeze"
+            or self._flow_collect_assignment_names(ast)
+            or "Object" in self._flow_collect_lexical_names(ast)
+        ):
+            return False
+
+        call_node: dict[str, Any] | None = None
+        for node in self._iter_nodes(ast):
+            node_type = node.get("type")
+            if node_type in {
+                "AssignmentExpression",
+                "ForInStatement",
+                "ForOfStatement",
+                "ImportExpression",
+                "NewExpression",
+                "TaggedTemplateExpression",
+                "UpdateExpression",
+                "WithStatement",
+            } or (node_type == "UnaryExpression" and node.get("operator") == "delete"):
+                return False
+            if node_type == "CallExpression":
+                if call_node is not None:
+                    return False
+                call_node = node
+        if call_node is None:
+            return False
+
+        callee = call_node.get("callee")
+        if (
+            not isinstance(callee, dict)
+            or callee.get("type") != "MemberExpression"
+            or callee.get("computed")
+        ):
+            return False
+        owner = callee.get("object")
+        member = callee.get("property")
+        if (
+            not isinstance(owner, dict)
+            or owner.get("type") != "Identifier"
+            or owner.get("name") != "Object"
+            or not isinstance(member, dict)
+            or member.get("type") != "Identifier"
+            or member.get("name") != "freeze"
+        ):
+            return False
+
+        start = (call_node.get("loc") or {}).get("start") or {}
+        bound_call = function_calls[0]
+        if start.get("line") != bound_call.line or start.get("column") != bound_call.column:
+            return False
+        arguments = call_node.get("arguments")
+        if (
+            not isinstance(arguments, list)
+            or len(arguments) != 1
+            or not isinstance(arguments[0], dict)
+            or not self._object_expression_has_only_static_properties(arguments[0])
+        ):
+            return False
+        for prop in arguments[0].get("properties") or []:
+            value = prop.get("value")
+            if (
+                prop.get("kind") != "init"
+                or prop.get("method")
+                or prop.get("shorthand")
+                or not isinstance(value, dict)
+                or value.get("type") != "Literal"
+                or type(value.get("value")) not in {str, int, float, bool, type(None)}
+                or "regex" in value
+                or "bigint" in value
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _http_provenance_can_skip_static_const_arrays(
+        ast: dict[str, Any],
+        function_calls: tuple[FunctionCall, ...],
+        *,
+        authority_valid: bool,
+        source_bound_partial: bool,
+    ) -> bool:
+        """Prove a complete program of literal const arrays has no HTTP behavior."""
+        body = ast.get("body")
+        if (
+            not authority_valid
+            or source_bound_partial
+            or ast.get("partial")
+            or ast.get("regex_fallback")
+            or function_calls
+            or ast.get("type") != "Program"
+            or not isinstance(body, list)
+            or not body
+        ):
+            return False
+        for statement in body:
+            if (
+                not isinstance(statement, dict)
+                or statement.get("type") != "VariableDeclaration"
+                or statement.get("kind") != "const"
+            ):
+                return False
+            declarations = statement.get("declarations")
+            if not isinstance(declarations, list) or not declarations:
+                return False
+            for declaration in declarations:
+                if not isinstance(declaration, dict):
+                    return False
+                identifier = declaration.get("id")
+                initializer = declaration.get("init")
+                if (
+                    declaration.get("type") != "VariableDeclarator"
+                    or not isinstance(identifier, dict)
+                    or identifier.get("type") != "Identifier"
+                    or not isinstance(identifier.get("name"), str)
+                    or not identifier["name"]
+                    or not isinstance(initializer, dict)
+                    or initializer.get("type") != "ArrayExpression"
+                ):
+                    return False
+                elements = initializer.get("elements")
+                if not isinstance(elements, list) or not elements:
+                    return False
+                for element in elements:
+                    if (
+                        not isinstance(element, dict)
+                        or element.get("type") != "Literal"
+                        or type(element.get("value"))
+                        not in {str, int, float, bool, type(None)}
+                        or "regex" in element
+                        or "bigint" in element
+                    ):
+                        return False
+        return True
+
     def match(
         self,
         ir: IntermediateRepresentation,
@@ -5895,7 +6377,9 @@ class EndpointDetector(BaseRule):
         if source_view is None:
             return
         raw_ast = ir.raw_ast or {}
-        if not static_analysis.authority_valid and not raw_ast:
+        if not static_analysis.authority_valid and (
+            not raw_ast or context.file_hash != ir.file_hash
+        ):
             seen_direct_values: set[str] = set()
             for literal in source_view.direct_string_literals:
                 for result in self._check_url_pattern(literal, context):
@@ -5913,6 +6397,10 @@ class EndpointDetector(BaseRule):
             static_analysis,
             include_degraded=True,
         )
+        self._static_atob_contextual_values = self._build_static_atob_contextual_values(
+            static_analysis,
+            context,
+        )
         accepted_atob_ranges = {
             expression_range
             for candidate in static_analysis.atob_candidates
@@ -5921,6 +6409,12 @@ class EndpointDetector(BaseRule):
                 *candidate.result_expression_ranges,
             }
         }
+        self._accepted_static_atob_expression_ranges = frozenset(accepted_atob_ranges)
+        self._caller_neutral_eval_expression_ranges = frozenset(
+            static_analysis.caller_neutral_eval_expression_ranges
+            if static_analysis.authority_valid
+            else ()
+        )
         self._degraded_static_atob_expression_ranges = frozenset(
             expression_range
             for candidate in static_analysis._degraded_atob_candidates
@@ -5935,6 +6429,11 @@ class EndpointDetector(BaseRule):
                 {
                     source_range
                     for ranges in self._static_atob_source_protection_ranges.values()
+                    for source_range in ranges
+                }
+                | {
+                    source_range
+                    for _decoded_value, ranges in self._static_atob_contextual_values.values()
                     for source_range in ranges
                 }
             )
@@ -5983,6 +6482,12 @@ class EndpointDetector(BaseRule):
         ) = self._build_function_summary_indexes(function_returns)
         constants = self._build_constant_table(raw_ast, function_returns)
         bool_constants = self._build_boolean_table(raw_ast, constants)
+        composed_config_literal_keys = self._resolved_composed_config_literal_keys(
+            raw_ast,
+            constants,
+            bool_constants,
+            function_returns,
+        )
         client_base_urls = self._build_client_base_urls(
             raw_ast,
             constants,
@@ -5994,18 +6499,45 @@ class EndpointDetector(BaseRule):
         client_headers = self._build_client_headers(
             raw_ast, constants, bool_constants, function_returns
         )
-        self._http_call_info, provenance_occurrences = self._build_http_provenance(
+        self._http_call_info: dict[tuple[int, int], dict[str, Any]]
+        provenance_occurrences: list[tuple[FunctionCall, dict[str, Any]]]
+        source_bound_calls = tuple(source_view.function_calls)
+        if self._http_provenance_can_skip_static_freeze(
             raw_ast,
-            constants,
-            bool_constants,
-            function_returns,
-        )
+            source_bound_calls,
+            authority_valid=static_analysis.authority_valid,
+            source_bound_partial=source_view.partial,
+        ) or self._http_provenance_can_skip_static_const_arrays(
+            raw_ast,
+            source_bound_calls,
+            authority_valid=static_analysis.authority_valid,
+            source_bound_partial=source_view.partial,
+        ):
+            self._last_http_flow_stats = {
+                "function_index_size": 0,
+                "helper_evaluations": 0,
+                "summary_hits": 0,
+                "max_summary_depth": 0,
+            }
+            self._http_call_info = {}
+            provenance_occurrences = []
+        else:
+            with _coalesced_flow_gc():
+                self._http_call_info, provenance_occurrences = self._build_http_provenance(
+                    raw_ast,
+                    constants,
+                    bool_constants,
+                    function_returns,
+                )
 
         # enh4: dedup on (method, url) for HTTP so distinct verbs on a path are preserved
         # (a hidden DELETE next to a benign GET must not collapse); `seen_urls` keeps today's
         # cross-type suppression (an http/ws url already emitted stays single vs the literal pass).
         seen_http_keys: set[tuple[str, str]] = set()
         seen_urls: set[str] = set()
+        consumed_endpoint_expression_ranges: set[tuple[int, int]] = set()
+        http_result_expression_ranges: dict[int, tuple[int, int]] = {}
+        selected_result_expression_ranges: dict[int, set[tuple[int, int]]] = {}
 
         # HTTP pass -- buffered so methods can be aggregated per path for method-flip hints.
         http_results = []
@@ -6052,6 +6584,7 @@ class EndpointDetector(BaseRule):
             # Safety net: a pathological single call that still exhausts the recursion
             # budget must not discard the HTTP results already collected from other calls.
             try:
+                call_results: list[RuleResult] = []
                 for result in self._check_http_call(
                     call,
                     ir,
@@ -6065,6 +6598,12 @@ class EndpointDetector(BaseRule):
                     call_info_override=call_info_override,
                 ):
                     http_results.append(result)
+                    call_results.append(result)
+                if call_results:
+                    expression_range = self._http_url_expression_range(call)
+                    if expression_range is not None:
+                        for result in call_results:
+                            http_result_expression_ranges[id(result)] = expression_range
             except RecursionError:
                 logger.debug("endpoint_http_call_recursion_skipped")
                 continue
@@ -6072,13 +6611,14 @@ class EndpointDetector(BaseRule):
         methods_by_path: dict[str, set[str]] = {}
         for result in http_results:
             methods_by_path.setdefault(self._endpoint_path(result.extracted_value), set()).add(
-                result.metadata.get("method", "GET")
+                result.metadata.get("method", _UNKNOWN_HTTP_METHOD)
             )
         # DQ-E01: preserve each distinct replayable contract for a method+URL. The identity-free
         # dynamic sentinel remains callsite-local; within that callsite, explanatory notes do not
         # create duplicate findings, but every original contract remains in the variants ledger.
         # Static exact duplicates still collapse across locations, while differing executable
         # request details remain separate findings.
+        http_result_ordinals = {id(result): index for index, result in enumerate(http_results)}
         grouped_by_key: dict[
             tuple[str, str, int | None, int | None],
             list[RuleResult],
@@ -6090,12 +6630,12 @@ class EndpointDetector(BaseRule):
                 else (None, None)
             )
             key = (
-                result.metadata.get("method", "GET"),
+                result.metadata.get("method", _UNKNOWN_HTTP_METHOD),
                 result.extracted_value,
                 *dynamic_location,
             )
             grouped_by_key.setdefault(key, []).append(result)
-        selected_results: list[tuple[str, RuleResult]] = []
+        selected_results: list[tuple[int, str, RuleResult]] = []
         for _key, variants in grouped_by_key.items():
             full_contracts: dict[str, dict[str, Any]] = {}
             variants_by_contract: dict[str, list[RuleResult]] = {}
@@ -6159,12 +6699,26 @@ class EndpointDetector(BaseRule):
                         for variant in contract_variants
                     }
                 )
-                selected_results.append((canonical, result))
-        for _, result in sorted(
+                earliest_ordinal = min(
+                    http_result_ordinals[id(variant)] for variant in contract_variants
+                )
+                selected_result_expression_ranges[id(result)] = {
+                    expression_range
+                    for variant in contract_variants
+                    for expression_range in (http_result_expression_ranges.get(id(variant)),)
+                    if expression_range is not None
+                }
+                selected_results.append((earliest_ordinal, canonical, result))
+        for _, _, result in sorted(
             selected_results,
-            key=lambda item: (item[1].line, item[1].column, item[0]),
+            key=lambda item: (item[2].line, item[2].column, item[0], item[1]),
         ):
-            seen_http_keys.add((result.metadata.get("method", "GET"), result.extracted_value))
+            consumed_endpoint_expression_ranges.update(
+                selected_result_expression_ranges.get(id(result), set())
+            )
+            seen_http_keys.add(
+                (result.metadata.get("method", _UNKNOWN_HTTP_METHOD), result.extracted_value)
+            )
             seen_urls.add(result.extracted_value)
             observed = methods_by_path.get(self._endpoint_path(result.extracted_value), set())
             flip = self._method_flip_candidates(observed)
@@ -6219,6 +6773,14 @@ class EndpointDetector(BaseRule):
 
         # Check string literals for URL patterns (suppressed if an http/ws url already emitted).
         for literal in source_view.direct_string_literals:
+            if self._literal_is_consumed_by_endpoint_expression(
+                literal,
+                consumed_endpoint_expression_ranges,
+            ):
+                continue
+            literal_key = (literal.line, literal.column, literal.value)
+            if literal_key in composed_config_literal_keys:
+                continue
             if (
                 int(literal.line or 0),
                 int(literal.column or 0),
@@ -6342,6 +6904,30 @@ class EndpointDetector(BaseRule):
             "fetch",
             "websocket_constructor",
         }
+        exact_static_numbers: set[tuple[type[Any], int | float, bool, bool]] = set()
+
+        def exact_static_number_key(
+            alternative: dict[str, Any],
+        ) -> tuple[type[Any], int | float, bool, bool] | None:
+            if alternative.keys() != {"kind", "state", "was_http", "declared"}:
+                return None
+            state = alternative.get("state")
+            if alternative.get("kind") != "static_number" or not isinstance(state, dict):
+                return None
+            if state.keys() != {"value"}:
+                return None
+            value = state.get("value")
+            if type(value) is int:
+                numeric_value: int | float = value
+            elif type(value) is float and math.isfinite(value):
+                numeric_value = value
+            else:
+                return None
+            was_http = alternative.get("was_http")
+            declared = alternative.get("declared")
+            if type(was_http) is not bool or type(declared) is not bool:
+                return None
+            return type(numeric_value), numeric_value, was_http, declared
 
         def exact_http_members(
             alternative: dict[str, Any],
@@ -6428,7 +7014,15 @@ class EndpointDetector(BaseRule):
                         )
             for alternative in self._flow_path_alternatives(binding):
                 alternative_http_members = observe(alternative)
-                if any(self._flow_states_equal(alternative, existing) for existing in alternatives):
+                static_number_key = exact_static_number_key(alternative)
+                if static_number_key is not None:
+                    if static_number_key in exact_static_numbers:
+                        continue
+                    exact_static_numbers.add(static_number_key)
+                elif any(
+                    self._flow_states_equal(alternative, existing)
+                    for existing in alternatives
+                ):
                     continue
                 if len(alternatives) < _MAX_HTTP_FLOW_PATHS:
                     alternatives.append(alternative)
@@ -6582,6 +7176,42 @@ class EndpointDetector(BaseRule):
         state = browser_global.get("state") if isinstance(browser_global, dict) else None
         return bool(isinstance(state, dict) and state.get(self._FLOW_STATIC_ATOB_GLOBAL_TAINT))
 
+    def _flow_mark_static_atob_unknown_await_normal(
+        self,
+        env: list[dict[str, dict[str, Any]]],
+    ) -> None:
+        for scope in reversed(env):
+            scope_binding = scope.get(self._FLOW_SCOPE_SLOT)
+            if not isinstance(scope_binding, dict):
+                continue
+            scope_state = scope_binding.get("state")
+            if not isinstance(scope_state, dict):
+                continue
+            scope[self._FLOW_SCOPE_SLOT] = {
+                **scope_binding,
+                "state": {
+                    **scope_state,
+                    self._FLOW_STATIC_ATOB_UNKNOWN_AWAIT_NORMAL: True,
+                },
+            }
+            return
+
+    def _flow_is_static_atob_unknown_await_normal(
+        self,
+        env: list[dict[str, dict[str, Any]]],
+    ) -> bool:
+        for scope in reversed(env):
+            scope_binding = scope.get(self._FLOW_SCOPE_SLOT)
+            scope_state = (
+                scope_binding.get("state") if isinstance(scope_binding, dict) else None
+            )
+            if isinstance(scope_state, dict):
+                return (
+                    scope_state.get(self._FLOW_STATIC_ATOB_UNKNOWN_AWAIT_NORMAL)
+                    is True
+                )
+        return False
+
     def _flow_taint_static_atob_global_authority(
         self,
         env: list[dict[str, dict[str, Any]]],
@@ -6603,6 +7233,11 @@ class EndpointDetector(BaseRule):
                 self._flow_static_atob_candidate_is_authorized(alternative, env)
                 for alternative in alternatives
             )
+        state = callee_binding.get("state")
+        if isinstance(state, dict) and state.get(
+            self._FLOW_STATIC_ATOB_MUTABLE_CAPTURE_INVALIDATED
+        ):
+            return False
         if kind in {
             "atob",
             "atob_apply",
@@ -6611,7 +7246,6 @@ class EndpointDetector(BaseRule):
             "bound_atob",
         }:
             return self._flow_static_atob_binding_is_safe(callee_binding)
-        state = callee_binding.get("state")
         if isinstance(state, dict):
             capture_proof = state.get(self._FLOW_STATIC_ATOB_CAPTURE_PROOF)
             if isinstance(capture_proof, dict) and capture_proof.get("stable") is True:
@@ -6933,18 +7567,23 @@ class EndpointDetector(BaseRule):
         self,
         settlement: str,
         value: dict[str, Any] | None = None,
+        *,
+        continuation_env: list[dict[str, dict[str, Any]]] | None = None,
     ) -> dict[str, Any]:
         """Create an occurrence-local promise settlement without exposing it publicly."""
         if settlement not in {"fulfilled", "rejected", "pending", "unknown"}:
             settlement = "unknown"
+        promise_state: dict[str, Any] = {
+            "settlement": settlement,
+            "value": (
+                value if isinstance(value, dict) else self._flow_binding("static_undefined")
+            ),
+        }
+        if continuation_env is not None:
+            promise_state[self._FLOW_PROMISE_CONTINUATION_ENV] = continuation_env
         return self._flow_binding(
             "async_promise",
-            state={
-                "settlement": settlement,
-                "value": (
-                    value if isinstance(value, dict) else self._flow_binding("static_undefined")
-                ),
-            },
+            state=promise_state,
             declared=True,
         )
 
@@ -8687,16 +9326,31 @@ class EndpointDetector(BaseRule):
             )
             if isinstance(function_node, dict):
                 callback_nodes.append(function_node)
+        summaries = [
+            self._flow_callable_write_summary(callback, flow) for callback in callback_nodes
+        ]
+        exhausted_node_ids = {
+            node_id
+            for summary in summaries
+            for node_id in summary.exhausted_callable_node_ids
+        }
+        if exhausted_node_ids:
+            flow["attempted_functions"].update(
+                name
+                for name, function_node in flow["function_nodes"].items()
+                if id(function_node) in exhausted_node_ids
+            )
         written = {
             name
             for name in candidates
             if any(
-                self._flow_callable_may_write_name(callback, name, flow)
-                for callback in callback_nodes
+                summary.unknown_free_write or name in summary.free_writes
+                for summary in summaries
             )
         }
         if written:
             self._flow_invalidate_mutable_static_atob_aliases(env, names=written)
+            self._flow_invalidate_static_atob_callable_captures(env, flow, written)
 
     def _flow_handle_eval_call(
         self,
@@ -8707,6 +9361,19 @@ class EndpointDetector(BaseRule):
         *,
         direct: bool,
     ) -> frozenset[str]:
+        raw_range = node.get("range")
+        expression_range = (
+            (raw_range[0], raw_range[1])
+            if isinstance(raw_range, (list, tuple))
+            and len(raw_range) == 2
+            and isinstance(raw_range[0], int)
+            and not isinstance(raw_range[0], bool)
+            and isinstance(raw_range[1], int)
+            and not isinstance(raw_range[1], bool)
+            else None
+        )
+        if expression_range in self._caller_neutral_eval_expression_ranges:
+            return frozenset({"normal"})
         analysis = self._flow_eval_binding_analysis(argument)
         if "normal" not in analysis.completion_outcomes:
             flow["abrupt_expression_nodes"].add(id(node))
@@ -8815,6 +9482,53 @@ class EndpointDetector(BaseRule):
         cloned = _clone_flow_graph(filtered)
         self._flow_sync_browser_global_aliases(cloned)
         return cloned
+
+    def _flow_dormant_capture_env(
+        self,
+        env: list[dict[str, dict[str, Any]]],
+        function_name: str,
+    ) -> list[dict[str, dict[str, Any]]]:
+        """Drop only uncaptured sibling declarations under exact lexical-capture proof."""
+        binding = self._flow_lookup(env, function_name)
+        state = binding.get("state")
+        capture_depth = (
+            state.get(self._FLOW_LEXICAL_CAPTURE_DEPTH) if isinstance(state, dict) else None
+        )
+        captured_names = (
+            state.get(self._FLOW_LEXICAL_CAPTURE_NAMES) if isinstance(state, dict) else None
+        )
+        capture_is_conformant = bool(
+            binding.get("kind") == "legacy_function"
+            and isinstance(state, dict)
+            and state.get(self._FLOW_LEXICAL_CAPTURE_COMPLETE) is True
+            and isinstance(capture_depth, int)
+            and not isinstance(capture_depth, bool)
+            and capture_depth == len(env)
+            and isinstance(captured_names, tuple)
+            and len(captured_names) == capture_depth
+            and all(
+                isinstance(names, frozenset)
+                and all(isinstance(name, str) for name in names)
+                for names in captured_names
+            )
+            and self._flow_lexical_capture_match_depth(state, env, capture_depth)
+            == capture_depth
+        )
+        if not capture_is_conformant:
+            return env
+
+        proven_names = cast(tuple[frozenset[str], ...], captured_names)
+        return [
+            {
+                name: candidate
+                for name, candidate in scope.items()
+                if name.startswith("\0")
+                or candidate.get("kind") != "legacy_function"
+                or candidate.get("was_http")
+                or name in proven_names[frame_index]
+            }
+            for frame_index, scope in enumerate(env)
+        ]
 
     def _flow_sync_browser_global_aliases(
         self,
@@ -9169,6 +9883,14 @@ class EndpointDetector(BaseRule):
                     right_value = self._flow_blocked_array_element()
                 if self._flow_states_equal(left_value, right_value):
                     value = _clone_flow_graph(left_value)
+                elif any(
+                    alternative.get("kind")
+                    in {"atob", "atob_apply", "atob_call", "bound_atob"}
+                    for binding in (left_value, right_value)
+                    for alternative in self._flow_path_alternatives(binding)
+                ):
+                    value = self._flow_path_union((left_value, right_value))
+                    uncertain = True
                 else:
                     value = self._flow_blocked_array_element()
                     uncertain = True
@@ -9517,6 +10239,52 @@ class EndpointDetector(BaseRule):
     @staticmethod
     def _flow_states_equal(left: Any, right: Any) -> bool:
         """Compare bounded flow state structurally without recursing through alias cycles."""
+        try:
+            builtin_equal = left == right
+        except (RecursionError, RuntimeError, TypeError, ValueError):
+            builtin_equal = None
+        if builtin_equal is False:
+            return False
+        if builtin_equal is True:
+            exact_stack: list[tuple[Any, Any]] = [(left, right)]
+            exact_seen: set[tuple[int, int]] = set()
+            exact_visited = 0
+            exact_builtin_graph = True
+            while exact_stack:
+                left_value, right_value = exact_stack.pop()
+                if left_value is right_value:
+                    continue
+                if type(left_value) is not type(right_value):
+                    return False
+                value_type = type(left_value)
+                if value_type is dict:
+                    pair = (id(left_value), id(right_value))
+                    if pair in exact_seen:
+                        continue
+                    exact_seen.add(pair)
+                    exact_visited += 1
+                    if exact_visited > _MAX_FLOW_STATE_COMPARE_NODES:
+                        return False
+                    exact_stack.extend(
+                        (left_value[key], right_value[key]) for key in left_value
+                    )
+                    continue
+                if value_type in {list, tuple}:
+                    pair = (id(left_value), id(right_value))
+                    if pair in exact_seen:
+                        continue
+                    exact_seen.add(pair)
+                    exact_visited += 1
+                    if exact_visited > _MAX_FLOW_STATE_COMPARE_NODES:
+                        return False
+                    exact_stack.extend(zip(left_value, right_value, strict=True))
+                    continue
+                if isinstance(left_value, (dict, list, tuple)):
+                    exact_builtin_graph = False
+                    break
+            if exact_builtin_graph:
+                return True
+
         stack: list[tuple[Any, Any]] = [(left, right)]
         seen: set[tuple[int, int]] = set()
         visited = 0
@@ -9557,6 +10325,8 @@ class EndpointDetector(BaseRule):
         left: dict[str, Any] | None,
         right: dict[str, Any] | None,
         state_memo: dict[tuple[str, int, int], dict[str, Any] | None],
+        *,
+        reuse_equal_left: bool = False,
     ) -> dict[str, Any]:
         """Conservative binding meet for two mutually exclusive branch exits."""
         left_binding = left or self._flow_unknown()
@@ -9570,6 +10340,8 @@ class EndpointDetector(BaseRule):
         if isinstance(memoized_binding, dict):
             return memoized_binding
         if self._flow_states_equal(left_binding, right_binding):
+            if reuse_equal_left:
+                return left_binding
             return cast(dict[str, Any], _clone_flow_graph(left_binding))
         if left_kind == "path_union" or right_kind == "path_union":
             return self._flow_path_union((left_binding, right_binding))
@@ -9612,6 +10384,8 @@ class EndpointDetector(BaseRule):
         env: list[dict[str, dict[str, Any]]],
         consequent: list[dict[str, dict[str, Any]]],
         alternate: list[dict[str, dict[str, Any]]],
+        *,
+        reuse_equal_left: bool = False,
     ) -> None:
         """Merge branch exits into ``env`` without leaking branch-local declarations."""
         state_memo: dict[tuple[str, int, int], dict[str, Any] | None] = {}
@@ -9620,6 +10394,7 @@ class EndpointDetector(BaseRule):
             consequent,
             alternate,
             state_memo,
+            reuse_equal_left=reuse_equal_left,
         )
 
     def _flow_join_envs_with_memo(
@@ -9628,6 +10403,8 @@ class EndpointDetector(BaseRule):
         consequent: list[dict[str, dict[str, Any]]],
         alternate: list[dict[str, dict[str, Any]]],
         state_memo: dict[tuple[str, int, int], dict[str, Any] | None],
+        *,
+        reuse_equal_left: bool = False,
     ) -> None:
         """Merge scopes with a caller-owned memo so a joined result can retain aliases."""
         for index, target_scope in enumerate(env):
@@ -9639,6 +10416,7 @@ class EndpointDetector(BaseRule):
                     left_scope.get(name),
                     right_scope.get(name),
                     state_memo,
+                    reuse_equal_left=reuse_equal_left,
                 )
                 if (
                     binding.get("kind") != "unknown"
@@ -9660,8 +10438,12 @@ class EndpointDetector(BaseRule):
             return
         merged = self._flow_clone_env(exits[0])
         for candidate in exits[1:]:
-            previous = self._flow_clone_env(merged)
-            self._flow_join_envs(merged, previous, candidate)
+            self._flow_join_envs(
+                merged,
+                merged,
+                candidate,
+                reuse_equal_left=True,
+            )
         replacement = self._flow_clone_env(merged)
         for index, target_scope in enumerate(env):
             target_scope.clear()
@@ -9829,9 +10611,11 @@ class EndpointDetector(BaseRule):
         exits: tuple[_FlowStatementExit, ...],
         *,
         allocations: frozenset[_FlowArrayAllocation] | None = None,
+        record_budget_exhaustion: bool = False,
     ) -> tuple[_FlowStatementExit, ...]:
         """Clone normal exits and revoke every reachable exact Array value."""
         projected: list[_FlowStatementExit] = []
+        found_reachable_array = False
         for exit in exits:
             if exit.completion != _FLOW_NORMAL:
                 projected.append(exit)
@@ -9846,6 +10630,7 @@ class EndpointDetector(BaseRule):
                 projected_env,
                 projected_value,
             )
+            found_reachable_array = found_reachable_array or bool(array_bindings)
 
             for binding in array_bindings:
                 existing_state = binding.get("state")
@@ -9871,6 +10656,12 @@ class EndpointDetector(BaseRule):
                     projected_env,
                     projected_value,
                 )
+            )
+        if record_budget_exhaustion and found_reachable_array:
+            self._record_endpoint_incomplete(
+                phase="http_provenance",
+                reason="provenance_budget_exhausted",
+                limit=_MAX_FLOW_STATE_COMPARE_NODES,
             )
         return tuple(projected)
 
@@ -9914,12 +10705,10 @@ class EndpointDetector(BaseRule):
         for exit in selected:
             allocations = self._flow_array_states_by_allocation(exit.env)
             if allocations is None:
-                self._record_endpoint_incomplete(
-                    phase="http_provenance",
-                    reason="provenance_budget_exhausted",
-                    limit=_MAX_FLOW_STATE_COMPARE_NODES,
+                return self._flow_fail_closed_array_meet_exits(
+                    exits,
+                    record_budget_exhaustion=True,
                 )
-                return self._flow_fail_closed_array_meet_exits(exits)
             allocation_maps.append(allocations)
         common_allocations = set(allocation_maps[0])
         for allocations in allocation_maps[1:]:
@@ -9954,12 +10743,10 @@ class EndpointDetector(BaseRule):
             if exit.completion == _FLOW_NORMAL:
                 allocations = self._flow_array_states_by_allocation(projected_env)
                 if allocations is None:
-                    self._record_endpoint_incomplete(
-                        phase="http_provenance",
-                        reason="provenance_budget_exhausted",
-                        limit=_MAX_FLOW_STATE_COMPARE_NODES,
+                    return self._flow_fail_closed_array_meet_exits(
+                        exits,
+                        record_budget_exhaustion=True,
                     )
-                    return self._flow_fail_closed_array_meet_exits(exits)
                 for allocation, joined_state in joined_states.items():
                     for state in allocations.get(allocation, ()):
                         state.clear()
@@ -10049,6 +10836,13 @@ class EndpointDetector(BaseRule):
                 continue
             previous = scope[name]
             candidate = dict(binding)
+            if candidate.get("kind") == "legacy_function" and previous.get("kind") in {
+                "atob",
+                "atob_apply",
+                "atob_call",
+                "bound_atob",
+            }:
+                candidate[self._FLOW_STATIC_ATOB_REPLACED_BY_CUSTOM] = True
             if previous.get("was_http"):
                 candidate["was_http"] = True
             if previous.get("declared"):
@@ -10438,6 +11232,13 @@ class EndpointDetector(BaseRule):
             "http_occurrences": [],
             "http_call_path_observations": {},
             "graphql_client_path_observations": {},
+            "http_call_activation_token": None,
+            "degraded_static_atob_validation_roots": [],
+            "degraded_static_atob_legacy_work": {},
+            "degraded_static_atob_saturated_roots": set(),
+            "degraded_static_atob_attempted_functions": {},
+            "degraded_static_atob_saturated_descendants": set(),
+            "degraded_static_atob_dormant_recovery_depth": 0,
             "graphql_calls": set(),
             "graphql_tags": set(),
             "graphql_documents": {},
@@ -10481,7 +11282,9 @@ class EndpointDetector(BaseRule):
         self._websocket_constructor_locations = frozenset(flow["websocket_calls"])
         self._websocket_constructor_names = dict(flow["websocket_calls"])
         self._websocket_constructor_confidence_caps = dict(flow["websocket_confidence_caps"])
-        self._websocket_constructor_urls = dict(flow["websocket_urls"])
+        self._websocket_constructor_urls = {
+            location: tuple(urls) for location, urls in flow["websocket_urls"].items()
+        }
         self._dead_endpoint_literal_locations = frozenset(
             flow["dead_literal_locations"] - flow["live_literal_locations"]
         )
@@ -12082,10 +12885,44 @@ class EndpointDetector(BaseRule):
         if isinstance(frames, list) and frames:
             frames[-1] = exits
 
+    def _flow_terminal_program_throw_values_equal(
+        self,
+        left: dict[str, Any] | None,
+        right: dict[str, Any] | None,
+    ) -> bool:
+        """Compare uncaught values while ignoring direct call-site protection ranges."""
+        if self._flow_states_equal(left, right):
+            return True
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            return False
+        left_state = left.get("state")
+        right_state = right.get("state")
+        if not isinstance(left_state, dict) or not isinstance(right_state, dict):
+            return False
+        normalized_left = {
+            **left,
+            "state": {
+                key: value
+                for key, value in left_state.items()
+                if key != self._FLOW_SOURCE_PROTECTION_SLOT
+            },
+        }
+        normalized_right = {
+            **right,
+            "state": {
+                key: value
+                for key, value in right_state.items()
+                if key != self._FLOW_SOURCE_PROTECTION_SLOT
+            },
+        }
+        return self._flow_states_equal(normalized_left, normalized_right)
+
     def _flow_bound_statement_exits(
         self,
         exits: Iterable[_FlowStatementExit],
         flow: dict[str, Any],
+        *,
+        reconverge_terminal_program_throws: bool = False,
     ) -> tuple[_FlowStatementExit, ...]:
         """Deduplicate paths and cap each independently mergeable completion group."""
         unique: list[_FlowStatementExit] = []
@@ -12098,6 +12935,37 @@ class EndpointDetector(BaseRule):
             ):
                 continue
             unique.append(candidate)
+        if reconverge_terminal_program_throws:
+            reconverged: list[_FlowStatementExit] = []
+            for candidate in unique:
+                matching_index = next(
+                    (
+                        index
+                        for index, existing in enumerate(reconverged)
+                        if candidate.completion == _FLOW_THROW
+                        and existing.completion == _FLOW_THROW
+                        and self._flow_terminal_program_throw_values_equal(
+                            candidate.value,
+                            existing.value,
+                        )
+                    ),
+                    None,
+                )
+                if matching_index is None:
+                    reconverged.append(candidate)
+                    continue
+                existing = reconverged[matching_index]
+                merged_env = self._flow_clone_env(existing.env)
+                self._flow_join_many_envs(
+                    merged_env,
+                    [existing.env, candidate.env],
+                )
+                reconverged[matching_index] = _FlowStatementExit(
+                    _FLOW_THROW,
+                    merged_env,
+                    existing.value,
+                )
+            unique = reconverged
         if len(unique) <= _MAX_HTTP_FLOW_PATHS:
             return tuple(unique)
 
@@ -12239,6 +13107,7 @@ class EndpointDetector(BaseRule):
         flow: dict[str, Any],
         *,
         depth: int,
+        reconverge_terminal_program_throws: bool = False,
     ) -> _FlowStatementEvaluation:
         """Execute later statements independently for every still-normal path."""
         active: tuple[_FlowStatementExit, ...] = (
@@ -12275,6 +13144,9 @@ class EndpointDetector(BaseRule):
                     for exit in self._flow_bound_statement_exits(
                         (*parked, *newly_terminal),
                         flow,
+                        reconverge_terminal_program_throws=(
+                            reconverge_terminal_program_throws
+                        ),
                     )
                     if exit.completion != _FLOW_NORMAL
                 )
@@ -12402,6 +13274,11 @@ class EndpointDetector(BaseRule):
         self._flow_join_many_envs(
             merged_env,
             [exit.env for exit in projected_normals],
+        )
+        self._flow_invalidate_static_atob_callable_captures(
+            merged_env,
+            flow,
+            projected_differences,
         )
         reconverged = [exit for exit in projected_exits if exit.completion != _FLOW_NORMAL]
         reconverged.append(_FlowStatementExit(_FLOW_NORMAL, merged_env))
@@ -13437,6 +14314,7 @@ class EndpointDetector(BaseRule):
         flow: dict[str, Any],
         *,
         depth: int,
+        reconverge_terminal_program_throws: bool = False,
     ) -> frozenset[_FlowCompletion]:
         """Compatibility projection for the canonical path-preserving statement list."""
         result = self._flow_visit_statements_result(
@@ -13444,6 +14322,7 @@ class EndpointDetector(BaseRule):
             env,
             flow,
             depth=depth,
+            reconverge_terminal_program_throws=reconverge_terminal_program_throws,
         )
         self._flow_commit_statement_exits(env, result.exits)
         self._flow_set_active_statement_exits(flow, result.exits)
@@ -13739,6 +14618,7 @@ class EndpointDetector(BaseRule):
                 env,
                 flow,
                 depth=depth + 1,
+                reconverge_terminal_program_throws=True,
             )
             processed: set[str] = set()
             while True:
@@ -13778,12 +14658,21 @@ class EndpointDetector(BaseRule):
                             depth=depth + 1,
                         )
                     else:
-                        self._flow_visit_function(
-                            function_node,
-                            self._flow_clone_env(env),
-                            flow,
-                            depth=depth + 1,
+                        dormant_depth = int(
+                            flow.get("degraded_static_atob_dormant_recovery_depth", 0)
                         )
+                        flow["degraded_static_atob_dormant_recovery_depth"] = (
+                            dormant_depth + 1
+                        )
+                        try:
+                            self._flow_visit_function(
+                                function_node,
+                                self._flow_dormant_capture_env(env, name),
+                                flow,
+                                depth=depth + 1,
+                            )
+                        finally:
+                            flow["degraded_static_atob_dormant_recovery_depth"] = dormant_depth
             for class_binding in flow["class_bindings"]:
                 if not isinstance(class_binding, dict):
                     continue
@@ -14014,7 +14903,7 @@ class EndpointDetector(BaseRule):
                                 )
                             )
                     bounded_declaration_exits = self._flow_bound_statement_exits(
-                        self._flow_meet_static_arrays(identifier_declaration_exits),
+                        self._flow_meet_static_arrays(tuple(identifier_declaration_exits)),
                         flow,
                     )
                     self._flow_commit_statement_exits(env, bounded_declaration_exits)
@@ -15603,6 +16492,29 @@ class EndpointDetector(BaseRule):
             break
         return self._flow_bound_expression_exits((*completed, *active), flow)
 
+    @staticmethod
+    def _flow_is_single_identifier_destructuring_pattern(pattern: Any) -> bool:
+        if not isinstance(pattern, dict):
+            return False
+        if pattern.get("type") == "ArrayPattern":
+            elements = list(pattern.get("elements") or [])
+            return len(elements) == 1 and isinstance(elements[0], dict) and (
+                elements[0].get("type") == "Identifier"
+            )
+        if pattern.get("type") == "ObjectPattern":
+            properties = list(pattern.get("properties") or [])
+            if len(properties) != 1 or not isinstance(properties[0], dict):
+                return False
+            prop = properties[0]
+            value = prop.get("value")
+            return (
+                prop.get("type") == "Property"
+                and not prop.get("computed")
+                and isinstance(value, dict)
+                and value.get("type") == "Identifier"
+            )
+        return False
+
     def _flow_bind_pattern(
         self,
         pattern: Any,
@@ -17187,6 +18099,11 @@ class EndpointDetector(BaseRule):
                     flow,
                     frozenset({"throw"}),
                 )
+            elif binding.get("kind") == "unknown" and binding.get("declared") is False:
+                self._flow_set_active_expression_outcomes(
+                    flow,
+                    frozenset({"normal", "throw"}),
+                )
             return binding
         if node_type == "UnaryExpression":
             operator = node.get("operator")
@@ -17462,12 +18379,18 @@ class EndpointDetector(BaseRule):
             captured_member_object: dict[str, Any] | None = None
             captured_member_name: _FlowPropertyKey | None = None
             reference_outcomes: frozenset[str] = frozenset({"normal"})
+            reference_abrupt_exits: list[_FlowExpressionExit] = []
             if left.get("type") == "MemberExpression":
-                captured_member_object, object_outcomes = self._flow_eval_ordered_child(
+                object_result = self._flow_eval_expr_result(
                     left.get("object"),
                     env,
                     flow,
                     depth=depth + 1,
+                )
+                captured_member_object = object_result.binding
+                object_outcomes = object_result.outcomes
+                reference_abrupt_exits.extend(
+                    exit for exit in object_result.exits if exit.outcome != "normal"
                 )
                 reference_outcomes = self._flow_sequence_actual_outcomes(
                     reference_outcomes,
@@ -17480,11 +18403,16 @@ class EndpointDetector(BaseRule):
                     self._flow_set_active_expression_outcomes(flow, reference_outcomes)
                     return self._flow_unknown(declared=True)
                 if left.get("computed"):
-                    property_binding, property_outcomes = self._flow_eval_ordered_child(
+                    property_result = self._flow_eval_expr_result(
                         left.get("property"),
                         env,
                         flow,
                         depth=depth + 1,
+                    )
+                    property_binding = property_result.binding
+                    property_outcomes = property_result.outcomes
+                    reference_abrupt_exits.extend(
+                        exit for exit in property_result.exits if exit.outcome != "normal"
                     )
                     reference_outcomes = self._flow_sequence_actual_outcomes(
                         reference_outcomes,
@@ -17714,6 +18642,20 @@ class EndpointDetector(BaseRule):
                     captured_name=captured_member_name,
                 )
             else:
+                normal_right_exits = tuple(
+                    exit for exit in right_exits if exit.outcome == "normal"
+                )
+                preserve_single_pattern_exits = bool(
+                    node.get("operator") == "="
+                    and reference_outcomes == frozenset({"normal"})
+                    and len(normal_right_exits) == 1
+                    and self._flow_is_single_identifier_destructuring_pattern(left)
+                )
+                if preserve_single_pattern_exits:
+                    self._flow_replace_env(right_env, normal_right_exits[0].env)
+                pre_pattern_env = (
+                    self._flow_clone_env(right_env) if preserve_single_pattern_exits else None
+                )
                 pattern_outcomes = self._flow_bind_pattern(
                     left,
                     right,
@@ -17730,6 +18672,48 @@ class EndpointDetector(BaseRule):
                     flow,
                     assignment_outcomes,
                 )
+                if (
+                    preserve_single_pattern_exits
+                    and isinstance(pre_pattern_env, list)
+                    and "throw" in pattern_outcomes
+                ):
+                    pattern_exits = [
+                        _FlowExpressionExit(
+                            exit.outcome,
+                            dict(exit.binding),
+                            self._flow_clone_env(exit.env),
+                            exit.receiver,
+                        )
+                        for exit in right_exits
+                        if exit.outcome != "normal"
+                    ]
+                    if "normal" in pattern_outcomes:
+                        pattern_exits.append(
+                            _FlowExpressionExit(
+                                "normal",
+                                dict(right),
+                                self._flow_clone_env(right_env),
+                            )
+                        )
+                    pattern_exits.append(
+                        _FlowExpressionExit(
+                            "throw",
+                            self._flow_unknown(declared=True),
+                            pre_pattern_env,
+                        )
+                    )
+                    if left.get("type") == "ArrayPattern":
+                        pattern_exits.append(
+                            _FlowExpressionExit(
+                                "throw",
+                                self._flow_unknown(declared=True),
+                                self._flow_clone_env(right_env),
+                            )
+                        )
+                    self._flow_set_active_expression_exits(
+                        flow,
+                        self._flow_bound_expression_exits(pattern_exits, flow),
+                    )
             if logical_assignment_unknown and isinstance(short_circuit_env, list):
                 taken_binding = dict(right)
                 logical_exits = [
@@ -17769,6 +18753,31 @@ class EndpointDetector(BaseRule):
                     right_env,
                 )
                 right = self._flow_join_binding(previous, right, {})
+            elif reference_abrupt_exits:
+                assignment_exits = [
+                    *reference_abrupt_exits,
+                    *(
+                        _FlowExpressionExit(
+                            exit.outcome,
+                            (
+                                dict(right)
+                                if exit.outcome == "normal"
+                                else dict(exit.binding)
+                            ),
+                            (
+                                self._flow_clone_env(right_env)
+                                if exit.outcome == "normal"
+                                else self._flow_clone_env(exit.env)
+                            ),
+                            exit.receiver if exit.outcome != "normal" else None,
+                        )
+                        for exit in right_exits
+                    ),
+                ]
+                self._flow_set_active_expression_exits(
+                    flow,
+                    self._flow_bound_expression_exits(assignment_exits, flow),
+                )
             return right
         if node_type == "UpdateExpression":
             argument = node.get("argument") or {}
@@ -18177,11 +19186,16 @@ class EndpointDetector(BaseRule):
                         }
                         normal_values.append(unresolved)
                         for outcome in ("normal", "throw", "suspend"):
+                            outcome_env = self._flow_clone_env(awaited_exit.env)
+                            if outcome == "normal":
+                                self._flow_mark_static_atob_unknown_await_normal(
+                                    outcome_env
+                                )
                             await_exits.append(
                                 _FlowExpressionExit(
                                     outcome,
                                     dict(unresolved),
-                                    self._flow_clone_env(awaited_exit.env),
+                                    outcome_env,
                                 )
                             )
                     else:
@@ -18361,24 +19375,74 @@ class EndpointDetector(BaseRule):
                     ),
                 )
                 return branch_result.binding
+            validation_roots = flow.get("degraded_static_atob_validation_roots")
+            attempted_by_root = flow.get("degraded_static_atob_attempted_functions")
+            if isinstance(validation_roots, list) and isinstance(attempted_by_root, dict):
+                for branch_name in ("consequent", "alternate"):
+                    branch = node.get(branch_name)
+                    branch_callee = (
+                        branch.get("callee")
+                        if isinstance(branch, dict)
+                        and branch.get("type") == "CallExpression"
+                        else None
+                    )
+                    if not (
+                        isinstance(branch_callee, dict)
+                        and branch_callee.get("type") == "Identifier"
+                    ):
+                        continue
+                    callee_name = branch_callee.get("name")
+                    if not isinstance(callee_name, str) or not callee_name:
+                        continue
+                    branch_binding = self._flow_lookup(env, callee_name)
+                    branch_state = branch_binding.get("state")
+                    function_name = (
+                        branch_state.get("function_name")
+                        if branch_binding.get("kind") == "legacy_function"
+                        and isinstance(branch_state, dict)
+                        else None
+                    )
+                    if not isinstance(function_name, str) or not function_name:
+                        continue
+                    self._flow_mark_invocation_attempt(branch_binding, flow)
+                    for root in validation_roots:
+                        if not (
+                            isinstance(root, tuple)
+                            and len(root) == 2
+                            and all(type(offset) is int for offset in root)
+                        ):
+                            continue
+                        root_attempts = attempted_by_root.setdefault(root, set())
+                        if isinstance(root_attempts, set):
+                            root_attempts.add(function_name)
             consequent_env = self._flow_clone_env(env)
             alternate_env = self._flow_clone_env(env)
-            consequent_result = self._flow_eval_expr_result(
-                node.get("consequent"),
-                consequent_env,
-                flow,
-                depth=depth + 1,
+            previous_activation_token = flow.get("http_call_activation_token")
+            conditional_activation_token = (
+                previous_activation_token
+                if isinstance(previous_activation_token, _FlowLexicalScopeToken)
+                else _FlowLexicalScopeToken()
             )
-            consequent = consequent_result.binding
-            consequent_outcomes = consequent_result.outcomes
-            alternate_result = self._flow_eval_expr_result(
-                node.get("alternate"),
-                alternate_env,
-                flow,
-                depth=depth + 1,
-            )
-            alternate = alternate_result.binding
-            alternate_outcomes = alternate_result.outcomes
+            flow["http_call_activation_token"] = conditional_activation_token
+            try:
+                consequent_result = self._flow_eval_expr_result(
+                    node.get("consequent"),
+                    consequent_env,
+                    flow,
+                    depth=depth + 1,
+                )
+                consequent = consequent_result.binding
+                consequent_outcomes = consequent_result.outcomes
+                alternate_result = self._flow_eval_expr_result(
+                    node.get("alternate"),
+                    alternate_env,
+                    flow,
+                    depth=depth + 1,
+                )
+                alternate = alternate_result.binding
+                alternate_outcomes = alternate_result.outcomes
+            finally:
+                flow["http_call_activation_token"] = previous_activation_token
             normal_exits: list[list[dict[str, dict[str, Any]]]] = []
             if "normal" in consequent_outcomes:
                 normal_exits.append(consequent_env)
@@ -19121,6 +20185,10 @@ class EndpointDetector(BaseRule):
             method_state[self._FLOW_STATIC_ATOB_AUTHORITY_SAFE] = bool(
                 self._flow_static_atob_binding_is_safe(object_binding)
                 and not self._flow_static_atob_global_is_tainted(env)
+                and not (
+                    isinstance(state, dict)
+                    and state.get(self._FLOW_STATIC_ATOB_PROXY_GET_UNTRUSTED) is True
+                )
             )
             if member == "apply":
                 return self._flow_binding(
@@ -19475,7 +20543,16 @@ class EndpointDetector(BaseRule):
             isinstance(state, dict)
             and state.get(self._FLOW_STATIC_ATOB_MUTABLE_CAPTURE_INVALIDATED)
         )
-        if mutable_capture_invalidated and "normal" in outcomes:
+        replaced_static_atob_passthrough = bool(
+            callee_binding.get(self._FLOW_STATIC_ATOB_REPLACED_BY_CUSTOM) is True
+            and binding.get("kind") == "static_string"
+            and any(
+                argument.get("kind") == "static_string"
+                and self._flow_static_value(argument) == self._flow_static_value(binding)
+                for argument in argument_bindings
+            )
+        )
+        if (mutable_capture_invalidated or replaced_static_atob_passthrough) and "normal" in outcomes:
             binding = {
                 **self._flow_unknown(declared=True),
                 "block_flat_resolution": True,
@@ -19553,6 +20630,47 @@ class EndpointDetector(BaseRule):
                 "legacy_resolvable": True,
             }
         is_async = bool(function_spec.get("async"))
+
+        validation_roots = flow.get("degraded_static_atob_validation_roots")
+        if isinstance(validation_roots, list) and validation_roots:
+            active_roots = tuple(
+                dict.fromkeys(
+                    root
+                    for root in validation_roots
+                    if isinstance(root, tuple)
+                    and len(root) == 2
+                    and all(type(offset) is int for offset in root)
+                )
+            )
+            work_by_root = flow.get("degraded_static_atob_legacy_work")
+            saturated_roots = flow.get("degraded_static_atob_saturated_roots")
+            if isinstance(work_by_root, dict) and isinstance(saturated_roots, set):
+                saturated_root = next(
+                    (
+                        root
+                        for root in active_roots
+                        if root in saturated_roots
+                        or int(work_by_root.get(root, 0)) >= _MAX_HTTP_FLOW_PATHS
+                    ),
+                    None,
+                )
+                if saturated_root is not None:
+                    saturated_roots.add(saturated_root)
+                    attempted_by_root = flow.get(
+                        "degraded_static_atob_attempted_functions"
+                    )
+                    saturated_descendants = flow.get(
+                        "degraded_static_atob_saturated_descendants"
+                    )
+                    if isinstance(attempted_by_root, dict) and isinstance(
+                        saturated_descendants, set
+                    ):
+                        root_attempts = attempted_by_root.get(saturated_root)
+                        if isinstance(root_attempts, set):
+                            saturated_descendants.update(root_attempts)
+                    raise _FlowDegradedStaticAtobWorkSaturated(saturated_root)
+                for root in active_roots:
+                    work_by_root[root] = int(work_by_root.get(root, 0)) + 1
 
         stack = flow.setdefault("legacy_call_stack", [])
         flow["invoked_functions"].add(function_name)
@@ -20114,6 +21232,9 @@ class EndpointDetector(BaseRule):
 
         stack.append(function_name)
         flow["stats"]["helper_evaluations"] += 1
+        previous_activation_token = flow.get("http_call_activation_token")
+        if not isinstance(previous_activation_token, _FlowLexicalScopeToken):
+            flow["http_call_activation_token"] = self._flow_frame_scope_token(helper_env[-1])
         try:
             body = function_spec.get("body")
             if is_async:
@@ -20156,6 +21277,7 @@ class EndpointDetector(BaseRule):
                     )
                 )
         finally:
+            flow["http_call_activation_token"] = previous_activation_token
             stack.pop()
 
         if isinstance(bound_this, dict):
@@ -22495,6 +23617,22 @@ class EndpointDetector(BaseRule):
             value if isinstance(value, dict) else None,
         )
 
+    def _flow_promise_continuation_env(
+        self,
+        promise: dict[str, Any],
+    ) -> list[dict[str, dict[str, Any]]] | None:
+        state = promise.get("state")
+        candidate = (
+            state.get(self._FLOW_PROMISE_CONTINUATION_ENV)
+            if isinstance(state, dict)
+            else None
+        )
+        if not isinstance(candidate, list) or not all(
+            isinstance(scope, dict) for scope in candidate
+        ):
+            return None
+        return cast(list[dict[str, dict[str, Any]]], candidate)
+
     def _flow_construct_promise(
         self,
         executor: dict[str, Any] | None,
@@ -22554,8 +23692,16 @@ class EndpointDetector(BaseRule):
         """Evaluate one reaction callback and apply Promise resolution assimilation."""
         if callback.get("kind") != "legacy_function":
             if self._flow_binding_is_definitely_noncallable(callback):
-                return self._flow_promise("fulfilled", value)
-            return self._flow_promise("unknown")
+                return self._flow_promise("fulfilled", value, continuation_env=env)
+            return self._flow_promise("unknown", continuation_env=env)
+        mutable_atob_aliases = {
+            name
+            for scope in env
+            for name, binding in scope.items()
+            if not name.startswith("\0")
+            and binding.get(self._FLOW_STATIC_ATOB_CAPTURE_STABILITY) != "const"
+            and self._flow_static_atob_binding_is_safe(binding)
+        }
         evaluation = self._flow_eval_legacy_function_call_result(
             callback,
             [self._flow_binding_node(value, None)],
@@ -22564,6 +23710,17 @@ class EndpointDetector(BaseRule):
             flow,
             depth=depth + 1,
         )
+        changed_atob_aliases = {
+            name
+            for name in mutable_atob_aliases
+            if not self._flow_static_atob_binding_is_safe(self._flow_lookup(env, name))
+        }
+        if changed_atob_aliases:
+            self._flow_invalidate_static_atob_callable_captures(
+                env,
+                flow,
+                changed_atob_aliases,
+            )
         settlements: list[tuple[str, dict[str, Any]]] = []
         for exit in evaluation.exits:
             if exit.outcome == "throw":
@@ -22585,12 +23742,13 @@ class EndpointDetector(BaseRule):
             else:
                 settlements.append(("fulfilled", exit.binding))
         if not settlements:
-            return self._flow_promise("pending")
+            return self._flow_promise("pending", continuation_env=env)
         kinds = {settlement for settlement, _binding in settlements}
         values = [binding for _settlement, binding in settlements]
         return self._flow_promise(
             kinds.pop() if len(kinds) == 1 else "unknown",
             self._flow_path_union(values),
+            continuation_env=env,
         )
 
     def _flow_eval_promise_reaction(
@@ -22607,6 +23765,8 @@ class EndpointDetector(BaseRule):
         operation = state.get("operation") if isinstance(state, dict) else None
         if not isinstance(promise, dict) or operation not in {"then", "catch", "finally"}:
             return self._flow_promise("unknown")
+        carried_env = self._flow_promise_continuation_env(promise)
+        reaction_env = self._flow_clone_env(carried_env if carried_env is not None else env)
         settlement, settled_value = self._flow_promise_parts(promise)
         value = (
             settled_value if isinstance(settled_value, dict) else self._flow_unknown(declared=True)
@@ -22627,27 +23787,40 @@ class EndpointDetector(BaseRule):
                 if isinstance(callback, dict):
                     self._flow_mark_invocation_attempt(callback, flow)
                     self._flow_block_unreached_invocation_body(callback, flow)
-            return self._flow_promise("pending", value)
+            return self._flow_promise("pending", value, continuation_env=reaction_env)
 
         if operation == "finally":
             callback = on_fulfilled
             if not isinstance(callback, dict) or self._flow_binding_is_definitely_noncallable(
                 callback
             ):
-                return promise
+                return self._flow_promise(
+                    settlement,
+                    value,
+                    continuation_env=reaction_env,
+                )
             callback_result = self._flow_callback_promise(
                 callback,
                 self._flow_binding("static_undefined"),
-                env,
+                reaction_env,
                 flow,
                 depth=depth + 1,
             )
             callback_settlement, callback_value = self._flow_promise_parts(callback_result)
+            callback_env = self._flow_promise_continuation_env(callback_result) or reaction_env
             if callback_settlement == "fulfilled":
-                return promise
+                return self._flow_promise(
+                    settlement,
+                    value,
+                    continuation_env=callback_env,
+                )
             if callback_settlement == "rejected":
-                return self._flow_promise("rejected", callback_value)
-            return self._flow_promise("unknown", value)
+                return self._flow_promise(
+                    "rejected",
+                    callback_value,
+                    continuation_env=callback_env,
+                )
+            return self._flow_promise("unknown", value, continuation_env=callback_env)
 
         if settlement == "fulfilled":
             if isinstance(on_rejected, dict):
@@ -22657,11 +23830,15 @@ class EndpointDetector(BaseRule):
             if not isinstance(callback, dict) or self._flow_binding_is_definitely_noncallable(
                 callback
             ):
-                return promise
+                return self._flow_promise(
+                    "fulfilled",
+                    value,
+                    continuation_env=reaction_env,
+                )
             return self._flow_callback_promise(
                 callback,
                 value,
-                env,
+                reaction_env,
                 flow,
                 depth=depth + 1,
             )
@@ -22673,11 +23850,15 @@ class EndpointDetector(BaseRule):
             if not isinstance(callback, dict) or self._flow_binding_is_definitely_noncallable(
                 callback
             ):
-                return promise
+                return self._flow_promise(
+                    "rejected",
+                    value,
+                    continuation_env=reaction_env,
+                )
             return self._flow_callback_promise(
                 callback,
                 value,
-                env,
+                reaction_env,
                 flow,
                 depth=depth + 1,
             )
@@ -22691,22 +23872,31 @@ class EndpointDetector(BaseRule):
                     self._flow_callback_promise(
                         callback,
                         value,
-                        self._flow_clone_env(env),
+                        self._flow_clone_env(reaction_env),
                         flow,
                         depth=depth + 1,
                     )
                 )
         if not possible_results:
-            return self._flow_promise("unknown", value)
+            return self._flow_promise("unknown", value, continuation_env=reaction_env)
         possible_values = [
             candidate_value
             for candidate in possible_results
             for _candidate_settlement, candidate_value in [self._flow_promise_parts(candidate)]
             if isinstance(candidate_value, dict)
         ]
+        possible_envs = [
+            carried
+            for candidate in possible_results
+            for carried in [self._flow_promise_continuation_env(candidate)]
+            if carried is not None
+        ]
+        joined_env = self._flow_clone_env(reaction_env)
+        self._flow_join_many_envs(joined_env, [reaction_env, *possible_envs])
         return self._flow_promise(
             "unknown",
             self._flow_path_union(possible_values) if possible_values else value,
+            continuation_env=joined_env,
         )
 
     def _flow_generator_operations(
@@ -23152,6 +24342,7 @@ class EndpointDetector(BaseRule):
         bound_receiver_locked = False
         opaque_apply_arguments = False
         wrapper_unknown_alternative = False
+        atob_bearing_path_union = False
 
         def finalize_optional_environment(
             *,
@@ -23518,6 +24709,11 @@ class EndpointDetector(BaseRule):
         if callee_binding.get("kind") == "path_union":
             union_state = callee_binding.get("state")
             union_alternatives = self._flow_path_alternatives(callee_binding)
+            atob_bearing_path_union = any(
+                alternative.get("kind")
+                in {"atob", "atob_apply", "atob_call", "bound_atob"}
+                for alternative in union_alternatives
+            )
             http_alternatives = tuple(
                 alternative
                 for alternative in union_alternatives
@@ -23803,7 +24999,35 @@ class EndpointDetector(BaseRule):
                 )
             self._flow_set_active_expression_outcomes(flow, barrier_outcomes)
             return self._flow_unknown(declared=True)
-        if self._flow_binding_is_definitely_noncallable(callee_binding):
+        expression_range = self._exact_node_range(node)
+        candidate_static_atob_result = (
+            self._static_atob_values.get(expression_range) if expression_range is not None else None
+        )
+        exact_static_atob_result = (
+            candidate_static_atob_result
+            if isinstance(candidate_static_atob_result, str)
+            and expression_range in self._accepted_static_atob_expression_ranges
+            and not (
+                isinstance(callee_state, dict)
+                and callee_state.get(self._FLOW_STATIC_ATOB_MUTABLE_CAPTURE_INVALIDATED)
+            )
+            else None
+        )
+        callee_definitely_noncallable = self._flow_binding_is_definitely_noncallable(
+            callee_binding
+        )
+        if callee_definitely_noncallable and isinstance(exact_static_atob_result, str):
+            exact_projection_outcomes = set(call_prefix_outcomes) - {"normal"}
+            exact_projection_outcomes.update({"normal", "throw"})
+            self._flow_set_active_expression_outcomes(
+                flow,
+                frozenset(exact_projection_outcomes),
+            )
+            return self._flow_static_atob_string(
+                exact_static_atob_result,
+                expression_range,
+            )
+        if callee_definitely_noncallable:
             if callee_binding.get("kind") == "static_undefined":
                 self._flow_observe_opaque_http_call_path(node, flow)
             self._flow_block_unreached_invocation_body(callee_binding, flow)
@@ -23931,22 +25155,59 @@ class EndpointDetector(BaseRule):
                 ]
                 alternative_envs.extend(normal_envs or [conditional_env])
             self._flow_join_many_envs(env, alternative_envs)
-        expression_range = self._exact_node_range(node)
-        candidate_static_atob_result = (
-            self._static_atob_values.get(expression_range) if expression_range is not None else None
-        )
-        static_atob_result = (
-            candidate_static_atob_result
-            if isinstance(candidate_static_atob_result, str)
-            and self._flow_static_atob_candidate_is_authorized(callee_binding, env)
-            else None
-        )
+        atob_call_kind = callee_kind in {
+            "atob",
+            "atob_apply",
+            "atob_call",
+            "bound_atob",
+        }
         blocked_atob_origin = (
             expression_range in self._blocked_atob_expression_ranges
             if expression_range is not None
             else False
         )
-
+        degraded_direct_static_atob_authorized = bool(
+            callee_kind == "atob"
+            and isinstance(candidate_static_atob_result, str)
+            and expression_range is not None
+            and expression_range in self._degraded_static_atob_expression_ranges
+            and not blocked_atob_origin
+            and not (
+                isinstance(callee_state, dict)
+                and (
+                    callee_state.get(self._FLOW_STATIC_ATOB_MUTABLE_CAPTURE_INVALIDATED)
+                    or callee_state.get(self._FLOW_STATIC_ATOB_PROXY_TARGET)
+                )
+            )
+        )
+        static_atob_authorized = bool(
+            degraded_direct_static_atob_authorized
+            or exact_static_atob_result is not None
+            or (
+                (isinstance(candidate_static_atob_result, str) or atob_call_kind)
+                and self._flow_static_atob_candidate_is_authorized(callee_binding, env)
+            )
+        )
+        static_atob_result = (
+            candidate_static_atob_result
+            if isinstance(candidate_static_atob_result, str)
+            and (exact_static_atob_result is not None or static_atob_authorized)
+            else None
+        )
+        exact_atob_argument = (
+            self._flow_static_value(argument_bindings[0])
+            if callee_kind == "atob" and argument_bindings
+            else None
+        )
+        contextual_static_atob_result = (
+            self._static_atob_contextual_values.get(
+                (expression_range, exact_atob_argument),
+            )
+            if expression_range is not None
+            and isinstance(exact_atob_argument, str)
+            and static_atob_authorized
+            else None
+        )
         if callee_kind == "eval_bind":
             return self._flow_binding(
                 "bound_eval",
@@ -24199,13 +25460,60 @@ class EndpointDetector(BaseRule):
             if settlement == "fulfilled":
                 return continuation_value
             return self._flow_unknown(declared=True)
-        if callee_kind in {"atob", "atob_apply", "atob_call", "bound_atob"}:
-            if isinstance(static_atob_result, str):
-                return self._flow_static_atob_string(static_atob_result, expression_range)
+        if callee_kind == "atob" and contextual_static_atob_result is not None:
+            decoded_value, source_ranges = contextual_static_atob_result
+            return self._flow_static_string(
+                decoded_value,
+                source_protection_ranges=source_ranges,
+            )
+        if (
+            isinstance(exact_static_atob_result, str)
+            and callee_kind != "legacy_function"
+        ):
+            return self._flow_static_atob_string(exact_static_atob_result, expression_range)
+        if (
+            callee_kind == "atob"
+            and isinstance(callee_state, dict)
+            and callee_state.get(self._FLOW_STATIC_ATOB_PROXY_TARGET) is True
+        ):
             return {
                 **self._flow_unknown(declared=True),
                 "block_flat_resolution": True,
-                **({"suppress_endpoint": True} if blocked_atob_origin else {}),
+            }
+        if atob_bearing_path_union:
+            return {
+                **self._flow_unknown(declared=True),
+                "block_flat_resolution": True,
+                "suppress_endpoint": True,
+            }
+        if atob_call_kind:
+            if isinstance(static_atob_result, str):
+                return self._flow_static_atob_string(static_atob_result, expression_range)
+            unknown_await_normal_atob_fallback = bool(
+                callee_kind == "atob"
+                and not isinstance(candidate_static_atob_result, str)
+                and self._flow_is_static_atob_unknown_await_normal(env)
+                and not blocked_atob_origin
+                and not (
+                    isinstance(callee_state, dict)
+                    and (
+                        callee_state.get(self._FLOW_STATIC_ATOB_MUTABLE_CAPTURE_INVALIDATED)
+                        or callee_state.get(self._FLOW_STATIC_ATOB_PROXY_TARGET)
+                    )
+                )
+            )
+            return {
+                **self._flow_unknown(declared=True),
+                "block_flat_resolution": True,
+                **(
+                    {"suppress_endpoint": True}
+                    if blocked_atob_origin
+                    or (
+                        not static_atob_authorized
+                        and not unknown_await_normal_atob_fallback
+                    )
+                    else {self._FLOW_STATIC_ATOB_UNPUBLISHED_RESULT: True}
+                ),
             }
         if callee_kind == "atob_bind":
             atob_bind_state = callee_binding.get("state")
@@ -24558,7 +25866,6 @@ class EndpointDetector(BaseRule):
                 # suppressed here.
                 self._flow_block_subtree_http_calls(node, flow)
         if callee_kind == "legacy_function":
-            self._flow_observe_non_http_call_path(node, flow)
             callee_state = callee_binding.get("state")
             callee_state = callee_state if isinstance(callee_state, dict) else {}
             function_name = callee_state.get("function_name")
@@ -24570,6 +25877,7 @@ class EndpointDetector(BaseRule):
             if callee_state.get("generator") or (
                 isinstance(function_spec, dict) and function_spec.get("generator")
             ):
+                self._flow_observe_non_http_call_path(node, flow)
                 if isinstance(function_name, str) and function_name:
                     flow["invoked_functions"].add(function_name)
                 prepared_result = self._flow_eval_legacy_function_call_result(
@@ -24637,15 +25945,182 @@ class EndpointDetector(BaseRule):
                     },
                     declared=True,
                 )
-            legacy_evaluation = self._flow_eval_legacy_function_call_result(
-                callee_binding,
-                arguments,
-                argument_bindings,
-                env,
-                flow,
-                depth=depth + 1,
+            saturated_descendants = flow.get(
+                "degraded_static_atob_saturated_descendants"
             )
+            if (
+                int(flow.get("degraded_static_atob_dormant_recovery_depth", 0)) > 0
+                and isinstance(function_name, str)
+                and isinstance(saturated_descendants, set)
+                and function_name in saturated_descendants
+            ):
+                return {
+                    **self._flow_unknown(declared=True),
+                    "block_flat_resolution": True,
+                }
+            degraded_validation_root = (
+                expression_range
+                if expression_range is not None
+                and expression_range
+                in getattr(self, "_degraded_static_atob_expression_ranges", ())
+                else None
+            )
+            saturated_roots = flow.get("degraded_static_atob_saturated_roots")
+            fail_closed_degraded_result = {
+                **self._flow_unknown(declared=True),
+                "block_flat_resolution": True,
+                "suppress_endpoint": True,
+            }
+            if (
+                degraded_validation_root is not None
+                and isinstance(saturated_roots, set)
+                and degraded_validation_root in saturated_roots
+            ):
+                if optional_normal_alternative:
+                    finalize_optional_environment(
+                        taken_normal=True,
+                        taken_outcomes=frozenset(ordinary_call_outcomes),
+                        taken_binding=fail_closed_degraded_result,
+                    )
+                return fail_closed_degraded_result
+
+            validation_env = env
+            original_flow_collections: dict[str, Any] | None = None
+            original_xhr_records: dict[int, dict[str, Any]] | None = None
+            original_xhr_counter = 0
+            validation_roots = flow.get("degraded_static_atob_validation_roots")
+            if degraded_validation_root is not None and isinstance(validation_roots, list):
+                transaction_keys = (
+                    "call_info",
+                    "http_occurrences",
+                    "http_call_path_observations",
+                    "graphql_client_path_observations",
+                    "graphql_calls",
+                    "graphql_tags",
+                    "graphql_documents",
+                    "websocket_calls",
+                    "websocket_confidence_caps",
+                    "websocket_urls",
+                    "dead_literal_locations",
+                    "live_literal_locations",
+                )
+                original_flow_collections = {key: flow[key] for key in transaction_keys}
+                original_xhr_records = self._flow_xhr_occurrence_records
+                original_xhr_counter = self._flow_xhr_occurrence_counter
+                transaction = _clone_flow_graph(
+                    {
+                        "env": env,
+                        "flow": original_flow_collections,
+                        "xhr_records": original_xhr_records,
+                    }
+                )
+                validation_env = cast(
+                    list[dict[str, dict[str, Any]]],
+                    transaction["env"],
+                )
+                staged_flow = cast(dict[str, Any], transaction["flow"])
+                for key in (
+                    "graphql_calls",
+                    "graphql_tags",
+                    "dead_literal_locations",
+                    "live_literal_locations",
+                ):
+                    staged_flow[key] = set(original_flow_collections[key])
+                for key, value in staged_flow.items():
+                    flow[key] = value
+                self._flow_xhr_occurrence_records = cast(
+                    dict[int, dict[str, Any]],
+                    transaction["xhr_records"],
+                )
+                validation_roots.append(degraded_validation_root)
+
+            legacy_evaluation: _FlowExpressionEvaluation | None = None
+            saturation_for_root = False
+            try:
+                self._flow_observe_non_http_call_path(node, flow)
+                legacy_evaluation = self._flow_eval_legacy_function_call_result(
+                    callee_binding,
+                    arguments,
+                    argument_bindings,
+                    validation_env,
+                    flow,
+                    depth=depth + 1,
+                )
+            except _FlowDegradedStaticAtobWorkSaturated as saturation:
+                if saturation.root != degraded_validation_root:
+                    if original_flow_collections is not None:
+                        flow.update(original_flow_collections)
+                        self._flow_xhr_occurrence_records = cast(
+                            dict[int, dict[str, Any]],
+                            original_xhr_records,
+                        )
+                        self._flow_xhr_occurrence_counter = original_xhr_counter
+                    raise
+                saturation_for_root = True
+            except BaseException:
+                if original_flow_collections is not None:
+                    flow.update(original_flow_collections)
+                    self._flow_xhr_occurrence_records = cast(
+                        dict[int, dict[str, Any]],
+                        original_xhr_records,
+                    )
+                    self._flow_xhr_occurrence_counter = original_xhr_counter
+                raise
+            finally:
+                if degraded_validation_root is not None and isinstance(validation_roots, list):
+                    if validation_roots and validation_roots[-1] == degraded_validation_root:
+                        validation_roots.pop()
+
+            saturated_roots = flow.get("degraded_static_atob_saturated_roots")
+            if (
+                degraded_validation_root is not None
+                and isinstance(saturated_roots, set)
+                and (saturation_for_root or degraded_validation_root in saturated_roots)
+            ):
+                if original_flow_collections is not None:
+                    flow.update(original_flow_collections)
+                    self._flow_xhr_occurrence_records = cast(
+                        dict[int, dict[str, Any]],
+                        original_xhr_records,
+                    )
+                    self._flow_xhr_occurrence_counter = original_xhr_counter
+                if optional_normal_alternative:
+                    finalize_optional_environment(
+                        taken_normal=True,
+                        taken_outcomes=frozenset(ordinary_call_outcomes),
+                        taken_binding=fail_closed_degraded_result,
+                    )
+                return fail_closed_degraded_result
+            if validation_env is not env:
+                self._flow_replace_env(env, validation_env)
+            assert legacy_evaluation is not None
             legacy_result = legacy_evaluation.binding
+            lexical_capture_depth = callee_state.get(self._FLOW_LEXICAL_CAPTURE_DEPTH)
+            if (
+                not isinstance(static_atob_result, str)
+                and legacy_result.get(self._FLOW_STATIC_ATOB_UNPUBLISHED_RESULT) is True
+                and isinstance(lexical_capture_depth, int)
+                and not isinstance(lexical_capture_depth, bool)
+                and lexical_capture_depth > 1
+            ):
+                legacy_result = {**legacy_result, "suppress_endpoint": True}
+                legacy_evaluation = _FlowExpressionEvaluation(
+                    legacy_result,
+                    legacy_evaluation.outcomes,
+                    tuple(
+                        _FlowExpressionExit(
+                            exit.outcome,
+                            (
+                                {**exit.binding, "suppress_endpoint": True}
+                                if exit.outcome == "normal"
+                                else exit.binding
+                            ),
+                            exit.env,
+                            exit.receiver,
+                        )
+                        for exit in legacy_evaluation.exits
+                    ),
+                )
             helper_call_outcomes = self._flow_sequence_actual_outcomes(
                 call_prefix_outcomes,
                 legacy_evaluation.outcomes,
@@ -24673,10 +26148,19 @@ class EndpointDetector(BaseRule):
                 return {
                     **self._flow_unknown(declared=True),
                     "block_flat_resolution": True,
-                    "suppress_endpoint": True,
                 }
+            if legacy_result.get("block_flat_resolution") or legacy_result.get(
+                "suppress_endpoint"
+            ):
+                return legacy_result
+            validated_static_atob_result = (
+                candidate_static_atob_result
+                if degraded_validation_root is not None
+                and isinstance(candidate_static_atob_result, str)
+                else static_atob_result
+            )
             if (
-                isinstance(static_atob_result, str)
+                isinstance(validated_static_atob_result, str)
                 and expression_range in getattr(self, "_degraded_static_atob_expression_ranges", ())
                 and legacy_result.get("kind") == "path_union"
             ):
@@ -24684,8 +26168,8 @@ class EndpointDetector(BaseRule):
                 # takes it. Preserve the occurrence-local alternatives so fetch remains dynamic.
                 return legacy_result
             return (
-                self._flow_static_atob_string(static_atob_result, expression_range)
-                if isinstance(static_atob_result, str)
+                self._flow_static_atob_string(validated_static_atob_result, expression_range)
+                if isinstance(validated_static_atob_result, str)
                 else legacy_result
             )
         if callee_kind == "unknown":
@@ -24707,7 +26191,6 @@ class EndpointDetector(BaseRule):
                 return {
                     **self._flow_unknown(declared=True),
                     "block_flat_resolution": True,
-                    "suppress_endpoint": True,
                 }
         if isinstance(static_atob_result, str):
             if optional_normal_alternative:
@@ -25225,6 +26708,7 @@ class EndpointDetector(BaseRule):
             "class_constructor",
             "graphql_client_constructor",
             "promise_constructor",
+            "proxy_constructor",
             "request_constructor",
             "url_constructor",
             "websocket_constructor",
@@ -25568,6 +27052,45 @@ class EndpointDetector(BaseRule):
                 argument_bindings,
                 flow,
             )
+        elif kind == "proxy_constructor":
+            target = argument_bindings[0] if argument_bindings else self._flow_unknown()
+            handler = argument_bindings[1] if len(argument_bindings) > 1 else self._flow_unknown()
+            if target.get("kind") == "atob":
+                target_state = target.get("state")
+                proxy_state = (
+                    cast(dict[str, Any], _clone_flow_graph(target_state))
+                    if isinstance(target_state, dict)
+                    else {}
+                )
+                handler_state = handler.get("state")
+                property_bindings = (
+                    handler_state.get("evaluated_property_bindings")
+                    if isinstance(handler_state, dict)
+                    else None
+                )
+                get_binding = (
+                    property_bindings.get("get")
+                    if isinstance(property_bindings, dict)
+                    else None
+                )
+                get_untrusted = bool(
+                    handler.get("kind") != "static_object"
+                    or not isinstance(handler_state, dict)
+                    or handler_state.get("uncertain_properties")
+                    or (
+                        isinstance(get_binding, dict)
+                        and get_binding.get("kind")
+                        not in {"missing", "static_null", "static_undefined"}
+                    )
+                )
+                proxy_state[self._FLOW_STATIC_ATOB_PROXY_TARGET] = True
+                proxy_state[self._FLOW_STATIC_ATOB_PROXY_GET_UNTRUSTED] = get_untrusted
+                result = self._flow_binding("atob", state=proxy_state, declared=True)
+            else:
+                result = self._flow_unknown(
+                    was_http=bool(target.get("was_http")),
+                    declared=True,
+                )
         elif kind == "promise_constructor":
             result = self._flow_construct_promise(
                 argument_bindings[0] if argument_bindings else None,
@@ -25621,7 +27144,16 @@ class EndpointDetector(BaseRule):
                 self._flow_static_value(argument_bindings[0]) if argument_bindings else None
             )
             if isinstance(static_url, str):
-                flow["websocket_urls"][location] = static_url
+                urls = flow["websocket_urls"].setdefault(location, [])
+                if static_url not in urls:
+                    if len(urls) < _MAX_WEBSOCKET_URL_VARIANTS_PER_LOCATION:
+                        urls.append(static_url)
+                    else:
+                        self._record_endpoint_incomplete(
+                            phase="http_provenance",
+                            reason="websocket_url_variant_budget_exhausted",
+                            limit=_MAX_WEBSOCKET_URL_VARIANTS_PER_LOCATION,
+                        )
             if conditional_websocket_transport:
                 flow["websocket_confidence_caps"][location] = "medium"
             result = self._flow_binding(
@@ -26487,7 +28019,7 @@ class EndpointDetector(BaseRule):
     ) -> None:
         start = (node.get("loc") or {}).get("start") or {}
         key = (int(start.get("line") or 0), int(start.get("column") or 0))
-        identity = self._flow_http_call_identity(node)
+        identity = self._flow_http_call_identity(node, flow)
         observations = flow["http_call_path_observations"].setdefault(
             identity,
             {
@@ -26560,12 +28092,28 @@ class EndpointDetector(BaseRule):
     def _flow_http_call_identity(
         self,
         node: dict[str, Any],
-    ) -> tuple[str, int, int] | tuple[str, int]:
-        """Identify one exact call expression independently of nested start coordinates."""
+        flow: dict[str, Any],
+    ) -> tuple[
+        tuple[str, int, int] | tuple[str, int],
+        _FlowLexicalScopeToken | None,
+    ]:
+        """Identify one exact call expression within its current helper activation."""
         node_range = self._exact_node_range(node)
         if node_range is not None:
-            return ("range", node_range[0], node_range[1])
-        return ("node", id(node))
+            syntax_identity: tuple[str, int, int] | tuple[str, int] = (
+                "range",
+                node_range[0],
+                node_range[1],
+            )
+        else:
+            syntax_identity = ("node", id(node))
+        activation_token = flow.get("http_call_activation_token")
+        return (
+            syntax_identity,
+            activation_token
+            if isinstance(activation_token, _FlowLexicalScopeToken)
+            else None,
+        )
 
     def _flow_meet_same_kind_axios_call_details(
         self,
@@ -26645,7 +28193,7 @@ class EndpointDetector(BaseRule):
         flow: dict[str, Any],
     ) -> None:
         """Record an executed custom call path at one syntax location."""
-        identity = self._flow_http_call_identity(node)
+        identity = self._flow_http_call_identity(node, flow)
         observations = flow["http_call_path_observations"].setdefault(
             identity,
             {
@@ -26677,7 +28225,7 @@ class EndpointDetector(BaseRule):
         flow: dict[str, Any],
     ) -> None:
         """Revoke confirmed transport authority when one completing path is opaque."""
-        identity = self._flow_http_call_identity(node)
+        identity = self._flow_http_call_identity(node, flow)
         observations = flow["http_call_path_observations"].setdefault(
             identity,
             {
@@ -26740,7 +28288,7 @@ class EndpointDetector(BaseRule):
             int(start.get("line") or 0),
             int(start.get("column") or 0),
         )
-        identity = self._flow_http_call_identity(node)
+        identity = self._flow_http_call_identity(node, flow)
         observations = flow["graphql_client_path_observations"].setdefault(
             identity,
             {"client": False, "non_http": False, "opaque": False},
@@ -28170,63 +29718,68 @@ class EndpointDetector(BaseRule):
             ):
                 continue
 
-            url = getattr(
+            urls = getattr(
                 self,
                 "_websocket_constructor_urls",
                 {},
-            ).get(location)
-            if not isinstance(url, str):
-                url = self._resolve_string_expr(
+            ).get(location, ())
+            if not urls:
+                fallback_url = self._resolve_string_expr(
                     arguments[0],
                     constants,
                     bool_constants,
                     function_returns,
                     allow_placeholders=True,
                 )
-            if not url or url == _BLOCKED_STRING or not self._looks_like_url(url):
-                continue
-            url = redact_url_query_values(url)
+                urls = (fallback_url,) if isinstance(fallback_url, str) else ()
 
-            parsed = urlsplit(
-                url
-                if url.startswith(("http://", "https://", "ws://", "wss://"))
-                else f"https://host{url}"
-            )
-            confidence = Confidence.HIGH if "${" not in url else Confidence.MEDIUM
-            confidence_cap = getattr(
-                self,
-                "_websocket_constructor_confidence_caps",
-                {},
-            ).get(location)
-            if confidence_cap == "medium":
-                confidence = min(
-                    confidence,
-                    Confidence.MEDIUM,
-                    key=self._confidence_rank,
+            for url in urls:
+                if not isinstance(url, str):
+                    continue
+                if not url or url == _BLOCKED_STRING or not self._looks_like_url(url):
+                    continue
+                url = redact_url_query_values(url)
+
+                parsed = urlsplit(
+                    url
+                    if url.startswith(("http://", "https://", "ws://", "wss://"))
+                    else f"https://host{url}"
                 )
+                confidence = Confidence.HIGH if "${" not in url else Confidence.MEDIUM
+                confidence_cap = getattr(
+                    self,
+                    "_websocket_constructor_confidence_caps",
+                    {},
+                ).get(location)
+                if confidence_cap == "medium":
+                    confidence = min(
+                        confidence,
+                        Confidence.MEDIUM,
+                        key=self._confidence_rank,
+                    )
 
-            yield RuleResult(
-                rule_id=self.id,
-                category=self.category,
-                severity=Severity.INFO,
-                confidence=confidence,
-                title=f"WebSocket Endpoint: {url[:50]}",
-                description=f"WebSocket connection to {url}",
-                extracted_value=url,
-                value_type="websocket_url",
-                line=start.get("line", 0),
-                column=start.get("column", 0),
-                ast_node_type="NewExpression",
-                tags=["websocket"],
-                metadata={
-                    "protocol": parsed.scheme or "relative",
-                    "function": getattr(
-                        self,
-                        "_websocket_constructor_names",
-                        {},
-                    ).get(location, "WebSocket"),
-                },
-            )
+                yield RuleResult(
+                    rule_id=self.id,
+                    category=self.category,
+                    severity=Severity.INFO,
+                    confidence=confidence,
+                    title=f"WebSocket Endpoint: {url[:50]}",
+                    description=f"WebSocket connection to {url}",
+                    extracted_value=url,
+                    value_type="websocket_url",
+                    line=start.get("line", 0),
+                    column=start.get("column", 0),
+                    ast_node_type="NewExpression",
+                    tags=["websocket"],
+                    metadata={
+                        "protocol": parsed.scheme or "relative",
+                        "function": getattr(
+                            self,
+                            "_websocket_constructor_names",
+                            {},
+                        ).get(location, "WebSocket"),
+                    },
+                )
 
     def _extract_url_from_args(
         self,
@@ -28599,7 +30152,7 @@ class EndpointDetector(BaseRule):
         )
         if value:
             return value.upper()
-        return "GET"
+        return _UNKNOWN_HTTP_METHOD
 
     def _resolve_string_expr(self, *args: Any, **kwargs: Any) -> str:
         """Compatibility wrapper around the tagged string resolver."""
@@ -28682,6 +30235,60 @@ class EndpointDetector(BaseRule):
             if isinstance(name, str) and name:
                 return f"${{{name[:80]}}}"
         return "${...}"
+
+    def _build_structured_endpoint_template_ir(
+        self,
+        node: dict[str, Any],
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        function_returns: dict[str, dict[str, Any]],
+        *,
+        method_state: str,
+    ) -> Any:
+        """Consume this detector's resolver without changing legacy endpoint emission."""
+        from bundleInspector.core.endpoint_structured_ir import (
+            EndpointExpressionResolution,
+            EndpointHoleResolutionState,
+            EndpointSourceSpan,
+            build_structured_endpoint_template_ir,
+        )
+
+        def resolve_expression(expression: dict[str, Any]) -> EndpointExpressionResolution:
+            resolved = self._resolve_string_expr_result(
+                expression,
+                constants,
+                bool_constants,
+                function_returns,
+                allow_placeholders=False,
+            )
+            try:
+                state = EndpointHoleResolutionState(resolved.status)
+            except ValueError:
+                state = EndpointHoleResolutionState.UNRESOLVED
+            return EndpointExpressionResolution(
+                state=state,
+                value=resolved.value if state is EndpointHoleResolutionState.RESOLVED else None,
+            )
+
+        def describe_expression(expression: dict[str, Any]) -> str:
+            return self._dynamic_expr_placeholder(expression)
+
+        def bind_expression(
+            expression: dict[str, Any],
+            source_span: EndpointSourceSpan,
+        ) -> str:
+            path = self._extract_member_path(expression)
+            if path and len(path) <= 184 and "\r" not in path and "\n" not in path:
+                return f"lexical:{path}"
+            return f"ast-range:{source_span.start}:{source_span.end}"
+
+        return build_structured_endpoint_template_ir(
+            template_node=node,
+            method_state=method_state,
+            resolve_expression=resolve_expression,
+            describe_expression=describe_expression,
+            bind_expression=bind_expression,
+        )
 
     def _resolve_string_expr_inner(
         self,
@@ -32037,6 +33644,52 @@ class EndpointDetector(BaseRule):
 
         return False
 
+    def _resolved_composed_config_literal_keys(
+        self,
+        ast: dict[str, Any],
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        function_returns: dict[str, dict[str, Any]],
+    ) -> frozenset[tuple[int, int, str]]:
+        """Return config-family literals proven to be direct pieces of a longer static path."""
+        keys: set[tuple[int, int, str]] = set()
+        for node in self._iter_nodes(ast):
+            if node.get("type") != "BinaryExpression" or node.get("operator") != "+":
+                continue
+            config_literals = [
+                operand
+                for operand in (node.get("left"), node.get("right"))
+                if isinstance(operand, dict)
+                and operand.get("type") == "Literal"
+                and isinstance(operand.get("value"), str)
+                and re.match(
+                    self._CONFIG_FAMILY_API_PATTERN,
+                    operand["value"],
+                    re.IGNORECASE,
+                )
+            ]
+            if not config_literals:
+                continue
+            resolved = self._resolve_string_expr(
+                node,
+                constants,
+                bool_constants,
+                function_returns,
+                allow_placeholders=False,
+            )
+            if not resolved or not self._looks_like_url(resolved):
+                continue
+            for literal in config_literals:
+                value = literal["value"]
+                if resolved == value:
+                    continue
+                start = (literal.get("loc") or {}).get("start") or {}
+                line = start.get("line")
+                column = start.get("column")
+                if type(line) is int and type(column) is int:
+                    keys.add((line, column, value))
+        return frozenset(keys)
+
     def _is_static_asset_url(self, value: str) -> bool:
         """Return True for obvious frontend asset URLs that are not endpoints."""
         parsed = urlsplit(
@@ -32062,6 +33715,109 @@ class EndpointDetector(BaseRule):
         }
         return order.get(value, 0)
 
+    @staticmethod
+    def _endpoint_object_property_name(prop: dict[str, Any]) -> str | None:
+        """Return one statically named object property without resolving bindings."""
+        if prop.get("type") != "Property":
+            return None
+        key = prop.get("key")
+        if not isinstance(key, dict):
+            return None
+        name = key.get("name")
+        if isinstance(name, str) and name and not prop.get("computed"):
+            return name
+        value = key.get("value")
+        return value if isinstance(value, str) and value else None
+
+    def _http_url_expression_range(self, call: FunctionCall) -> tuple[int, int] | None:
+        """Use the existing call AST to identify the one URL expression consumed by HTTP emit."""
+        arguments = call.arguments
+        if not arguments:
+            return None
+        argument_index = 1 if call.name.lower() == "open" and len(arguments) > 1 else 0
+        node = arguments[argument_index]
+        if not isinstance(node, dict):
+            return None
+
+        # Unwrap only syntax whose URL slot is defined by the platform/library call shape. This is
+        # deliberately not a second evaluator: value resolution remains owned by _check_http_call.
+        for _ in range(3):
+            node_type = node.get("type")
+            if node_type == "NewExpression" and (node.get("callee") or {}).get("name") in {
+                "Request",
+                "URL",
+            }:
+                nested_arguments = node.get("arguments") or []
+                if not nested_arguments or not isinstance(nested_arguments[0], dict):
+                    return None
+                node = nested_arguments[0]
+                continue
+            if node_type == "ObjectExpression":
+                url_node = next(
+                    (
+                        prop.get("value")
+                        for prop in node.get("properties") or []
+                        if isinstance(prop, dict)
+                        and self._endpoint_object_property_name(prop)
+                        in {"url", "uri", "endpoint", "path"}
+                        and isinstance(prop.get("value"), dict)
+                    ),
+                    None,
+                )
+                if not isinstance(url_node, dict):
+                    return None
+                node = url_node
+                continue
+            break
+
+        source_range = node.get("range")
+        if (
+            not isinstance(source_range, list)
+            or len(source_range) != 2
+            or type(source_range[0]) is not int
+            or type(source_range[1]) is not int
+            or source_range[0] < 0
+            or source_range[1] <= source_range[0]
+        ):
+            return None
+        return source_range[0], source_range[1]
+
+    @staticmethod
+    def _literal_is_consumed_by_endpoint_expression(
+        literal: StringLiteral,
+        expression_ranges: set[tuple[int, int]],
+    ) -> bool:
+        """Match parser-owned source coordinates; missing coordinates preserve legacy emission."""
+        start = literal.source_start
+        end = literal.source_end
+        if type(start) is not int or type(end) is not int:
+            return False
+        return any(outer_start <= start < end <= outer_end for outer_start, outer_end in expression_ranges)
+
+    def _object_expression_has_only_static_properties(self, node: dict[str, Any]) -> bool:
+        """Return whether a direct object has no spread or dynamic computed property."""
+        if node.get("type") != "ObjectExpression":
+            return False
+        for prop in node.get("properties") or []:
+            if not isinstance(prop, dict):
+                return False
+            name = self._endpoint_object_property_name(prop)
+            if name is None:
+                return False
+        return True
+
+    def _object_expression_proves_no_method_override(self, node: dict[str, Any]) -> bool:
+        """Prove a direct options object cannot hide a method override."""
+        if not self._object_expression_has_only_static_properties(node):
+            return False
+        for prop in node.get("properties") or []:
+            if not isinstance(prop, dict):
+                return False
+            name = self._endpoint_object_property_name(prop)
+            if name is None or name.lower() == "method":
+                return False
+        return True
+
     def _extract_method(
         self,
         call: FunctionCall,
@@ -32073,7 +33829,7 @@ class EndpointDetector(BaseRule):
         resolved_arg_object: dict[str, Any] | None = None,
         config_override: Any | None = None,
     ) -> str:
-        """Extract HTTP method from call."""
+        """Extract an exact HTTP method or retain the closed UNKNOWN sentinel."""
         name_lower = str(call.name).lower()
 
         # Method in function name (exact match only)
@@ -32085,8 +33841,10 @@ class EndpointDetector(BaseRule):
             if isinstance(method_value, str) and method_value:
                 return method_value.upper()
 
-        # Check options object for method
+        # Check options object for method. A default is proven only for a direct options object
+        # whose keys are all static and which has no spread/computed method override.
         if isinstance(config_override, dict) or len(call.arguments) > 1:
+            raw_options = call.arguments[1] if len(call.arguments) > 1 else config_override
             options = self._resolve_config_node(
                 config_override if isinstance(config_override, dict) else call.arguments[1]
             )
@@ -32099,6 +33857,10 @@ class EndpointDetector(BaseRule):
                         literal_key = key_node.get("value")
                         key_name = literal_key if isinstance(literal_key, str) else ""
                     if key_name.lower() == "method":
+                        if not isinstance(
+                            raw_options, dict
+                        ) or not self._object_expression_has_only_static_properties(raw_options):
+                            return _UNKNOWN_HTTP_METHOD
                         # Resolve literal verbs and constant/identifier-bound verbs alike.
                         return self._resolve_http_method_expr(
                             prop.get("value", {}),
@@ -32106,6 +33868,13 @@ class EndpointDetector(BaseRule):
                             bool_constants,
                             function_returns,
                         )
+                if (
+                    (is_fetch or is_axios)
+                    and isinstance(raw_options, dict)
+                    and self._object_expression_proves_no_method_override(raw_options)
+                ):
+                    return "GET"
+                return _UNKNOWN_HTTP_METHOD
             else:
                 resolved_options = self._resolve_object_expr(
                     options,
@@ -32117,6 +33886,7 @@ class EndpointDetector(BaseRule):
                 method_value = resolved_options.get("method")
                 if isinstance(method_value, str) and method_value:
                     return method_value.upper()
+                return _UNKNOWN_HTTP_METHOD
 
         # fetch(new Request(url, {method:'DELETE'})): the verb lives in the Request init, but the
         # fetch call has a SINGLE argument (the NewExpression), so it was falling through to GET
@@ -32129,7 +33899,11 @@ class EndpointDetector(BaseRule):
                 and (first.get("callee") or {}).get("name") == "Request"
             ):
                 new_args = first.get("arguments") or []
-                init = new_args[1] if len(new_args) > 1 and isinstance(new_args[1], dict) else {}
+                if len(new_args) == 1:
+                    return "GET"
+                init = new_args[1] if len(new_args) > 1 and isinstance(new_args[1], dict) else None
+                if not isinstance(init, dict):
+                    return _UNKNOWN_HTTP_METHOD
                 if init.get("type") == "ObjectExpression":
                     for prop in init.get("properties", []):
                         key_node = prop.get("key", {})
@@ -32144,8 +33918,22 @@ class EndpointDetector(BaseRule):
                                 bool_constants,
                                 function_returns,
                             )
+                    if self._object_expression_proves_no_method_override(init):
+                        return "GET"
+                return _UNKNOWN_HTTP_METHOD
 
-        return "GET"
+        if is_axios and call.arguments and isinstance(call.arguments[0], dict):
+            first = call.arguments[0]
+            if first.get("type") == "ObjectExpression":
+                if self._object_expression_proves_no_method_override(first):
+                    return "GET"
+                return _UNKNOWN_HTTP_METHOD
+
+        # Fetch and axios have documented GET defaults only when their configuration slot is
+        # absent. Generic request/wrapper names have no such proof and remain UNKNOWN.
+        if is_fetch or is_axios:
+            return "GET"
+        return _UNKNOWN_HTTP_METHOD
 
     def _check_url_pattern(
         self,

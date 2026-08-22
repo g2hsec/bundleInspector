@@ -425,6 +425,11 @@ class ContextFilter:
 
             # ENDPOINT: drop only api_path fragments already covered by a resolved endpoint.
             if category == Category.ENDPOINT:
+                if (
+                    finding.rule_id == "endpoint-detector"
+                    and finding.id in route_inventory_component_config_ids
+                ):
+                    continue
                 if finding.value_type == "api_path" and self._is_redundant_api_path(
                     finding, endpoint_paths
                 ):
@@ -436,13 +441,6 @@ class ContextFilter:
             if category in (Category.DOMAIN, Category.DEBUG):
                 self._apply_doc_downgrade(finding, source_content)
                 filtered.append(finding)
-                continue
-
-            if (
-                category is Category.FLAG
-                and finding.value_type == "config_endpoint"
-                and finding.id in route_inventory_component_config_ids
-            ):
                 continue
 
             # FLAG / other non-secret categories: unchanged.

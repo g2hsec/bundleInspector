@@ -123,3 +123,5 @@ const routes121=[{path:"/app/routes/121",component:Page121}];
 const routes122=[{path:"/app/routes/122",component:Page122}];
 const routes123=[{path:"/app/routes/123",component:Page123}];
 const routes124=[{path:"/app/routes/124",component:Page124}];
+const Pages={Admin:"/catalog/object/admin",Settings:"/catalog/object/settings"};
+const PATHS=Object.freeze({Audit:"/catalog/frozen/audit",Billing:"/catalog/frozen/billing"});

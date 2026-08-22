@@ -498,3 +498,7 @@ const staticAsset496 = "/assets/icons/icon-496.svg";
 const staticAsset497 = "/assets/icons/icon-497.svg";
 const staticAsset498 = "/assets/icons/icon-498.svg";
 const staticAsset499 = "/assets/icons/icon-499.svg";
+atob.call=()=>'/not-api';fetch(atob.call(null,"L2FwaS9jb3JwdXMvZW5jb2RlZC9jYWxsLW11dGF0ZWQ="));
+atob.bind=()=>()=>'/not-api';const mutatedBoundAtob=atob.bind(null);fetch(mutatedBoundAtob("L2FwaS9jb3JwdXMvZW5jb2RlZC9iaW5kLW11dGF0ZWQ="));
+const values=[atob("L2FwaS9jb3JwdXMvZW5jb2RlZC9zdGFsZS1hcnJheQ==")];values[0]='/assets/not-api.js';fetch(values[0]);
+eval?.("var atob=value=>value");fetch(atob?.("L2FwaS9jb3JwdXMvZW5jb2RlZC9ldmFsLW9wdGlvbmFsLXBvaXNvbg=="));

@@ -609,6 +609,9 @@ class AssetAnalyzer:
         findings: list[Finding],
     ) -> None:
         """Attach IR and runtime context metadata used by correlators/reporters."""
+        if not findings:
+            return
+
         # Initialize every projection before building it, but never publish these defaults as if
         # enrichment completed. A RecursionError is re-raised to the shared analysis boundary,
         # which preserves findings and emits the explicit `asset_enrichment` incomplete event.

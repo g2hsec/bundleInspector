@@ -13,12 +13,14 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Literal
 from urllib.parse import parse_qsl
 
 from bundleInspector.core.url_utils import safe_urlsplit as urlsplit
 from bundleInspector.parser.js_string_codec import (
     AST_SOURCE_COORDINATE_METADATA_KEY,
+    AST_SOURCE_SHA256_METADATA_KEY,
     authoritative_ast_source_coordinate_space,
 )
 from bundleInspector.parser.static_intrinsics import decode_browser_atob
@@ -38,13 +40,432 @@ from bundleInspector.storage.models import (
 )
 
 MAX_SEMANTIC_AST_NODES = 100_000
+MAX_SEMANTIC_EVAL_SOURCE_LENGTH = 100_000
 MAX_SEMANTIC_RESOLVE_DEPTH = 48
 MAX_SEMANTIC_CALL_DEPTH = 16
+MAX_SEMANTIC_PARAMETER_CONTEXTS = 4_096
 MAX_SEMANTIC_WRITES_PER_TARGET = 4_096
 MAX_SEMANTIC_EVIDENCE = 4_096
 MAX_SEMANTIC_PUBLIC_FACTS = 4_096
 MAX_SEMANTIC_SUBJECT_LENGTH = 16_384
 MAX_SEMANTIC_RELATION_WORK = 2_000_000
+
+
+class SafeStringRole(str, Enum):
+    """AST-proven public roles that cannot own a secret value at that occurrence."""
+
+    HTTP_TARGET_PATH = "http_target_path"
+    QUERY_PARAMETER_NAME = "query_parameter_name"
+    ENUM_OR_STATUS_VALUE = "enum_or_status_value"
+    CRYPTO_ALPHABET = "crypto_alphabet"
+    BABEL_INSTANCE_FIELD_NAME = "babel_instance_field_name"
+
+
+_SAFE_HTTP_METHODS = frozenset({"delete", "get", "head", "options", "patch", "post", "put"})
+_SAFE_HTTP_FUNCTIONS = frozenset({"ajax", "axios", "fetch", "request"})
+_SAFE_HTTP_RECEIVER_NAMES = frozenset(
+    {
+        "api",
+        "client",
+        "http",
+        "httpclient",
+        "https",
+        "network",
+        "request",
+        "requester",
+        "rest",
+        "restclient",
+        "transport",
+    }
+)
+_SAFE_QUERY_PARAMETER_METHODS = frozenset(
+    {
+        "addqueryparam",
+        "addqueryparameter",
+        "queryparam",
+        "queryparameter",
+        "setqueryparam",
+        "setqueryparameter",
+        "withqueryparam",
+        "withqueryparameter",
+    }
+)
+_SAFE_STATUS_WORDS = frozenset(
+    {
+        "action",
+        "enum",
+        "event",
+        "filter",
+        "kind",
+        "mode",
+        "phase",
+        "reason",
+        "result",
+        "stage",
+        "state",
+        "status",
+        "type",
+    }
+)
+_SAFE_HEX_ALPHABETS = frozenset({"0123456789ABCDEF", "0123456789abcdef"})
+_SAFE_IDENTIFIER = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
+_SAFE_ENUM_CONSTANT = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
+_SAFE_SEPARATED_STATUS = re.compile(
+    r"^(?:[A-Za-z][A-Za-z0-9]*)(?:[_:.-][A-Za-z0-9]+)+$"
+)
+
+
+def _safe_literal_key(node: Any) -> tuple[int, int, str] | None:
+    if not isinstance(node, dict) or node.get("type") != "Literal":
+        return None
+    value = node.get("value")
+    start = (node.get("loc") or {}).get("start")
+    if not isinstance(value, str) or not isinstance(start, dict):
+        return None
+    line = start.get("line")
+    column = start.get("column")
+    if type(line) is not int or line <= 0 or type(column) is not int or column < 0:
+        return None
+    return line, column, value
+
+
+def _safe_static_path(node: Any) -> tuple[str, ...]:
+    if not isinstance(node, dict):
+        return ()
+    node_type = node.get("type")
+    if node_type == "Identifier":
+        name = node.get("name")
+        return (name,) if isinstance(name, str) and name else ()
+    if node_type == "ThisExpression":
+        return ("this",)
+    if node_type in {"ChainExpression", "TSNonNullExpression"}:
+        return _safe_static_path(node.get("expression"))
+    if node_type == "SequenceExpression":
+        expressions = node.get("expressions")
+        return _safe_static_path(expressions[-1]) if isinstance(expressions, list) and expressions else ()
+    if node_type != "MemberExpression":
+        return ()
+    owner = _safe_static_path(node.get("object"))
+    prop = node.get("property")
+    if not owner or not isinstance(prop, dict):
+        return ()
+    if not node.get("computed") and prop.get("type") == "Identifier":
+        name = prop.get("name")
+    elif prop.get("type") == "Literal" and isinstance(prop.get("value"), str):
+        name = prop.get("value")
+    else:
+        return ()
+    return (*owner, name) if isinstance(name, str) and name else ()
+
+
+def _safe_name_words(name: str) -> tuple[str, ...]:
+    separated = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name)
+    return tuple(word.casefold() for word in re.split(r"[^A-Za-z0-9]+", separated) if word)
+
+
+def _safe_is_credential_name(name: str | None) -> bool:
+    return bool(
+        isinstance(name, str)
+        and name
+        and credential_slot_for_name(name, location="property") is not None
+    )
+
+
+def _safe_is_status_name(name: str | None) -> bool:
+    if not isinstance(name, str) or not name or _safe_is_credential_name(name):
+        return False
+    return bool(set(_safe_name_words(name)) & _SAFE_STATUS_WORDS)
+
+
+def _safe_property_name(node: Any) -> str | None:
+    if not isinstance(node, dict):
+        return None
+    if node.get("type") == "Identifier":
+        name = node.get("name")
+        return name if isinstance(name, str) else None
+    if node.get("type") == "Literal" and isinstance(node.get("value"), str):
+        return node["value"]
+    return None
+
+
+def _safe_is_http_target(value: str) -> bool:
+    if re.match(r"^https?://[^\s]+$", value, re.IGNORECASE):
+        return True
+    if not value or any(character.isspace() for character in value):
+        return False
+    if value.startswith(("javascript:", "data:")):
+        return False
+    return "/" in value and not value.startswith(("./../", "../"))
+
+
+def _safe_is_http_base_expression(node: Any) -> bool:
+    path = _safe_static_path(node)
+    if not path:
+        return False
+    words = set(_safe_name_words(path[-1]))
+    compact = "".join(_safe_name_words(path[-1]))
+    return bool(
+        words & {"api", "base", "endpoint", "host", "origin", "url"}
+        or compact.endswith(("apiurl", "baseurl", "endpointurl", "serviceurl"))
+    )
+
+
+def _safe_http_target_argument(call: dict[str, Any]) -> dict[str, Any] | None:
+    arguments = call.get("arguments")
+    path = _safe_static_path(call.get("callee"))
+    if not isinstance(arguments, list) or not arguments or not path:
+        return None
+    terminal = path[-1].casefold()
+    receiver_words = {
+        word
+        for component in path[:-1]
+        for word in _safe_name_words(component)
+    }
+    candidate: Any = None
+    if terminal in _SAFE_HTTP_FUNCTIONS:
+        candidate = arguments[0]
+    elif terminal in _SAFE_HTTP_METHODS and len(path) > 1 and (
+        receiver_words & _SAFE_HTTP_RECEIVER_NAMES
+        or any(component.casefold().endswith(("apiclient", "httpclient", "restclient")) for component in path[:-1])
+    ):
+        candidate = arguments[0]
+    elif (
+        terminal in _SAFE_HTTP_METHODS
+        and len(path) == 1
+        and len(arguments) >= 2
+        and _safe_is_http_base_expression(arguments[0])
+    ):
+        candidate = arguments[1]
+    key = _safe_literal_key(candidate)
+    return candidate if key is not None and _safe_is_http_target(key[2]) else None
+
+
+def _safe_is_void_zero(node: Any) -> bool:
+    return bool(
+        isinstance(node, dict)
+        and node.get("type") == "UnaryExpression"
+        and node.get("operator") == "void"
+        and isinstance(node.get("argument"), dict)
+        and node["argument"].get("type") == "Literal"
+        and node["argument"].get("value") == 0
+    )
+
+
+def _safe_looks_like_enum_table(properties: list[Any]) -> bool:
+    if len(properties) < 2:
+        return False
+    for prop in properties:
+        if not isinstance(prop, dict) or prop.get("type") != "Property" or prop.get("computed"):
+            return False
+        key_name = _safe_property_name(prop.get("key"))
+        literal_key = _safe_literal_key(prop.get("value"))
+        if (
+            not key_name
+            or _SAFE_ENUM_CONSTANT.fullmatch(key_name) is None
+            or literal_key is None
+            or (
+                _SAFE_ENUM_CONSTANT.fullmatch(literal_key[2]) is None
+                and _SAFE_SEPARATED_STATUS.fullmatch(literal_key[2]) is None
+            )
+        ):
+            return False
+    return True
+
+
+def collect_safe_string_roles(
+    ir: IntermediateRepresentation,
+    context: AnalysisContext,
+) -> dict[tuple[int, int, str], SafeStringRole]:
+    """Return fail-closed, occurrence-scoped safe roles for one source-bound AST.
+
+    Returned values are ephemeral detector evidence. Callers must retain only aggregate counters,
+    never the literal-bearing mapping itself.
+    """
+
+    root = ir.raw_ast
+    source = context.source_content
+    if (
+        not isinstance(root, dict)
+        or not source
+        or context.file_hash != ir.file_hash
+        or authoritative_ast_source_coordinate_space(root) is None
+        or root.get(AST_SOURCE_SHA256_METADATA_KEY)
+        != hashlib.sha256(source.encode("utf-8")).hexdigest()
+    ):
+        return {}
+
+    nodes: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    pending: list[dict[str, Any]] = [root]
+    while pending:
+        node = pending.pop()
+        node_id = id(node)
+        if node_id in seen:
+            continue
+        seen.add(node_id)
+        nodes.append(node)
+        if len(nodes) > MAX_SEMANTIC_AST_NODES:
+            return {}
+        for value in node.values():
+            if isinstance(value, dict):
+                pending.append(value)
+            elif isinstance(value, list):
+                pending.extend(item for item in value if isinstance(item, dict))
+
+    roles: dict[tuple[int, int, str], SafeStringRole] = {}
+
+    def mark(node: Any, role: SafeStringRole) -> None:
+        key = _safe_literal_key(node)
+        if key is not None:
+            roles.setdefault(key, role)
+
+    indexed_identifiers = {
+        path[0]
+        for node in nodes
+        if node.get("type") == "MemberExpression" and node.get("computed")
+        for path in (_safe_static_path(node.get("object")),)
+        if len(path) == 1
+    }
+
+    for node in nodes:
+        node_type = node.get("type")
+
+        if node_type == "CallExpression":
+            arguments = node.get("arguments")
+            callee = node.get("callee")
+            callee_path = _safe_static_path(callee)
+            terminal = callee_path[-1] if callee_path else ""
+            if not terminal and isinstance(callee, dict) and callee.get("type") == "MemberExpression":
+                terminal = _safe_property_name(callee.get("property")) or ""
+
+            http_target = _safe_http_target_argument(node)
+            if http_target is not None:
+                mark(http_target, SafeStringRole.HTTP_TARGET_PATH)
+
+            normalized_terminal = re.sub(r"[^a-z]", "", terminal.casefold())
+            if (
+                normalized_terminal in _SAFE_QUERY_PARAMETER_METHODS
+                and isinstance(arguments, list)
+                and arguments
+            ):
+                mark(arguments[0], SafeStringRole.QUERY_PARAMETER_NAME)
+
+            if (
+                terminal.casefold() == "split"
+                and isinstance(arguments, list)
+                and len(arguments) == 1
+                and _safe_literal_key(arguments[0]) is not None
+                and _safe_literal_key(arguments[0])[2] == ""
+                and isinstance(callee, dict)
+            ):
+                alphabet_node = callee.get("object")
+                alphabet_key = _safe_literal_key(alphabet_node)
+                if alphabet_key is not None and alphabet_key[2] in _SAFE_HEX_ALPHABETS:
+                    mark(alphabet_node, SafeStringRole.CRYPTO_ALPHABET)
+
+            if isinstance(arguments, list) and len(arguments) == 3:
+                receiver, field_name, initial_value = arguments
+                field_key = _safe_literal_key(field_name)
+                helper_name = terminal.lstrip("_").casefold()
+                is_babel_shape = bool(
+                    isinstance(receiver, dict)
+                    and receiver.get("type") == "ThisExpression"
+                    and field_key is not None
+                    and _SAFE_IDENTIFIER.fullmatch(field_key[2]) is not None
+                    and _safe_is_void_zero(initial_value)
+                    and (
+                        helper_name == "defineproperty"
+                        or (
+                            field_key[2].startswith(("_", "$"))
+                            and bool(callee_path)
+                        )
+                    )
+                )
+                if is_babel_shape:
+                    mark(field_name, SafeStringRole.BABEL_INSTANCE_FIELD_NAME)
+
+        elif node_type == "VariableDeclarator":
+            identifier = node.get("id")
+            name = identifier.get("name") if isinstance(identifier, dict) else None
+            init = node.get("init")
+            literal_key = _safe_literal_key(init)
+            if (
+                isinstance(name, str)
+                and literal_key is not None
+                and literal_key[2] in _SAFE_HEX_ALPHABETS
+                and not _safe_is_credential_name(name)
+                and (
+                    name in indexed_identifiers
+                    or bool(set(_safe_name_words(name)) & {"alphabet", "char", "digit", "hex", "radix", "table"})
+                )
+            ):
+                mark(init, SafeStringRole.CRYPTO_ALPHABET)
+
+            if isinstance(init, dict) and init.get("type") == "ObjectExpression":
+                properties = init.get("properties")
+                if not isinstance(properties, list) or _safe_is_credential_name(name):
+                    continue
+                table_is_enum = _safe_is_status_name(name) or _safe_looks_like_enum_table(properties)
+                for prop in properties:
+                    if not isinstance(prop, dict) or prop.get("type") != "Property":
+                        continue
+                    property_name = _safe_property_name(prop.get("key"))
+                    if _safe_is_credential_name(property_name):
+                        continue
+                    if table_is_enum or _safe_is_status_name(property_name):
+                        mark(prop.get("value"), SafeStringRole.ENUM_OR_STATUS_VALUE)
+
+        elif node_type == "BinaryExpression" and node.get("operator") in {"==", "===", "!=", "!=="}:
+            left = node.get("left")
+            right = node.get("right")
+            left_path = _safe_static_path(left)
+            right_path = _safe_static_path(right)
+            if _safe_literal_key(left) is not None and right_path and _safe_is_status_name(right_path[-1]):
+                mark(left, SafeStringRole.ENUM_OR_STATUS_VALUE)
+            if _safe_literal_key(right) is not None and left_path and _safe_is_status_name(left_path[-1]):
+                mark(right, SafeStringRole.ENUM_OR_STATUS_VALUE)
+
+        elif node_type == "SwitchStatement":
+            discriminant_path = _safe_static_path(node.get("discriminant"))
+            if discriminant_path and _safe_is_status_name(discriminant_path[-1]):
+                for case in node.get("cases") or []:
+                    if isinstance(case, dict):
+                        mark(case.get("test"), SafeStringRole.ENUM_OR_STATUS_VALUE)
+
+        elif node_type == "AssignmentExpression":
+            left = node.get("left")
+            left_path = _safe_static_path(left)
+            if (
+                len(left_path) >= 2
+                and _safe_is_status_name(left_path[-2])
+                and not _safe_is_credential_name(left_path[-1])
+            ):
+                mark(node.get("right"), SafeStringRole.ENUM_OR_STATUS_VALUE)
+
+        elif node_type == "MemberExpression" and node.get("computed"):
+            owner_path = _safe_static_path(node.get("object"))
+            property_name = _safe_literal_key(node.get("property"))
+            if (
+                owner_path
+                and _safe_is_status_name(owner_path[-1])
+                and property_name is not None
+                and not _safe_is_credential_name(property_name[2])
+            ):
+                mark(node.get("property"), SafeStringRole.ENUM_OR_STATUS_VALUE)
+
+        elif node_type == "TSEnumDeclaration":
+            enum_id = node.get("id")
+            enum_name = enum_id.get("name") if isinstance(enum_id, dict) else None
+            if _safe_is_credential_name(enum_name):
+                continue
+            for member in node.get("members") or []:
+                if not isinstance(member, dict):
+                    continue
+                member_name = _safe_property_name(member.get("id"))
+                if not _safe_is_credential_name(member_name):
+                    mark(member.get("initializer"), SafeStringRole.ENUM_OR_STATUS_VALUE)
+
+    return roles
 
 _DecodedSourceSpanProjection = tuple[int, int, int, int, str, str]
 _AtobSourceOriginKey = tuple[
@@ -953,7 +1374,7 @@ class _Binding:
     name: str
     scope_id: int
     position: int
-    kind: Literal["import", "parameter", "variable", "function"]
+    kind: Literal["import", "parameter", "variable", "function", "class"]
     node: dict[str, Any]
     value: dict[str, Any] | None = None
     sdk: str | None = None
@@ -985,6 +1406,7 @@ class _MemberWrite:
 class _ParameterValue:
     expression: dict[str, Any]
     use_node: dict[str, Any]
+    caller_parameters: Mapping[str, _ParameterValue]
 
 
 _ProofState = Literal["transform_only", "raw_use", "unknown"]
@@ -1004,6 +1426,15 @@ class _AstParentEdge:
 class _CarrierSlot:
     node: dict[str, Any]
     member_path: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _ExactCallableTarget:
+    function: dict[str, Any]
+    bound_arguments: tuple[dict[str, Any], ...]
+    callable: bool
+    constructable: bool
+    returned_from: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1057,11 +1488,17 @@ class _SemanticEvidenceAnalyzer:
         self.writes_by_binding: dict[int, list[_IdentifierWrite]] = defaultdict(list)
         self.invocations_by_function: dict[int, list[dict[str, Any]]] = defaultdict(list)
         self.callable_by_call: dict[int, dict[str, Any]] = {}
+        self.callable_target_by_invocation: dict[int, _ExactCallableTarget] = {}
+        self.bound_invocations_by_argument: dict[
+            int,
+            list[tuple[dict[str, Any], int]],
+        ] = defaultdict(list)
         self.dynamic_scope_hazard_owners: set[int] = set()
         self.arguments_hazard_functions: set[int] = set()
         self.identifier_writes: dict[str, list[_IdentifierWrite]] = defaultdict(list)
         self.member_writes: dict[str, list[_MemberWrite]] = defaultdict(list)
         self.effect_nodes_by_owner: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        self.direct_eval_calls_by_owner: dict[int, list[dict[str, Any]]] = defaultdict(list)
         self.coordinate_space = ""
         self.coordinate_length = 0
         self._coordinate_to_source_index: dict[int, int] = {}
@@ -1094,6 +1531,10 @@ class _SemanticEvidenceAnalyzer:
             tuple[str, int, int, int, int, bool], list[tuple[int, Any]]
         ] = defaultdict(list)
         self._potential_authority_cache: dict[str, _PotentialAuthority | None] = {}
+        self._endpoint_parameter_contexts_cache: dict[
+            int,
+            tuple[dict[str, _ParameterValue], ...],
+        ] = {}
         self._authenticated_endpoint_operands_cache: dict[
             int,
             tuple[_AuthenticatedEndpointOperand, ...] | None,
@@ -1730,6 +2171,23 @@ class _SemanticEvidenceAnalyzer:
                         )
                         self.bindings[(binding.scope_id, name)].append(binding)
                 continue
+            if node_type == "ClassDeclaration":
+                class_id = node.get("id")
+                name = class_id.get("name") if isinstance(class_id, dict) else None
+                if isinstance(name, str) and name:
+                    scope_id = self._nearest_scope(node)
+                    self.bindings[(scope_id, name)].append(
+                        _Binding(
+                            name=name,
+                            scope_id=scope_id,
+                            position=position,
+                            kind="class",
+                            node=node,
+                            value=node,
+                            declaration_kind="let",
+                        )
+                    )
+                continue
             if node_type in _FUNCTION_TYPES:
                 function_id = node.get("id")
                 name = function_id.get("name") if isinstance(function_id, dict) else None
@@ -1923,7 +2381,8 @@ class _SemanticEvidenceAnalyzer:
         for node in self.nodes:
             if not self._spend_relation_work():
                 return
-            if node.get("type") != "CallExpression":
+            node_type = node.get("type")
+            if node_type not in {"CallExpression", "NewExpression"}:
                 if node.get("type") == "WithStatement":
                     self.dynamic_scope_hazard_owners.add(self._execution_owner(node))
                 continue
@@ -1931,15 +2390,36 @@ class _SemanticEvidenceAnalyzer:
             if not isinstance(callee, dict):
                 continue
             if (
+                node_type == "CallExpression"
+                and
                 callee.get("type") == "Identifier"
                 and callee.get("name") == "eval"
                 and self._binding_at("eval", node) is None
             ):
-                self.dynamic_scope_hazard_owners.add(self._execution_owner(node))
-            function = self._callable_node(callee, node)
+                owner_id = self._execution_owner(node)
+                self.direct_eval_calls_by_owner[owner_id].append(node)
+                self.dynamic_scope_hazard_owners.add(owner_id)
+            target = self._exact_invoked_callable_target(node)
+            function = target.function if target is not None else None
+            if function is None and node_type == "CallExpression":
+                function = self._callable_node(callee, node)
             if function is not None:
                 self.callable_by_call[id(node)] = function
                 self.invocations_by_function[id(function)].append(node)
+            if target is None:
+                continue
+            self.callable_target_by_invocation[id(node)] = target
+            for formal_index, argument in enumerate(target.bound_arguments):
+                if not self._spend_relation_work():
+                    return
+                uses = self.bound_invocations_by_argument[id(argument)]
+                if len(uses) >= MAX_SEMANTIC_EVIDENCE:
+                    self._record_incomplete(
+                        "write_candidate_cap",
+                        limit=MAX_SEMANTIC_EVIDENCE,
+                    )
+                    return
+                uses.append((node, formal_index))
         for node in self.nodes:
             if (
                 node.get("type") != "Identifier"
@@ -2493,10 +2973,12 @@ class _SemanticEvidenceAnalyzer:
                 if not self._spend_relation_work():
                     return _UNKNOWN
                 if (
-                    record.kind == "variable"
-                    and record.declaration_kind in {"let", "const"}
-                    and record.position > use_position
-                ):
+                    (
+                        record.kind == "variable"
+                        and record.declaration_kind in {"let", "const"}
+                    )
+                    or record.kind == "class"
+                ) and record.position > use_position:
                     return _UNKNOWN
                 if (
                     record.kind in {"import", "parameter", "function"}
@@ -2704,7 +3186,7 @@ class _SemanticEvidenceAnalyzer:
                 return self._literal_origins(
                     parameter.expression,
                     parameter.use_node,
-                    parameters={},
+                    parameters=dict(parameter.caller_parameters),
                     depth=depth + 1,
                     call_depth=call_depth,
                 )
@@ -2719,22 +3201,37 @@ class _SemanticEvidenceAnalyzer:
                 )
             binding = self._binding_at(name, use_node)
             if isinstance(binding, _Binding) and binding.kind == "parameter":
-                outer_parameters = self._endpoint_parameter_context(use_node)
-                outer_parameter = outer_parameters.get(name)
-                if outer_parameter is not None:
+                outer_contexts = self._endpoint_parameter_contexts(use_node)
+                if self._work_exhausted or not outer_contexts:
+                    return ()
+                outer_parameters = tuple(
+                    context[name] for context in outer_contexts if name in context
+                )
+                if outer_parameters:
                     if call_depth >= MAX_SEMANTIC_CALL_DEPTH:
                         self._record_incomplete(
                             "direct_call_depth_cap",
                             limit=MAX_SEMANTIC_CALL_DEPTH,
                         )
                         return ()
-                    return self._literal_origins(
-                        outer_parameter.expression,
-                        outer_parameter.use_node,
-                        parameters={},
-                        depth=depth + 1,
-                        call_depth=call_depth + 1,
-                    )
+                    origins: list[_LiteralOrigin] = []
+                    seen_origin_ids: set[int] = set()
+                    for outer_parameter in outer_parameters:
+                        for origin in self._literal_origins(
+                            outer_parameter.expression,
+                            outer_parameter.use_node,
+                            parameters={},
+                            depth=depth + 1,
+                            call_depth=call_depth + 1,
+                        ):
+                            if not self._spend_relation_work():
+                                return ()
+                            origin_id = id(origin.node)
+                            if origin_id in seen_origin_ids:
+                                continue
+                            seen_origin_ids.add(origin_id)
+                            origins.append(origin)
+                    return tuple(origins)
             return ()
         if expression_type == "MemberExpression":
             resolved_member = self._latest_member_value(
@@ -2864,7 +3361,311 @@ class _SemanticEvidenceAnalyzer:
                         depth=depth + 1,
                         seen=seen | {binding_key},
                     )
+                target = self._exact_callable_target(
+                    resolved,
+                    binding.node,
+                    depth=depth + 1,
+                    resolving=frozenset({id(binding)}),
+                )
+                if target is not None and target.callable:
+                    return target.function
         return None
+
+    def _ordinary_function_is_constructable(self, function: dict[str, Any]) -> bool:
+        if (
+            function.get("type") not in {"FunctionDeclaration", "FunctionExpression"}
+            or function.get("async")
+            or function.get("generator")
+        ):
+            return False
+        edge = self._parent_edge(function)
+        if edge is None or function.get("type") == "FunctionDeclaration":
+            return True
+        parent = edge.parent
+        return not (
+            (parent.get("type") == "Property" and bool(parent.get("method")))
+            or (parent.get("type") == "MethodDefinition" and edge.field == "value")
+        )
+
+    def _exact_class_constructor_target(
+        self,
+        class_node: dict[str, Any],
+    ) -> _ExactCallableTarget | None:
+        body = class_node.get("body")
+        elements = body.get("body") if isinstance(body, dict) else None
+        if (
+            class_node.get("type") not in {"ClassDeclaration", "ClassExpression"}
+            or class_node.get("superClass") is not None
+            or not isinstance(elements, list)
+            or len(elements) != 1
+            or not self._spend_relation_work()
+        ):
+            return None
+        constructor = elements[0]
+        function = constructor.get("value") if isinstance(constructor, dict) else None
+        if (
+            not isinstance(constructor, dict)
+            or constructor.get("type") != "MethodDefinition"
+            or constructor.get("kind") != "constructor"
+            or constructor.get("computed")
+            or constructor.get("static")
+            or not isinstance(function, dict)
+            or function.get("type") != "FunctionExpression"
+            or function.get("async")
+            or function.get("generator")
+        ):
+            return None
+        return _ExactCallableTarget(function, (), False, True)
+
+    def _exact_unique_returned_callable_target(
+        self,
+        target: _ExactCallableTarget,
+    ) -> _ExactCallableTarget | None:
+        function = target.function
+        if function.get("async") or function.get("generator"):
+            return None
+        body = function.get("body")
+        if not isinstance(body, dict):
+            return None
+        result: dict[str, Any] | None = None
+        if body.get("type") != "BlockStatement":
+            result = body
+        else:
+            statements = body.get("body")
+            if not isinstance(statements, list) or not statements:
+                return None
+            for index, statement in enumerate(statements):
+                if not isinstance(statement, dict) or not self._spend_relation_work():
+                    return None
+                if statement.get("type") == "ReturnStatement":
+                    argument = statement.get("argument")
+                    if (
+                        result is not None
+                        or index != len(statements) - 1
+                        or not isinstance(argument, dict)
+                    ):
+                        return None
+                    result = argument
+                    continue
+                expression = statement.get("expression")
+                if (
+                    result is not None
+                    or statement.get("type") != "ExpressionStatement"
+                    or not isinstance(expression, dict)
+                    or expression.get("type") not in {"Literal", "StringLiteral"}
+                    or not isinstance(expression.get("value"), str)
+                ):
+                    return None
+        if result is None:
+            return None
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            if result.get("type") not in {
+                "ChainExpression",
+                "ParenthesizedExpression",
+                "TSAsExpression",
+                "TSNonNullExpression",
+                "TSSatisfiesExpression",
+                "TSTypeAssertion",
+            }:
+                break
+            expression = result.get("expression")
+            if not isinstance(expression, dict) or not self._spend_relation_work():
+                return None
+            result = expression
+        else:
+            self._record_incomplete(
+                "resolve_depth_cap",
+                limit=MAX_SEMANTIC_RESOLVE_DEPTH,
+            )
+            return None
+        if (
+            result.get("type") not in {"FunctionExpression", "ArrowFunctionExpression"}
+            or result.get("async")
+            or result.get("generator")
+        ):
+            return None
+        return _ExactCallableTarget(
+            result,
+            (),
+            True,
+            self._ordinary_function_is_constructable(result),
+        )
+
+    def _exact_callable_target(
+        self,
+        expression: dict[str, Any],
+        use_node: dict[str, Any],
+        *,
+        depth: int = 0,
+        resolving: frozenset[int] = frozenset(),
+    ) -> _ExactCallableTarget | None:
+        if depth > MAX_SEMANTIC_CALL_DEPTH:
+            self._record_incomplete(
+                "direct_call_depth_cap",
+                limit=MAX_SEMANTIC_CALL_DEPTH,
+            )
+            return None
+        expression_id = id(expression)
+        if expression_id in resolving or not self._spend_relation_work():
+            return None
+        nested_resolving = resolving | {expression_id}
+        expression_type = expression.get("type")
+        if expression_type in {"FunctionDeclaration", "FunctionExpression"}:
+            return _ExactCallableTarget(
+                expression,
+                (),
+                True,
+                self._ordinary_function_is_constructable(expression),
+            )
+        if expression_type == "ArrowFunctionExpression":
+            return _ExactCallableTarget(expression, (), True, False)
+        if expression_type in {"ClassDeclaration", "ClassExpression"}:
+            return self._exact_class_constructor_target(expression)
+        if expression_type in {
+            "ChainExpression",
+            "ParenthesizedExpression",
+            "TSAsExpression",
+            "TSNonNullExpression",
+            "TSSatisfiesExpression",
+            "TSTypeAssertion",
+        }:
+            inner = expression.get("expression")
+            return (
+                self._exact_callable_target(
+                    inner,
+                    use_node,
+                    depth=depth + 1,
+                    resolving=nested_resolving,
+                )
+                if isinstance(inner, dict)
+                else None
+            )
+        if expression_type == "Identifier":
+            name = expression.get("name")
+            if not isinstance(name, str):
+                return None
+            binding = self._binding_at(name, use_node)
+            if not isinstance(binding, _Binding) or id(binding) in resolving:
+                return None
+            if binding.kind == "function":
+                return _ExactCallableTarget(
+                    binding.node,
+                    (),
+                    True,
+                    self._ordinary_function_is_constructable(binding.node),
+                )
+            if binding.kind == "class":
+                if self._identifier_writes_before(name, binding.position, use_node):
+                    return None
+                return self._exact_class_constructor_target(binding.node)
+            if (
+                binding.kind != "variable"
+                or binding.declaration_kind != "const"
+                or self._identifier_writes_before(name, binding.position, use_node)
+            ):
+                return None
+            resolved = self._identifier_expression(name, use_node)
+            return (
+                self._exact_callable_target(
+                    resolved,
+                    binding.node,
+                    depth=depth + 1,
+                    resolving=nested_resolving | {id(binding)},
+                )
+                if isinstance(resolved, dict)
+                else None
+            )
+        if expression_type not in {"CallExpression", "NewExpression"}:
+            return None
+        callee = expression.get("callee")
+        arguments = expression.get("arguments")
+        if not isinstance(callee, dict) or not isinstance(arguments, list):
+            return None
+        if (
+            expression_type == "CallExpression"
+            and callee.get("type") == "MemberExpression"
+            and self._static_property_name(callee) == "bind"
+        ):
+            bind_target = callee.get("object")
+            if (
+                expression.get("optional")
+                or not isinstance(bind_target, dict)
+                or any(
+                    not isinstance(argument, dict) or argument.get("type") == "SpreadElement"
+                    for argument in arguments
+                )
+                or not self._spend_relation_work(len(arguments))
+            ):
+                return None
+            if bind_target.get("type") == "Identifier":
+                bind_name = bind_target.get("name")
+                if not isinstance(bind_name, str) or not self._symbol_is_stable(
+                    bind_name,
+                    expression,
+                    member_path=("bind",),
+                ):
+                    return None
+            target = self._exact_callable_target(
+                bind_target,
+                expression,
+                depth=depth + 1,
+                resolving=nested_resolving,
+            )
+            if target is None:
+                return None
+            return _ExactCallableTarget(
+                target.function,
+                (*target.bound_arguments, *arguments[1:]),
+                target.callable,
+                target.constructable,
+                target.returned_from,
+            )
+        invoked = self._exact_invoked_callable_target(
+            expression,
+            depth=depth + 1,
+            resolving=nested_resolving,
+        )
+        if invoked is None:
+            return None
+        returned = self._exact_unique_returned_callable_target(invoked)
+        if returned is None:
+            return None
+        return _ExactCallableTarget(
+            returned.function,
+            returned.bound_arguments,
+            returned.callable,
+            returned.constructable,
+            expression,
+        )
+
+    def _exact_invoked_callable_target(
+        self,
+        invocation: dict[str, Any],
+        *,
+        depth: int = 0,
+        resolving: frozenset[int] = frozenset(),
+    ) -> _ExactCallableTarget | None:
+        invocation_type = invocation.get("type")
+        callee = invocation.get("callee")
+        if invocation_type not in {"CallExpression", "NewExpression"} or not isinstance(
+            callee,
+            dict,
+        ):
+            return None
+        target = self._exact_callable_target(
+            callee,
+            invocation,
+            depth=depth + 1,
+            resolving=resolving,
+        )
+        if target is None or (
+            invocation_type == "NewExpression"
+            and not target.constructable
+            or invocation_type == "CallExpression"
+            and not target.callable
+        ):
+            return None
+        return target
 
     @staticmethod
     def _single_function_result(function: dict[str, Any]) -> dict[str, Any] | None:
@@ -2905,7 +3706,7 @@ class _SemanticEvidenceAnalyzer:
                     return self._trace_atob(
                         parameter.expression,
                         parameter.use_node,
-                        {},
+                        dict(parameter.caller_parameters),
                         depth=depth + 1,
                         call_depth=call_depth,
                     )
@@ -2920,22 +3721,40 @@ class _SemanticEvidenceAnalyzer:
                     )
                 binding = self._binding_at(name, use_node)
                 if isinstance(binding, _Binding) and binding.kind == "parameter":
-                    outer_parameters = self._endpoint_parameter_context(use_node)
-                    outer_parameter = outer_parameters.get(name)
-                    if outer_parameter is not None:
+                    outer_contexts = self._endpoint_parameter_contexts(use_node)
+                    if self._work_exhausted or not outer_contexts:
+                        return ()
+                    outer_parameters = tuple(
+                        context[name] for context in outer_contexts if name in context
+                    )
+                    if outer_parameters:
                         if call_depth >= MAX_SEMANTIC_CALL_DEPTH:
                             self._record_incomplete(
                                 "direct_call_depth_cap",
                                 limit=MAX_SEMANTIC_CALL_DEPTH,
                             )
                             return ()
-                        return self._trace_atob(
-                            outer_parameter.expression,
-                            outer_parameter.use_node,
-                            {},
-                            depth=depth + 1,
-                            call_depth=call_depth + 1,
-                        )
+                        decoded_origins: list[_DecodedOrigin] = []
+                        seen_decoded_origins: set[tuple[str, int]] = set()
+                        for outer_parameter in outer_parameters:
+                            for decoded_origin in self._trace_atob(
+                                outer_parameter.expression,
+                                outer_parameter.use_node,
+                                {},
+                                depth=depth + 1,
+                                call_depth=call_depth + 1,
+                            ):
+                                if not self._spend_relation_work():
+                                    return ()
+                                identity = (
+                                    decoded_origin.decoded_value,
+                                    id(decoded_origin.origin.node),
+                                )
+                                if identity in seen_decoded_origins:
+                                    continue
+                                seen_decoded_origins.add(identity)
+                                decoded_origins.append(decoded_origin)
+                        return tuple(decoded_origins)
             return ()
         if expression.get("type") != "CallExpression":
             return ()
@@ -2947,24 +3766,64 @@ class _SemanticEvidenceAnalyzer:
             if not arguments or not isinstance(arguments[0], dict):
                 return ()
             expression_range = self._node_range(expression)
-            decoded_value = (
-                self.static_atob_values.get(expression_range)
-                if expression_range is not None
-                else None
-            )
-            if not isinstance(decoded_value, str):
-                return ()
-            decoded: list[_DecodedOrigin] = []
-            for origin in self._literal_origins(
+            origins = self._literal_origins(
                 arguments[0],
                 expression,
                 parameters,
                 depth=depth + 1,
                 call_depth=call_depth,
-            ):
-                if not self._spend_relation_work():
-                    return ()
-                decoded.append(_DecodedOrigin(decoded_value, origin))
+            )
+            if self._work_exhausted:
+                return ()
+            decoded_value = (
+                self.static_atob_values.get(expression_range)
+                if expression_range is not None
+                else None
+            )
+            decoded: list[_DecodedOrigin] = []
+            if isinstance(decoded_value, str):
+                for origin in origins:
+                    if not self._spend_relation_work():
+                        return ()
+                    decoded.append(_DecodedOrigin(decoded_value, origin))
+                return tuple(decoded)
+            if expression_range is None:
+                return ()
+            candidates = self._public_atob_candidates_by_expression_range.get(
+                expression_range,
+                (),
+            )
+            seen_candidate_decoded_origins: set[tuple[str, int]] = set()
+            for origin in origins:
+                location = self._node_location(origin.node)
+                if location is None:
+                    continue
+                origin_key = (location[0], location[1], origin.value)
+                origin_nodes = self.literal_nodes_by_key.get(origin_key, ())
+                if len(origin_nodes) != 1 or origin_nodes[0] is not origin.node:
+                    continue
+                for _ordinal, candidate in candidates:
+                    if not self._spend_relation_work():
+                        return ()
+                    exact_origin = _exact_atob_origin(
+                        candidate,
+                        expected_file_hash=self.ir.file_hash,
+                        source_length=len(self.source_content),
+                        spend=self._spend_relation_work,
+                    )
+                    if self._work_exhausted:
+                        return ()
+                    if exact_origin is None:
+                        continue
+                    literal_keys, _source_ranges, transformed_origin = exact_origin
+                    source_origin, candidate_decoded_value = transformed_origin
+                    if source_origin[1] != origin.value or origin_key not in literal_keys:
+                        continue
+                    identity = (candidate_decoded_value, id(origin.node))
+                    if identity in seen_candidate_decoded_origins:
+                        continue
+                    seen_candidate_decoded_origins.add(identity)
+                    decoded.append(_DecodedOrigin(candidate_decoded_value, origin))
             return tuple(decoded)
         if call_depth >= MAX_SEMANTIC_CALL_DEPTH:
             self._record_incomplete(
@@ -2991,7 +3850,11 @@ class _SemanticEvidenceAnalyzer:
                 continue
             name = parameter.get("name")
             if isinstance(name, str):
-                parameter_values[name] = _ParameterValue(arguments[index], expression)
+                parameter_values[name] = _ParameterValue(
+                    arguments[index],
+                    expression,
+                    parameters,
+                )
         self._active_functions.add(id(function))
         try:
             return self._trace_atob(
@@ -3115,63 +3978,79 @@ class _SemanticEvidenceAnalyzer:
                 return False
         return matched == 1
 
-    def _endpoint_parameter_context(
+    def _endpoint_parameter_contexts(
         self,
         endpoint_call: dict[str, Any],
-    ) -> dict[str, _ParameterValue]:
+    ) -> tuple[dict[str, _ParameterValue], ...]:
         function = self._enclosing_function(endpoint_call)
-        if function is None or self._work_exhausted:
-            return {}
+        if self._work_exhausted:
+            return ()
+        if function is None:
+            return ({},)
+        cache_key = id(function)
+        cached = self._endpoint_parameter_contexts_cache.get(cache_key)
+        if cached is not None:
+            return cached
         parameters = function.get("params") or []
         if not parameters:
-            return {}
+            resolved: tuple[dict[str, _ParameterValue], ...] = ({},)
+            self._endpoint_parameter_contexts_cache[cache_key] = resolved
+            return resolved
         for parameter in parameters:
             if not self._spend_relation_work():
-                return {}
+                return ()
             if (
                 not isinstance(parameter, dict)
                 or parameter.get("type") != "Identifier"
                 or not isinstance(parameter.get("name"), str)
             ):
-                return {}
-        invocations: list[dict[str, Any]] = []
-        for candidate in self.nodes:
-            if not self._spend_relation_work():
-                return {}
-            if candidate.get("type") != "CallExpression":
-                continue
-            callee = candidate.get("callee")
-            if not isinstance(callee, dict):
-                continue
-            if self._callable_node(callee, candidate) is function:
-                invocations.append(candidate)
-                if len(invocations) > 1:
-                    break
-        if not invocations:
-            return {}
-        invocation = invocations[0]
-        arguments = invocation.get("arguments") or []
-        if not self._spend_relation_work(len(arguments)):
-            return {}
-        conditional_invocation = self._is_conditional(invocation)
-        if (
-            len(invocations) != 1
-            or invocation.get("optional")
-            or (
-                conditional_invocation
-                and not self._exact_generator_iteration_context(invocation, function)
+                return ({},)
+        invocations = tuple(self.invocations_by_function.get(cache_key, ()))
+        if len(invocations) > MAX_SEMANTIC_PARAMETER_CONTEXTS:
+            self._record_incomplete(
+                "parameter_context_cap",
+                limit=MAX_SEMANTIC_PARAMETER_CONTEXTS,
             )
-            or len(arguments) != len(parameters)
-            or any(not isinstance(argument, dict) for argument in arguments)
-        ):
-            self._record_incomplete("call_context_ambiguous")
-            return {}
-        if not self._spend_relation_work(len(parameters)):
-            return {}
-        return {
-            str(parameter["name"]): _ParameterValue(argument, invocation)
-            for parameter, argument in zip(parameters, arguments, strict=True)
-        }
+            return ()
+        if not invocations:
+            resolved = ({},)
+            self._endpoint_parameter_contexts_cache[cache_key] = resolved
+            return resolved
+        contexts: list[dict[str, _ParameterValue]] = []
+        for invocation in invocations:
+            arguments = invocation.get("arguments") or []
+            if not self._spend_relation_work(len(arguments)):
+                return ()
+            conditional_invocation = self._is_conditional(invocation)
+            exact_generator_iteration = False
+            if conditional_invocation:
+                exact_generator_iteration = self._exact_generator_iteration_context(
+                    invocation,
+                    function,
+                )
+                if self._work_exhausted:
+                    return ()
+            if (
+                invocation.get("optional")
+                or (conditional_invocation and not exact_generator_iteration)
+                or len(arguments) != len(parameters)
+                or any(not isinstance(argument, dict) for argument in arguments)
+            ):
+                self._record_incomplete("call_context_ambiguous")
+                resolved = ({},)
+                self._endpoint_parameter_contexts_cache[cache_key] = resolved
+                return resolved
+            if not self._spend_relation_work(len(parameters)):
+                return ()
+            contexts.append(
+                {
+                    str(parameter["name"]): _ParameterValue(argument, invocation, {})
+                    for parameter, argument in zip(parameters, arguments, strict=True)
+                }
+            )
+        resolved = tuple(contexts)
+        self._endpoint_parameter_contexts_cache[cache_key] = resolved
+        return resolved
 
     def _authenticated_endpoint_operands(
         self,
@@ -3267,46 +4146,23 @@ class _SemanticEvidenceAnalyzer:
             tuple[
                 dict[str, Any],
                 dict[str, Any],
-                dict[str, _ParameterValue],
+                tuple[dict[str, _ParameterValue], ...],
                 tuple[tuple[int, Literal["decoded_endpoint", "credential_endpoint"]], ...],
             ]
         ] = []
         has_matching_evidence = False
         for call, operand in structural_operands:
-            parameters = self._endpoint_parameter_context(call)
-            if self._work_exhausted:
+            parameter_contexts = self._endpoint_parameter_contexts(call)
+            if self._work_exhausted or not parameter_contexts:
                 return ()
             matched_evidence: list[
                 tuple[int, Literal["decoded_endpoint", "credential_endpoint"]]
             ] = []
-            for decoded in self._trace_atob(
-                operand,
-                call,
-                parameters,
-                depth=0,
-                call_depth=0,
-            ):
-                if not self._spend_relation_work():
-                    return ()
-                if not self._endpoint_values_match(
-                    decoded.decoded_value,
-                    finding.extracted_value,
-                ):
-                    continue
-                semantic_class: Literal["decoded_endpoint", "credential_endpoint"] = (
-                    "credential_endpoint"
-                    if self._endpoint_carries_credential(decoded.decoded_value)
-                    else "decoded_endpoint"
-                )
-                matched_evidence.append((id(decoded.origin.node), semantic_class))
-                has_matching_evidence = True
-            traced.append((call, operand, parameters, tuple(matched_evidence)))
-
-        if has_matching_evidence and finding.extracted_value != "${dynamic}":
-            for call, operand, parameters, cached_evidence in traced:
-                if cached_evidence:
-                    continue
-                raw_origins = self._literal_origins(
+            seen_evidence: set[
+                tuple[int, Literal["decoded_endpoint", "credential_endpoint"]]
+            ] = set()
+            for parameters in parameter_contexts:
+                decoded_origins = self._trace_atob(
                     operand,
                     call,
                     parameters,
@@ -3315,6 +4171,50 @@ class _SemanticEvidenceAnalyzer:
                 )
                 if self._work_exhausted:
                     return ()
+                for decoded in decoded_origins:
+                    if not self._spend_relation_work():
+                        return ()
+                    if not self._endpoint_values_match(
+                        decoded.decoded_value,
+                        finding.extracted_value,
+                    ):
+                        continue
+                    semantic_class: Literal["decoded_endpoint", "credential_endpoint"] = (
+                        "credential_endpoint"
+                        if self._endpoint_carries_credential(decoded.decoded_value)
+                        else "decoded_endpoint"
+                    )
+                    evidence = (id(decoded.origin.node), semantic_class)
+                    if evidence in seen_evidence:
+                        continue
+                    seen_evidence.add(evidence)
+                    matched_evidence.append(evidence)
+                    has_matching_evidence = True
+            traced.append((call, operand, parameter_contexts, tuple(matched_evidence)))
+
+        if has_matching_evidence and finding.extracted_value != "${dynamic}":
+            for call, operand, parameter_contexts, cached_evidence in traced:
+                if cached_evidence:
+                    continue
+                raw_origins: list[_LiteralOrigin] = []
+                seen_raw_origin_ids: set[int] = set()
+                for parameters in parameter_contexts:
+                    for origin in self._literal_origins(
+                        operand,
+                        call,
+                        parameters,
+                        depth=0,
+                        call_depth=0,
+                    ):
+                        if not self._spend_relation_work():
+                            return ()
+                        origin_id = id(origin.node)
+                        if origin_id in seen_raw_origin_ids:
+                            continue
+                        seen_raw_origin_ids.add(origin_id)
+                        raw_origins.append(origin)
+                    if self._work_exhausted:
+                        return ()
                 if not any(
                     self._endpoint_values_match(origin.value, finding.extracted_value)
                     for origin in raw_origins
@@ -3324,7 +4224,7 @@ class _SemanticEvidenceAnalyzer:
 
         resolved = tuple(
             _AuthenticatedEndpointOperand(call, operand, site_evidence)
-            for call, operand, _parameters, site_evidence in traced
+            for call, operand, _parameter_contexts, site_evidence in traced
         )
         self._authenticated_endpoint_operands_cache[cache_key] = resolved
         return resolved
@@ -3832,6 +4732,170 @@ class _SemanticEvidenceAnalyzer:
                 return False
         return True
 
+    def _static_eval_write_path(
+        self,
+        target: dict[str, Any],
+        *,
+        normalized_name: str,
+    ) -> tuple[str, ...] | object | None:
+        if target.get("type") == "Identifier":
+            name = target.get("name")
+            return (name,) if isinstance(name, str) else None
+        if target.get("type") != "MemberExpression":
+            return None
+        static_path = self._static_member_path(target)
+        if static_path is not None:
+            return (static_path[0], *static_path[1])
+
+        current: object = target
+        while isinstance(current, dict) and current.get("type") == "MemberExpression":
+            current = current.get("object")
+        root = current.get("name") if isinstance(current, dict) else None
+        if not isinstance(root, str):
+            return None
+        normalized_root = re.sub(r"[^a-z0-9]", "", root.lower())
+        if normalized_root == normalized_name or normalized_root in {
+            "window",
+            "self",
+            "globalthis",
+        }:
+            return _UNKNOWN
+        return None
+
+    @staticmethod
+    def _eval_write_affects_sdk(
+        path: tuple[str, ...],
+        *,
+        normalized_name: str,
+        normalized_member_path: tuple[str, ...],
+    ) -> bool:
+        normalized = tuple(part.lower() for part in path)
+        if normalized and normalized[0] in {"window", "self", "globalthis"}:
+            normalized = normalized[1:]
+        if not normalized:
+            return False
+        written_root = re.sub(r"[^a-z0-9]", "", normalized[0])
+        if written_root != normalized_name:
+            return False
+        written_tail = normalized[1:]
+        return (
+            len(written_tail) <= len(normalized_member_path)
+            and normalized_member_path[: len(written_tail)] == written_tail
+        )
+
+    def _static_eval_sdk_mutation_state(
+        self,
+        source: str,
+        *,
+        normalized_name: str,
+        normalized_member_path: tuple[str, ...],
+        outer_conditional: bool,
+    ) -> str:
+        if len(source) > MAX_SEMANTIC_EVAL_SOURCE_LENGTH:
+            return "ambiguous"
+        from bundleInspector.parser.js_parser import parse_js
+
+        parsed = parse_js(source)
+        if not parsed.success or parsed.partial or not isinstance(parsed.ast, dict):
+            return "ambiguous"
+
+        conditional_containers = {
+            "ArrowFunctionExpression",
+            "CatchClause",
+            "ConditionalExpression",
+            "DoWhileStatement",
+            "ForInStatement",
+            "ForOfStatement",
+            "ForStatement",
+            "FunctionDeclaration",
+            "FunctionExpression",
+            "IfStatement",
+            "LogicalExpression",
+            "SwitchCase",
+            "SwitchStatement",
+            "TryStatement",
+            "WhileStatement",
+        }
+        stack: list[tuple[dict[str, Any], bool]] = [(parsed.ast, outer_conditional)]
+        visited = 0
+        state = "none"
+        while stack:
+            node, conditional = stack.pop()
+            visited += 1
+            if visited > MAX_SEMANTIC_AST_NODES or not self._spend_relation_work():
+                return "ambiguous"
+            node_type = node.get("type")
+            target: dict[str, Any] | None = None
+            if node_type == "AssignmentExpression":
+                candidate = node.get("left")
+                target = candidate if isinstance(candidate, dict) else None
+            elif node_type == "UpdateExpression" or (
+                node_type == "UnaryExpression" and node.get("operator") == "delete"
+            ):
+                candidate = node.get("argument")
+                target = candidate if isinstance(candidate, dict) else None
+            if target is not None:
+                path = self._static_eval_write_path(
+                    target,
+                    normalized_name=normalized_name,
+                )
+                if path is _UNKNOWN:
+                    state = "ambiguous"
+                elif isinstance(path, tuple) and self._eval_write_affects_sdk(
+                    path,
+                    normalized_name=normalized_name,
+                    normalized_member_path=normalized_member_path,
+                ):
+                    if not conditional:
+                        return "definite"
+                    state = "ambiguous"
+
+            child_conditional = conditional or node_type in conditional_containers
+            for value in node.values():
+                if isinstance(value, dict) and isinstance(value.get("type"), str):
+                    stack.append((value, child_conditional))
+                elif isinstance(value, list):
+                    for child in reversed(value):
+                        if isinstance(child, dict) and isinstance(child.get("type"), str):
+                            stack.append((child, child_conditional))
+        return state
+
+    def _direct_eval_sdk_state_before_use(
+        self,
+        *,
+        owner_id: int,
+        use_position: int,
+        normalized_name: str,
+        normalized_member_path: tuple[str, ...],
+    ) -> str:
+        candidates = 0
+        for call in self.direct_eval_calls_by_owner.get(owner_id, ()):
+            if not self._spend_relation_work():
+                return "ambiguous"
+            if self._node_position(call) >= use_position:
+                continue
+            candidates += 1
+            if candidates > MAX_SEMANTIC_WRITES_PER_TARGET:
+                return "ambiguous"
+            arguments = call.get("arguments") or []
+            if not arguments:
+                continue
+            argument = arguments[0]
+            if not isinstance(argument, dict) or argument.get("type") != "Literal":
+                return "ambiguous"
+            source = argument.get("value")
+            if not isinstance(source, str):
+                continue
+            state = self._static_eval_sdk_mutation_state(
+                source,
+                normalized_name=normalized_name,
+                normalized_member_path=normalized_member_path,
+                outer_conditional=self._is_conditional(call),
+            )
+            if state != "none":
+                return state
+        return "none"
+
     def _global_host_sdk_state_is_stable(
         self,
         name: str,
@@ -3848,6 +4912,16 @@ class _SemanticEvidenceAnalyzer:
         owner_id = self._execution_owner(use_node)
         use_position = self._node_position(use_node)
         normalized_member_path = tuple(part.lower() for part in (member_path or ()))
+        eval_state = self._direct_eval_sdk_state_before_use(
+            owner_id=owner_id,
+            use_position=use_position,
+            normalized_name=normalized_name,
+            normalized_member_path=normalized_member_path,
+        )
+        if eval_state != "none":
+            if eval_state == "ambiguous":
+                self._record_incomplete("sdk_provider_state_ambiguous")
+            return False
         candidates = 0
         for host in ("window", "self", "globalThis"):
             host_binding = self._binding_at(host, use_node)
@@ -5264,7 +6338,7 @@ class _SemanticEvidenceAnalyzer:
         call_candidates = self._public_atob_candidates_by_result_range.get(call_range, ())
         if len(call_candidates) != 1:
             return False
-        ordinal, candidate = call_candidates[0]
+        call_candidate = call_candidates[0]
         result_expression = self._single_function_result(function)
         visited_function_ids = {id(function)}
 
@@ -5280,20 +6354,27 @@ class _SemanticEvidenceAnalyzer:
                 (),
             )
             if expression_candidates:
-                exact_identity_matches = 0
+                origin_match: tuple[int, Any] | None = None
                 for indexed_ordinal, indexed_candidate in expression_candidates:
                     if not self._spend_relation_work():
                         return False
-                    if indexed_ordinal == ordinal and indexed_candidate is candidate:
-                        exact_identity_matches += 1
-                if exact_identity_matches != 1:
+                    exact_origin = self._public_atob_origin(
+                        indexed_ordinal,
+                        indexed_candidate,
+                    )
+                    if self._work_exhausted:
+                        return False
+                    if exact_origin is None or origin_key not in exact_origin[0][2]:
+                        continue
+                    if origin_match is not None:
+                        return False
+                    origin_match = (indexed_ordinal, indexed_candidate)
+                if origin_match is None or (
+                    origin_match[0] != call_candidate[0]
+                    or origin_match[1] is not call_candidate[1]
+                ):
                     return False
-                exact_origin = self._public_atob_origin(ordinal, candidate)
-                return (
-                    not self._work_exhausted
-                    and exact_origin is not None
-                    and origin_key in exact_origin[0][2]
-                )
+                return True
             if depth >= MAX_SEMANTIC_CALL_DEPTH or not self._spend_relation_work():
                 return False
             nested_function = self.callable_by_call.get(id(result_expression))
@@ -5302,6 +6383,47 @@ class _SemanticEvidenceAnalyzer:
             visited_function_ids.add(id(nested_function))
             result_expression = self._single_function_result(nested_function)
         return False
+
+    def _exact_terminal_websocket_result_context(
+        self,
+        result_expression: dict[str, Any],
+        origin_key: tuple[int, int, str],
+    ) -> bool:
+        """Prove that a sole returned expression is the exact authenticated WebSocket sink."""
+        arguments = result_expression.get("arguments")
+        origin_nodes = self.literal_nodes_by_key.get(origin_key, ())
+        if (
+            result_expression.get("type") != "NewExpression"
+            or not isinstance(arguments, list)
+            or not arguments
+            or len(origin_nodes) != 1
+        ):
+            return False
+
+        origin_id = id(origin_nodes[0])
+        matches = 0
+        for finding in self.findings:
+            if not self._spend_relation_work():
+                return False
+            if finding.value_type != "websocket_url":
+                continue
+            for authenticated in self._authenticated_endpoint_operands(finding):
+                if not self._spend_relation_work():
+                    return False
+                if (
+                    authenticated.call is not result_expression
+                    or authenticated.operand is not arguments[0]
+                ):
+                    continue
+                for evidence_origin_id, _semantic_class in authenticated.evidence:
+                    if not self._spend_relation_work():
+                        return False
+                    if evidence_origin_id == origin_id:
+                        matches += 1
+                        if matches > 1:
+                            return False
+                        break
+        return matches == 1
 
     def _exact_authenticated_public_atob_argument_state(
         self,
@@ -5448,14 +6570,36 @@ class _SemanticEvidenceAnalyzer:
         protected_node_ids: tuple[int, ...],
         visiting: frozenset[tuple[int, tuple[str, ...]]],
     ) -> _ProofState:
+        target = self.callable_target_by_invocation.get(id(call))
+        if target is not None and (
+            call.get("type") == "NewExpression" or target.bound_arguments
+        ):
+            invocation_index = self._exact_formal_parameter_index(call, argument_index)
+            if invocation_index is None:
+                return _RAW_USE
+            return self._prove_exact_returned_callable_parameter(
+                target,
+                call,
+                len(target.bound_arguments) + invocation_index,
+                member_path,
+                origin_key,
+                protected_node_ids,
+                visiting,
+            )
         function = self.callable_by_call.get(id(call))
         if function is None:
             return _RAW_USE
         invocations = self.invocations_by_function.get(id(function), ())
         if call not in invocations:
             return _PROOF_UNKNOWN
-        if self._is_conditional(call) and not self._exact_statically_active_conditional_path(call):
-            return _PROOF_UNKNOWN
+        if self._is_conditional(call):
+            exact_conditional_context = self._exact_generator_iteration_context(call, function)
+            if self._work_exhausted:
+                return _PROOF_UNKNOWN
+            if not exact_conditional_context:
+                exact_conditional_context = self._exact_statically_active_conditional_path(call)
+            if self._work_exhausted or not exact_conditional_context:
+                return _PROOF_UNKNOWN
         parameter_index = self._exact_formal_parameter_index(call, argument_index)
         if parameter_index is None:
             return _RAW_USE
@@ -5466,21 +6610,53 @@ class _SemanticEvidenceAnalyzer:
         if not isinstance(parameter, dict):
             return _PROOF_UNKNOWN
         arguments = call.get("arguments")
+        has_spread_argument = isinstance(arguments, list) and any(
+            isinstance(argument, dict) and argument.get("type") == "SpreadElement"
+            for argument in arguments
+        )
         requires_public_result_context = (
             len(invocations) != 1
             or parameter.get("type") != "Identifier"
-            or (
-                isinstance(arguments, list)
-                and any(
-                    isinstance(argument, dict) and argument.get("type") == "SpreadElement"
-                    for argument in arguments
-                )
-            )
+            or has_spread_argument
         )
-        if requires_public_result_context and not self._exact_public_atob_result_context(
-            call,
-            function,
-            origin_key,
+        exact_parameter_context = False
+        single_result = self._single_function_result(function)
+        permits_parameter_context = single_result is None or (
+            self._exact_terminal_websocket_result_context(single_result, origin_key)
+        )
+        parameter_name = parameter.get("name")
+        if (
+            permits_parameter_context
+            and
+            len(invocations) != 1
+            and parameter.get("type") == "Identifier"
+            and isinstance(parameter_name, str)
+            and not has_spread_argument
+            and isinstance(arguments, list)
+            and 0 <= argument_index < len(arguments)
+        ):
+            parameter_contexts = self._endpoint_parameter_contexts(parameter)
+            if self._work_exhausted:
+                return _PROOF_UNKNOWN
+            for context in parameter_contexts:
+                if not self._spend_relation_work():
+                    return _PROOF_UNKNOWN
+                parameter_value = context.get(parameter_name)
+                if (
+                    parameter_value is not None
+                    and parameter_value.use_node is call
+                    and parameter_value.expression is arguments[argument_index]
+                ):
+                    exact_parameter_context = True
+                    break
+        if (
+            requires_public_result_context
+            and not exact_parameter_context
+            and not self._exact_public_atob_result_context(
+                call,
+                function,
+                origin_key,
+            )
         ):
             return _PROOF_UNKNOWN
         if id(function) in self.arguments_hazard_functions:
@@ -5496,6 +6672,121 @@ class _SemanticEvidenceAnalyzer:
             protected_node_ids,
             visiting,
             empty_is_raw=True,
+        )
+
+    def _prove_exact_returned_callable_parameter(
+        self,
+        target: _ExactCallableTarget,
+        invocation: dict[str, Any],
+        parameter_index: int,
+        member_path: tuple[str, ...],
+        origin_key: tuple[int, int, str],
+        protected_node_ids: tuple[int, ...],
+        visiting: frozenset[tuple[int, tuple[str, ...]]],
+    ) -> _ProofState:
+        if invocation.get("optional"):
+            return _PROOF_UNKNOWN
+        target_invocations = self.invocations_by_function.get(id(target.function), ())
+        if len(target_invocations) != 1 or target_invocations[0] is not invocation:
+            return _PROOF_UNKNOWN
+        if self._is_conditional(invocation):
+            exact_context = self._exact_generator_iteration_context(invocation, target.function)
+            if self._work_exhausted:
+                return _PROOF_UNKNOWN
+            if not exact_context:
+                exact_context = self._exact_statically_active_conditional_path(invocation)
+            if self._work_exhausted or not exact_context:
+                return _PROOF_UNKNOWN
+        returned = self._exact_unique_returned_callable_target(target)
+        if returned is None:
+            return _RAW_USE
+        returned_invocations = self.invocations_by_function.get(id(returned.function), ())
+        if len(returned_invocations) != 1:
+            return _PROOF_UNKNOWN
+        returned_invocation = returned_invocations[0]
+        returned_target = self.callable_target_by_invocation.get(id(returned_invocation))
+        if (
+            returned_target is None
+            or returned_target.function is not returned.function
+            or returned_target.returned_from is not invocation
+            or returned_invocation.get("optional")
+        ):
+            return _PROOF_UNKNOWN
+        if self._is_conditional(returned_invocation):
+            exact_return_context = self._exact_statically_active_conditional_path(
+                returned_invocation
+            )
+            if self._work_exhausted or not exact_return_context:
+                return _PROOF_UNKNOWN
+        parameters = target.function.get("params")
+        if (
+            not isinstance(parameters, list)
+            or not (0 <= parameter_index < len(parameters))
+            or not isinstance(parameters[parameter_index], dict)
+            or id(target.function) in self.arguments_hazard_functions
+        ):
+            return _RAW_USE
+        carrier_binding = self._exact_parameter_carrier_binding(
+            parameters[parameter_index],
+            member_path,
+        )
+        if carrier_binding is None:
+            return _PROOF_UNKNOWN
+        binding, remaining_member_path = carrier_binding
+        if self.writes_by_binding.get(id(binding)):
+            return _PROOF_UNKNOWN
+        return self._prove_binding_uses(
+            binding,
+            remaining_member_path,
+            origin_key,
+            protected_node_ids,
+            visiting,
+            empty_is_raw=True,
+        )
+
+    def _prove_bound_callable_argument(
+        self,
+        bind_call: dict[str, Any],
+        argument_index: int,
+        member_path: tuple[str, ...],
+        origin_key: tuple[int, int, str],
+        protected_node_ids: tuple[int, ...],
+        visiting: frozenset[tuple[int, tuple[str, ...]]],
+    ) -> _ProofState | None:
+        arguments = bind_call.get("arguments")
+        callee = bind_call.get("callee")
+        if (
+            argument_index <= 0
+            or not isinstance(arguments, list)
+            or not (argument_index < len(arguments))
+            or not isinstance(arguments[argument_index], dict)
+            or not isinstance(callee, dict)
+            or callee.get("type") != "MemberExpression"
+            or self._static_property_name(callee) != "bind"
+        ):
+            return None
+        argument = arguments[argument_index]
+        uses = self.bound_invocations_by_argument.get(id(argument), ())
+        if not uses:
+            return None
+        if len(uses) != 1:
+            return _PROOF_UNKNOWN
+        invocation, parameter_index = uses[0]
+        target = self.callable_target_by_invocation.get(id(invocation))
+        if (
+            target is None
+            or not (0 <= parameter_index < len(target.bound_arguments))
+            or target.bound_arguments[parameter_index] is not argument
+        ):
+            return _PROOF_UNKNOWN
+        return self._prove_exact_returned_callable_parameter(
+            target,
+            invocation,
+            parameter_index,
+            member_path,
+            origin_key,
+            protected_node_ids,
+            visiting,
         )
 
     def _prove_function_result(
@@ -5678,8 +6969,22 @@ class _SemanticEvidenceAnalyzer:
                     visiting | {visit_key},
                 )
         elif parent_type in {"CallExpression", "NewExpression"} and edge.field == "arguments":
+            bound_state = (
+                self._prove_bound_callable_argument(
+                    parent,
+                    edge.index,
+                    slot.member_path,
+                    origin_key,
+                    protected_node_ids,
+                    visiting | {visit_key},
+                )
+                if parent_type == "CallExpression" and edge.index is not None
+                else None
+            )
             if edge.index is None:
                 state = _RAW_USE
+            elif bound_state is not None:
+                state = bound_state
             elif slot.member_path:
                 if parent_type == "CallExpression" and self._exact_public_atob_argument_carrier(
                     parent,
@@ -5732,7 +7037,7 @@ class _SemanticEvidenceAnalyzer:
                         protected_node_ids,
                         visiting | {visit_key},
                     )
-            if edge.index is not None and state != _TRANSFORM_ONLY:
+            if edge.index is not None and state == _RAW_USE:
                 authenticated_state = self._exact_authenticated_public_atob_argument_state(
                     parent,
                     edge.index,
@@ -5933,6 +7238,20 @@ class _SemanticEvidenceAnalyzer:
         if self._authenticated_endpoint_atob_ordinals_cache is not None:
             return self._authenticated_endpoint_atob_ordinals_cache
         authenticated: set[int] = set()
+        endpoint_origin_ids: dict[str, set[int]] = defaultdict(set)
+        for finding in self.findings:
+            if not self._spend_relation_work():
+                return frozenset()
+            if (
+                finding.category is not Category.ENDPOINT
+                or finding.value_type not in _ENDPOINT_TYPES
+            ):
+                continue
+            for authenticated_operand in self._authenticated_endpoint_operands(finding):
+                for origin_id, _semantic_class in authenticated_operand.evidence:
+                    if not self._spend_relation_work():
+                        return frozenset()
+                    endpoint_origin_ids[finding.extracted_value].add(origin_id)
         analysis = self.public_static_analysis
         for ordinal, candidate in enumerate(getattr(analysis, "atob_candidates", ())):
             if not self._spend_relation_work():
@@ -5948,14 +7267,45 @@ class _SemanticEvidenceAnalyzer:
                 expression_range, ()
             )
             if len(expression_candidates) != 1:
+                context_qualified = False
+                exact_origin = self._public_atob_origin(ordinal, candidate)
+                if self._work_exhausted:
+                    return frozenset()
+                if exact_origin is not None:
+                    source_origin, candidate_decoded_value = exact_origin
+                    matching_origin_ids: set[int] = set()
+                    for endpoint_value, origin_ids in endpoint_origin_ids.items():
+                        if not self._spend_relation_work():
+                            return frozenset()
+                        if self._endpoint_values_match(
+                            candidate_decoded_value,
+                            endpoint_value,
+                        ):
+                            matching_origin_ids.update(origin_ids)
+                    for origin_key in source_origin[2]:
+                        if not self._spend_relation_work():
+                            return frozenset()
+                        origin_nodes = self.literal_nodes_by_key.get(origin_key, ())
+                        if (
+                            len(origin_nodes) == 1
+                            and id(origin_nodes[0]) in matching_origin_ids
+                        ):
+                            context_qualified = True
+                            break
                 outer_ranges = tuple(
                     result_range
                     for result_range in getattr(candidate, "result_expression_ranges", ())
                     if result_range != expression_range
                 )
-                if not outer_ranges or any(
-                    len(self._public_atob_candidates_by_result_range.get(result_range, ())) != 1
-                    for result_range in outer_ranges
+                if not context_qualified and (
+                    not outer_ranges
+                    or any(
+                        len(
+                            self._public_atob_candidates_by_result_range.get(result_range, ())
+                        )
+                        != 1
+                        for result_range in outer_ranges
+                    )
                 ):
                     continue
             decoded_value = getattr(candidate, "decoded_value", None)
@@ -5964,7 +7314,8 @@ class _SemanticEvidenceAnalyzer:
             target_node_ids = frozenset(
                 id(operand)
                 for endpoint_value, operands in endpoint_operands.items()
-                if self._endpoint_values_match(decoded_value, endpoint_value)
+                if endpoint_value == "${dynamic}"
+                or self._endpoint_values_match(decoded_value, endpoint_value)
                 for operand in operands
             )
             if not target_node_ids:
@@ -7717,9 +9068,8 @@ def _collect_semantic_filter_candidates(
             break
         if include_route_components:
             if (
-                finding.rule_id == "flag-detector"
-                and finding.category is Category.FLAG
-                and finding.value_type == "config_endpoint"
+                finding.rule_id == "endpoint-detector"
+                and finding.category is Category.ENDPOINT
                 and finding.evidence.ast_node_type in _CONFIG_ENDPOINT_AST_TYPES
             ):
                 config_findings.append(finding)
