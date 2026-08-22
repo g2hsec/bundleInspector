@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from typing import TYPE_CHECKING
 
 from bundleInspector.core.finding_semantics import (
     is_semantic_occurrence_incomplete_candidate,
@@ -27,9 +28,15 @@ from bundleInspector.core.finding_semantics import (
 from bundleInspector.core.report_finalizer import normalize_report_completeness
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.reporter.dashboard_assets import load_dashboard_assets
+from bundleInspector.reporter.dashboard_i18n import normalize_locale
 from bundleInspector.reporter.dashboard_viewmodel import build_view_model
 from bundleInspector.reporter.redaction import sanitize_report_copy
-from bundleInspector.storage.models import Report
+from bundleInspector.storage.models import Category, Report
+
+if TYPE_CHECKING:
+    from bundleInspector.core.ownership_migration_canary import (
+        OwnershipMigrationCanaryResultV1,
+    )
 
 _REPORT_ISLAND_ID = "bundleInspector-report-data"
 _MODEL_ISLAND_ID = "bundleInspector-dashboard-model"
@@ -217,19 +224,58 @@ def _serialize_view_model(
     return _escape_json_for_html(_utf8_safe(json.dumps(view_model, ensure_ascii=False)))
 
 
+def _report_local_secret_group_refs(report: Report) -> dict[int, str]:
+    """Assign report-local opaque IDs without retaining raw secret material."""
+    raw_groups: dict[tuple[str, bytes], str] = {}
+    refs: dict[int, str] = {}
+    next_ordinal = 1
+    for index, finding in enumerate(report.findings):
+        if finding.category != Category.SECRET:
+            continue
+        raw = finding.extracted_value
+        family = finding.value_type or finding.rule_id
+        raw_is_available = (
+            type(raw) is str
+            and raw != ""
+            and not (type(finding.masked_value) is str and finding.masked_value == raw)
+        )
+        if raw_is_available:
+            key = (family, raw.encode("utf-8", errors="surrogatepass"))
+            group_id = raw_groups.get(key)
+            if group_id is None:
+                group_id = f"sv-{next_ordinal:06d}"
+                next_ordinal += 1
+                raw_groups[key] = group_id
+        else:
+            group_id = f"sv-{next_ordinal:06d}"
+            next_ordinal += 1
+        refs[index] = group_id
+    raw_groups.clear()
+    return refs
+
+
 class DashboardReporter(BaseReporter):
     """Generate the self-contained enterprise dashboard (the default / ``html`` output)."""
 
     name = "html"
     extension = ".html"
 
-    def __init__(self, mask_secrets: bool = True, secret_visible_chars: int = 4) -> None:
+    def __init__(
+        self,
+        mask_secrets: bool = True,
+        secret_visible_chars: int = 4,
+        locale: str = "en",
+        ownership_migration_canary: OwnershipMigrationCanaryResultV1 | None = None,
+    ) -> None:
         self.mask_secrets = mask_secrets
         self.secret_visible_chars = secret_visible_chars
+        self.locale = normalize_locale(locale)
+        self.ownership_migration_canary = ownership_migration_canary
 
     def generate(self, report: Report) -> str:
         # Render from a copy in both modes so masking + compute_summary never mutate the caller's
         # report (input-immutability contract), mirroring the previous reporters.
+        secret_group_refs = _report_local_secret_group_refs(report)
         if self.mask_secrets:
             report = sanitize_report_copy(
                 report,
@@ -259,7 +305,12 @@ class DashboardReporter(BaseReporter):
         report_revision = _sha256_revision(report_snapshot_json)
 
         # Island 2: precomputed view model from the same isolated mask-on/mask-off report copy.
-        view_model = build_view_model(report)
+        view_model = build_view_model(
+            report,
+            secret_group_refs=secret_group_refs,
+            default_locale=self.locale,
+            ownership_migration_canary=self.ownership_migration_canary,
+        )
         raw_report_id = report_data.get("id")
         raw_job_id = report_data.get("job_id")
         if not isinstance(raw_report_id, str) or not isinstance(raw_job_id, str):

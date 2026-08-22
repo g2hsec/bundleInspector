@@ -74,18 +74,18 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert len(cases) == EXPECTED_CASE_COUNT
     assert sum(len(case.labels) for case in cases) == EXPECTED_LABEL_COUNT
     assert tuple(shard.source_bytes for shard in shards) == EXPECTED_SHARD_BYTES
-    assert [len(shard.cases) for shard in shards] == [14, 13, 13, 13]
+    assert [len(shard.cases) for shard in shards] == [13, 13, 15, 12]
     assert sorted(case.case_id for shard in shards for case in shard.cases) == sorted(
         case.case_id for case in cases
     )
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "9e573782a3903fa7b3d8c629ab7cb04a7f39dc603622f35ef16a10f2df4216b0"
+        == "594e18cfb42dfb0e32a3a33c66753a5b11f263f5dc73f78e0bed2c80169ce45c"
     )
 
 
-def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
+def test_operational_profile_accepts_only_frozen_case_incompleteness(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -93,6 +93,7 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
     build_corpus(corpus)
     cases = load_manifest(corpus)
     dynamic_case = next(case for case in cases if case.case_id == "route-category-negative")
+    probable_case = next(case for case in cases if case.case_id == "flow-probable-positive")
     expected_event = {
         "component": "route_detector",
         "reason": "route_catalog_dynamic_mutation",
@@ -101,6 +102,24 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
         "mutation_kind": "computed_member_assignment",
         "line": 502,
     }
+    probable_events = (
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 64,
+        },
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 32,
+        },
+    )
 
     findings = pipeline_module._direct_findings(dynamic_case)
 
@@ -111,7 +130,8 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
         and finding.extracted_value.startswith("/catalog/dynamic/")
     }
     assert pipeline_module.EXPECTED_CASE_ANALYSIS_INCOMPLETE == {
-        "route-category-negative": (expected_event,)
+        "route-category-negative": (expected_event,),
+        "flow-probable-positive": probable_events,
     }
     shard = pipeline_module.PipelineShard(
         index=0,
@@ -130,6 +150,25 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
             "affected_count": 1,
             "details": expected_event,
         }
+    ]
+    probable_shard = pipeline_module.PipelineShard(
+        index=0,
+        cases=(probable_case,),
+        source_bytes=probable_case.asset.stat().st_size,
+    )
+    assert pipeline_module._expected_analysis_issues(probable_shard) == [
+        {
+            "code": "rule_analysis_incomplete",
+            "stage": "analyze",
+            "message": (
+                "Rule analysis was incomplete "
+                "(endpoint_detector: provenance_budget_exhausted)"
+            ),
+            "retryable": False,
+            "affected_count": 1,
+            "details": event,
+        }
+        for event in probable_events
     ]
     cap_report = _report_with_cap_projection(0, remote=False)
     cap_issue = pipeline_module._expected_cap_issue(0, remote=False)
@@ -400,10 +439,10 @@ def test_cap_quality_projection_is_order_invariant_and_rejects_drift() -> None:
 
 
 def test_remote_cap_refresh_leaves_direct_and_local_semantic_oracles_unchanged() -> None:
-    assert EXPECTED_SHARD_FINDINGS == (1_228, 780, 537, 603)
-    assert EXPECTED_ALL_FINDING_COUNT == 3_148
+    assert EXPECTED_SHARD_FINDINGS == (1_332, 541, 542, 765)
+    assert EXPECTED_ALL_FINDING_COUNT == 3_180
     assert EXPECTED_DIRECT_SEMANTIC_SHA256 == (
-        "e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717"
+        "184d97934ec885df73cba74ff66a6fd42b68cca97c88f96737eea1a7aed0fc9b"
     )
 
 
@@ -1128,7 +1167,7 @@ async def test_public_corpus_passes_real_local_and_remote_operational_gate(
 
     payload = result.to_dict()
     assert payload["passed"] is True
-    assert payload["unadjudicated_finding_count"] == 383
+    assert payload["unadjudicated_finding_count"] == EXPECTED_UNADJUDICATED_COUNT
     assert "false_positive_count" not in payload
     json.dumps(payload, allow_nan=False)
 

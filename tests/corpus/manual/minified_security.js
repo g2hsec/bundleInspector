@@ -1,1 +1,1 @@
-const k="feature_flag_minified_checkout";fetch("/api/minified");function r(){const x=location.hash;target.innerHTML=x}
+import * as configcat from "configcat-js";const configCatClient=configcat.getClient("synthetic-sdk-key");configCatClient.getValue("Q29uZmlnQ2F0OVZhcmlhbnQ3S2V5",false);const k="feature_flag_minified_checkout";fetch("/api/minified");function r(){const x=location.hash;target.innerHTML=x}

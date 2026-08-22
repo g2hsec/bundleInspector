@@ -60,6 +60,7 @@ _MAX_STATIC_AST_DEPTH = 192
 _MAX_STATIC_CANDIDATES = 4096
 _MAX_STATIC_RESOLVE_DEPTH = 24
 _MAX_STATIC_RESOLVE_NODES = 256
+_MAX_STATIC_EVAL_SOURCES = 256
 _MAX_STATIC_CONCAT_TERMS = 250
 _MAX_STATIC_CONCAT_AST_DEPTH = 2 * _MAX_STATIC_RESOLVE_NODES
 _MAX_STATIC_CONCAT_PROVENANCE_NODES = min(
@@ -130,6 +131,48 @@ _AtobPromiseSettlement = Literal["fulfilled", "rejected", "pending", "unknown"]
 _AtobAsyncCompletion = Literal["normal", "return", "throw", "pending", "unknown"]
 _AtobContinuationOperation = Literal["drain", "next", "return", "throw"]
 _NoNormalCompletionPhase = Literal["callee", "argument", "post_arguments"]
+_CallerNeutralEvalForm = Literal[
+    "global_config_read",
+    "local_member_write",
+    "object_assign",
+    "reflect_set",
+]
+_CALLER_NEUTRAL_ENDPOINT_NATIVE_GLOBALS = frozenset(
+    {
+        "Promise",
+        "Request",
+        "URL",
+        "WebSocket",
+        "XMLHttpRequest",
+        "atob",
+        "axios",
+        "eval",
+        "fetch",
+    }
+)
+_CALLER_NEUTRAL_UNSAFE_PROPERTY_NAMES = frozenset(
+    {"__proto__", "constructor", "prototype"}
+)
+_CALLER_NEUTRAL_PRIOR_EFFECT_NODE_TYPES = frozenset(
+    {
+        "AssignmentExpression",
+        "AwaitExpression",
+        "BinaryExpression",
+        "CallExpression",
+        "ClassDeclaration",
+        "ClassExpression",
+        "ForInStatement",
+        "ForOfStatement",
+        "ImportExpression",
+        "MemberExpression",
+        "NewExpression",
+        "SpreadElement",
+        "TaggedTemplateExpression",
+        "UnaryExpression",
+        "UpdateExpression",
+        "YieldExpression",
+    }
+)
 _ATOB_UNBOUND_RECEIVER: _AtobBoundReceiverAlternatives = frozenset({"unbound"})
 _ATOB_UNKNOWN_BOUND_RECEIVERS: _AtobBoundReceiverAlternatives = frozenset(
     {"unbound", "valid", "invalid"}
@@ -265,6 +308,7 @@ class PublicStaticAnalysis:
     _no_normal_completion_expression_ranges: tuple[tuple[int, int], ...] = field(repr=False)
     _no_normal_completion_barriers: tuple[_NoNormalCompletionBarrier, ...] = field(repr=False)
     exact_public_expression_ranges: tuple[tuple[int, int], ...]
+    caller_neutral_eval_expression_ranges: tuple[tuple[int, int], ...]
     suppressed_literal_keys: frozenset[_LiteralKey] = field(repr=False)
     composed_direct_literal_keys: frozenset[_LiteralKey] = field(repr=False)
     eval_source_literal_keys: frozenset[_LiteralKey] = field(repr=False)
@@ -300,6 +344,7 @@ class _SourceBoundIRSignatures:
 class _ResolvedEvalCall:
     form: Literal["direct", "indirect"]
     argument: dict[str, Any] | None = field(repr=False)
+    authenticated: bool = True
 
 
 @dataclass(frozen=True)
@@ -957,6 +1002,7 @@ class _AtobInvocationFrame:
     )
     continuation_operation: _AtobContinuationOperation | None = None
     continuation_transition_index: int | None = None
+    deferred_from_caller: bool = False
 
 
 @dataclass(frozen=True)
@@ -1312,7 +1358,7 @@ class _StaticStringAnalyzer:
         self.atob_state_event_nodes_by_scope: dict[int, tuple[dict[str, Any], ...]] = {}
         self.atob_state_epoch = 0
         self.atob_state_query_cache: dict[
-            tuple[int, _EffectPosition, int],
+            tuple[int, _EffectPosition, int, bool],
             _AtobGlobalPropertyState,
         ] = {}
         self.eval_poison_query_cache: dict[tuple[int, _EffectPosition], bool] = {}
@@ -1320,7 +1366,11 @@ class _StaticStringAnalyzer:
             int,
             tuple[_ResolvedEvalCall, DirectEvalVarBindingAnalysis],
         ] = {}
+        self.eval_source_analysis_cache: dict[str, DirectEvalVarBindingAnalysis] = {}
+        self.eval_source_cap_hit = False
+        self.eval_analysis_limit_hit = False
         self.eval_source_literal_keys: set[_LiteralKey] = set()
+        self.caller_neutral_eval_expression_ranges: set[tuple[int, int]] = set()
         self.direct_eval_incomplete_reasons: set[str] = set()
         self.dynamic_with_scope_unresolved = False
         self.parameter_default_tdz_owner_ids: frozenset[int] | None = None
@@ -1548,6 +1598,8 @@ class _StaticStringAnalyzer:
             "execution_graph_depth_cap_hit",
             "dynamic_with_scope_unresolved",
             "degraded_replay_total_work_limit_hit",
+            "eval_source_cap_hit",
+            "eval_analysis_limit_hit",
         ):
             setattr(replay, flag_name, False)
         replay.atob_attempt_work = 0
@@ -4820,6 +4872,64 @@ class _StaticStringAnalyzer:
             resolving=resolving,
         )
 
+    def _static_atob_cfg_condition_is_boolean(
+        self,
+        node: Any,
+        scope: _Scope,
+        *,
+        depth: int = 0,
+        resolving: set[int] | None = None,
+    ) -> bool:
+        if not isinstance(node, dict) or depth > _MAX_STATIC_RESOLVE_DEPTH:
+            return False
+        if resolving is None:
+            resolving = set()
+        node_type = node.get("type")
+        if node_type in {
+            "ChainExpression",
+            "ParenthesizedExpression",
+            "TSAsExpression",
+            "TSNonNullExpression",
+            "TSTypeAssertion",
+            "TypeCastExpression",
+        }:
+            return self._static_atob_cfg_condition_is_boolean(
+                node.get("expression"),
+                scope,
+                depth=depth + 1,
+                resolving=resolving,
+            )
+        if node_type in {"Literal", "BooleanLiteral"}:
+            return type(node.get("value")) is bool
+        if node_type == "UnaryExpression" and node.get("operator") == "!":
+            return True
+        if node_type == "BinaryExpression" and node.get("operator") in {"===", "!=="}:
+            return True
+        if node_type != "Identifier":
+            return False
+        name = node.get("name")
+        binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+        if (
+            binding is None
+            or binding.kind != "const"
+            or binding.mutable
+            or binding.write_nodes
+            or not isinstance(binding.init, dict)
+            or binding.declaration_start >= self._range_start(node)
+            or id(binding) in resolving
+        ):
+            return False
+        resolving.add(id(binding))
+        try:
+            return self._static_atob_cfg_condition_is_boolean(
+                binding.init,
+                binding.scope,
+                depth=depth + 1,
+                resolving=resolving,
+            )
+        finally:
+            resolving.remove(id(binding))
+
     def _static_atob_cfg_condition_identity(
         self,
         node: Any,
@@ -4855,6 +4965,43 @@ class _StaticStringAnalyzer:
                 resolving=resolving,
             )
             return (nested[0], not nested[1]) if nested is not None else None
+        if node_type == "BinaryExpression" and node.get("operator") in {"===", "!=="}:
+            left = node.get("left")
+            right = node.get("right")
+            left_is_boolean = bool(
+                isinstance(left, dict)
+                and left.get("type") in {"Literal", "BooleanLiteral"}
+                and type(left.get("value")) is bool
+            )
+            right_is_boolean = bool(
+                isinstance(right, dict)
+                and right.get("type") in {"Literal", "BooleanLiteral"}
+                and type(right.get("value")) is bool
+            )
+            if left_is_boolean == right_is_boolean:
+                return None
+            boolean_node = left if left_is_boolean else right
+            if not isinstance(boolean_node, dict):
+                return None
+            boolean_value = bool(boolean_node.get("value"))
+            compared = right if left_is_boolean else left
+            if not self._static_atob_cfg_condition_is_boolean(
+                compared,
+                scope,
+                depth=depth + 1,
+                resolving=resolving,
+            ):
+                return None
+            nested = self._static_atob_cfg_condition_identity(
+                compared,
+                scope,
+                depth=depth + 1,
+                resolving=resolving,
+            )
+            if nested is None:
+                return None
+            preserve = (node.get("operator") == "===") == boolean_value
+            return (nested[0], nested[1] if preserve else not nested[1])
         if node_type != "Identifier":
             return None
         name = node.get("name")
@@ -9642,6 +9789,168 @@ class _StaticStringAnalyzer:
             current = current.get("expression")
         return current
 
+    def _is_global_eval_target(self, node: Any, scope: _Scope) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") == "Identifier":
+            return node.get("name") == "eval" and self._lookup_binding("eval", scope) is None
+        return bool(
+            node.get("type") == "MemberExpression"
+            and self._resolved_member_name(node, scope) == "eval"
+            and self._is_global_host(node.get("object"), scope)
+        )
+
+    def _eval_callable_kind(
+        self,
+        node: Any,
+        scope: _Scope,
+        *,
+        depth: int = 0,
+        budget: list[int] | None = None,
+        resolving: set[int] | None = None,
+    ) -> Literal["raw", "bound"] | None:
+        if budget is None:
+            budget = [0]
+        if resolving is None:
+            resolving = set()
+        if not isinstance(node, dict):
+            return None
+        budget[0] += 1
+        if depth > _MAX_STATIC_RESOLVE_DEPTH:
+            self.resolve_depth_cap_hit = True
+            return None
+        if budget[0] > _MAX_STATIC_RESOLVE_NODES:
+            self.resolve_node_cap_hit = True
+            return None
+        current = self._unwrap_parenthesized(node)
+        if not isinstance(current, dict):
+            return None
+        node_type = current.get("type")
+        if node_type == "SequenceExpression":
+            expressions = current.get("expressions")
+            if (
+                not isinstance(expressions, list)
+                or not expressions
+                or not all(
+                    isinstance(prefix, dict) and prefix.get("type") == "Literal"
+                    for prefix in expressions[:-1]
+                )
+            ):
+                return None
+            return self._eval_callable_kind(
+                expressions[-1],
+                scope,
+                depth=depth + 1,
+                budget=budget,
+                resolving=resolving,
+            )
+        if self._is_global_eval_target(current, scope):
+            return "raw"
+        if node_type == "Identifier":
+            name = current.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if (
+                binding is None
+                or binding.kind not in {"const", "let", "var"}
+                or not self._binding_is_stable_at(binding, current, scope)
+                or id(binding) in resolving
+            ):
+                return None
+            resolving.add(id(binding))
+            try:
+                return self._eval_callable_kind(
+                    binding.init,
+                    binding.scope,
+                    depth=depth + 1,
+                    budget=budget,
+                    resolving=resolving,
+                )
+            finally:
+                resolving.remove(id(binding))
+        if node_type != "CallExpression":
+            return None
+        callee = self._unwrap_parenthesized(current.get("callee"))
+        if (
+            not isinstance(callee, dict)
+            or callee.get("type") != "MemberExpression"
+            or self._resolved_member_name(callee, scope) != "bind"
+            or self._eval_callable_kind(
+                callee.get("object"),
+                scope,
+                depth=depth + 1,
+                budget=budget,
+                resolving=resolving,
+            )
+            is None
+        ):
+            return None
+        return "bound"
+
+    def _global_eval_callable_state_at(
+        self,
+        use_node: dict[str, Any],
+        scope: _Scope,
+    ) -> _CallableMethodState:
+        cache_key = ("eval:value", id(use_node), 0, 0)
+        cached = self.callable_method_state_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        execution_scope = self._nearest_function_scope(scope)
+        cutoff = self._effect_position(use_node, at_end=False)
+        for candidate in self.nodes:
+            if id(candidate) not in self.effect_reachable_node_ids:
+                continue
+            candidate_scope = self.node_scopes.get(id(candidate), self.root_scope)
+            if self._nearest_function_scope(candidate_scope) is not execution_scope:
+                continue
+            position = self._effect_position(candidate, at_end=True)
+            if position >= cutoff:
+                continue
+            node_type = candidate.get("type")
+            target: Any = None
+            if node_type == "AssignmentExpression":
+                target = candidate.get("left")
+            elif node_type == "UpdateExpression":
+                target = candidate.get("argument")
+            elif node_type == "UnaryExpression" and candidate.get("operator") == "delete":
+                target = candidate.get("argument")
+            else:
+                continue
+            if not isinstance(target, dict):
+                continue
+            dynamic_target = bool(
+                target.get("type") == "MemberExpression"
+                and self._is_global_host(target.get("object"), candidate_scope)
+                and self._resolved_member_name(target, candidate_scope) is None
+            )
+            if not dynamic_target and not self._is_global_eval_target(target, candidate_scope):
+                continue
+            self.callable_method_state_cache[cache_key] = "ambiguous"
+            return "ambiguous"
+        self.callable_method_state_cache[cache_key] = "native"
+        return "native"
+
+    def _eval_callable_method_is_native(
+        self,
+        method: _CallableMethod,
+        owner: Any,
+        use_node: dict[str, Any],
+        scope: _Scope,
+    ) -> bool:
+        owner_kind = self._eval_callable_kind(owner, scope)
+        state = self._callable_method_state_at(
+            method,
+            use_node,
+            scope,
+            None,
+            target_mode="eval" if owner_kind == "raw" else "prototype",
+            depth=0,
+        )
+        if state != "native":
+            self.static_atob_origin_ambiguous = True
+            return False
+        return True
+
     def _resolve_eval_effective_call(
         self,
         callable_node: Any,
@@ -9651,6 +9960,7 @@ class _StaticStringAnalyzer:
         depth: int,
         budget: list[int],
         resolving: set[int],
+        untrusted: list[bool],
     ) -> list[Any] | None:
         if not isinstance(callable_node, dict):
             return None
@@ -9684,6 +9994,7 @@ class _StaticStringAnalyzer:
                 depth=depth + 1,
                 budget=budget,
                 resolving=resolving,
+                untrusted=untrusted,
             )
         if node_type == "Identifier":
             name = current.get("name")
@@ -9691,7 +10002,11 @@ class _StaticStringAnalyzer:
                 return None
             binding = self._lookup_binding(name, scope)
             if name == "eval" and binding is None:
-                return supplied_arguments
+                if self._global_eval_callable_state_at(current, scope) == "native":
+                    return supplied_arguments
+                self.static_atob_origin_ambiguous = True
+                untrusted[0] = True
+                return None
             if (
                 binding is None
                 or binding.kind not in {"const", "let", "var"}
@@ -9708,6 +10023,7 @@ class _StaticStringAnalyzer:
                     depth=depth + 1,
                     budget=budget,
                     resolving=resolving,
+                    untrusted=untrusted,
                 )
             finally:
                 resolving.remove(id(binding))
@@ -9717,15 +10033,82 @@ class _StaticStringAnalyzer:
                 current.get("object"),
                 scope,
             ):
-                return supplied_arguments
-            if member_name == "call" and supplied_arguments:
+                if self._global_eval_callable_state_at(current, scope) == "native":
+                    return supplied_arguments
+                self.static_atob_origin_ambiguous = True
+                untrusted[0] = True
+                return None
+            owner = current.get("object")
+            if (
+                member_name == "apply"
+                and self._exact_callable_intrinsic_object(owner, scope, None) == "Reflect"
+            ):
+                if len(supplied_arguments) < 3 or self._eval_callable_kind(
+                    supplied_arguments[0], scope
+                ) is None:
+                    return None
+                if not self._reflect_apply_is_native(current, scope, None):
+                    self.static_atob_origin_ambiguous = True
+                    untrusted[0] = True
+                    return None
+                effective_arguments = self._expand_static_argument_array(
+                    supplied_arguments[2],
+                    scope,
+                    None,
+                    depth=depth + 1,
+                    budget=budget,
+                    resolving=resolving,
+                )
+                if effective_arguments is None:
+                    return None
                 return self._resolve_eval_effective_call(
-                    current.get("object"),
-                    supplied_arguments[1:],
+                    supplied_arguments[0],
+                    effective_arguments,
                     scope,
                     depth=depth + 1,
                     budget=budget,
                     resolving=resolving,
+                    untrusted=untrusted,
+                )
+            if member_name in {"call", "apply"} and self._eval_callable_kind(
+                owner, scope
+            ) is not None:
+                invocation_method: _CallableMethod = (
+                    "call" if member_name == "call" else "apply"
+                )
+                if not self._eval_callable_method_is_native(
+                    invocation_method,
+                    owner,
+                    current,
+                    scope,
+                ):
+                    untrusted[0] = True
+                    return None
+                if invocation_method == "apply":
+                    effective_arguments = (
+                        self._expand_static_argument_array(
+                            supplied_arguments[1],
+                            scope,
+                            None,
+                            depth=depth + 1,
+                            budget=budget,
+                            resolving=resolving,
+                        )
+                        if len(supplied_arguments) >= 2
+                        else []
+                    )
+                    if effective_arguments is None:
+                        return None
+                else:
+                    effective_arguments = supplied_arguments[1:]
+                return self._resolve_eval_effective_call(
+                    owner,
+                    effective_arguments,
+                    scope,
+                    depth=depth + 1,
+                    budget=budget,
+                    resolving=resolving,
+                    untrusted=untrusted,
                 )
             return None
         if node_type != "CallExpression":
@@ -9740,13 +10123,25 @@ class _StaticStringAnalyzer:
         bound_arguments = current.get("arguments")
         if not isinstance(bound_arguments, list) or not bound_arguments:
             return None
+        bind_owner = callee.get("object")
+        if self._eval_callable_kind(bind_owner, scope) is None:
+            return None
+        if not self._eval_callable_method_is_native(
+            "bind",
+            bind_owner,
+            callee,
+            scope,
+        ):
+            untrusted[0] = True
+            return None
         return self._resolve_eval_effective_call(
-            callee.get("object"),
+            bind_owner,
             [*bound_arguments[1:], *supplied_arguments],
             scope,
             depth=depth + 1,
             budget=budget,
             resolving=resolving,
+            untrusted=untrusted,
         )
 
     def _eval_call_resolution(
@@ -9768,6 +10163,7 @@ class _StaticStringAnalyzer:
             and not node.get("optional")
             and not callee.get("optional")
         )
+        untrusted = [False]
         effective_arguments = self._resolve_eval_effective_call(
             callee,
             arguments,
@@ -9775,9 +10171,10 @@ class _StaticStringAnalyzer:
             depth=0,
             budget=[0],
             resolving=set(),
+            untrusted=untrusted,
         )
         if effective_arguments is None:
-            return None
+            return _ResolvedEvalCall("indirect", None, authenticated=False) if untrusted[0] else None
         argument = effective_arguments[0] if effective_arguments else None
         return _ResolvedEvalCall(
             "direct" if direct else "indirect",
@@ -9838,11 +10235,29 @@ class _StaticStringAnalyzer:
             if isinstance(argument, dict)
             else None
         )
-        analysis = analyze_sloppy_direct_eval_var_bindings(
-            resolved.value if resolved is not None else argument,
-            max_source_chars=_MAX_STATIC_VALUE_LENGTH,
-            max_ast_nodes=_MAX_STATIC_RESOLVE_NODES,
-        )
+        if resolved is None:
+            analysis = analyze_sloppy_direct_eval_var_bindings(
+                argument,
+                max_source_chars=_MAX_STATIC_VALUE_LENGTH,
+                max_ast_nodes=_MAX_STATIC_RESOLVE_NODES,
+            )
+        else:
+            cached_analysis = self.eval_source_analysis_cache.get(resolved.value)
+            if cached_analysis is not None:
+                analysis = cached_analysis
+            else:
+                if len(self.eval_source_analysis_cache) >= _MAX_STATIC_EVAL_SOURCES:
+                    self.eval_source_cap_hit = True
+                    analysis = DirectEvalVarBindingAnalysis("limit_exhausted")
+                else:
+                    analysis = analyze_sloppy_direct_eval_var_bindings(
+                        resolved.value,
+                        max_source_chars=_MAX_STATIC_VALUE_LENGTH,
+                        max_ast_nodes=_MAX_STATIC_RESOLVE_NODES,
+                    )
+                    self.eval_source_analysis_cache[resolved.value] = analysis
+        if analysis.kind == "limit_exhausted":
+            self.eval_analysis_limit_hit = True
         if analysis.kind == "exact" and resolved is not None:
             self.eval_source_literal_keys.update(resolved.literal_keys)
         result = (resolution, analysis)
@@ -9858,19 +10273,609 @@ class _StaticStringAnalyzer:
         elif analysis.kind == "limit_exhausted":
             self.direct_eval_incomplete_reasons.add("eval_scope_limit_exhausted")
 
+    @staticmethod
+    def _eval_member_name(node: Any) -> str | None:
+        if not isinstance(node, dict) or node.get("type") != "MemberExpression":
+            return None
+        prop = node.get("property")
+        if not isinstance(prop, dict):
+            return None
+        if not node.get("computed") and prop.get("type") == "Identifier":
+            name = prop.get("name")
+            return name if isinstance(name, str) else None
+        if prop.get("type") == "Literal":
+            value = prop.get("value")
+            return str(value) if isinstance(value, (int, str)) and not isinstance(value, bool) else None
+        return None
+
+    @staticmethod
+    def _eval_data_object_is_exact(node: Any) -> bool:
+        if not isinstance(node, dict) or node.get("type") != "ObjectExpression":
+            return False
+        for prop in node.get("properties", []):
+            if (
+                not isinstance(prop, dict)
+                or prop.get("type") != "Property"
+                or prop.get("computed")
+                or prop.get("kind", "init") != "init"
+                or prop.get("method")
+            ):
+                return False
+            value = prop.get("value")
+            if not isinstance(value, dict) or value.get("type") != "Literal":
+                return False
+        return True
+
+    @classmethod
+    def _eval_plain_global_read_declaration_host(
+        cls,
+        program: dict[str, Any],
+    ) -> str | None:
+        body = program.get("body")
+        statement = body[0] if isinstance(body, list) and len(body) == 1 else None
+        declarations = statement.get("declarations") if isinstance(statement, dict) else None
+        if (
+            not isinstance(statement, dict)
+            or statement.get("type") != "VariableDeclaration"
+            or statement.get("kind") not in {"const", "let"}
+            or not isinstance(declarations, list)
+            or len(declarations) != 1
+        ):
+            return None
+        declarator = declarations[0]
+        identifier = declarator.get("id") if isinstance(declarator, dict) else None
+        initializer = declarator.get("init") if isinstance(declarator, dict) else None
+        if (
+            not isinstance(identifier, dict)
+            or identifier.get("type") != "Identifier"
+            or not isinstance(initializer, dict)
+            or initializer.get("type") != "LogicalExpression"
+            or initializer.get("operator") != "??"
+            or not isinstance(initializer.get("right"), dict)
+            or initializer["right"].get("type") != "Literal"
+        ):
+            return None
+        current = initializer.get("left")
+        saw_member = False
+        while isinstance(current, dict) and current.get("type") == "MemberExpression":
+            if current.get("computed") or cls._eval_member_name(current) is None:
+                return None
+            saw_member = True
+            current = current.get("object")
+        if (
+            saw_member
+            and isinstance(current, dict)
+            and current.get("type") == "Identifier"
+            and current.get("name") in _ATOB_GLOBAL_HOSTS
+        ):
+            return str(current["name"])
+        return None
+
+    def _eval_unknown_effects_are_local(self, program: dict[str, Any]) -> bool:
+        if self._eval_plain_global_read_declaration_host(program) is not None:
+            return True
+        body = program.get("body")
+        if not isinstance(body, list):
+            return False
+        if len(body) == 1 and isinstance(body[0], dict):
+            expression = body[0].get("expression")
+            callee = expression.get("callee") if isinstance(expression, dict) else None
+            arguments = expression.get("arguments") if isinstance(expression, dict) else None
+            owner = callee.get("object") if isinstance(callee, dict) else None
+            owner_name = owner.get("name") if isinstance(owner, dict) else None
+            if not isinstance(arguments, list) or not arguments:
+                return False
+            if owner_name == "Object" and self._eval_member_name(callee) == "assign":
+                return all(self._eval_data_object_is_exact(argument) for argument in arguments)
+            return bool(
+                owner_name == "Reflect"
+                and self._eval_member_name(callee) == "set"
+                and len(arguments) == 3
+                and self._eval_data_object_is_exact(arguments[0])
+                and all(
+                    isinstance(argument, dict) and argument.get("type") == "Literal"
+                    for argument in arguments[1:]
+                )
+            )
+        if len(body) != 2 or not all(isinstance(statement, dict) for statement in body):
+            return False
+        declarations = body[0].get("declarations")
+        assignment = body[1].get("expression")
+        if not isinstance(declarations, list) or len(declarations) != 1:
+            return False
+        declarator = declarations[0]
+        identifier = declarator.get("id") if isinstance(declarator, dict) else None
+        left = assignment.get("left") if isinstance(assignment, dict) else None
+        right = assignment.get("right") if isinstance(assignment, dict) else None
+        owner = left.get("object") if isinstance(left, dict) else None
+        return bool(
+            body[0].get("kind") == "const"
+            and isinstance(identifier, dict)
+            and identifier.get("type") == "Identifier"
+            and self._eval_data_object_is_exact(declarator.get("init"))
+            and isinstance(assignment, dict)
+            and assignment.get("type") == "AssignmentExpression"
+            and assignment.get("operator") == "="
+            and isinstance(owner, dict)
+            and owner.get("type") == "Identifier"
+            and owner.get("name") == identifier.get("name")
+            and self._eval_member_name(left) is not None
+            and isinstance(right, dict)
+            and right.get("type") == "Literal"
+        )
+
+    @staticmethod
+    def _eval_caller_neutral_literal(node: Any) -> bool:
+        if not isinstance(node, dict) or node.get("type") != "Literal":
+            return False
+        value = node.get("value")
+        if type(value) is float:
+            return math.isfinite(value)
+        return value is None or type(value) in {bool, int, str}
+
+    @classmethod
+    def _eval_caller_neutral_data_object(cls, node: Any) -> bool:
+        if not isinstance(node, dict) or node.get("type") != "ObjectExpression":
+            return False
+        properties = node.get("properties")
+        if not isinstance(properties, list):
+            return False
+        for prop in properties:
+            if (
+                not isinstance(prop, dict)
+                or prop.get("type") != "Property"
+                or prop.get("computed")
+                or prop.get("kind", "init") != "init"
+                or prop.get("method")
+            ):
+                return False
+            name = _static_property_name(prop)
+            if (
+                not isinstance(name, str)
+                or not name
+                or name in _CALLER_NEUTRAL_UNSAFE_PROPERTY_NAMES
+                or not cls._eval_caller_neutral_literal(prop.get("value"))
+            ):
+                return False
+        return True
+
+    @staticmethod
+    def _eval_caller_neutral_empty_object(node: Any) -> bool:
+        return bool(
+            isinstance(node, dict)
+            and node.get("type") == "ObjectExpression"
+            and node.get("properties") == []
+        )
+
+    @staticmethod
+    def _eval_caller_neutral_local_name(node: Any) -> str | None:
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return None
+        name = node.get("name")
+        if (
+            not isinstance(name, str)
+            or not name
+            or name in _CALLER_NEUTRAL_ENDPOINT_NATIVE_GLOBALS
+        ):
+            return None
+        return name
+
+    @classmethod
+    def _eval_caller_neutral_global_config_read(
+        cls,
+        program: dict[str, Any],
+    ) -> bool:
+        if cls._eval_plain_global_read_declaration_host(program) != "globalThis":
+            return False
+        body = program.get("body")
+        statement = body[0] if isinstance(body, list) and len(body) == 1 else None
+        declarations = statement.get("declarations") if isinstance(statement, dict) else None
+        declarator = (
+            declarations[0]
+            if isinstance(declarations, list) and len(declarations) == 1
+            else None
+        )
+        initializer = declarator.get("init") if isinstance(declarator, dict) else None
+        if (
+            not isinstance(statement, dict)
+            or statement.get("type") != "VariableDeclaration"
+            or statement.get("kind") != "const"
+            or not isinstance(declarator, dict)
+            or cls._eval_caller_neutral_local_name(declarator.get("id")) is None
+            or not isinstance(initializer, dict)
+            or initializer.get("type") != "LogicalExpression"
+            or initializer.get("operator") != "??"
+            or not cls._eval_caller_neutral_literal(initializer.get("right"))
+        ):
+            return False
+
+        members: list[tuple[str, bool]] = []
+        current = initializer.get("left")
+        while isinstance(current, dict) and current.get("type") == "MemberExpression":
+            prop = current.get("property")
+            name = prop.get("name") if isinstance(prop, dict) else None
+            if (
+                current.get("computed")
+                or not isinstance(prop, dict)
+                or prop.get("type") != "Identifier"
+                or not isinstance(name, str)
+            ):
+                return False
+            members.append((name, current.get("optional") is True))
+            current = current.get("object")
+        members.reverse()
+        return bool(
+            isinstance(current, dict)
+            and current.get("type") == "Identifier"
+            and current.get("name") == "globalThis"
+            and members == [("config", False), ("name", True)]
+        )
+
+    @classmethod
+    def _eval_caller_neutral_form(
+        cls,
+        program: dict[str, Any],
+    ) -> _CallerNeutralEvalForm | None:
+        if cls._eval_caller_neutral_global_config_read(program):
+            return "global_config_read"
+
+        body = program.get("body")
+        if not isinstance(body, list):
+            return None
+        if len(body) == 1 and isinstance(body[0], dict):
+            statement = body[0]
+            expression = statement.get("expression")
+            callee = expression.get("callee") if isinstance(expression, dict) else None
+            arguments = expression.get("arguments") if isinstance(expression, dict) else None
+            owner = callee.get("object") if isinstance(callee, dict) else None
+            prop = callee.get("property") if isinstance(callee, dict) else None
+            if (
+                statement.get("type") != "ExpressionStatement"
+                or not isinstance(expression, dict)
+                or expression.get("type") != "CallExpression"
+                or expression.get("optional")
+                or not isinstance(callee, dict)
+                or callee.get("type") != "MemberExpression"
+                or callee.get("computed")
+                or callee.get("optional")
+                or not isinstance(owner, dict)
+                or owner.get("type") != "Identifier"
+                or not isinstance(prop, dict)
+                or prop.get("type") != "Identifier"
+                or not isinstance(arguments, list)
+            ):
+                return None
+            if (
+                owner.get("name") == "Object"
+                and prop.get("name") == "assign"
+                and len(arguments) == 2
+                and cls._eval_caller_neutral_empty_object(arguments[0])
+                and cls._eval_caller_neutral_data_object(arguments[1])
+            ):
+                return "object_assign"
+            if (
+                owner.get("name") == "Reflect"
+                and prop.get("name") == "set"
+                and len(arguments) == 3
+                and cls._eval_caller_neutral_empty_object(arguments[0])
+                and cls._eval_caller_neutral_literal(arguments[1])
+                and isinstance(arguments[1].get("value"), str)
+                and arguments[1]["value"] not in _CALLER_NEUTRAL_UNSAFE_PROPERTY_NAMES
+                and cls._eval_caller_neutral_literal(arguments[2])
+            ):
+                return "reflect_set"
+            return None
+
+        if len(body) != 2 or not all(isinstance(statement, dict) for statement in body):
+            return None
+        declaration, statement = body
+        declarations = declaration.get("declarations")
+        declarator = (
+            declarations[0]
+            if isinstance(declarations, list) and len(declarations) == 1
+            else None
+        )
+        local_name = (
+            cls._eval_caller_neutral_local_name(declarator.get("id"))
+            if isinstance(declarator, dict)
+            else None
+        )
+        initializer = declarator.get("init") if isinstance(declarator, dict) else None
+        assignment = statement.get("expression")
+        left = assignment.get("left") if isinstance(assignment, dict) else None
+        owner = left.get("object") if isinstance(left, dict) else None
+        prop = left.get("property") if isinstance(left, dict) else None
+        if (
+            declaration.get("type") != "VariableDeclaration"
+            or declaration.get("kind") != "const"
+            or local_name is None
+            or not cls._eval_caller_neutral_empty_object(initializer)
+            or statement.get("type") != "ExpressionStatement"
+            or not isinstance(assignment, dict)
+            or assignment.get("type") != "AssignmentExpression"
+            or assignment.get("operator") != "="
+            or not isinstance(left, dict)
+            or left.get("type") != "MemberExpression"
+            or left.get("computed")
+            or left.get("optional")
+            or not isinstance(owner, dict)
+            or owner.get("type") != "Identifier"
+            or owner.get("name") != local_name
+            or not isinstance(prop, dict)
+            or prop.get("type") != "Identifier"
+            or not isinstance(prop.get("name"), str)
+            or prop["name"] in _CALLER_NEUTRAL_UNSAFE_PROPERTY_NAMES
+            or not cls._eval_caller_neutral_literal(assignment.get("right"))
+        ):
+            return None
+        return "local_member_write"
+
+    def _eval_caller_neutral_has_unknown_prior_effects(
+        self,
+        use_node: dict[str, Any],
+        scope: _Scope,
+    ) -> bool:
+        execution_scope = self._nearest_function_scope(scope)
+        if execution_scope is not self.root_scope:
+            return True
+        cutoff = self._effect_position(use_node, at_end=False)
+        for candidate in self.nodes:
+            if id(candidate) not in self.effect_reachable_node_ids:
+                continue
+            candidate_scope = self.node_scopes.get(id(candidate), self.root_scope)
+            if self._nearest_function_scope(candidate_scope) is not execution_scope:
+                continue
+            if self._effect_position(candidate, at_end=True) >= cutoff:
+                continue
+            node_type = candidate.get("type")
+            if (
+                node_type == "CallExpression"
+                and self._node_range(candidate)
+                in self.caller_neutral_eval_expression_ranges
+            ):
+                continue
+            if node_type in _CALLER_NEUTRAL_PRIOR_EFFECT_NODE_TYPES:
+                return True
+            if node_type in {"MethodDefinition", "Property", "PropertyDefinition"} and (
+                candidate.get("computed")
+            ):
+                return True
+            if node_type == "TemplateLiteral" and candidate.get("expressions"):
+                return True
+        return False
+
+    def _eval_call_is_caller_neutral(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        resolution: _ResolvedEvalCall,
+        analysis: DirectEvalVarBindingAnalysis,
+    ) -> bool:
+        callee = node.get("callee")
+        arguments = node.get("arguments")
+        if (
+            not resolution.authenticated
+            or resolution.form != "direct"
+            or node.get("optional")
+            or not isinstance(callee, dict)
+            or callee.get("type") != "Identifier"
+            or callee.get("name") != "eval"
+            or not isinstance(arguments, list)
+            or len(arguments) != 1
+            or resolution.argument is not arguments[0]
+            or not isinstance(arguments[0], dict)
+            or arguments[0].get("type") != "Literal"
+            or not isinstance(arguments[0].get("value"), str)
+            or analysis.kind != "exact"
+            or analysis.names
+            or analysis.bare_writes
+            or analysis.global_member_writes
+            or analysis.possible_bare_writes
+            or analysis.possible_global_member_writes
+        ):
+            return False
+        projection = analysis._authenticated_program
+        if projection is None:
+            return False
+        try:
+            program = projection.materialize()
+        except (TypeError, ValueError, RecursionError):
+            return False
+        form = self._eval_caller_neutral_form(program)
+        if form is None:
+            return False
+        if analysis.completion_outcomes != frozenset({"normal"}):
+            if not (
+                form == "global_config_read"
+                and analysis.completion_outcomes == frozenset({"normal", "throw"})
+            ):
+                return False
+        if self._eval_caller_neutral_has_unknown_prior_effects(node, scope):
+            return False
+        return self._eval_caller_context_ambiguity(analysis, node, scope) is False
+
+    def _eval_prototype_was_written(
+        self,
+        prototype_name: str,
+        property_name: str,
+        use_node: dict[str, Any],
+        scope: _Scope,
+    ) -> bool:
+        execution_scope = self._nearest_function_scope(scope)
+        cutoff = self._effect_position(use_node, at_end=False)
+        for candidate in self.nodes:
+            if id(candidate) not in self.effect_reachable_node_ids:
+                continue
+            candidate_scope = self.node_scopes.get(id(candidate), self.root_scope)
+            if (
+                self._nearest_function_scope(candidate_scope) is not execution_scope
+                or self._effect_position(candidate, at_end=True) >= cutoff
+            ):
+                continue
+            if candidate.get("type") != "CallExpression":
+                continue
+            method = self._global_object_method(candidate.get("callee"), candidate_scope)
+            arguments = candidate.get("arguments")
+            if (
+                method not in {("Object", "defineProperty"), ("Reflect", "set")}
+                or not isinstance(arguments, list)
+                or len(arguments) < 2
+            ):
+                continue
+            target = arguments[0]
+            owner = target.get("object") if isinstance(target, dict) else None
+            if (
+                isinstance(target, dict)
+                and target.get("type") == "MemberExpression"
+                and self._resolved_member_name(target, candidate_scope) == "prototype"
+                and isinstance(owner, dict)
+                and owner.get("type") == "Identifier"
+                and owner.get("name") == prototype_name
+                and self._lookup_binding(prototype_name, candidate_scope) is None
+                and self._literal_string(arguments[1]) == property_name
+            ):
+                return True
+        return False
+
+    def _eval_caller_context_ambiguity(
+        self,
+        analysis: DirectEvalVarBindingAnalysis,
+        use_node: dict[str, Any],
+        scope: _Scope,
+    ) -> bool | None:
+        projection = analysis._authenticated_program
+        if analysis.kind != "exact" or projection is None:
+            return None
+        program = projection.materialize()
+        global_read_host = self._eval_plain_global_read_declaration_host(program)
+        if global_read_host is not None:
+            return self._lookup_binding(global_read_host, scope) is not None
+        body = program.get("body")
+        statement = body[0] if isinstance(body, list) and len(body) == 1 else None
+        expression = statement.get("expression") if isinstance(statement, dict) else None
+        member = None
+        if isinstance(expression, dict) and expression.get("type") == "CallExpression":
+            member = expression.get("callee")
+        elif isinstance(expression, dict) and expression.get("type") == "AssignmentExpression":
+            member = expression.get("left")
+        owner = member.get("object") if isinstance(member, dict) else None
+        owner_name = owner.get("name") if isinstance(owner, dict) else None
+        if (
+            owner_name in {"Object", "Reflect", "globalThis", "self", "window"}
+            and self._lookup_binding(owner_name, scope) is not None
+        ):
+            return True
+        if isinstance(expression, dict) and expression.get("type") == "MemberExpression":
+            member_name = self._eval_member_name(expression)
+            owner = expression.get("object")
+            prototype_name: str | None = None
+            if isinstance(owner, dict) and owner.get("type") == "Literal":
+                value = owner.get("value")
+                if isinstance(value, str):
+                    prototype_name = "String"
+                elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                    prototype_name = "Number"
+            elif isinstance(owner, dict) and owner.get("type") == "ArrayExpression":
+                elements = owner.get("elements")
+                if member_name != "length" and not (
+                    member_name is not None
+                    and member_name.isdigit()
+                    and isinstance(elements, list)
+                    and int(member_name) < len(elements)
+                    and elements[int(member_name)] is not None
+                ):
+                    prototype_name = "Array"
+            elif isinstance(owner, dict) and owner.get("type") == "ObjectExpression":
+                own_names = {
+                    _static_property_name(prop)
+                    for prop in owner.get("properties", [])
+                    if isinstance(prop, dict) and prop.get("type") == "Property"
+                }
+                if member_name not in own_names:
+                    prototype_name = "Object"
+            if (
+                prototype_name is not None
+                and member_name is not None
+                and self._eval_prototype_was_written(
+                    prototype_name, member_name, use_node, scope
+                )
+            ):
+                return True
+        if analysis.has_unknown_effects and self._eval_unknown_effects_are_local(program):
+            return False
+        return None
+
+    @staticmethod
+    def _eval_name_declaration_has_initializer(
+        analysis: DirectEvalVarBindingAnalysis,
+        name: str,
+    ) -> bool | None:
+        """Return exact initializer authority for one eval-scoped declaration."""
+
+        projection = analysis._authenticated_program
+        if analysis.kind != "exact" or projection is None:
+            return None
+        try:
+            program = projection.materialize()
+        except (TypeError, ValueError, RecursionError):
+            return None
+
+        stack: list[Any] = [program]
+        visited = 0
+        saw_declaration = False
+        while stack:
+            current = stack.pop()
+            visited += 1
+            if visited > _MAX_STATIC_RESOLVE_NODES:
+                return None
+            if isinstance(current, list):
+                stack.extend(reversed(current))
+                continue
+            if not isinstance(current, dict):
+                continue
+            node_type = current.get("type")
+            if node_type == "VariableDeclarator":
+                identifier = current.get("id")
+                if (
+                    isinstance(identifier, dict)
+                    and identifier.get("type") == "Identifier"
+                    and identifier.get("name") == name
+                ):
+                    saw_declaration = True
+                    if isinstance(current.get("init"), dict):
+                        return True
+            if node_type in {
+                "ArrowFunctionExpression",
+                "FunctionDeclaration",
+                "FunctionExpression",
+            }:
+                continue
+            stack.extend(reversed(list(current.values())))
+        return False if saw_declaration else None
+
     def _eval_atob_effects(
         self,
         resolution: _ResolvedEvalCall,
         analysis: DirectEvalVarBindingAnalysis,
+        use_node: dict[str, Any],
         scope: _Scope,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, bool]:
         """Return global-mutation and local-barrier effects for one eval call."""
 
+        if not resolution.authenticated:
+            self.static_atob_origin_ambiguous = True
+            self.direct_eval_incomplete_reasons.add("static_atob_origin_ambiguous")
+            return True, True, True
         if analysis.kind in {"no_eval", "invalid"}:
-            return False, False
+            return False, False, False
         if analysis.kind in {"unresolved", "limit_exhausted"}:
             self._record_eval_analysis_loss(analysis)
-            return True, True
+            return True, True, True
+
+        caller_ambiguity = self._eval_caller_context_ambiguity(analysis, use_node, scope)
+        has_unknown_effects = (
+            analysis.has_unknown_effects if caller_ambiguity is None else caller_ambiguity
+        )
 
         definite_global_member = any(
             property_name == "atob" for _host, property_name in analysis.global_member_writes
@@ -9891,11 +10896,21 @@ class _StaticStringAnalyzer:
             and id(execution_scope) not in self.strict_execution_scope_ids
             and not self._scope_has_class_strictness(scope)
         )
-        declared_local = direct_names_apply and "atob" in analysis.names
-        declared_global = resolution.form == "indirect" and "atob" in analysis.names
-        completion_ambiguous = analysis.completion_outcomes == frozenset({"normal", "throw"})
+        declaration_initializes_atob = (
+            self._eval_name_declaration_has_initializer(analysis, "atob")
+            if "atob" in analysis.names
+            else False
+        )
+        declared_local = direct_names_apply and declaration_initializes_atob is not False
+        declared_global = (
+            resolution.form == "indirect" and declaration_initializes_atob is not False
+        )
+        completion_ambiguous = bool(
+            analysis.completion_outcomes == frozenset({"normal", "throw"})
+            and caller_ambiguity is not False
+        )
         ambiguous = bool(
-            analysis.has_unknown_effects
+            has_unknown_effects
             or possible_global_member
             or possible_bare
             or completion_ambiguous
@@ -9910,7 +10925,7 @@ class _StaticStringAnalyzer:
             and bare_is_global
             or ambiguous
             and (
-                analysis.has_unknown_effects
+                has_unknown_effects
                 or completion_ambiguous
                 or possible_global_member
                 or possible_bare
@@ -9918,7 +10933,7 @@ class _StaticStringAnalyzer:
             )
         )
         local_barrier = bool(declared_local or definite_bare and not bare_is_global or ambiguous)
-        return global_effect, local_barrier
+        return global_effect, local_barrier, ambiguous
 
     def _object_may_have_atob_property(self, node: Any) -> bool:
         if not isinstance(node, dict) or node.get("type") != "ObjectExpression":
@@ -9935,9 +10950,10 @@ class _StaticStringAnalyzer:
         eval_analysis = self._eval_call_analysis(node, scope)
         if eval_analysis is not None:
             resolution, analysis = eval_analysis
-            global_effect, _local_barrier = self._eval_atob_effects(
+            global_effect, _local_barrier, _ambiguous = self._eval_atob_effects(
                 resolution,
                 analysis,
+                node,
                 scope,
             )
             return global_effect
@@ -10031,11 +11047,16 @@ class _StaticStringAnalyzer:
                 continue
             resolution, analysis = eval_analysis
             execution_scope = self._nearest_function_scope(scope)
-            _global_effect, local_barrier = self._eval_atob_effects(
+            _global_effect, local_barrier, _ambiguous = self._eval_atob_effects(
                 resolution,
                 analysis,
+                node,
                 scope,
             )
+            if self._eval_call_is_caller_neutral(node, scope, resolution, analysis):
+                expression_range = self._node_range(node)
+                if expression_range[0] >= 0 and expression_range[1] > expression_range[0]:
+                    self.caller_neutral_eval_expression_ranges.add(expression_range)
             if not local_barrier:
                 continue
             positions_by_scope.setdefault(id(execution_scope), []).append(
@@ -15597,6 +16618,7 @@ class _StaticStringAnalyzer:
                         if active_continuation is not None
                         else None
                     ),
+                    deferred_from_caller=reaction_recognized,
                 )
                 self._populate_frame_parameter_projections(frame, arguments)
                 if call_mode == "async" and active_continuation is None:
@@ -15643,6 +16665,7 @@ class _StaticStringAnalyzer:
                     ),
                     frame.continuation_operation,
                     frame.continuation_transition_index,
+                    frame.deferred_from_caller,
                     initially_mutated,
                     initially_eval_poisoned,
                 )
@@ -16095,16 +17118,17 @@ class _StaticStringAnalyzer:
         eval_analysis = self._eval_call_analysis(node, scope)
         if eval_analysis is not None:
             resolution, analysis = eval_analysis
-            global_effect, _local_barrier = self._eval_atob_effects(
+            global_effect, _local_barrier, eval_ambiguous = self._eval_atob_effects(
                 resolution,
                 analysis,
+                node,
                 scope,
             )
             if not global_effect:
                 return state
             if (
                 analysis.kind in {"unresolved", "limit_exhausted"}
-                or analysis.has_unknown_effects
+                or eval_ambiguous
                 or analysis.possible_global_member_writes
                 or analysis.possible_bare_writes
             ):
@@ -16209,22 +17233,24 @@ class _StaticStringAnalyzer:
         position: _EffectPosition,
         frame: _AtobInvocationFrame | None,
         *,
+        include_deferred_reactions: bool = False,
         depth: int = 0,
         resolving: set[tuple[int, _EffectPosition, int]] | None = None,
     ) -> _AtobGlobalPropertyState:
         if depth > _MAX_STATIC_RESOLVE_DEPTH:
             self.execution_graph_depth_cap_hit = True
             return self._ambiguous_atob_property_state()
-        key = (id(execution_scope), position, id(frame))
-        cached = self.atob_state_query_cache.get(key)
+        cache_key = (id(execution_scope), position, id(frame), include_deferred_reactions)
+        cached = self.atob_state_query_cache.get(cache_key)
         if cached is not None:
             return cached
         if resolving is None:
             resolving = set()
-        if key in resolving:
+        resolution_key = (id(execution_scope), position, id(frame))
+        if resolution_key in resolving:
             self.execution_graph_depth_cap_hit = True
             return self._ambiguous_atob_property_state()
-        resolving.add(key)
+        resolving.add(resolution_key)
         try:
             matching = self._matching_execution_frame(execution_scope, frame)
             if execution_scope is self.root_scope:
@@ -16236,6 +17262,9 @@ class _StaticStringAnalyzer:
                     caller_scope,
                     self._effect_position(matching.call_node, at_end=True),
                     matching.caller_frame,
+                    include_deferred_reactions=(
+                        include_deferred_reactions or matching.deferred_from_caller
+                    ),
                     depth=depth + 1,
                     resolving=resolving,
                 )
@@ -16276,20 +17305,32 @@ class _StaticStringAnalyzer:
                         resolving=resolving,
                     )
                     continue
-                matching_frames = [
+                event_frames = [
                     candidate
                     for candidate in self.rooted_atob_frames_by_call.get(id(event), ())
                     if candidate.caller_frame is active_frame
                     and id(candidate.execution_scope) in self.atob_mutating_scope_ids
                 ]
-                if not matching_frames:
+                if not event_frames:
                     state = self._ambiguous_atob_property_state()
+                    continue
+                matching_frames = (
+                    event_frames
+                    if include_deferred_reactions
+                    else [
+                        candidate
+                        for candidate in event_frames
+                        if not candidate.deferred_from_caller
+                    ]
+                )
+                if not matching_frames:
                     continue
                 child_states = {
                     self._atob_global_property_before_frame(
                         candidate.execution_scope,
                         (2**63 - 1, 2**63 - 1, 2**63 - 1, 2**63 - 1),
                         candidate,
+                        include_deferred_reactions=include_deferred_reactions,
                         depth=depth + 1,
                         resolving=resolving,
                     )
@@ -16299,10 +17340,10 @@ class _StaticStringAnalyzer:
                     state = self._ambiguous_atob_property_state()
                 else:
                     state = child_states.pop()
-            self.atob_state_query_cache[key] = state
+            self.atob_state_query_cache[cache_key] = state
             return state
         finally:
-            resolving.remove(key)
+            resolving.remove(resolution_key)
 
     def _atob_intrinsic_is_active(
         self,
@@ -21977,6 +23018,7 @@ class _StaticStringAnalyzer:
         frame: _AtobInvocationFrame | None,
         *,
         target_scope: _Scope | None,
+        eval_target: bool,
         active_frame_ids: frozenset[int],
         depth: int,
         budget: list[int],
@@ -22017,6 +23059,7 @@ class _StaticStringAnalyzer:
                     candidate_scope,
                     frame,
                     target_scope=target_scope,
+                    eval_target=eval_target,
                     depth=depth + 1,
                 )
                 if effect is not None:
@@ -22040,6 +23083,7 @@ class _StaticStringAnalyzer:
                         (2**63 - 1, 2**63 - 1, 2**63 - 1, 2**63 - 1),
                         child,
                         target_scope=target_scope,
+                        eval_target=eval_target,
                         active_frame_ids=active_frame_ids,
                         depth=depth + 1,
                         budget=budget,
@@ -22063,7 +23107,7 @@ class _StaticStringAnalyzer:
         scope: _Scope,
         frame: _AtobInvocationFrame | None,
         *,
-        target_mode: Literal["callable", "effective", "prototype", "reflect"],
+        target_mode: Literal["callable", "effective", "eval", "prototype", "reflect"],
         target_scope: _Scope | None = None,
         depth: int,
     ) -> _CallableMethodState:
@@ -22125,6 +23169,7 @@ class _StaticStringAnalyzer:
                 cutoff,
                 context_frame,
                 target_scope=target_scope if target_mode == "callable" else None,
+                eval_target=target_mode == "eval",
                 active_frame_ids=active_frame_ids,
                 depth=depth + 1,
                 budget=[0],
@@ -22211,6 +23256,7 @@ class _StaticStringAnalyzer:
         frame: _AtobInvocationFrame | None,
         *,
         target_scope: _Scope | None = None,
+        eval_target: bool = False,
         depth: int,
     ) -> (
         tuple[
@@ -22240,6 +23286,8 @@ class _StaticStringAnalyzer:
             target_node = node.get("argument")
             operation = "delete"
         elif node_type == "CallExpression":
+            if eval_target:
+                return None
             call = self._callable_method_call_effect(
                 node,
                 method,
@@ -22286,6 +23334,7 @@ class _StaticStringAnalyzer:
             scope,
             frame,
             target_scope=target_scope,
+            eval_target=eval_target,
         )
         if target is None:
             return None
@@ -22321,6 +23370,7 @@ class _StaticStringAnalyzer:
         frame: _AtobInvocationFrame | None,
         *,
         target_scope: _Scope | None = None,
+        eval_target: bool = False,
     ) -> tuple[Literal["own", "prototype", "reflect"], bool] | None:
         if node.get("type") != "MemberExpression":
             return None
@@ -22335,6 +23385,10 @@ class _StaticStringAnalyzer:
             and self._exact_callable_intrinsic_object(owner, scope, frame) == "Reflect"
         ):
             return "reflect", name is None
+        if eval_target:
+            if self._eval_callable_kind(owner, scope) == "raw":
+                return "own", name is None
+            return None
         if target_scope is not None:
             resolved_owner = self._resolve_callable_target(
                 owner,
@@ -24795,6 +25849,7 @@ def _public_static_analysis_without_advanced_facts(
         _no_normal_completion_expression_ranges=(),
         _no_normal_completion_barriers=(),
         exact_public_expression_ranges=(),
+        caller_neutral_eval_expression_ranges=(),
         suppressed_literal_keys=frozenset(),
         composed_direct_literal_keys=frozenset(),
         eval_source_literal_keys=frozenset(),
@@ -24834,8 +25889,93 @@ def _static_analyzer_incomplete(analyzer: _StaticStringAnalyzer) -> bool:
     return bool(
         analyzer.static_atob_origin_ambiguous
         or analyzer.atob_continuation_origin_ambiguous
+        or analyzer.eval_source_cap_hit
+        or analyzer.eval_analysis_limit_hit
         or _static_analyzer_non_ambiguity_incomplete(analyzer)
     )
+
+
+def _validated_public_static_analysis_fast_cache_hit(
+    raw_ast: dict[str, Any],
+    context: AnalysisContext,
+    ir: IntermediateRepresentation,
+    *,
+    source: str,
+    source_fingerprint: str,
+    source_byte_length: int,
+) -> PublicStaticAnalysis | None:
+    cached = context.__dict__.get("_public_static_analysis_cache")
+    if not (isinstance(cached, tuple) and len(cached) == 2):
+        return None
+    cached_key, analysis = cached
+    if (
+        not isinstance(analysis, PublicStaticAnalysis)
+        or not isinstance(cached_key, tuple)
+        or len(cached_key) != 13
+        or cached_key[:4]
+        != (
+            id(raw_ast),
+            ir.file_hash,
+            ir.partial,
+            context.file_hash,
+        )
+        or cached_key[5:]
+        != (
+            _MAX_AUTHENTICATED_REPARSE_SOURCE_BYTES,
+            _MAX_AUTHENTICATED_REPARSE_GRAPH_WORK,
+            _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_WORK,
+            _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_BYTES,
+            _MAX_STATIC_ATOB_TRACE_WORK,
+            _MAX_STATIC_ATOB_DEGRADED_REPLAY_WORK,
+            _MAX_STATIC_ATOB_DEGRADED_REPLAY_TOTAL_WORK,
+            id(parse_js),
+        )
+    ):
+        return None
+    authority_cache_key = cached_key[4]
+    if (
+        not isinstance(authority_cache_key, tuple)
+        or len(authority_cache_key) != 2
+        or authority_cache_key[0] != "fast"
+        or not isinstance(authority_cache_key[1], tuple)
+    ):
+        return None
+    expected_fast_key = authority_cache_key[1]
+    try:
+        fast_key_fields = dict(expected_fast_key)
+    except (TypeError, ValueError):
+        return None
+    digest = fast_key_fields.get("graph_sha256")
+    work = fast_key_fields.get("graph_work")
+    encoded_bytes = fast_key_fields.get("graph_encoded_bytes")
+    reason = fast_key_fields.get("graph_reason")
+    if (
+        not isinstance(digest, str)
+        or type(work) is not int
+        or work < 0
+        or type(encoded_bytes) is not int
+        or encoded_bytes < 0
+        or reason is not None
+    ):
+        return None
+    expected_fingerprint = _FastGraphFingerprint(
+        digest,
+        work,
+        encoded_bytes,
+        None,
+    )
+    if not _authenticated_reparse_fast_inputs_match(
+        raw_ast,
+        context,
+        ir,
+        source=source,
+        expected_fast_key=expected_fast_key,
+        expected_fingerprint=expected_fingerprint,
+        source_digest=source_fingerprint,
+        source_byte_length=source_byte_length,
+    ):
+        return None
+    return analysis
 
 
 def public_static_analysis(
@@ -24858,6 +25998,22 @@ def public_static_analysis(
         else nullcontext()
     )
     with authority_lock:
+        if (
+            context is not None
+            and source is not None
+            and source_fingerprint is not None
+            and source_byte_length is not None
+        ):
+            cached_analysis = _validated_public_static_analysis_fast_cache_hit(
+                raw_ast,
+                context,
+                ir,
+                source=source,
+                source_fingerprint=source_fingerprint,
+                source_byte_length=source_byte_length,
+            )
+            if cached_analysis is not None:
+                return cached_analysis
         hints = _authenticated_reparse_hints(raw_ast, context) if context is not None else ()
         if context is not None:
             fast_fingerprint, fast_snapshot = _authenticated_reparse_fast_snapshot(raw_ast)
@@ -25099,6 +26255,11 @@ def public_static_analysis(
             else ()
         ),
         exact_public_expression_ranges=tuple(sorted(set(exact_ranges))),
+        caller_neutral_eval_expression_ranges=(
+            tuple(sorted(analyzer.caller_neutral_eval_expression_ranges))
+            if analyzer is not None
+            else ()
+        ),
         suppressed_literal_keys=frozenset(suppressed_keys),
         composed_direct_literal_keys=frozenset(composed_direct_keys),
         eval_source_literal_keys=frozenset(analyzer.eval_source_literal_keys)

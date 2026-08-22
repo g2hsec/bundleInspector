@@ -15,6 +15,7 @@ from importlib.resources import files
 _CSS_MANIFEST: tuple[str, ...] = ("base.css",)
 _JS_MANIFEST: tuple[str, ...] = (
     "format.js",  # BI.fmt (loaded first - everything else uses it)
+    "i18n.js",  # BI.i18n (runtime locale, catalogs, Intl, persistence)
     "charts.js",  # BI.charts
     "components.js",  # BI.ui
     "vtable.js",  # BI.vtable (virtualized table)

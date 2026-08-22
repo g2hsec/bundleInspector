@@ -3,6 +3,13 @@
   "use strict";
   var el = BI.fmt.el;
   var FL = BI.flow = BI.flow || {};
+  function msg(key, fallback, params, count) {
+    return BI.i18n ? BI.i18n.message(key, fallback, params, count) : fallback;
+  }
+  function bindAttr(node, name, message) {
+    if (BI.i18n && BI.i18n.bindAttrMessage) { BI.i18n.bindAttrMessage(node, name, message); }
+    else { node.setAttribute(name, String(message)); }
+  }
 
   var SOURCE_LABEL = {
     filereader: "Uploaded file (FileReader)", ajax_response: "Server response (AJAX/fetch)",
@@ -10,7 +17,8 @@
     url: "URL / location", postmessage: "postMessage data", storage: "localStorage / cookie",
   };
   function srcLabel(kind) {
-    return SOURCE_LABEL[kind] || (kind ? String(kind).replace(/_/g, " ") : "source");
+    var fallback = SOURCE_LABEL[kind] || (kind ? String(kind).replace(/_/g, " ") : "source");
+    return BI.i18n ? BI.i18n.enumMessage("flow.source", kind, fallback) : fallback;
   }
 
   function routeList(routes, onSelect, prefix) {
@@ -26,7 +34,7 @@
         "bi-tree-row" + (actionable ? " bi-tree-action" : ""));
       if (actionable) {
         row.type = "button";
-        row.setAttribute("aria-label", "Open endpoint " + path);
+        bindAttr(row, "aria-label", msg("aria.open_endpoint", "Open endpoint {path}", { path: path }));
         row.addEventListener("click", function () { onSelect({ path: path, route: route }); });
       }
       row.appendChild(el("span", "bi-tree-seg", segment));
@@ -34,8 +42,8 @@
         row.appendChild(el("span", "bi-method bi-m-" + String(method).toLowerCase(), method));
       });
       if (route.parameters && route.parameters.length) {
-        row.appendChild(el("span", "bi-tree-params", route.parameters.length + " param"
-          + (route.parameters.length > 1 ? "s" : "")));
+        row.appendChild(el("span", "bi-tree-params", msg("count.parameters",
+          "{count} parameters", null, route.parameters.length)));
       }
       item.appendChild(row);
       if (route.children && Object.keys(route.children).length) {
@@ -48,7 +56,9 @@
 
   FL.apiTree = function (apiMap, onSelect) {
     var domains = Object.keys(apiMap || {}).sort();
-    if (!domains.length) { return el("div", "bi-empty", "No API endpoints to map."); }
+    if (!domains.length) {
+      return el("div", "bi-empty", msg("empty.api_endpoints", "No API endpoints to map."));
+    }
     var wrap = el("div", "bi-apitree");
     domains.forEach(function (key) {
       var domain = apiMap[key] || {};
@@ -56,7 +66,8 @@
       details.open = domains.length <= 3;
       var summary = el("summary");
       summary.appendChild(el("span", "bi-tree-dom", domain.domain || key));
-      summary.appendChild(el("span", "bi-tree-cnt", (domain.total_endpoints || 0) + " endpoints"));
+      summary.appendChild(el("span", "bi-tree-cnt", msg("count.endpoints",
+        "{count} endpoints", null, domain.total_endpoints || 0)));
       details.appendChild(summary);
       details.appendChild(routeList(domain.routes || {}, function (route) {
         route.domain = domain.domain || key;
@@ -76,7 +87,9 @@
 
   FL.diagram = function (chains, onSelect) {
     chains = chains || [];
-    if (!chains.length) { return el("div", "bi-empty", "No source-to-sink flows detected."); }
+    if (!chains.length) {
+      return el("div", "bi-empty", msg("empty.flows", "No source-to-sink flows detected."));
+    }
     var wrap = el("div", "bi-flows");
     chains.forEach(function (chain) {
       var confirmed = chain.kind === "confirmed";
@@ -84,7 +97,8 @@
       if (onSelect) {
         card.tabIndex = 0;
         card.setAttribute("role", "button");
-        card.setAttribute("aria-label", "Open " + (chain.kind || "candidate") + " source to sink flow");
+        bindAttr(card, "aria-label", msg("aria.open_flow",
+          "Open {kind} source to sink flow", { kind: chain.kind || "candidate" }));
         card.addEventListener("click", function () { onSelect(chain); });
         card.addEventListener("keydown", function (event) {
           if (event.key === "Enter" || event.key === " ") {
@@ -94,7 +108,7 @@
       }
       var head = el("div", "bi-flow-head");
       head.appendChild(el("span", "bi-badge " + (confirmed ? "bi-b-confirmed" : "bi-b-fp"),
-        (chain.kind || "candidate").toUpperCase()));
+        confirmed ? msg("flow.confirmed", "CONFIRMED") : msg("flow.candidate", "CANDIDATE")));
       head.appendChild(BI.ui.sevLabel(chain.severity || "info"));
       var file = el("span", "bi-mono bi-truncate", chain.file || "");
       file.title = chain.file || "";

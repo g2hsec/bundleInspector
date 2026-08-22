@@ -14,6 +14,8 @@ Rules:
      PEM parsing/label code, not a leaked key. The structural check is what keeps a genuine
      (esp. ENCRYPTED, multi-line) key -- whose base64 body sits just outside the snippet window --
      from being demoted.
+  D) a detector-owned LOW-confidence entropy fallback with the complete, untransformed
+     ``entropy-no-context`` contract -- retained in raw inventory but non-actionable by default.
 
 Design note: an earlier Rule B demoted insertion sinks (`.append($img)`) whose argument was a
 `$`-prefixed jQuery/DOM object. Adversarial verification showed the `$`-prefix is NOT a safe signal
@@ -52,13 +54,16 @@ def annotate_false_positives(report: Report) -> int:
     marked = 0
     for f in getattr(report, "findings", []) or []:
         try:
-            reason = _fp_reason(f)
+            annotation = _fp_annotation(f)
         except Exception:
-            reason = None
-        if reason:
+            annotation = None
+        if annotation:
+            reason_code, reason = annotation
             md = f.metadata if isinstance(f.metadata, dict) else {}
             md["likely_fp"] = True
             md.setdefault("fp_reason", reason)
+            if reason_code is not None:
+                md.setdefault("fp_reason_code", reason_code)
             f.metadata = md
             marked += 1
     return marked
@@ -79,18 +84,39 @@ def _snippet(f: Finding) -> str:
     return (getattr(ev, "snippet", "") if ev else "") or ""
 
 
-def _fp_reason(f: Finding) -> str | None:
-    """Return a human-readable reason if the finding is a likely false positive, else None."""
+def _fp_annotation(f: Finding) -> tuple[str | None, str] | None:
+    """Return a stable reason code and explanation for a likely false positive."""
     md = f.metadata if isinstance(f.metadata, dict) else {}
     if md.get("confirmed"):
         # a proven source->sink dataflow is never demoted, wherever it lives
         return None
 
+    tags = f.tags if isinstance(f.tags, list) else []
+    if (
+        f.rule_id == "secret-detector"
+        and f.category == Category.SECRET
+        and f.value_type == "potential_secret"
+        and f.confidence.value == "low"
+        and "entropy" in tags
+        and "entropy-no-context" in tags
+        and md.get("downgrade_reason") == "no_secret_context"
+        and md.get("confirmed") is not True
+        and "static_transform" not in md
+        and "encoded-source" not in tags
+    ):
+        return (
+            "contextless_entropy",
+            "high-entropy string without credential context",
+        )
+
     # (A) a "secret" inside a third-party library file is almost always framework noise
     if f.category == Category.SECRET:
         vendor = _vendor_of(f)
         if vendor:
-            return f"third-party library file ({vendor}) -- library string, not an app credential"
+            return (
+                None,
+                f"third-party library file ({vendor}) -- library string, not an app credential",
+            )
 
     # (C) a PEM 'BEGIN PRIVATE KEY' marker with neither a base64 body NOR PEM structure nearby ->
     # parsing/label code. The structure guard preserves genuine keys whose body is out of window.
@@ -98,8 +124,15 @@ def _fp_reason(f: Finding) -> str | None:
         snip = _snippet(f)
         if not _B64_BODY.search(snip) and not _PEM_STRUCTURE.search(snip):
             return (
+                None,
                 "PEM 'BEGIN PRIVATE KEY' marker only -- no base64 body or PEM structure present "
-                "(parsing/label code, not a leaked key)"
+                "(parsing/label code, not a leaked key)",
             )
 
     return None
+
+
+def _fp_reason(f: Finding) -> str | None:
+    """Return a human-readable reason if the finding is a likely false positive, else None."""
+    annotation = _fp_annotation(f)
+    return annotation[1] if annotation is not None else None

@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Literal
 
 from bundleInspector.core.completeness_limits import (
     HEADLESS_RUNTIME_OBSERVATION_LIMIT_CODE,
@@ -33,6 +33,12 @@ from bundleInspector.core.vendor import classify_vendor_file
 from bundleInspector.correlator.graph import CorrelationGraph
 from bundleInspector.storage.models import CompletenessIssue, CompletenessStatus, Report
 
+if TYPE_CHECKING:
+    from bundleInspector.core.canonical_decision_adapter_dual_run import (
+        CanonicalDecisionAdapterDualRunRequestV1,
+        CanonicalDecisionAdapterDualRunResultV1,
+    )
+
 FINALIZATION_CONFIG_KEY = "report_finalization"
 FINALIZATION_REVISION = "canonical-post-analysis-annotations-v6"
 REPORT_PERSISTENCE_FAILED_CODE = "report_persistence_failed"
@@ -41,7 +47,7 @@ REPORT_MCP_PUBLICATION_UNAVAILABLE_CODE = "report_mcp_publication_unavailable"
 REPORT_MCP_PUBLICATION_UNAVAILABLE_MESSAGE = (
     "MCP publication is unavailable for ownerless report storage"
 )
-_CLASSIFIER_METADATA_KEYS = ("third_party_file", "likely_fp", "fp_reason")
+_CLASSIFIER_METADATA_KEYS = ("third_party_file", "likely_fp", "fp_reason", "fp_reason_code")
 _MAX_COLLECTOR_COUNTER = MAX_COMPLETENESS_COUNTER
 _MAX_COLLECTOR_RAW_CODE_CHARS = 4096
 _MAX_COLLECTOR_TELEMETRY_RECORDS = MAX_COMPLETENESS_STATUS_CODES
@@ -153,6 +159,11 @@ class ReportFinalizationResult:
     likely_false_positives: int
     download_surfaces: int
     effective_adjustments: int
+    canonical_decision_dual_run: CanonicalDecisionAdapterDualRunResultV1 | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
 
 def _bounded_nonnegative_int(value: Any) -> int | None:
@@ -486,6 +497,7 @@ def finalize_report(
     report: Report,
     *,
     provision_join_context: bool = True,
+    canonical_decision_dual_run: CanonicalDecisionAdapterDualRunRequestV1 | None = None,
 ) -> ReportFinalizationResult:
     """Apply canonical additive annotations in place and mark the snapshot as finalized.
 
@@ -531,11 +543,21 @@ def finalize_report(
         "revision": FINALIZATION_REVISION,
     }
     report.config = config
+    dual_run_result = None
+    if canonical_decision_dual_run is not None:
+        from bundleInspector.core.canonical_decision_adapter_dual_run import (
+            build_canonical_decision_adapter_dual_run,
+        )
+
+        dual_run_result = build_canonical_decision_adapter_dual_run(
+            canonical_decision_dual_run
+        )
     return ReportFinalizationResult(
         vendor_findings=vendor_findings,
         likely_false_positives=likely_false_positives,
         download_surfaces=download_count,
         effective_adjustments=effective_adjustments,
+        canonical_decision_dual_run=dual_run_result,
     )
 
 

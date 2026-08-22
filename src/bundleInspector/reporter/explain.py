@@ -181,6 +181,9 @@ _SOURCE_LABEL = {
     "storage": "localStorage / cookie",
 }
 
+BUILTIN_EXPLANATION_IDS = frozenset(_EXPLAIN)
+BUILTIN_FLOW_SOURCE_KINDS = frozenset(_SOURCE_LABEL)
+
 
 def explain_finding(finding: Finding) -> dict[str, str]:
     """Return {why, impact, fix} plain-language risk explanation for a finding."""
@@ -205,6 +208,37 @@ def explain_finding(finding: Finding) -> dict[str, str]:
         return {"why": _GENERIC[0], "impact": _GENERIC[1], "fix": _GENERIC[2]}
 
 
+def explanation_key(finding: Finding) -> str | None:
+    """Return the built-in localization descriptor key without changing the legacy English API."""
+    try:
+        if "custom_rule" in (getattr(finding, "tags", None) or []):
+            return None
+        value_type = getattr(finding, "value_type", "") or ""
+        if value_type == "taint_flow":
+            sink = str((getattr(finding, "metadata", {}) or {}).get("sink", "")).lower()
+            if any(
+                token in sink
+                for token in ("eval", "function", "settimeout", "setinterval", "execscript")
+            ):
+                value_type = "code_eval_sink"
+            elif sink.startswith("location.") or sink in {"location=", "window.open()"}:
+                value_type = "open_redirect"
+        if is_route_inventory_finding(finding):
+            value_type = "client_route"
+        if value_type in _EXPLAIN:
+            return f"finding.explanation.{value_type}"
+    except Exception:
+        pass
+    # Unknown/custom rules deliberately keep the legacy raw copy.
+    return None
+
+
+def explanation_params(finding: Finding) -> dict[str, Any]:
+    """Return safe named parameters for the explanation descriptor (currently parameter-free)."""
+    del finding
+    return {}
+
+
 def flow_steps(finding: Finding) -> list[dict[str, Any]]:
     """Structured SOURCE -> value -> SINK steps for a taint_flow finding (else [])."""
     try:
@@ -218,9 +252,14 @@ def flow_steps(finding: Finding) -> list[dict[str, Any]]:
         if sink_attr:
             sink = f"{sink} (attr '{sink_attr}')"
         value = str(m.get("sink_source", "") or "")
-        steps: list[dict[str, Any]] = [
-            {"kind": "source", "label": src_label, "line": m.get("source_line")},
-        ]
+        source_step: dict[str, Any] = {
+            "kind": "source",
+            "label": src_label,
+            "line": m.get("source_line"),
+        }
+        if src_kind in _SOURCE_LABEL:
+            source_step["label_key"] = f"flow.source.{src_kind}"
+        steps: list[dict[str, Any]] = [source_step]
         if value:
             steps.append({"kind": "value", "label": value, "line": None})
         steps.append({"kind": "sink", "label": sink, "line": m.get("sink_line")})

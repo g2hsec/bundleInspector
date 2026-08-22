@@ -23,3 +23,6 @@ const router021=createBrowserRouter([{path:"/modern/routes/021",element:Page021}
 const router022=createBrowserRouter([{path:"/modern/routes/022",element:Page022}]);
 const router023=createBrowserRouter([{path:"/modern/routes/023",element:Page023}]);
 const router024=createBrowserRouter([{path:"/modern/routes/024",element:Page024}]);
+var Pages;(function(Pages){Pages["Admin"]="/catalog/compiled/admin-v1";Pages["Settings"]="/catalog/compiled/settings";Pages["Audit"]="/catalog/compiled/audit?tab=users";Pages["Profile"]="/catalog/compiled/profile#security";Pages["Admin"]="/catalog/compiled/admin-v2";})(Pages||(Pages={}));
+Pages["Admin"]="/catalog/compiled/admin-v3";
+let corpusRoutePrefix="/catalog/snapshot/v1";corpusRoutePrefix="/catalog/snapshot/v2";const CORPUS_ROUTES=[corpusRoutePrefix+"/admin",corpusRoutePrefix+"/settings"];

@@ -267,6 +267,8 @@ class ChunkAnalyzer(BaseRule):
         v = value.strip()
         if not v or " " in v or "\t" in v or "\\" in v:
             return False
+        if v == "/" or re.fullmatch(r"/?\*+", v):
+            return False                          # structural root/catch-all, not an actionable route
         if "://" in v or v.startswith("//"):
             return False                          # absolute/protocol-relative URL, not a route
         if _NON_ROUTE_EXT_RE.search(v):
@@ -319,6 +321,8 @@ class ChunkAnalyzer(BaseRule):
     ) -> Iterator[RuleResult]:
         """Find Webpack-specific chunk patterns."""
         for pattern, pattern_type in self.WEBPACK_PATTERNS:
+            if pattern_type == "webpack_chunk_push":
+                continue                          # runtime bootstrap telemetry, not an endpoint finding
             for match in re.finditer(pattern, source):
                 line = self._offset_to_line(newline_offsets, match.start())
                 value = match.group(1) if match.lastindex else match.group(0)
