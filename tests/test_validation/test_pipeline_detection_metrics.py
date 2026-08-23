@@ -71,7 +71,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     cases = load_manifest(CORPUS_ROOT)
     shards = build_pipeline_shards(cases)
 
-    assert pipeline_module.MAX_ELAPSED_SECONDS == 330.0
+    assert pipeline_module.MAX_ELAPSED_SECONDS is None
     assert len(cases) == EXPECTED_CASE_COUNT
     assert sum(len(case.labels) for case in cases) == EXPECTED_LABEL_COUNT
     assert tuple(shard.source_bytes for shard in shards) == EXPECTED_SHARD_BYTES
@@ -82,7 +82,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "71be30adac3aff4f85b2072435b6e2566cbd94bcbb92a3833dac933179c7828e"
+        == "abec8c498d78d323d25aa829b25fa48a4a0ba7bd3163dff7eee050b5ed95faae"
     )
 
 

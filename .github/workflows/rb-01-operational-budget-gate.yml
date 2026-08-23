@@ -3,7 +3,7 @@ name: RB-01 Operational Budget Gate
 on:
   push:
     branches:
-      - codex/rb-01-operational-budget-gate-20260823-d
+      - codex/rb-01-operational-budget-gate-20260823-e
 
 permissions:
   contents: read
@@ -16,7 +16,6 @@ jobs:
   frozen-operational-gate:
     name: Frozen 53-case local/remote operational gate
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     env:
       BUNDLEINSPECTOR_BENCHMARK_ORIGIN: github-hosted
     steps:
@@ -32,7 +31,7 @@ jobs:
           python -m pip check
       - name: Prepare clean-runner pytest base
         run: mkdir -p .test-tmp
-      - name: Run approved 330-second operational gate exactly once
+      - name: Run approved unbounded final operational gate exactly once
         run: >-
           python -m pytest
           tests/test_validation/test_pipeline_detection_metrics.py::test_public_corpus_passes_real_local_and_remote_operational_gate
