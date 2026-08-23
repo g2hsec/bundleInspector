@@ -141,6 +141,8 @@ MAX_SIGNATURE_IJSON_NODES = 4_096
 MAX_SIGNATURE_IJSON_BYTES = 65_536
 MAX_IJSON_INTEGER = (1 << 53) - 1
 
+_REMOTE_FIXTURE_ASSET_PREFIX = "/fixtures/assets"
+
 _LANE_DERIVED_METADATA_KEYS = frozenset(
     {
         "call_graph",
@@ -395,6 +397,7 @@ def _profile_payload() -> dict[str, Any]:
         "signature_projection": "detector-semantics-v2/strict-ijson",
         "signature_excluded_metadata_keys": sorted(_LANE_DERIVED_METADATA_KEYS),
         "remote_fixture": "real-threading-http-server/exact-ephemeral-loopback-origin",
+        "remote_fixture_asset_prefix": _REMOTE_FIXTURE_ASSET_PREFIX,
         "local_entrypoint": "bundleInspector.cli._run_local_analysis",
         "remote_entrypoint": "bundleInspector.core.orchestrator.BundleInspector.scan",
     }
@@ -402,7 +405,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "d1cba405788c5602199eaea654e41de33b7ef0fcc81be9d601eccea0ffa1d318"
+    "7cd01b19673cf1145d29ab49b79acff199bb0dcd7727cc29ebbcf8603ebf776e"
 )
 
 
@@ -1348,7 +1351,8 @@ class _FixtureHTTPServer:
         static_cases = [case for case in ordered if case is not self.manifest_only]
         self.manifest_duplicate = min(static_cases, key=lambda case: case.case_id)
         self.asset_paths = {
-            f"/assets/{case.case_id}{case.asset.suffix}": case for case in shard.cases
+            f"{_REMOTE_FIXTURE_ASSET_PREFIX}/{case.case_id}{case.asset.suffix}": case
+            for case in shard.cases
         }
         static_paths = [
             path for path, case in self.asset_paths.items() if case is not self.manifest_only

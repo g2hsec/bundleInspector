@@ -16,6 +16,7 @@ import pytest
 from bundleInspector.core import orchestrator as orchestrator_module
 from bundleInspector.core import safe_http as safe_http_module
 from bundleInspector.reporter.redaction import sanitize_report_copy
+from bundleInspector.rules.context_filter import ContextFilter
 from bundleInspector.storage.models import (
     AssetProvenance,
     Category,
@@ -88,7 +89,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "d1cba405788c5602199eaea654e41de33b7ef0fcc81be9d601eccea0ffa1d318"
+        == "7cd01b19673cf1145d29ab49b79acff199bb0dcd7727cc29ebbcf8603ebf776e"
     )
 
 
@@ -1070,25 +1071,38 @@ def test_source_authority_projection_compares_witness_coordinates_independent_of
     assert failures.count == 0
 
 
+def test_remote_fixture_asset_prefix_preserves_context_filter_test_semantics() -> None:
+    assert pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX == "/fixtures/assets"
+
+    context_filter = ContextFilter()
+    assert context_filter._is_test_file(
+        f"http://fixture.invalid{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/case.js"
+    )
+    assert not context_filter._is_test_file("http://fixture.invalid/assets/case.js")
+
+
 def test_remote_discovery_counts_are_derived_from_exact_provenance() -> None:
     static_case = SimpleNamespace(asset_fingerprint="1" * 64)
     duplicate_case = SimpleNamespace(asset_fingerprint="2" * 64)
     manifest_case = SimpleNamespace(asset_fingerprint="3" * 64)
+    static_path = f"{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/static.js"
+    duplicate_path = f"{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/duplicate.js"
+    manifest_path = f"{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/manifest.js"
     fixture = SimpleNamespace(
         unexpected_paths=[],
         requests=Counter(
             {
                 "/index.html": 1,
                 "/asset-manifest.json": 1,
-                "/assets/static.js": 1,
-                "/assets/duplicate.js": 1,
-                "/assets/manifest.js": 1,
+                static_path: 1,
+                duplicate_path: 1,
+                manifest_path: 1,
             }
         ),
         asset_paths={
-            "/assets/static.js": static_case,
-            "/assets/duplicate.js": duplicate_case,
-            "/assets/manifest.js": manifest_case,
+            static_path: static_case,
+            duplicate_path: duplicate_case,
+            manifest_path: manifest_case,
         },
         support_paths=frozenset(),
         manifest_only=manifest_case,
@@ -1097,35 +1111,35 @@ def test_remote_discovery_counts_are_derived_from_exact_provenance() -> None:
     report = Report(
         assets=[
             JSAsset(
-                url="http://fixture/assets/static.js",
+                url=f"http://fixture{static_path}",
                 content_hash=static_case.asset_fingerprint,
                 provenance=[
                     AssetProvenance(
-                        url="http://fixture/assets/static.js",
+                        url=f"http://fixture{static_path}",
                         method=LoadMethod.SCRIPT_TAG,
                     )
                 ],
             ),
             JSAsset(
-                url="http://fixture/assets/duplicate.js",
+                url=f"http://fixture{duplicate_path}",
                 content_hash=duplicate_case.asset_fingerprint,
                 provenance=[
                     AssetProvenance(
-                        url="http://fixture/assets/duplicate.js",
+                        url=f"http://fixture{duplicate_path}",
                         method=LoadMethod.SCRIPT_TAG,
                     ),
                     AssetProvenance(
-                        url="http://fixture/assets/duplicate.js",
+                        url=f"http://fixture{duplicate_path}",
                         method=LoadMethod.MANIFEST,
                     ),
                 ],
             ),
             JSAsset(
-                url="http://fixture/assets/manifest.js",
+                url=f"http://fixture{manifest_path}",
                 content_hash=manifest_case.asset_fingerprint,
                 provenance=[
                     AssetProvenance(
-                        url="http://fixture/assets/manifest.js",
+                        url=f"http://fixture{manifest_path}",
                         method=LoadMethod.MANIFEST,
                     )
                 ],

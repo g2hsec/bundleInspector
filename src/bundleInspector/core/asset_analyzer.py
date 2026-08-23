@@ -174,8 +174,12 @@ class AssetAnalyzer:
                     finding.evidence.line,
                     finding.evidence.column,
                 )
-                finding.evidence.original_line = gen_line
-                finding.evidence.original_column = gen_col
+                if (gen_line, gen_col) != (
+                    finding.evidence.line,
+                    finding.evidence.column,
+                ):
+                    finding.evidence.original_line = gen_line
+                    finding.evidence.original_column = gen_col
 
             if not sourcemap or finding.evidence.line <= 0:
                 continue

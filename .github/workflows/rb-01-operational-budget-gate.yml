@@ -3,7 +3,7 @@ name: RB-01 Operational Budget Gate
 on:
   push:
     branches:
-      - codex/rb-01-operational-budget-gate-20260823-g
+      - codex/rb-01-operational-budget-gate-20260823-h
 
 permissions:
   contents: read
