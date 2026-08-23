@@ -142,6 +142,7 @@ MAX_SIGNATURE_IJSON_BYTES = 65_536
 MAX_IJSON_INTEGER = (1 << 53) - 1
 
 _REMOTE_FIXTURE_ASSET_PREFIX = "/fixtures/assets"
+_ANALYSIS_ISSUE_AGGREGATION = "code-stage-message-first-details-v1"
 
 _LANE_DERIVED_METADATA_KEYS = frozenset(
     {
@@ -398,6 +399,7 @@ def _profile_payload() -> dict[str, Any]:
         "signature_excluded_metadata_keys": sorted(_LANE_DERIVED_METADATA_KEYS),
         "remote_fixture": "real-threading-http-server/exact-ephemeral-loopback-origin",
         "remote_fixture_asset_prefix": _REMOTE_FIXTURE_ASSET_PREFIX,
+        "analysis_issue_aggregation": _ANALYSIS_ISSUE_AGGREGATION,
         "local_entrypoint": "bundleInspector.cli._run_local_analysis",
         "remote_entrypoint": "bundleInspector.core.orchestrator.BundleInspector.scan",
     }
@@ -405,7 +407,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "dca956e340f9bb76618df0fd54f11cf69b30a0d3613d260e98753e7fd45abc7c"
+    "03ba7d407bc04e3057cf129eeb51513a1e2610c4551b5c8af3b9563c83a3734c"
 )
 
 
@@ -892,21 +894,38 @@ def _expected_cap_issue(shard_index: int, *, remote: bool) -> dict[str, Any]:
 
 def _expected_analysis_issues(shard: PipelineShard) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
+    issues_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     for case in shard.cases:
-        for event in EXPECTED_CASE_ANALYSIS_INCOMPLETE.get(case.case_id, ()):
-            details = dict(event)
+        events = [dict(event) for event in EXPECTED_CASE_ANALYSIS_INCOMPLETE.get(case.case_id, ())]
+        events.sort(
+            key=lambda event: json.dumps(
+                event,
+                sort_keys=True,
+                default=str,
+                separators=(",", ":"),
+            )
+        )
+        for details in events:
             component = str(details["component"])
             reason = str(details["reason"])
-            issues.append(
-                {
-                    "code": "rule_analysis_incomplete",
-                    "stage": "analyze",
-                    "message": (f"Rule analysis was incomplete ({component}: {reason})"),
-                    "retryable": False,
-                    "affected_count": 1,
-                    "details": details,
-                }
-            )
+            code = "rule_analysis_incomplete"
+            stage = "analyze"
+            message = f"Rule analysis was incomplete ({component}: {reason})"
+            key = (code, stage, message)
+            existing = issues_by_key.get(key)
+            if existing is not None:
+                existing["affected_count"] = int(existing["affected_count"]) + 1
+                continue
+            issue = {
+                "code": code,
+                "stage": stage,
+                "message": message,
+                "retryable": False,
+                "affected_count": 1,
+                "details": details,
+            }
+            issues.append(issue)
+            issues_by_key[key] = issue
     return issues
 
 

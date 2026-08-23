@@ -75,6 +75,10 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     shards = build_pipeline_shards(cases)
 
     assert pipeline_module.MAX_ELAPSED_SECONDS is None
+    assert (
+        pipeline_module._ANALYSIS_ISSUE_AGGREGATION
+        == "code-stage-message-first-details-v1"
+    )
     assert len(cases) == EXPECTED_CASE_COUNT
     assert sum(len(case.labels) for case in cases) == EXPECTED_LABEL_COUNT
     assert tuple(shard.source_bytes for shard in shards) == EXPECTED_SHARD_BYTES
@@ -89,7 +93,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "dca956e340f9bb76618df0fd54f11cf69b30a0d3613d260e98753e7fd45abc7c"
+        == "03ba7d407bc04e3057cf129eeb51513a1e2610c4551b5c8af3b9563c83a3734c"
     )
 
 
@@ -173,10 +177,9 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
                 "(endpoint_detector: provenance_budget_exhausted)"
             ),
             "retryable": False,
-            "affected_count": 1,
-            "details": event,
+            "affected_count": 2,
+            "details": probable_events[1],
         }
-        for event in probable_events
     ]
     cap_report = _report_with_cap_projection(0, remote=False)
     cap_issue = pipeline_module._expected_cap_issue(0, remote=False)
