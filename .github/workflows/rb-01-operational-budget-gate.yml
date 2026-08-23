@@ -3,7 +3,7 @@ name: RB-01 Operational Budget Gate
 on:
   push:
     branches:
-      - codex/rb-01-operational-budget-gate-20260823-b
+      - codex/rb-01-operational-budget-gate-20260823-c
 
 permissions:
   contents: read
@@ -32,7 +32,7 @@ jobs:
           python -m pip check
       - name: Prepare clean-runner pytest base
         run: mkdir -p .test-tmp
-      - name: Run unchanged frozen operational gate exactly once
+      - name: Run approved 315-second operational gate exactly once
         run: >-
           python -m pytest
           tests/test_validation/test_pipeline_detection_metrics.py::test_public_corpus_passes_real_local_and_remote_operational_gate
