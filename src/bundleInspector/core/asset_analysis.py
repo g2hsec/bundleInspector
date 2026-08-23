@@ -18,6 +18,7 @@ from typing import Any, TypeAlias
 from bundleInspector.config import Config
 from bundleInspector.core.asset_analyzer import AssetAnalyzer
 from bundleInspector.core.dedup import DedupCache
+from bundleInspector.core.semantic_sarg import SargMaterialization
 from bundleInspector.normalizer.line_mapping import LineMapper
 from bundleInspector.normalizer.sourcemap import SourceMapInfo
 from bundleInspector.parser.ir_builder import IRBuilder
@@ -28,13 +29,24 @@ from bundleInspector.storage.models import Finding, JSAsset
 # Per-worker-process analyzer, built once by the pool initializer.
 _ANALYZER: AssetAnalyzer | None = None
 
-WorkerPayload: TypeAlias = tuple[
+LegacyWorkerPayload: TypeAlias = tuple[
     int,
     JSAsset,
     LineMapper | None,
     SourceMapInfo | None,
     Config,
 ]
+CanaryWorkerPayload: TypeAlias = tuple[
+    int,
+    JSAsset,
+    LineMapper | None,
+    SourceMapInfo | None,
+    Config,
+    object | None,
+    str | None,
+    str | None,
+]
+WorkerPayload: TypeAlias = LegacyWorkerPayload | CanaryWorkerPayload
 LegacyWorkerResult: TypeAlias = tuple[int, bool, list[str], str | None, list[Finding]]
 TelemetryWorkerResult: TypeAlias = tuple[
     int,
@@ -44,6 +56,8 @@ TelemetryWorkerResult: TypeAlias = tuple[
     str | None,
     list[Finding],
     list[dict[str, Any]],
+    dict[str, object],
+    tuple[SargMaterialization, ...],
 ]
 
 
@@ -70,6 +84,7 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
     """Worker task.
 
     payload = (index, asset, line_mapper, sourcemap, config)
+           or (..., canary, report_id, revision)
     returns = (
         index,
         parse_success,
@@ -78,18 +93,47 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         parser_used,
         findings,
         incomplete_events,
+        canary_telemetry,
+        semantic_sarg_materializations,
     )
     """
     global _ANALYZER
-    index, asset, line_mapper, sourcemap, config = payload
+    if len(payload) == 5:
+        index, asset, line_mapper, sourcemap, config = payload
+        canary_request = None
+        canary_report_id = None
+        canary_report_revision = None
+    elif len(payload) == 8:
+        (
+            index,
+            asset,
+            line_mapper,
+            sourcemap,
+            config,
+            canary_request,
+            canary_report_id,
+            canary_report_revision,
+        ) = payload
+    else:  # pragma: no cover - closed tuple union; defensive at process boundary
+        raise ValueError("asset_analysis_worker_payload_shape_invalid")
     if _ANALYZER is None:  # defensive: build if the initializer did not run
         _ANALYZER = _build_analyzer(config)
     incomplete_events: list[dict[str, Any]] = []
+    canary_telemetry: dict[str, object] = {}
+    semantic_sarg_materializations: list[SargMaterialization] = []
+    analysis_kwargs: dict[str, Any] = {
+        "secret_suppression_canary": canary_request,
+        "canary_report_id": canary_report_id,
+        "canary_report_revision": canary_report_revision,
+        "canary_telemetry_sink": canary_telemetry,
+        "semantic_sarg_sink": semantic_sarg_materializations,
+    }
     findings = _ANALYZER.analyze_asset_standalone(
         asset,
         line_mapper,
         sourcemap,
         incomplete_events,
+        **analysis_kwargs,
     )
     return (
         index,
@@ -99,6 +143,8 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         asset.parser_used,
         findings,
         incomplete_events,
+        canary_telemetry,
+        tuple(semantic_sarg_materializations),
     )
 
 

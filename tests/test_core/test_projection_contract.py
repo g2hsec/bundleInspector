@@ -317,11 +317,11 @@ def test_no_production_module_consumes_the_shadow_projection_contract() -> None:
 
     contract_path = Path(str(contract.__file__)).resolve()
     package_root = contract_path.parents[1]
-    consumers = [
+    consumers = sorted(
         path.relative_to(package_root).as_posix()
         for path in package_root.rglob("*.py")
         if path != contract_path and "projection_contract" in path.read_text(encoding="utf-8")
-    ]
+    )
 
     assert consumers == [
         "core/canonical_decision_adapter_dual_run.py",

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from bundleInspector.core.secret_suppression_canary import (
         SecretSuppressionCanaryRequestV1,
     )
+    from bundleInspector.core.semantic_sarg import SargMaterialization
 
 
 @dataclass
@@ -42,6 +43,11 @@ class AnalysisContext:
     )
     canary_report_id: str | None = field(default=None, repr=False, compare=False)
     canary_report_revision: str | None = field(default=None, repr=False, compare=False)
+    semantic_sarg_materialization: SargMaterialization | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def get_snippet(
         self,

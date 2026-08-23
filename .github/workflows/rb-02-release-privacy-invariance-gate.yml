@@ -8,6 +8,10 @@ on:
       - .github/workflows/rb-02-release-privacy-invariance-gate.yml
       - tests/fixtures/pf_eval_protocol_v1.json
       - scripts/build_detection_corpus.py
+      - src/bundleInspector/core/asset_analysis.py
+      - src/bundleInspector/core/asset_analyzer.py
+      - src/bundleInspector/core/orchestrator.py
+      - src/bundleInspector/rules/base.py
       - tests/test_detection_quality/test_secret_safe_roles.py
       - tests/test_validation/test_detection_metrics.py
       - tests/test_validation/test_evaluation_protocol.py

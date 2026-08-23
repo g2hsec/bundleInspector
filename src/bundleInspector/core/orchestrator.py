@@ -100,6 +100,7 @@ from bundleInspector.core.safe_http import (
     origin_bound_auth_headers,
 )
 from bundleInspector.core.security import is_url_safe, ssrf_block_hint
+from bundleInspector.core.semantic_sarg import SargMaterialization
 from bundleInspector.core.text_decode import decode_js_bytes
 from bundleInspector.correlator.graph import CorrelationGraph, Correlator
 from bundleInspector.normalizer.beautify import Beautifier, NormalizationResult
@@ -225,6 +226,8 @@ _AssetAnalysisResult = tuple[
     str | None,
     list[Finding],
     list[dict[str, Any]],
+    dict[str, object],
+    tuple[SargMaterialization, ...],
 ]
 
 _ParseWorkerPayload = tuple[int, bytes, Any, Config]
@@ -693,6 +696,10 @@ class Orchestrator:
         self._normalize_stage_state: dict[str, Any] = {}
         self._parse_stage_state: dict[str, Any] = {}
         self._analyze_stage_state: dict[str, Any] = {}
+        # Raw-free, process-local analyzer authority. It is consumed by later proof builders only
+        # and is never copied into checkpoints, reports, findings, or public telemetry.
+        self._semantic_sarg_materializations: dict[str, SargMaterialization] = {}
+        self._semantic_sarg_conflicts: set[str] = set()
         self._checkpoint_lock = asyncio.Lock()
 
     def _init_storage(self) -> None:
@@ -6763,6 +6770,21 @@ class Orchestrator:
         asset.ast_hash = None
         return False
 
+    def _retain_semantic_sarg(self, materialization: SargMaterialization) -> None:
+        source_hash = materialization.source_file_hash
+        if source_hash in self._semantic_sarg_conflicts:
+            return
+        existing = self._semantic_sarg_materializations.get(source_hash)
+        if existing is not None and existing != materialization:
+            self._semantic_sarg_materializations.pop(source_hash, None)
+            self._semantic_sarg_conflicts.add(source_hash)
+            logger.warning(
+                "semantic_sarg_source_conflict",
+                source_hash_prefix=source_hash[:12],
+            )
+            return
+        self._semantic_sarg_materializations[source_hash] = materialization
+
     async def _stage_analyze(
         self,
         assets: list[JSAsset],
@@ -6771,6 +6793,8 @@ class Orchestrator:
     ) -> list[Finding]:
         """Run detection rules."""
         self.progress.start_stage(PipelineStage.ANALYZE, len(assets))
+        self._semantic_sarg_materializations.clear()
+        self._semantic_sarg_conflicts.clear()
 
         # Register default rules
         self.rule_engine.register_defaults()
@@ -6812,16 +6836,16 @@ class Orchestrator:
             skipped = len(assets) - len(to_analyze)
             if skipped:
                 self.progress.update(skipped)
-            payloads = [
-                (
+            payloads = []
+            for idx, asset in enumerate(to_analyze):
+                base_payload = (
                     idx,
                     asset,
                     self._line_mappers.get(asset.content_hash),
                     self._sourcemaps.get(asset.content_hash),
                     self.config,
                 )
-                for idx, asset in enumerate(to_analyze)
-            ]
+                payloads.append(base_payload)
             results = await _run_bounded_process_batches(
                 analyze_asset_task_with_telemetry,
                 payloads,
@@ -6870,6 +6894,8 @@ class Orchestrator:
                         None,
                         [],
                         [],
+                        {},
+                        (),
                     )
                 recovered.append(res)
             for (
@@ -6880,6 +6906,8 @@ class Orchestrator:
                 parser_used,
                 worker_findings,
                 incomplete_events,
+                canary_telemetry,
+                semantic_sarg_materializations,
             ) in sorted(
                 recovered, key=lambda item: item[0]
             ):
@@ -6909,6 +6937,13 @@ class Orchestrator:
                     asset.ast_hash = ast_hash
                 findings.extend(worker_findings)
                 self._promote_analysis_events(incomplete_events)
+                if canary_telemetry:
+                    logger.info(
+                        "secret_suppression_canary_evaluated",
+                        **canary_telemetry,
+                    )
+                for materialization in semantic_sarg_materializations:
+                    self._retain_semantic_sarg(materialization)
                 if parse_success:
                     processed.add(asset.content_hash)
                 self.progress.update(1)
@@ -7029,6 +7064,8 @@ class Orchestrator:
                     is_first_party=asset.is_first_party,
                 )
                 asset_findings = self.rule_engine.analyze(ir, context)
+                if context.semantic_sarg_materialization is not None:
+                    self._retain_semantic_sarg(context.semantic_sarg_materialization)
                 self._promote_analysis_events(context.metadata.get("analysis_incomplete", []))
             except Exception as e:
                 analysis_succeeded = False
@@ -7074,12 +7111,16 @@ class Orchestrator:
             # so it needs its own hook to analyze the sourcemap's sourcesContent as virtual sources
             # (the parallel path gets this inside analyze_asset_standalone). Deduped vs asset_findings.
             virtual_events: list[dict[str, Any]] = []
+            virtual_sarg_materializations: list[SargMaterialization] = []
             virtual_findings = self._analyzer._analyze_virtual_sources(
                 self._sourcemaps.get(asset.content_hash),
                 asset.is_first_party,
                 asset_findings,
                 incomplete_events=virtual_events,
+                semantic_sarg_sink=virtual_sarg_materializations,
             )
+            for materialization in virtual_sarg_materializations:
+                self._retain_semantic_sarg(materialization)
             self._promote_analysis_events(virtual_events)
             for event in virtual_events:
                 summary = _virtual_event_summary(event)

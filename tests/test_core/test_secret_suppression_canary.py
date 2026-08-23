@@ -581,12 +581,12 @@ def test_request_requires_owner_rollback_and_zero_conflict_threshold() -> None:
 def test_canary_has_only_bounded_analysis_plumbing_and_policy_consumers() -> None:
     module_path = Path(str(canary_module.__file__)).resolve()
     package_root = module_path.parents[1]
-    consumers = [
+    consumers = sorted(
         path.relative_to(package_root).as_posix()
         for path in package_root.rglob("*.py")
         if path != module_path
         and "secret_suppression_canary" in path.read_text(encoding="utf-8")
-    ]
+    )
 
     assert consumers == [
         "core/asset_analysis.py",
