@@ -33,6 +33,7 @@ from bundleInspector.storage.source_redaction_authority import (
     PreparedSourceRedactionAuthority,
     _PreparedWitness,
 )
+from bundleInspector.validation import metrics as metrics_module
 from bundleInspector.validation import pipeline_metrics as pipeline_module
 from bundleInspector.validation.metrics import load_manifest
 from bundleInspector.validation.pipeline_metrics import (
@@ -69,6 +70,7 @@ CORPUS_ROOT = REPO_ROOT / "tests" / "corpus"
 
 def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> None:
     cases = load_manifest(CORPUS_ROOT)
+    gates = metrics_module.load_gates(CORPUS_ROOT / "gates.json")
     shards = build_pipeline_shards(cases)
 
     assert pipeline_module.MAX_ELAPSED_SECONDS is None
@@ -79,10 +81,14 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert sorted(case.case_id for shard in shards for case in shard.cases) == sorted(
         case.case_id for case in cases
     )
+    assert (
+        metrics_module._gate_profile_fingerprint(gates)
+        == pipeline_module.EXPECTED_GATE_PROFILE_FINGERPRINT
+    )
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "abec8c498d78d323d25aa829b25fa48a4a0ba7bd3163dff7eee050b5ed95faae"
+        == "ad5f7251dcc8ae36aeb0796cf117da1780cd9bcbe4f3b9b407ca15fd6f888385"
     )
 
 
