@@ -93,7 +93,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "03ba7d407bc04e3057cf129eeb51513a1e2610c4551b5c8af3b9563c83a3734c"
+        == "61ef06486929b62e96db090ed4560714095912ae1d74d6e24bc68d78b59556ef"
     )
 
 
@@ -746,6 +746,7 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
         "export_scopes",
         "exports",
         "fp_reason",
+        "fp_reason_code",
         "import_bindings",
         "imports",
         "initiator",

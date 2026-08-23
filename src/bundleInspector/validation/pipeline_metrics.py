@@ -159,6 +159,7 @@ _LANE_DERIVED_METADATA_KEYS = frozenset(
         "export_scopes",
         "exports",
         "fp_reason",
+        "fp_reason_code",
         "import_bindings",
         "imports",
         "initiator",
@@ -407,7 +408,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "03ba7d407bc04e3057cf129eeb51513a1e2610c4551b5c8af3b9563c83a3734c"
+    "61ef06486929b62e96db090ed4560714095912ae1d74d6e24bc68d78b59556ef"
 )
 
 
