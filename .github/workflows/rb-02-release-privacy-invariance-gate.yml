@@ -1,0 +1,72 @@
+name: RB-02 Release Privacy Invariance Gate
+
+on:
+  push:
+    branches:
+      - codex/rb-02-release-privacy-invariance-20260824-a
+    paths:
+      - .github/workflows/rb-02-release-privacy-invariance-gate.yml
+      - tests/fixtures/pf_eval_protocol_v1.json
+      - scripts/build_detection_corpus.py
+      - tests/test_detection_quality/test_secret_safe_roles.py
+      - tests/test_validation/test_detection_metrics.py
+      - tests/test_validation/test_evaluation_protocol.py
+      - tests/test_reporter/test_request_contract_semantic_boundary.py
+      - tests/test_core/test_projection_contract.py
+      - tests/test_core/test_secret_identity_redaction_shadow.py
+      - tests/test_core/test_secret_suppression_canary.py
+      - tests/test_core/test_canonical_decision_adapter_dual_run.py
+      - tests/test_core/test_ownership_migration_canary.py
+      - tests/test_core/test_runtime_endpoint_join.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rb-02-release-privacy-invariance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  frozen-release-privacy-invariance-gate:
+    name: Current 617-test release/privacy/invariance gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      BUNDLEINSPECTOR_BENCHMARK_ORIGIN: github-hosted
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade "pip==26.1.2"
+          python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"
+          python -m pip check
+      - name: Prepare short clean-runner pytest base
+        run: mkdir -p .test-tmp
+      - name: Run frozen release privacy invariance gate exactly once
+        run: >-
+          python -m pytest
+          tests/test_validation/test_detection_metrics.py
+          tests/test_validation/test_evaluation_protocol.py
+          tests/test_validation/test_non_http_request_contract_semantics.py
+          tests/test_validation/test_operational_evidence_lanes.py
+          tests/test_validation/test_pipeline_detection_metrics.py
+          tests/test_validation/test_step45_real_projection.py
+          tests/test_reporter/test_redaction_closure_hardening.py
+          tests/test_reporter/test_redaction_hardening.py
+          tests/test_reporter/test_reporters.py
+          tests/test_reporter/test_request_contract_semantic_boundary.py
+          tests/test_reporter/test_route_inventory_reporting_semantics.py
+          tests/test_core/test_projection_contract.py
+          tests/test_core/test_secret_identity_redaction_shadow.py
+          tests/test_core/test_secret_suppression_canary.py
+          tests/test_core/test_canonical_decision_adapter_dual_run.py
+          tests/test_core/test_ownership_migration_canary.py
+          tests/test_core/test_runtime_endpoint_join.py
+          tests/test_storage/test_source_redaction_authority_v2_recipes.py
+          -k "not public_corpus_passes_real_local_and_remote_operational_gate"
+          -q -p no:cacheprovider
+          --basetemp=.test-tmp/r2

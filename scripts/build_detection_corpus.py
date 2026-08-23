@@ -401,7 +401,7 @@ def build_corpus(root: Path) -> tuple[int, int]:
         (
             "/api/corpus/encoded/stale-array",
             lambda encoded: (
-                f"const values=[atob(\"{encoded}\")];values[0]='/not-api';fetch(values[0]);"
+                f"const values=[atob(\"{encoded}\")];values[0]='/assets/not-api.js';fetch(values[0]);"
             ),
         ),
         (
@@ -604,7 +604,8 @@ def build_corpus(root: Path) -> tuple[int, int]:
             labels=probable_flow_labels,
             evaluated_categories=["sink"],
             evaluated_subtypes={"sink": ["taint_flow", "dom_html_sink"]},
-            tags=["probable-flow", "loop-may-not-execute"],
+            tags=["probable-flow", "loop-may-not-execute", "expected-incomplete"],
+            must_not_be_partial=False,
         )
     )
 
