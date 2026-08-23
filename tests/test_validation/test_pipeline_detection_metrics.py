@@ -88,7 +88,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "ad5f7251dcc8ae36aeb0796cf117da1780cd9bcbe4f3b9b407ca15fd6f888385"
+        == "d1cba405788c5602199eaea654e41de33b7ef0fcc81be9d601eccea0ffa1d318"
     )
 
 
@@ -360,8 +360,8 @@ def _report_with_cap_projection(
 def test_remote_cap_oracle_is_a_closed_extension_of_local_exact_loss() -> None:
     expected_remote_unknown = (4, 4, 4, 2)
 
-    assert EXPECTED_CAP_AFFECTED == (201_850, 57_025, 42_878, 58_150)
-    assert EXPECTED_CAP_PASSES == (7, 8, 6, 6)
+    assert EXPECTED_CAP_AFFECTED == (206_775, 57_025, 42_878, 58_150)
+    assert EXPECTED_CAP_PASSES == (8, 8, 6, 6)
     assert EXPECTED_REMOTE_RUNTIME_CAP_PASSES == (1, 1, 1, 1)
     assert (
         tuple(
