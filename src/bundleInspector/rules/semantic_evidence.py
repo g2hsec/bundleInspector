@@ -113,6 +113,16 @@ _SAFE_ENUM_CONSTANT = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$")
 _SAFE_SEPARATED_STATUS = re.compile(
     r"^(?:[A-Za-z][A-Za-z0-9]*)(?:[_:.-][A-Za-z0-9]+)+$"
 )
+_SAFE_DOCUMENT_FILTER_SCHEMA = (
+    "all",
+    "trash",
+    "proofread",
+    "allNotMigrated",
+    "archived",
+    "migrationTried",
+    "notMigrationCompleted",
+)
+_SAFE_DOCUMENT_FILTER_ROLE_INDEXES = frozenset({2, 3, 4, 6})
 
 
 def _safe_literal_key(node: Any) -> tuple[int, int, str] | None:
@@ -186,6 +196,65 @@ def _safe_property_name(node: Any) -> str | None:
     if node.get("type") == "Literal" and isinstance(node.get("value"), str):
         return node["value"]
     return None
+
+
+def _safe_is_exact_empty_object(node: Any) -> bool:
+    return bool(
+        isinstance(node, dict)
+        and node.get("type") == "ObjectExpression"
+        and type(node.get("properties")) is list
+        and not node["properties"]
+    )
+
+
+def _safe_plain_identifier_member(
+    node: Any,
+    property_name: str,
+) -> dict[str, Any] | None:
+    if (
+        not isinstance(node, dict)
+        or node.get("type") != "MemberExpression"
+        or node.get("computed") is not False
+        or (node.get("optional") is not None and node.get("optional") is not False)
+    ):
+        return None
+    prop = node.get("property")
+    owner = node.get("object")
+    if (
+        not isinstance(prop, dict)
+        or prop.get("type") != "Identifier"
+        or prop.get("name") != property_name
+        or not isinstance(owner, dict)
+    ):
+        return None
+    return owner
+
+
+def _safe_maybe_document_filter_carrier(node: Any) -> bool:
+    if (
+        not isinstance(node, dict)
+        or node.get("type") != "AssignmentExpression"
+        or node.get("operator") != "="
+        or not isinstance(node.get("left"), dict)
+        or node["left"].get("type") != "Identifier"
+    ):
+        return False
+    logical = node.get("right")
+    if (
+        not isinstance(logical, dict)
+        or logical.get("type") != "LogicalExpression"
+        or logical.get("operator") != "||"
+        or _safe_plain_identifier_member(logical.get("left"), "DocumentFilter") is None
+    ):
+        return False
+    reset = logical.get("right")
+    return bool(
+        isinstance(reset, dict)
+        and reset.get("type") == "AssignmentExpression"
+        and reset.get("operator") == "="
+        and _safe_plain_identifier_member(reset.get("left"), "DocumentFilter") is not None
+        and _safe_is_exact_empty_object(reset.get("right"))
+    )
 
 
 def _safe_is_http_target(value: str) -> bool:
@@ -327,6 +396,10 @@ def collect_safe_string_roles(
         if len(path) == 1
     }
 
+    document_filter_candidates = tuple(
+        node for node in nodes if _safe_maybe_document_filter_carrier(node)
+    )
+
     for node in nodes:
         node_type = node.get("type")
 
@@ -464,6 +537,25 @@ def collect_safe_string_roles(
                 member_name = _safe_property_name(member.get("id"))
                 if not _safe_is_credential_name(member_name):
                     mark(member.get("initializer"), SafeStringRole.ENUM_OR_STATUS_VALUE)
+
+    if document_filter_candidates:
+        analyzer = _SemanticEvidenceAnalyzer(
+            findings=[],
+            ir=ir,
+            source_content=source,
+            analysis_file_hash=context.file_hash,
+            analysis_metadata=context.metadata,
+        )
+        if analyzer.prepare():
+            document_filter_literals = analyzer._document_filter_safe_literals(
+                document_filter_candidates
+            )
+            if document_filter_literals is None or analyzer.work_exhausted:
+                return {}
+            for literal in document_filter_literals:
+                mark(literal, SafeStringRole.ENUM_OR_STATUS_VALUE)
+        elif analyzer.work_exhausted:
+            return {}
 
     return roles
 
@@ -1381,6 +1473,16 @@ class _Binding:
     declaration_kind: str = ""
 
 
+_LexicalOccurrenceKind = Literal[
+    "declaration",
+    "nonref",
+    "read",
+    "write",
+    "read_write",
+]
+_ExactLexicalOccurrence = tuple[dict[str, Any], _LexicalOccurrenceKind]
+
+
 @dataclass(frozen=True, slots=True)
 class _IdentifierWrite:
     name: str
@@ -1514,6 +1616,11 @@ class _SemanticEvidenceAnalyzer:
         self._execution_owner_cache: dict[int, int] = {}
         self._conditional_cache: dict[int, bool] = {}
         self._enclosing_function_cache: dict[int, dict[str, Any] | None] = {}
+        self._identifiers_by_name: dict[str, tuple[dict[str, Any], ...]] | None = None
+        self._exact_lexical_occurrence_cache: dict[
+            int,
+            tuple[_ExactLexicalOccurrence, ...],
+        ] = {}
         self._symbol_stability_cache: dict[
             tuple[str, int, tuple[str, ...] | None],
             bool,
@@ -5627,6 +5734,895 @@ class _SemanticEvidenceAnalyzer:
                 return True
             current = parent
         return False
+
+    @staticmethod
+    def _binding_declaration_identifier(binding: _Binding) -> dict[str, Any] | None:
+        if binding.kind == "parameter":
+            return binding.node if binding.node.get("type") == "Identifier" else None
+        identifier = binding.node.get("id")
+        return (
+            identifier
+            if isinstance(identifier, dict) and identifier.get("type") == "Identifier"
+            else None
+        )
+
+    def _identifier_nodes_by_name(
+        self,
+    ) -> dict[str, tuple[dict[str, Any], ...]] | None:
+        if self._identifiers_by_name is not None:
+            return self._identifiers_by_name
+        if not self._spend_relation_work(max(1, len(self.nodes))):
+            return None
+        identifiers: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for node in self.nodes:
+            name = node.get("name")
+            if node.get("type") == "Identifier" and isinstance(name, str) and name:
+                identifiers[name].append(node)
+        result = {name: tuple(nodes) for name, nodes in identifiers.items()}
+        if self._work_exhausted:
+            return None
+        self._identifiers_by_name = result
+        return result
+
+    def _lexical_occurrence_kind(
+        self,
+        node: dict[str, Any],
+        declaration: dict[str, Any],
+    ) -> _LexicalOccurrenceKind | None:
+        if node is declaration:
+            return "declaration"
+        current = node
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            edge = self._parent_edge(current)
+            if edge is None:
+                break
+            parent = edge.parent
+            parent_type = parent.get("type")
+            if parent_type == "AssignmentExpression" and edge.field == "left":
+                return "write" if parent.get("operator") == "=" else "read_write"
+            if parent_type == "UpdateExpression" and edge.field == "argument":
+                return "read_write"
+            if (
+                parent_type == "UnaryExpression"
+                and parent.get("operator") == "delete"
+                and edge.field == "argument"
+            ):
+                return "write"
+            if parent_type in {"ForInStatement", "ForOfStatement"} and edge.field == "left":
+                return "write"
+            if (
+                (parent_type == "Property" and edge.field == "value")
+                or (parent_type == "ObjectPattern" and edge.field == "properties")
+                or (parent_type == "ArrayPattern" and edge.field == "elements")
+                or (parent_type == "AssignmentPattern" and edge.field == "left")
+                or (parent_type == "RestElement" and edge.field == "argument")
+            ):
+                current = parent
+                continue
+            break
+        else:
+            self._record_incomplete(
+                "resolve_depth_cap",
+                limit=MAX_SEMANTIC_RESOLVE_DEPTH,
+            )
+            return None
+        return "read" if self._identifier_is_reference(node) else "nonref"
+
+    def _exact_lexical_occurrences(
+        self,
+        binding: _Binding,
+    ) -> tuple[_ExactLexicalOccurrence, ...] | None:
+        cached = self._exact_lexical_occurrence_cache.get(id(binding))
+        if cached is not None:
+            if not self._spend_relation_work(max(1, len(cached))):
+                return None
+            return cached
+        identifiers_by_name = self._identifier_nodes_by_name()
+        if identifiers_by_name is None:
+            return None
+
+        declaration = self._binding_declaration_identifier(binding)
+        scope_node = self.nodes_by_id.get(binding.scope_id)
+        scope_range = self._node_range(scope_node) if isinstance(scope_node, dict) else None
+        raw_candidates = identifiers_by_name.get(binding.name, ())
+        if declaration is None or scope_range is None:
+            return None
+        candidates = tuple(
+            node
+            for node in raw_candidates
+            for node_range in (self._node_range(node),)
+            if node_range is not None
+            and scope_range[0] <= node_range[0] < node_range[1] <= scope_range[1]
+        )
+        reserve = max(
+            1,
+            len(raw_candidates)
+            + len(candidates) * (MAX_SEMANTIC_RESOLVE_DEPTH + 4),
+        )
+        if not self._spend_relation_work(reserve):
+            return None
+
+        occurrences: list[_ExactLexicalOccurrence] = []
+        for node in candidates:
+            current: dict[str, Any] | None = node
+            nearest_records: list[_Binding] | None = None
+            for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+                if current is None:
+                    break
+                if current.get("type") in _SCOPE_TYPES:
+                    records = self.bindings.get((id(current), binding.name), ())
+                    if records:
+                        nearest_records = list(records)
+                        break
+                current = self._parent(current)
+            else:
+                self._record_incomplete(
+                    "resolve_depth_cap",
+                    limit=MAX_SEMANTIC_RESOLVE_DEPTH,
+                )
+                return None
+            if (
+                nearest_records is None
+                or len(nearest_records) != 1
+                or nearest_records[0] is not binding
+            ):
+                continue
+            kind = self._lexical_occurrence_kind(node, declaration)
+            if kind is None:
+                return None
+            occurrences.append((node, kind))
+        occurrences.sort(
+            key=lambda occurrence: (
+                self._node_position(occurrence[0]),
+                occurrence[1],
+            )
+        )
+        result = tuple(occurrences)
+        if self._work_exhausted:
+            return None
+        self._exact_lexical_occurrence_cache[id(binding)] = result
+        return result
+
+    def _exact_lexical_occurrences_equal(
+        self,
+        binding: _Binding,
+        allowed: tuple[_ExactLexicalOccurrence, ...],
+    ) -> bool:
+        occurrences = self._exact_lexical_occurrences(binding)
+        return occurrences is not None and self._lexical_occurrences_equal(
+            occurrences,
+            allowed,
+        )
+
+    @staticmethod
+    def _lexical_occurrences_equal(
+        occurrences: tuple[_ExactLexicalOccurrence, ...],
+        allowed: tuple[_ExactLexicalOccurrence, ...],
+    ) -> bool:
+        return {
+            (id(node), kind)
+            for node, kind in occurrences
+            if kind != "nonref"
+        } == {(id(node), kind) for node, kind in allowed}
+
+    @staticmethod
+    def _member_write_root_identifier(node: dict[str, Any]) -> dict[str, Any] | None:
+        current = node
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            if current.get("type") == "Identifier":
+                return current
+            if current.get("type") != "MemberExpression":
+                return None
+            child = current.get("object")
+            if not isinstance(child, dict):
+                return None
+            current = child
+        return None
+
+    def _binding_has_member_write(
+        self,
+        binding: _Binding,
+        occurrences: tuple[_ExactLexicalOccurrence, ...],
+    ) -> bool:
+        writes = self.member_writes.get(binding.name, ())
+        if not self._spend_relation_work(max(1, len(writes))):
+            return True
+        lexical_node_ids = {id(node) for node, kind in occurrences if kind != "nonref"}
+        for write in writes:
+            root = self._member_write_root_identifier(write.node)
+            if root is None or id(root) in lexical_node_ids:
+                return True
+        return False
+
+    def _factory_has_unbound_arguments(self, factory: dict[str, Any]) -> bool:
+        identifiers_by_name = self._identifier_nodes_by_name()
+        if identifiers_by_name is None:
+            return True
+        factory_range = self._node_range(factory)
+        if factory_range is None:
+            return True
+        raw_candidates = identifiers_by_name.get("arguments", ())
+        candidates = tuple(
+            node
+            for node in raw_candidates
+            for node_range in (self._node_range(node),)
+            if node_range is not None
+            and factory_range[0] <= node_range[0] < node_range[1] <= factory_range[1]
+        )
+        reserve = max(1, len(raw_candidates) + len(candidates) * (MAX_SEMANTIC_RESOLVE_DEPTH + 2))
+        if not self._spend_relation_work(reserve):
+            return True
+        for node in candidates:
+            if not self._identifier_is_reference(node):
+                continue
+            current: dict[str, Any] | None = node
+            explicitly_bound = False
+            for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+                if current is None:
+                    break
+                if current.get("type") in _SCOPE_TYPES and self.bindings.get(
+                    (id(current), "arguments")
+                ):
+                    explicitly_bound = True
+                    break
+                current = self._parent(current)
+            else:
+                self._record_incomplete(
+                    "resolve_depth_cap",
+                    limit=MAX_SEMANTIC_RESOLVE_DEPTH,
+                )
+                return True
+            if not explicitly_bound:
+                return True
+        return False
+
+    def _document_filter_safe_literals(
+        self,
+        candidates: tuple[dict[str, Any], ...],
+    ) -> tuple[dict[str, Any], ...] | None:
+        """Prove the exact emitted DocumentFilter table without retaining partial results."""
+
+        literals: list[dict[str, Any]] = []
+        for candidate in candidates:
+            if not self._spend_relation_work():
+                return None
+            proven = self._prove_document_filter_carrier(candidate)
+            if self._work_exhausted:
+                return None
+            if proven is None:
+                continue
+            if len(literals) > MAX_SEMANTIC_EVIDENCE - len(proven):
+                self._record_incomplete(
+                    "evidence_output_cap",
+                    limit=MAX_SEMANTIC_EVIDENCE,
+                )
+                return None
+            literals.extend(proven)
+        return tuple(literals)
+
+    def _document_filter_factory_host_is_exact(
+        self,
+        *,
+        host_binding: Any,
+        host_read: dict[str, Any],
+        host_reset: dict[str, Any],
+        namespace_binding: _Binding,
+        carrier_binding: _Binding,
+        owner_id: int,
+    ) -> bool:
+        factory = self.nodes_by_id.get(owner_id)
+        factory_body = factory.get("body") if isinstance(factory, dict) else None
+        parameters = factory.get("params") if isinstance(factory, dict) else None
+        if (
+            not isinstance(factory, dict)
+            or factory.get("type") != "FunctionExpression"
+            or not isinstance(factory_body, dict)
+            or factory_body.get("type") != "BlockStatement"
+            or type(parameters) is not list
+            or len(parameters) != 3
+            or any(
+                not isinstance(parameter, dict)
+                or parameter.get("type") != "Identifier"
+                or not isinstance(parameter.get("name"), str)
+                or not parameter.get("name")
+                for parameter in parameters
+            )
+            or len({parameter["name"] for parameter in parameters}) != 3
+        ):
+            return False
+        factory_range = self._node_range(factory)
+        if factory_range is None or self._factory_has_unbound_arguments(factory):
+            return False
+        if not self._spend_relation_work(len(self.dynamic_scope_hazard_owners)):
+            return False
+        if any(
+            isinstance(hazard_owner, dict)
+            and (hazard_range := self._node_range(hazard_owner)) is not None
+            and factory_range[0]
+            <= hazard_range[0]
+            < hazard_range[1]
+            <= factory_range[1]
+            for hazard_id in self.dynamic_scope_hazard_owners
+            for hazard_owner in (self.nodes_by_id.get(hazard_id),)
+        ):
+            return False
+
+        parameter_bindings: list[_Binding] = []
+        for parameter in parameters:
+            if not self._spend_relation_work():
+                return False
+            binding = self.bindings_by_declaration.get(id(parameter))
+            if (
+                not isinstance(binding, _Binding)
+                or binding.kind != "parameter"
+                or binding.node is not parameter
+                or binding.scope_id != owner_id
+                or len(self.bindings.get((owner_id, binding.name), ())) != 1
+            ):
+                return False
+            parameter_bindings.append(binding)
+
+        if (
+            not isinstance(host_binding, _Binding)
+            or host_binding.kind != "variable"
+            or host_binding.declaration_kind != "let"
+            or host_binding.scope_id != id(factory_body)
+            or host_binding.name in {binding.name for binding in parameter_bindings}
+            or self._execution_owner(host_binding.node) != owner_id
+            or len(self.bindings.get((host_binding.scope_id, host_binding.name), ())) != 1
+            or self._binding_is_directly_exported(host_binding)
+            or not (
+                host_binding.position
+                < namespace_binding.position
+                < carrier_binding.position
+            )
+        ):
+            return False
+        host_declaration = self._parent(host_binding.node)
+        host_initializer = host_binding.value
+        if (
+            host_binding.node.get("type") != "VariableDeclarator"
+            or not isinstance(host_declaration, dict)
+            or host_declaration.get("type") != "VariableDeclaration"
+            or host_declaration.get("kind") != "let"
+            or type(host_declaration.get("declarations")) is not list
+            or len(host_declaration["declarations"]) != 1
+            or host_declaration["declarations"][0] is not host_binding.node
+            or self._parent(host_declaration) is not factory_body
+            or not isinstance(host_initializer, dict)
+            or host_initializer.get("type") != "Identifier"
+            or not isinstance(host_initializer.get("name"), str)
+        ):
+            return False
+
+        host_writes = self.writes_by_binding.get(id(host_binding), ())
+        if (
+            self._binding_at(host_binding.name, host_reset["left"]) is not host_binding
+            or len(host_writes) != 1
+            or host_writes[0].node is not host_reset["left"]
+            or host_writes[0].value is not host_reset.get("right")
+            or host_writes[0].owner_id != owner_id
+            or host_writes[0].position <= host_binding.position
+            or self._node_position(host_read) <= host_binding.position
+        ):
+            return False
+
+        class_binding = self._binding_at(host_initializer["name"], host_initializer)
+        if (
+            not isinstance(class_binding, _Binding)
+            or class_binding.kind != "variable"
+            or class_binding.declaration_kind != "const"
+            or class_binding.scope_id != id(factory_body)
+            or class_binding.name in {
+                host_binding.name,
+                *(binding.name for binding in parameter_bindings),
+            }
+            or self._execution_owner(class_binding.node) != owner_id
+            or len(self.bindings.get((class_binding.scope_id, class_binding.name), ())) != 1
+            or self._binding_is_directly_exported(class_binding)
+            or not isinstance(class_binding.value, dict)
+            or class_binding.value.get("type") != "ClassExpression"
+            or not (class_binding.position < host_binding.position)
+        ):
+            return False
+        class_declaration = self._parent(class_binding.node)
+        if (
+            class_binding.node.get("type") != "VariableDeclarator"
+            or not isinstance(class_declaration, dict)
+            or class_declaration.get("type") != "VariableDeclaration"
+            or class_declaration.get("kind") != "const"
+            or type(class_declaration.get("declarations")) is not list
+            or len(class_declaration["declarations"]) != 1
+            or class_declaration["declarations"][0] is not class_binding.node
+            or self._parent(class_declaration) is not factory_body
+        ):
+            return False
+
+        class_occurrences = self._exact_lexical_occurrences(class_binding)
+        if class_occurrences is None:
+            return False
+        class_allowed: list[_ExactLexicalOccurrence] = [
+            (class_binding.node["id"], "declaration"),
+            (host_initializer, "read"),
+        ]
+        for reference, kind in class_occurrences:
+            if kind == "nonref" or any(reference is node for node, _kind in class_allowed):
+                continue
+            if (
+                kind != "read"
+                or not (
+                    class_binding.position
+                    < self._node_position(reference)
+                    < host_binding.position
+                )
+                or self._execution_owner(reference) != owner_id
+            ):
+                return False
+            current = reference
+            saw_member = False
+            for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+                parent = self._parent(current)
+                if (
+                    not isinstance(parent, dict)
+                    or parent.get("type") != "MemberExpression"
+                    or parent.get("object") is not current
+                ):
+                    break
+                property_name = self._static_property_name(parent)
+                if property_name is None or _safe_is_credential_name(property_name):
+                    return False
+                saw_member = True
+                current = parent
+            else:
+                self._record_incomplete(
+                    "resolve_depth_cap",
+                    limit=MAX_SEMANTIC_RESOLVE_DEPTH,
+                )
+                return False
+            assignment = self._parent(current)
+            if (
+                not saw_member
+                or not isinstance(assignment, dict)
+                or assignment.get("type") != "AssignmentExpression"
+                or assignment.get("operator") != "="
+                or assignment.get("left") is not current
+                or self._execution_owner(assignment) != owner_id
+                or self._is_conditional(assignment)
+            ):
+                return False
+            class_allowed.append((reference, "read"))
+        if not self._lexical_occurrences_equal(
+            class_occurrences,
+            tuple(class_allowed),
+        ):
+            return False
+
+        host_occurrences = self._exact_lexical_occurrences(host_binding)
+        if host_occurrences is None:
+            return False
+        getter_references = [
+            node
+            for node, kind in host_occurrences
+            if kind == "read" and node is not host_read
+        ]
+        if len(getter_references) != 1 or not self._lexical_occurrences_equal(
+            host_occurrences,
+            (
+                (host_binding.node["id"], "declaration"),
+                (getter_references[0], "read"),
+                (host_read, "read"),
+                (host_reset["left"], "write"),
+            ),
+        ):
+            return False
+        return self._document_filter_getter_is_exact(
+            getter_references[0],
+            factory=factory,
+            factory_body=factory_body,
+            parameter_bindings=tuple(parameter_bindings),
+            class_binding=class_binding,
+        )
+
+    def _document_filter_getter_is_exact(
+        self,
+        reference: dict[str, Any],
+        *,
+        factory: dict[str, Any],
+        factory_body: dict[str, Any],
+        parameter_bindings: tuple[_Binding, _Binding, _Binding],
+        class_binding: _Binding,
+    ) -> bool:
+        arrow = self._parent(reference)
+        prop = self._parent(arrow) if isinstance(arrow, dict) else None
+        export_map = self._parent(prop) if isinstance(prop, dict) else None
+        call = self._parent(export_map) if isinstance(export_map, dict) else None
+        statement = self._parent(call) if isinstance(call, dict) else None
+        export_key = _safe_property_name(prop.get("key")) if isinstance(prop, dict) else None
+        export_properties = (
+            export_map.get("properties") if isinstance(export_map, dict) else None
+        )
+        if (
+            not isinstance(arrow, dict)
+            or arrow.get("type") != "ArrowFunctionExpression"
+            or type(arrow.get("params")) is not list
+            or arrow["params"]
+            or arrow.get("body") is not reference
+            or arrow.get("expression") is not True
+            or arrow.get("async") is True
+            or not isinstance(prop, dict)
+            or prop.get("type") != "Property"
+            or prop.get("value") is not arrow
+            or prop.get("computed") is not False
+            or prop.get("kind") != "init"
+            or prop.get("method") is not False
+            or prop.get("shorthand") is not False
+            or not isinstance(export_key, str)
+            or not export_key
+            or export_key == "__proto__"
+            or _safe_is_credential_name(export_key)
+            or not isinstance(export_map, dict)
+            or export_map.get("type") != "ObjectExpression"
+            or type(export_properties) is not list
+            or len(export_properties) != 1
+            or export_properties[0] is not prop
+            or not isinstance(call, dict)
+            or call.get("type") != "CallExpression"
+            or call.get("optional") is True
+            or not isinstance(statement, dict)
+            or statement.get("type") != "ExpressionStatement"
+            or statement.get("expression") is not call
+            or self._parent(statement) is not factory_body
+            or self._execution_owner(call) != id(factory)
+            or self._node_position(reference) >= class_binding.position
+        ):
+            return False
+        arguments = call.get("arguments")
+        if (
+            type(arguments) is not list
+            or len(arguments) != 2
+            or arguments[1] is not export_map
+            or not isinstance(arguments[0], dict)
+            or arguments[0].get("type") != "Identifier"
+            or self._binding_at(arguments[0].get("name", ""), arguments[0])
+            is not parameter_bindings[1]
+        ):
+            return False
+        callee_owner = _safe_plain_identifier_member(call.get("callee"), "d")
+        if (
+            callee_owner is None
+            or callee_owner.get("type") != "Identifier"
+            or self._binding_at(callee_owner.get("name", ""), callee_owner)
+            is not parameter_bindings[2]
+        ):
+            return False
+
+        loader_occurrences = self._exact_lexical_occurrences(parameter_bindings[2])
+        if loader_occurrences is None:
+            return False
+        saw_target_loader = False
+        for occurrence, kind in loader_occurrences:
+            if kind == "nonref":
+                continue
+            if occurrence is parameter_bindings[2].node:
+                if kind != "declaration":
+                    return False
+                continue
+            if occurrence is callee_owner:
+                if kind != "read":
+                    return False
+                saw_target_loader = True
+                continue
+            direct_call = self._parent(occurrence)
+            if (
+                kind != "read"
+                or not isinstance(direct_call, dict)
+                or direct_call.get("type") != "CallExpression"
+                or direct_call.get("callee") is not occurrence
+                or direct_call.get("optional") is True
+                or self._execution_owner(direct_call) != id(factory)
+            ):
+                return False
+        return bool(
+            saw_target_loader
+            and self._exact_lexical_occurrences_equal(
+                parameter_bindings[1],
+                (
+                    (parameter_bindings[1].node, "declaration"),
+                    (arguments[0], "read"),
+                ),
+            )
+            and not self._binding_has_member_write(
+                parameter_bindings[2],
+                loader_occurrences,
+            )
+        )
+
+    def _prove_document_filter_carrier(
+        self,
+        candidate: dict[str, Any],
+    ) -> tuple[dict[str, Any], ...] | None:
+        carrier_identifier = candidate.get("left")
+        logical = candidate.get("right")
+        if (
+            candidate.get("type") != "AssignmentExpression"
+            or candidate.get("operator") != "="
+            or not isinstance(carrier_identifier, dict)
+            or carrier_identifier.get("type") != "Identifier"
+            or not isinstance(carrier_identifier.get("name"), str)
+            or not isinstance(logical, dict)
+            or logical.get("type") != "LogicalExpression"
+            or logical.get("operator") != "||"
+        ):
+            return None
+        carrier_name = carrier_identifier["name"]
+        owner_id = self._execution_owner(candidate)
+        owner = self.nodes_by_id.get(owner_id)
+        carrier_binding = self._binding_at(carrier_name, carrier_identifier)
+        if (
+            not isinstance(owner, dict)
+            or owner.get("type") not in _FUNCTION_TYPES
+            or not isinstance(carrier_binding, _Binding)
+            or carrier_binding.kind != "variable"
+            or carrier_binding.declaration_kind != "var"
+            or carrier_binding.value is not None
+            or carrier_binding.scope_id != owner_id
+            or len(self.bindings.get((carrier_binding.scope_id, carrier_name), ())) != 1
+            or self._binding_is_directly_exported(carrier_binding)
+        ):
+            return None
+        carrier_writes = self.writes_by_binding.get(id(carrier_binding), ())
+        if (
+            self._work_exhausted
+            or self._execution_owner(carrier_binding.node) != owner_id
+            or owner_id in self.dynamic_scope_hazard_owners
+            or len(carrier_writes) != 1
+            or carrier_writes[0].node is not carrier_identifier
+            or carrier_writes[0].value is not logical
+            or carrier_writes[0].owner_id != owner_id
+            or carrier_writes[0].conditional
+            or carrier_binding.position >= carrier_writes[0].position
+        ):
+            return None
+
+        first_member = self._parent(candidate)
+        first_write = self._parent(first_member) if isinstance(first_member, dict) else None
+        sequence = self._parent(first_write) if isinstance(first_write, dict) else None
+        sequence_edge = self._parent_edge(first_write) if isinstance(first_write, dict) else None
+        if (
+            not isinstance(first_member, dict)
+            or _safe_plain_identifier_member(first_member, "all") is not candidate
+            or not isinstance(first_write, dict)
+            or first_write.get("type") != "AssignmentExpression"
+            or first_write.get("operator") != "="
+            or first_write.get("left") is not first_member
+            or not isinstance(sequence, dict)
+            or sequence.get("type") != "SequenceExpression"
+            or sequence_edge is None
+            or sequence_edge.parent is not sequence
+            or sequence_edge.field != "expressions"
+            or type(sequence_edge.index) is not int
+        ):
+            return None
+        expressions = sequence.get("expressions")
+        first_index = sequence_edge.index
+        if (
+            type(expressions) is not list
+            or first_index < 0
+            or first_index + len(_SAFE_DOCUMENT_FILTER_SCHEMA) > len(expressions)
+        ):
+            return None
+
+        schema_literals: list[dict[str, Any]] = []
+        carrier_references: list[dict[str, Any]] = []
+        for offset, property_name in enumerate(_SAFE_DOCUMENT_FILTER_SCHEMA):
+            if not self._spend_relation_work():
+                return None
+            expression = expressions[first_index + offset]
+            if (
+                not isinstance(expression, dict)
+                or expression.get("type") != "AssignmentExpression"
+                or expression.get("operator") != "="
+                or self._execution_owner(expression) != owner_id
+                or self._is_conditional(expression)
+            ):
+                return None
+            member = expression.get("left")
+            member_owner = _safe_plain_identifier_member(member, property_name)
+            literal = expression.get("right")
+            if (
+                member_owner is None
+                or not isinstance(literal, dict)
+                or literal.get("type") != "Literal"
+                or not isinstance(literal.get("value"), str)
+            ):
+                return None
+            if offset == 0:
+                if expression is not first_write or member_owner is not candidate:
+                    return None
+            else:
+                if (
+                    member_owner.get("type") != "Identifier"
+                    or member_owner.get("name") != carrier_name
+                    or self._binding_at(carrier_name, member_owner) is not carrier_binding
+                ):
+                    return None
+                carrier_references.append(member_owner)
+            schema_literals.append(literal)
+
+        if not self._exact_lexical_occurrences_equal(
+            carrier_binding,
+            (
+                (carrier_binding.node["id"], "declaration"),
+                (carrier_identifier, "write"),
+                *((reference, "read") for reference in carrier_references),
+            ),
+        ):
+            return None
+
+        namespace_read = logical.get("left")
+        namespace_reset = logical.get("right")
+        namespace_read_base = _safe_plain_identifier_member(
+            namespace_read,
+            "DocumentFilter",
+        )
+        if (
+            namespace_read_base is None
+            or namespace_read_base.get("type") != "Identifier"
+            or not isinstance(namespace_reset, dict)
+            or namespace_reset.get("type") != "AssignmentExpression"
+            or namespace_reset.get("operator") != "="
+            or not _safe_is_exact_empty_object(namespace_reset.get("right"))
+        ):
+            return None
+        namespace_reset_member = namespace_reset.get("left")
+        namespace_reset_base = _safe_plain_identifier_member(
+            namespace_reset_member,
+            "DocumentFilter",
+        )
+        namespace_name = namespace_read_base.get("name")
+        if (
+            namespace_reset_base is None
+            or namespace_reset_base.get("type") != "Identifier"
+            or namespace_reset_base.get("name") != namespace_name
+            or not isinstance(namespace_name, str)
+            or namespace_name in {carrier_name, ""}
+        ):
+            return None
+        namespace_binding = self._binding_at(namespace_name, namespace_read_base)
+        if (
+            not isinstance(namespace_binding, _Binding)
+            or self._binding_at(namespace_name, namespace_reset_base) is not namespace_binding
+            or namespace_binding.kind != "variable"
+            or namespace_binding.declaration_kind != "var"
+            or namespace_binding.value is not None
+            or namespace_binding.scope_id != owner_id
+            or len(self.bindings.get((namespace_binding.scope_id, namespace_name), ())) != 1
+            or self._binding_is_directly_exported(namespace_binding)
+        ):
+            return None
+        namespace_writes = self.writes_by_binding.get(id(namespace_binding), ())
+        if (
+            len(namespace_writes) != 1
+            or namespace_writes[0].owner_id != owner_id
+            or namespace_writes[0].position >= carrier_writes[0].position
+            or self._execution_owner(namespace_binding.node) != owner_id
+        ):
+            return None
+        namespace_initializer = self._parent(namespace_writes[0].node)
+        initializer_logical = namespace_writes[0].value
+        if (
+            not isinstance(namespace_initializer, dict)
+            or namespace_initializer.get("type") != "AssignmentExpression"
+            or namespace_initializer.get("operator") != "="
+            or namespace_initializer.get("left") is not namespace_writes[0].node
+            or namespace_initializer.get("right") is not initializer_logical
+            or not isinstance(initializer_logical, dict)
+            or initializer_logical.get("type") != "LogicalExpression"
+            or initializer_logical.get("operator") != "||"
+            or self._execution_owner(namespace_initializer) != owner_id
+        ):
+            return None
+        host_read = initializer_logical.get("left")
+        host_reset = initializer_logical.get("right")
+        if (
+            not isinstance(host_read, dict)
+            or host_read.get("type") != "Identifier"
+            or not isinstance(host_read.get("name"), str)
+            or not isinstance(host_reset, dict)
+            or host_reset.get("type") != "AssignmentExpression"
+            or host_reset.get("operator") != "="
+            or not isinstance(host_reset.get("left"), dict)
+            or host_reset["left"].get("type") != "Identifier"
+            or host_reset["left"].get("name") != host_read.get("name")
+            or host_read.get("name") in {carrier_name, namespace_name}
+            or not _safe_is_exact_empty_object(host_reset.get("right"))
+            or self._execution_owner(host_reset) != owner_id
+        ):
+            return None
+        host_binding = self._binding_at(host_read["name"], host_read)
+        if not self._document_filter_factory_host_is_exact(
+            host_binding=host_binding,
+            host_read=host_read,
+            host_reset=host_reset,
+            namespace_binding=namespace_binding,
+            carrier_binding=carrier_binding,
+            owner_id=owner_id,
+        ):
+            return None
+
+        allowed_namespace_references = [
+            namespace_read_base,
+            namespace_reset_base,
+        ]
+        initializer_parent = self._parent(namespace_initializer)
+        initializer_edge = self._parent_edge(namespace_initializer)
+        if (
+            isinstance(initializer_parent, dict)
+            and initializer_parent.get("type") == "MemberExpression"
+            and initializer_parent.get("object") is namespace_initializer
+            and initializer_parent.get("computed") is False
+            and isinstance(initializer_parent.get("property"), dict)
+            and initializer_parent["property"].get("type") == "Identifier"
+            and isinstance(initializer_parent["property"].get("name"), str)
+            and initializer_parent["property"].get("name") != "DocumentFilter"
+        ):
+            prior_property = initializer_parent["property"]["name"]
+            prior_logical = self._parent(initializer_parent)
+            prior_reset = prior_logical.get("right") if isinstance(prior_logical, dict) else None
+            prior_reset_base = (
+                _safe_plain_identifier_member(prior_reset.get("left"), prior_property)
+                if isinstance(prior_reset, dict)
+                else None
+            )
+            if (
+                not isinstance(prior_logical, dict)
+                or prior_logical.get("type") != "LogicalExpression"
+                or prior_logical.get("operator") != "||"
+                or prior_logical.get("left") is not initializer_parent
+                or self._is_conditional(prior_logical)
+                or not isinstance(prior_reset, dict)
+                or prior_reset.get("type") != "AssignmentExpression"
+                or prior_reset.get("operator") != "="
+                or prior_reset_base is None
+                or prior_reset_base.get("type") != "Identifier"
+                or prior_reset_base.get("name") != namespace_name
+                or self._binding_at(namespace_name, prior_reset_base) is not namespace_binding
+                or not _safe_is_exact_empty_object(prior_reset.get("right"))
+            ):
+                return None
+            allowed_namespace_references.append(prior_reset_base)
+        elif not (
+            isinstance(initializer_parent, dict)
+            and (
+                (
+                    initializer_parent.get("type") == "ExpressionStatement"
+                    and initializer_parent.get("expression") is namespace_initializer
+                )
+                or (
+                    initializer_parent.get("type") == "SequenceExpression"
+                    and initializer_edge is not None
+                    and initializer_edge.parent is initializer_parent
+                    and initializer_edge.field == "expressions"
+                    and type(initializer_edge.index) is int
+                )
+            )
+            and not namespace_writes[0].conditional
+        ):
+            return None
+
+        if not self._exact_lexical_occurrences_equal(
+            namespace_binding,
+            (
+                (namespace_binding.node["id"], "declaration"),
+                (namespace_writes[0].node, "write"),
+                *((reference, "read") for reference in allowed_namespace_references),
+            ),
+        ):
+            return None
+
+        return tuple(
+            schema_literals[index] for index in _SAFE_DOCUMENT_FILTER_ROLE_INDEXES
+        )
 
     def _binding_epoch_end(self, binding: _Binding, definition_position: int) -> int | None:
         writes = [
