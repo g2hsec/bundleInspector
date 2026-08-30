@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; }
+.bi-shell { max-width: 76rem; margin: 0 auto; padding: 1.25rem; }
+.bi-summary { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
+.bi-card { border: 1px solid GrayText; border-radius: .4rem; padding: .65rem .85rem; }
+.bi-status { min-height: 1.5rem; }
+.bi-error { border: 2px solid #b42318; border-radius: .4rem; padding: 1rem; }
+.bi-table { width: 100%; border-collapse: collapse; }
+.bi-table th, .bi-table td { border-bottom: 1px solid GrayText; padding: .5rem; text-align: left; }
+.bi-controls { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: 1rem; }
+button { min-height: 2.25rem; }
+#finding-search { flex: 1 1 18rem; min-height: 2.25rem; }
+#findings-page { width: 5rem; min-height: 2.25rem; }
+#finding-count { flex-basis: 100%; }
+#records { margin-top: 1rem; }
+#records > pre { overflow: auto; border: 1px solid GrayText; border-radius: .4rem; padding: .75rem; }

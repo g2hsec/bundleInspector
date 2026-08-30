@@ -46,8 +46,20 @@ CanaryWorkerPayload: TypeAlias = tuple[
     str | None,
     str | None,
 ]
-WorkerPayload: TypeAlias = LegacyWorkerPayload | CanaryWorkerPayload
+AuthorityWorkerPayload: TypeAlias = tuple[
+    int,
+    JSAsset,
+    LineMapper | None,
+    SourceMapInfo | None,
+    Config,
+    object | None,
+    str | None,
+    str | None,
+    bytes | None,
+]
+WorkerPayload: TypeAlias = LegacyWorkerPayload | CanaryWorkerPayload | AuthorityWorkerPayload
 LegacyWorkerResult: TypeAlias = tuple[int, bool, list[str], str | None, list[Finding]]
+HttpAuthorityWorkerRecord: TypeAlias = dict[str, str]
 TelemetryWorkerResult: TypeAlias = tuple[
     int,
     bool,
@@ -58,6 +70,7 @@ TelemetryWorkerResult: TypeAlias = tuple[
     list[dict[str, Any]],
     dict[str, object],
     tuple[SargMaterialization, ...],
+    HttpAuthorityWorkerRecord | None,
 ]
 
 
@@ -95,6 +108,7 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         incomplete_events,
         canary_telemetry,
         semantic_sarg_materializations,
+        http_authority_record,
     )
     """
     global _ANALYZER
@@ -103,6 +117,7 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         canary_request = None
         canary_report_id = None
         canary_report_revision = None
+        authority_binding_key = None
     elif len(payload) == 8:
         (
             index,
@@ -114,6 +129,19 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
             canary_report_id,
             canary_report_revision,
         ) = payload
+        authority_binding_key = None
+    elif len(payload) == 9:
+        (
+            index,
+            asset,
+            line_mapper,
+            sourcemap,
+            config,
+            canary_request,
+            canary_report_id,
+            canary_report_revision,
+            authority_binding_key,
+        ) = payload
     else:  # pragma: no cover - closed tuple union; defensive at process boundary
         raise ValueError("asset_analysis_worker_payload_shape_invalid")
     if _ANALYZER is None:  # defensive: build if the initializer did not run
@@ -121,6 +149,7 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
     incomplete_events: list[dict[str, Any]] = []
     canary_telemetry: dict[str, object] = {}
     semantic_sarg_materializations: list[SargMaterialization] = []
+    http_authority_records: list[HttpAuthorityWorkerRecord] = []
     analysis_kwargs: dict[str, Any] = {
         "secret_suppression_canary": canary_request,
         "canary_report_id": canary_report_id,
@@ -128,6 +157,13 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         "canary_telemetry_sink": canary_telemetry,
         "semantic_sarg_sink": semantic_sarg_materializations,
     }
+    if authority_binding_key is not None:
+        analysis_kwargs.update(
+            {
+                "http_authority_binding_key": authority_binding_key,
+                "http_authority_sink": http_authority_records,
+            }
+        )
     findings = _ANALYZER.analyze_asset_standalone(
         asset,
         line_mapper,
@@ -145,6 +181,7 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         incomplete_events,
         canary_telemetry,
         tuple(semantic_sarg_materializations),
+        http_authority_records[0] if http_authority_records else None,
     )
 
 

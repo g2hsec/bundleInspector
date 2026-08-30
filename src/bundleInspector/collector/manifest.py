@@ -17,7 +17,7 @@ from urllib.parse import urljoin
 
 import httpx
 
-from bundleInspector.collector.base import BaseCollector
+from bundleInspector.collector.base import BaseCollector, DiscoveryAuthority
 from bundleInspector.collector.scope import ScopePolicy, is_js_url, normalize_url
 from bundleInspector.config import AuthConfig, CrawlerConfig
 from bundleInspector.core.rate_limiter import RateLimiter
@@ -90,12 +90,14 @@ class ManifestCollector(BaseCollector):
         self.rate_limiter = rate_limiter
         self._client: httpx.AsyncClient | None = None
         self._auth_origins: set[tuple[str, str, int]] = set()
+        self._observed_manifest_bases: list[str] = []
 
     async def setup(self) -> None:
         """Initialize HTTP client."""
         headers = {
             "User-Agent": self.config.user_agent,
             "Accept": "*/*",
+            "Accept-Encoding": "identity",
         }
 
         self._client = httpx.AsyncClient(
@@ -192,6 +194,7 @@ class ManifestCollector(BaseCollector):
         if not self._client:
             await self.setup()
         self._bind_auth_origin(url)
+        self._observed_manifest_bases.clear()
 
         base_url = self._get_base_url(url)
         seen_refs: set[tuple[str, str, str, str]] = set()
@@ -204,7 +207,12 @@ class ManifestCollector(BaseCollector):
                 continue
             manifest_url = urljoin(base_url, manifest_path)
 
-            async for ref in self._parse_manifest(manifest_url, base_url, scope):
+            async for ref in self._parse_manifest(
+                manifest_url,
+                base_url,
+                scope,
+                authority="speculative",
+            ):
                 ref_key = (
                     ref.url,
                     ref.initiator,
@@ -216,18 +224,20 @@ class ManifestCollector(BaseCollector):
                 seen_refs.add(ref_key)
                 yield ref
 
-        # Try to discover chunk directories
-        async for ref in self._discover_chunk_dirs(base_url, scope):
-            ref_key = (
-                ref.url,
-                ref.initiator,
-                ref.load_context,
-                ref.method.value,
-            )
-            if ref_key in seen_refs:
-                continue
-            seen_refs.add(ref_key)
-            yield ref
+        # Common-directory requests are heuristic work. Only an admitted 200 manifest supplies a
+        # compatible base, avoiding seven unconditional probes for sites with no build manifest.
+        for observed_base in self._observed_manifest_bases:
+            async for ref in self._discover_chunk_dirs(observed_base, scope):
+                ref_key = (
+                    ref.url,
+                    ref.initiator,
+                    ref.load_context,
+                    ref.method.value,
+                )
+                if ref_key in seen_refs:
+                    continue
+                seen_refs.add(ref_key)
+                yield ref
 
     def _get_base_url(self, url: str) -> str:
         """Get base URL (scheme + netloc)."""
@@ -239,6 +249,8 @@ class ManifestCollector(BaseCollector):
         manifest_url: str,
         base_url: str,
         scope: ScopePolicy,
+        *,
+        authority: DiscoveryAuthority = "observed",
     ) -> AsyncIterator[JSReference]:
         """Parse a manifest file for JS references."""
         client = self._client
@@ -253,10 +265,14 @@ class ManifestCollector(BaseCollector):
                         f"HTTP {response.status_code} redirect response was not followed",
                         "manifest_redirect_not_followed",
                         response.status_code,
+                        authority=authority,
                     )
                 elif self._is_transient_http_status(response.status_code):  # DQ-C06
                     self._record_retryable_failure(
-                        manifest_url, f"HTTP {response.status_code}", response.status_code
+                        manifest_url,
+                        f"HTTP {response.status_code}",
+                        response.status_code,
+                        authority=authority,
                     )
                 elif response.status_code in {401, 403}:
                     self._record_terminal_failure(
@@ -264,6 +280,7 @@ class ManifestCollector(BaseCollector):
                         f"HTTP {response.status_code}",
                         "manifest_access_denied",
                         response.status_code,
+                        authority=authority,
                     )
                 return
         except UnsafeRequestTarget as e:
@@ -272,6 +289,7 @@ class ManifestCollector(BaseCollector):
                 e.url,
                 e.reason,
                 "manifest_request_policy_blocked",
+                authority=authority,
             )
             return
         except ResponseTooLarge as e:
@@ -280,6 +298,7 @@ class ManifestCollector(BaseCollector):
                 e.url,
                 "response exceeded configured decoded-body limit",
                 "manifest_response_too_large",
+                authority=authority,
             )
             return
         except httpx.TooManyRedirects:
@@ -288,25 +307,42 @@ class ManifestCollector(BaseCollector):
                 manifest_url,
                 "redirect limit exceeded",
                 "manifest_redirect_limit_exceeded",
+                authority=authority,
             )
             return
         except httpx.HTTPError as e:
-            self._record_retryable_failure(manifest_url, f"request error: {type(e).__name__}")  # DQ-C06
+            self._record_retryable_failure(
+                manifest_url,
+                f"request error: {type(e).__name__}",
+                authority=authority,
+            )  # DQ-C06
             return
 
         content = response.text
         response_url = str(getattr(response, "url", "") or manifest_url)
         content_type = response.headers.get("content-type", "")
+        is_json_manifest = "json" in content_type
+        is_js_manifest = "javascript" in content_type or response_url.endswith(".js")
+        is_shaped_json_manifest = (
+            not is_json_manifest
+            and not is_js_manifest
+            and response_url.endswith(".json")
+            and self._looks_like_json_manifest(content)
+        )
+        if is_json_manifest or is_js_manifest or is_shaped_json_manifest:
+            observed_base = self._get_base_url(response_url)
+            if observed_base not in self._observed_manifest_bases:
+                self._observed_manifest_bases.append(observed_base)
 
         # Handle JSON manifests (only by content-type, not by content shape)
-        if "json" in content_type:
+        if is_json_manifest:
             async for ref in self._parse_json_manifest(
                 content, response_url, base_url, scope
             ):
                 yield ref
 
         # Handle JS manifests (like Next.js buildManifest)
-        elif "javascript" in content_type or response_url.endswith(".js"):
+        elif is_js_manifest:
             async for ref in self._parse_js_manifest(
                 content, response_url, base_url, scope
             ):
@@ -317,7 +353,7 @@ class ManifestCollector(BaseCollector):
         # dropped. Gated by the .json path AND a JSON-container shape; _parse_json_manifest only
         # yields refs whose paths pass is_js_url + scope, so arbitrary/non-manifest JSON (e.g. a PWA
         # manifest of .png icons) still produces zero references (DQ-I07).
-        elif response_url.endswith(".json") and self._looks_like_json_manifest(content):
+        elif is_shaped_json_manifest:
             async for ref in self._parse_json_manifest(
                 content, response_url, base_url, scope
             ):
@@ -454,6 +490,8 @@ class ManifestCollector(BaseCollector):
         self,
         base_url: str,
         scope: ScopePolicy,
+        *,
+        authority: DiscoveryAuthority = "speculative",
     ) -> AsyncIterator[JSReference]:
         """Try to discover JS in common chunk directories."""
         client = self._client
@@ -488,12 +526,14 @@ class ManifestCollector(BaseCollector):
                         f"HTTP {response.status_code} redirect response was not followed",
                         "manifest_redirect_not_followed",
                         response.status_code,
+                        authority=authority,
                     )
                 elif self._is_transient_http_status(response.status_code):
                     self._record_retryable_failure(
                         dir_url,
                         f"HTTP {response.status_code}",
                         response.status_code,
+                        authority=authority,
                     )
                 elif response.status_code in {401, 403}:
                     self._record_terminal_failure(
@@ -501,6 +541,7 @@ class ManifestCollector(BaseCollector):
                         f"HTTP {response.status_code}",
                         "manifest_access_denied",
                         response.status_code,
+                        authority=authority,
                     )
             except UnsafeRequestTarget as e:
                 logger.warning("Blocked unsafe chunk-directory request %s: %s", e.url, e.reason)
@@ -508,6 +549,7 @@ class ManifestCollector(BaseCollector):
                     e.url,
                     e.reason,
                     "manifest_request_policy_blocked",
+                    authority=authority,
                 )
             except ResponseTooLarge as e:
                 logger.warning("Chunk-directory response exceeded body limit for %s", e.url)
@@ -515,6 +557,7 @@ class ManifestCollector(BaseCollector):
                     e.url,
                     "response exceeded configured decoded-body limit",
                     "manifest_response_too_large",
+                    authority=authority,
                 )
             except httpx.TooManyRedirects:
                 logger.warning("Chunk-directory request exceeded redirect limit for %s", dir_url)
@@ -522,9 +565,11 @@ class ManifestCollector(BaseCollector):
                     dir_url,
                     "redirect limit exceeded",
                     "manifest_redirect_limit_exceeded",
+                    authority=authority,
                 )
             except httpx.HTTPError as e:
                 self._record_retryable_failure(
                     dir_url,
                     f"request error: {type(e).__name__}",
+                    authority=authority,
                 )

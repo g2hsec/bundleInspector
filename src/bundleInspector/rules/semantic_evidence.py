@@ -17,6 +17,29 @@ from enum import Enum
 from typing import Any, Literal
 from urllib.parse import parse_qsl
 
+from bundleInspector.core.http_cross_asset_authority import (
+    HTTP_AUTHORITY_SCHEMA_REVISION,
+    MAX_HTTP_AUTHORITY_ENVELOPE_BYTES,
+    MAX_HTTP_AUTHORITY_OUTPUT_UNITS,
+    HttpAssetAuthorityEnvelopeV1,
+    HttpAuthenticatedSpanV1,
+    HttpAuthorityIncompleteReason,
+    HttpAuthorityJoinKeyV1,
+    HttpAuthorityStatus,
+    HttpConsumerDisposition,
+    HttpMethod,
+    HttpModuleObservationV1,
+    HttpRealmConflictReason,
+    HttpRealmConflictV1,
+    HttpRestConsumerClaimV1,
+    HttpRestProducerFactV1,
+    derive_http_export_sha256,
+    derive_http_module_sha256,
+    derive_http_realm_sha256,
+    derive_http_span_ref_sha256,
+    derive_http_unknown_realm_sha256,
+    encode_http_asset_authority_envelope,
+)
 from bundleInspector.core.url_utils import safe_urlsplit as urlsplit
 from bundleInspector.parser.js_string_codec import (
     AST_SOURCE_COORDINATE_METADATA_KEY,
@@ -10670,3 +10693,6213 @@ def semantic_secret_occurrence_decisions(
         candidates.potential_findings,
     )
     return _empty_secret_decisions() if analyzer.work_exhausted else decisions
+
+
+class _HttpAuthorityConflict(RuntimeError):
+    """Internal fail-closed signal; never carries source-derived text."""
+
+
+class _HttpAuthorityBudgetExhausted(RuntimeError):
+    """Internal signal for the analyzer-owned aggregate work cap."""
+
+
+class _HttpAuthorityOutputCap(RuntimeError):
+    """Internal signal for an atomic public-output cap failure."""
+
+
+class _HttpAuthoritySourceRejected(RuntimeError):
+    """Internal signal for a malformed or unauthenticated AST/source pair."""
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpWebpackFactory:
+    realm: str
+    realm_root: str
+    realm_members: tuple[str, ...]
+    module: int
+    factory: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpFactoryContext:
+    record: _HttpWebpackFactory
+    module_binding: _Binding
+    exports_binding: _Binding
+    loader_binding: _Binding
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpExportedClass:
+    export_name: str
+    class_binding: _Binding
+    getter: dict[str, Any]
+    registration: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpShallowInventory:
+    records: tuple[_HttpWebpackFactory, ...]
+    module_observations: tuple[HttpModuleObservationV1, ...]
+    realm_conflicts: tuple[HttpRealmConflictV1, ...]
+
+
+def _http_ast_children(
+    node: dict[str, Any],
+) -> tuple[tuple[dict[str, Any], str, int | None], ...]:
+    children: list[tuple[dict[str, Any], str, int | None]] = []
+    for field_name, value in node.items():
+        if field_name in {"loc", "range", AST_SOURCE_COORDINATE_METADATA_KEY}:
+            continue
+        if _is_parser_owned_non_source_child(node, field_name):
+            continue
+        if isinstance(value, dict) and isinstance(value.get("type"), str):
+            children.append((value, field_name, None))
+        elif isinstance(value, list):
+            children.extend(
+                (item, field_name, index)
+                for index, item in enumerate(value)
+                if isinstance(item, dict) and isinstance(item.get("type"), str)
+            )
+    return tuple(children)
+
+
+def _http_shallow_walk(
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[tuple[dict[str, Any], dict[str, Any] | None, str, int | None], ...]:
+    """Authenticate the raw tree without retaining a whole-asset semantic index."""
+
+    root = analyzer.root
+    program_range = analyzer.program_range
+    if not isinstance(root, dict) or program_range is None:
+        raise _HttpAuthoritySourceRejected
+    pending: list[tuple[dict[str, Any], dict[str, Any] | None, str, int | None]] = [
+        (root, None, "", None)
+    ]
+    seen: set[int] = set()
+    result: list[tuple[dict[str, Any], dict[str, Any] | None, str, int | None]] = []
+    while pending:
+        if not analyzer._spend_relation_work():
+            raise _HttpAuthorityBudgetExhausted
+        node, parent, field_name, index = pending.pop()
+        node_id = id(node)
+        if node_id in seen or not isinstance(node.get("type"), str):
+            raise _HttpAuthoritySourceRejected
+        seen.add(node_id)
+        node_range = program_range if node is root else analyzer._node_range(node)
+        parent_range = (
+            program_range if parent is root else analyzer._node_range(parent or {})
+        )
+        if (
+            node_range is None
+            or not (
+                program_range[0]
+                <= node_range[0]
+                < node_range[1]
+                <= program_range[1]
+            )
+            or (
+                parent is not None
+                and (
+                    parent_range is None
+                    or not (
+                        parent_range[0]
+                        <= node_range[0]
+                        < node_range[1]
+                        <= parent_range[1]
+                    )
+                )
+            )
+        ):
+            raise _HttpAuthoritySourceRejected
+        result.append((node, parent, field_name, index))
+        pending.extend(
+            (child, node, child_field, child_index)
+            for child, child_field, child_index in reversed(_http_ast_children(node))
+        )
+    return tuple(result)
+
+
+def _http_shallow_span(
+    node: dict[str, Any],
+    *,
+    source_file_sha256: str,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> HttpAuthenticatedSpanV1:
+    coordinate_range = analyzer._node_range(node)
+    if coordinate_range is None:
+        raise _HttpAuthoritySourceRejected
+    source_range = analyzer._coordinate_boundaries_to_indices(
+        coordinate_range[0],
+        coordinate_range[1],
+        coordinate_space=(
+            "utf16_code_unit"
+            if analyzer.coordinate_space == "utf16_code_unit"
+            else "unicode_code_point"
+        ),
+    )
+    if source_range is None or not (
+        0 <= source_range[0] < source_range[1] <= len(analyzer.source_content)
+    ):
+        raise _HttpAuthoritySourceRejected
+    return HttpAuthenticatedSpanV1(
+        source_file_sha256=source_file_sha256,
+        source_start=source_range[0],
+        source_end=source_range[1],
+        span_ref_sha256=derive_http_span_ref_sha256(
+            source_file_sha256,
+            source_range[0],
+            source_range[1],
+        ),
+    )
+
+
+def _http_shallow_realm_path(node: Any) -> tuple[str, tuple[str, ...]] | None:
+    members: list[str] = []
+    current = node
+    for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+        if not isinstance(current, dict):
+            return None
+        if current.get("type") == "Identifier":
+            root = current.get("name")
+            if root not in {"globalThis", "self", "window"}:
+                return None
+            path = tuple(reversed(members))
+            if (
+                len(path) != 1
+                or not path[0].startswith("webpackChunk")
+                or len(path[0]) <= len("webpackChunk")
+                or _safe_is_credential_name(path[0])
+            ):
+                return None
+            return root, path
+        if current.get("type") != "MemberExpression":
+            return None
+        name = _http_member_name(current)
+        if name is None:
+            return None
+        members.append(name)
+        current = current.get("object")
+    return None
+
+
+def _http_canonical_realm(realm_path: tuple[str, tuple[str, ...]]) -> str:
+    # Browser globals denote one runtime realm; their spelling is not an authority boundary.
+    return ".".join(("browser-global", *realm_path[1]))
+
+
+def _http_identifier_name(node: Any) -> str | None:
+    if not isinstance(node, dict) or node.get("type") != "Identifier":
+        return None
+    name = node.get("name")
+    return name if isinstance(name, str) and name else None
+
+
+def _http_exact_literal(node: Any) -> bool:
+    return isinstance(node, dict) and node.get("type") == "Literal"
+
+
+def _http_optional_estree_false_or_null(
+    node: dict[str, Any],
+    field_name: str,
+) -> bool:
+    value = node.get(field_name)
+    return field_name not in node or value is None or value is False
+
+
+def _http_registry_method_flag_is_canonical(node: dict[str, Any]) -> bool:
+    value = node.get("method")
+    return "method" not in node or value is None or type(value) is bool
+
+
+def _http_is_write_boundary(
+    node: dict[str, Any],
+    parent: dict[str, Any] | None,
+    field_name: str,
+) -> bool:
+    if parent is None:
+        return False
+    parent_type = parent.get("type")
+    return (
+        parent_type == "AssignmentExpression" and field_name == "left"
+    ) or (
+        parent_type == "UpdateExpression" and field_name == "argument"
+    ) or (
+        parent_type == "UnaryExpression"
+        and parent.get("operator") == "delete"
+        and field_name == "argument"
+    ) or (
+        parent_type in {"ForInStatement", "ForOfStatement"}
+        and field_name == "left"
+    )
+
+
+def _http_realm_use_is_mutating(
+    node: dict[str, Any],
+    parent_contexts: dict[int, tuple[dict[str, Any] | None, str]],
+) -> bool:
+    current = node
+    for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+        parent, field_name = parent_contexts.get(id(current), (None, ""))
+        if _http_is_write_boundary(current, parent, field_name):
+            return True
+        if (
+            isinstance(parent, dict)
+            and parent.get("type") == "MemberExpression"
+            and field_name == "object"
+        ):
+            current = parent
+            continue
+        if (
+            isinstance(parent, dict)
+            and parent.get("type") == "ChainExpression"
+            and field_name == "expression"
+        ):
+            current = parent
+            continue
+        if (
+            isinstance(parent, dict)
+            and parent.get("type") == "CallExpression"
+            and field_name == "callee"
+            and _http_member_name(current) == "push"
+        ):
+            return True
+        return False
+    return True
+
+
+def _http_realm_use_is_canonical_initialization(
+    node: dict[str, Any],
+    realm_path: tuple[str, tuple[str, ...]],
+    parent_contexts: dict[int, tuple[dict[str, Any] | None, str]],
+) -> bool:
+    parent, field_name = parent_contexts.get(id(node), (None, ""))
+    assignment: dict[str, Any] | None = None
+    if (
+        isinstance(parent, dict)
+        and parent.get("type") == "AssignmentExpression"
+        and field_name == "left"
+    ):
+        assignment = parent
+    elif (
+        isinstance(parent, dict)
+        and parent.get("type") == "LogicalExpression"
+        and field_name == "left"
+    ):
+        grandparent, parent_field = parent_contexts.get(id(parent), (None, ""))
+        if (
+            isinstance(grandparent, dict)
+            and grandparent.get("type") == "AssignmentExpression"
+            and parent_field == "right"
+        ):
+            assignment = grandparent
+    if assignment is None or assignment.get("operator") != "=":
+        return False
+    logical = assignment.get("right")
+    empty = logical.get("right") if isinstance(logical, dict) else None
+    return (
+        _http_shallow_realm_path(assignment.get("left")) == realm_path
+        and isinstance(logical, dict)
+        and logical.get("type") == "LogicalExpression"
+        and logical.get("operator") == "||"
+        and _http_shallow_realm_path(logical.get("left")) == realm_path
+        and isinstance(empty, dict)
+        and empty.get("type") == "ArrayExpression"
+        and empty.get("elements") == []
+        and id(node) in {id(assignment.get("left")), id(logical.get("left"))}
+    )
+
+
+def _http_direct_variable_declarators(
+    statements: list[Any],
+) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+    declarations: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    duplicates: set[str] = set()
+    for statement in statements:
+        if not isinstance(statement, dict) or statement.get("type") != "VariableDeclaration":
+            continue
+        raw_declarations = statement.get("declarations")
+        if type(raw_declarations) is not list:
+            continue
+        for declarator in raw_declarations:
+            identifier = declarator.get("id") if isinstance(declarator, dict) else None
+            name = _http_identifier_name(identifier)
+            initializer = declarator.get("init") if isinstance(declarator, dict) else None
+            if name is None or not isinstance(initializer, dict):
+                continue
+            if name in declarations:
+                duplicates.add(name)
+            declarations[name] = (declarator, initializer)
+    for duplicate in duplicates:
+        declarations.pop(duplicate, None)
+    return declarations
+
+
+def _http_runtime_bootstrap(
+    runtime: Any,
+    *,
+    expected_realm: tuple[str, tuple[str, ...]],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> set[int] | None:
+    if (
+        not isinstance(runtime, dict)
+        or runtime.get("type") != "ArrowFunctionExpression"
+        or runtime.get("async") is True
+        or runtime.get("generator") is True
+    ):
+        return None
+    body = runtime.get("body")
+    statements = body.get("body") if isinstance(body, dict) else None
+    if not isinstance(body, dict) or body.get("type") != "BlockStatement" or type(
+        statements
+    ) is not list:
+        return None
+    if not analyzer._spend_relation_work(max(1, 2 * len(statements))):
+        raise _HttpAuthorityBudgetExhausted
+    declarations = _http_direct_variable_declarators(statements)
+    for_each_candidates: list[
+        tuple[str, str, dict[str, Any], dict[str, Any]]
+    ] = []
+    push_candidates: list[tuple[str, str, dict[str, Any]]] = []
+    for statement in statements:
+        expression = statement.get("expression") if isinstance(statement, dict) else None
+        if not isinstance(expression, dict):
+            continue
+        if expression.get("type") == "CallExpression":
+            callee = expression.get("callee")
+            receiver = callee.get("object") if isinstance(callee, dict) else None
+            arguments = expression.get("arguments")
+            if (
+                _http_member_name(callee) == "forEach"
+                and (queue_name := _http_identifier_name(receiver)) is not None
+                and type(arguments) is list
+                and len(arguments) == 1
+            ):
+                bound_call = arguments[0]
+                bound_callee = (
+                    bound_call.get("callee") if isinstance(bound_call, dict) else None
+                )
+                callback_reference = (
+                    bound_callee.get("object") if isinstance(bound_callee, dict) else None
+                )
+                bound_arguments = (
+                    bound_call.get("arguments") if isinstance(bound_call, dict) else None
+                )
+                callback_name = _http_identifier_name(callback_reference)
+                if (
+                    isinstance(bound_call, dict)
+                    and bound_call.get("type") == "CallExpression"
+                    and _http_member_name(bound_callee) == "bind"
+                    and callback_name is not None
+                    and type(bound_arguments) is list
+                    and len(bound_arguments) == 2
+                    and all(_http_exact_literal(value) for value in bound_arguments)
+                ):
+                    for_each_candidates.append(
+                        (queue_name, callback_name, expression, callback_reference)
+                    )
+        if expression.get("type") != "AssignmentExpression" or expression.get(
+            "operator"
+        ) != "=":
+            continue
+        left = expression.get("left")
+        queue_reference = left.get("object") if isinstance(left, dict) else None
+        queue_name = _http_identifier_name(queue_reference)
+        bound_call = expression.get("right")
+        bound_callee = bound_call.get("callee") if isinstance(bound_call, dict) else None
+        callback_reference = (
+            bound_callee.get("object") if isinstance(bound_callee, dict) else None
+        )
+        callback_name = _http_identifier_name(callback_reference)
+        bound_arguments = bound_call.get("arguments") if isinstance(bound_call, dict) else None
+        prior_call = (
+            bound_arguments[1]
+            if type(bound_arguments) is list and len(bound_arguments) == 2
+            else None
+        )
+        prior_callee = prior_call.get("callee") if isinstance(prior_call, dict) else None
+        prior_member = prior_callee.get("object") if isinstance(prior_callee, dict) else None
+        prior_queue_reference = (
+            prior_member.get("object") if isinstance(prior_member, dict) else None
+        )
+        prior_arguments = prior_call.get("arguments") if isinstance(prior_call, dict) else None
+        if (
+            _http_member_name(left) == "push"
+            and queue_name is not None
+            and isinstance(bound_call, dict)
+            and bound_call.get("type") == "CallExpression"
+            and _http_member_name(bound_callee) == "bind"
+            and callback_name is not None
+            and type(bound_arguments) is list
+            and len(bound_arguments) == 2
+            and _http_exact_literal(bound_arguments[0])
+            and isinstance(prior_call, dict)
+            and prior_call.get("type") == "CallExpression"
+            and _http_member_name(prior_callee) == "bind"
+            and _http_member_name(prior_member) == "push"
+            and _http_identifier_name(prior_queue_reference) == queue_name
+            and type(prior_arguments) is list
+            and len(prior_arguments) == 1
+            and _http_identifier_name(prior_arguments[0]) == queue_name
+        ):
+            push_candidates.append((queue_name, callback_name, expression))
+    if len(for_each_candidates) != 1 or len(push_candidates) != 1:
+        return None
+    queue_name, callback_name, for_each_call, _callback_read = for_each_candidates[0]
+    push_queue, push_callback, push_assignment = push_candidates[0]
+    if (queue_name, callback_name) != (push_queue, push_callback):
+        return None
+    queue_declaration = declarations.get(queue_name)
+    callback_declaration = declarations.get(callback_name)
+    if queue_declaration is None or callback_declaration is None:
+        return None
+    queue_declarator, queue_initializer = queue_declaration
+    _callback_declarator, callback_initializer = callback_declaration
+    logical = queue_initializer.get("right")
+    left = queue_initializer.get("left")
+    if (
+        queue_initializer.get("type") != "AssignmentExpression"
+        or queue_initializer.get("operator") != "="
+        or _http_shallow_realm_path(left) != expected_realm
+        or not isinstance(logical, dict)
+        or logical.get("type") != "LogicalExpression"
+        or logical.get("operator") != "||"
+        or _http_shallow_realm_path(logical.get("left")) != expected_realm
+        or not isinstance(logical.get("right"), dict)
+        or logical["right"].get("type") != "ArrayExpression"
+        or logical["right"].get("elements") != []
+        or callback_initializer.get("type") != "ArrowFunctionExpression"
+        or callback_initializer.get("async") is True
+        or callback_initializer.get("generator") is True
+    ):
+        return None
+    assignment_range = _SemanticEvidenceAnalyzer._node_range(queue_initializer)
+    for_each_range = _SemanticEvidenceAnalyzer._node_range(for_each_call)
+    push_range = _SemanticEvidenceAnalyzer._node_range(push_assignment)
+    if (
+        assignment_range is None
+        or for_each_range is None
+        or push_range is None
+        or not assignment_range[1] < for_each_range[0] < for_each_range[1] < push_range[0]
+    ):
+        return None
+    queue_occurrences = 0
+    callback_occurrences = 0
+    browser_root_shadow = False
+    pending = [runtime]
+    seen: set[int] = set()
+    while pending:
+        if not analyzer._spend_relation_work():
+            raise _HttpAuthorityBudgetExhausted
+        node = pending.pop()
+        if id(node) in seen:
+            return None
+        seen.add(id(node))
+        if node.get("type") in {
+            "VariableDeclarator",
+            "FunctionDeclaration",
+            "ClassDeclaration",
+        }:
+            declared = node.get("id")
+            browser_root_shadow = browser_root_shadow or _http_identifier_name(declared) in {
+                "globalThis",
+                "self",
+                "window",
+            }
+        if node is runtime:
+            params = node.get("params")
+            if type(params) is not list or any(
+                _http_identifier_name(parameter) in {"globalThis", "self", "window"}
+                for parameter in params
+            ):
+                return None
+        if node.get("type") == "Identifier":
+            queue_occurrences += node.get("name") == queue_name
+            callback_occurrences += node.get("name") == callback_name
+        pending.extend(child for child, _field, _index in _http_ast_children(node))
+    if browser_root_shadow or queue_occurrences != 5 or callback_occurrences != 3:
+        return None
+    queue_identifier = queue_declarator.get("id")
+    if not isinstance(queue_identifier, dict):
+        return None
+    return {id(left), id(logical["left"])}
+
+
+MAX_HTTP_RUNTIME_AST_NODES = 256
+MAX_HTTP_RUNTIME_CHUNK_IDS = 64
+MAX_HTTP_RUNTIME_RELATION_WORK = 512
+
+
+def _http_bounded_runtime_nodes(
+    runtime: Any,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[dict[str, Any], ...] | None:
+    if not isinstance(runtime, dict):
+        return None
+    pending = [runtime]
+    nodes: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    while pending:
+        if len(nodes) >= MAX_HTTP_RUNTIME_AST_NODES:
+            return None
+        node = pending.pop()
+        node_id = id(node)
+        if node_id in seen or not isinstance(node.get("type"), str):
+            return None
+        seen.add(node_id)
+        nodes.append(node)
+        pending.extend(child for child, _field, _index in _http_ast_children(node))
+    relation_work = max(1, 2 * len(nodes))
+    if relation_work > MAX_HTTP_RUNTIME_RELATION_WORK:
+        return None
+    # Reserve the complete bounded proof cost before interpreting any subtree node.
+    if not analyzer._spend_relation_work(relation_work):
+        raise _HttpAuthorityBudgetExhausted
+    return tuple(nodes)
+
+
+def _http_runtime_subtree_analyzer(
+    runtime: dict[str, Any],
+    *,
+    outer_analyzer: _SemanticEvidenceAnalyzer,
+) -> _SemanticEvidenceAnalyzer:
+    root = outer_analyzer.ir.raw_ast
+    if not isinstance(root, dict):
+        raise _HttpAuthoritySourceRejected
+    synthetic_root = dict(root)
+    synthetic_root["body"] = [runtime]
+    synthetic_ir = outer_analyzer.ir.model_copy(update={"raw_ast": synthetic_root})
+    subtree = _SemanticEvidenceAnalyzer(
+        findings=[],
+        ir=synthetic_ir,
+        source_content=outer_analyzer.source_content,
+        analysis_file_hash=outer_analyzer.analysis_file_hash,
+        analysis_metadata=outer_analyzer.analysis_metadata,
+        static_atob_values=outer_analyzer.static_atob_values,
+        public_static_analysis=outer_analyzer.public_static_analysis,
+    )
+    prepared = subtree.prepare()
+    if not outer_analyzer._spend_relation_work(subtree.relation_work):
+        raise _HttpAuthorityBudgetExhausted
+    if not prepared:
+        if subtree.work_exhausted or not subtree.authoritative:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthoritySourceRejected
+    return subtree
+
+
+def _http_runtime_sync_arrow(
+    node: Any,
+    *,
+    parameter_count: int,
+    expression: bool,
+) -> tuple[list[Any], dict[str, Any]] | None:
+    params = node.get("params") if isinstance(node, dict) else None
+    body = node.get("body") if isinstance(node, dict) else None
+    if (
+        not isinstance(node, dict)
+        or node.get("type") != "ArrowFunctionExpression"
+        or not _http_optional_estree_false_or_null(node, "async")
+        or not _http_optional_estree_false_or_null(node, "generator")
+        or node.get("expression") is not expression
+        or type(params) is not list
+        or len(params) != parameter_count
+        or any(_http_identifier_name(parameter) is None for parameter in params)
+        or not isinstance(body, dict)
+    ):
+        return None
+    return params, body
+
+
+def _http_runtime_static_member(
+    node: Any,
+) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
+    if (
+        not isinstance(node, dict)
+        or node.get("type") != "MemberExpression"
+        or node.get("computed") is not False
+        or not _http_optional_estree_false_or_null(node, "optional")
+    ):
+        return None
+    owner = node.get("object")
+    prop = node.get("property")
+    member = _http_identifier_name(prop)
+    if (
+        _http_identifier_name(owner) is None
+        or member is None
+        or _safe_is_credential_name(member)
+    ):
+        return None
+    return member, owner, prop
+
+
+def _http_runtime_call(
+    node: Any,
+    *,
+    argument_count: int,
+) -> tuple[dict[str, Any], list[Any]] | None:
+    callee = node.get("callee") if isinstance(node, dict) else None
+    arguments = node.get("arguments") if isinstance(node, dict) else None
+    if (
+        not isinstance(node, dict)
+        or node.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(node, "optional")
+        or not isinstance(callee, dict)
+        or type(arguments) is not list
+        or len(arguments) != argument_count
+        or any(
+            not isinstance(argument, dict)
+            or argument.get("type") == "SpreadElement"
+            for argument in arguments
+        )
+    ):
+        return None
+    return callee, arguments
+
+
+def _http_runtime_nonnegative_integer(node: Any) -> bool:
+    return (
+        isinstance(node, dict)
+        and node.get("type") == "Literal"
+        and type(node.get("value")) is int
+        and node["value"] >= 0
+    )
+
+
+def _http_runtime_exact_binding_reads(
+    declaration: dict[str, Any],
+    *,
+    expected_kind: str,
+    reads: set[int],
+    expect_member_write: bool,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    name = _http_identifier_name(declaration)
+    binding = analyzer.bindings_by_declaration.get(id(declaration))
+    if binding is None and name is not None:
+        binding = analyzer._binding_at(name, declaration)
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+    if (
+        not isinstance(binding, _Binding)
+        or binding.kind != expected_kind
+        or analyzer._binding_declaration_identifier(binding) is not declaration
+        or len(analyzer.bindings.get((binding.scope_id, binding.name), ())) != 1
+    ):
+        return False
+    occurrences = analyzer._exact_lexical_occurrences(binding)
+    if occurrences is None:
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        return False
+    observed_reads: set[int] = set()
+    saw_declaration = False
+    for occurrence, kind in occurrences:
+        if occurrence is declaration:
+            if saw_declaration or kind != "declaration":
+                return False
+            saw_declaration = True
+        elif kind == "read":
+            observed_reads.add(id(occurrence))
+        else:
+            return False
+    has_member_write = analyzer._binding_has_member_write(binding, occurrences)
+    if analyzer.work_exhausted:
+        raise _HttpAuthorityBudgetExhausted
+    return (
+        saw_declaration
+        and observed_reads == reads
+        and has_member_write is expect_member_write
+    )
+
+
+def _http_runtime_integrity(
+    runtime: Any,
+    *,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> set[int] | None:
+    nodes = _http_bounded_runtime_nodes(runtime, analyzer)
+    if nodes is None:
+        return None
+    runtime_arrow = _http_runtime_sync_arrow(
+        runtime,
+        parameter_count=0,
+        expression=False,
+    )
+    if runtime_arrow is not None:
+        _params, body = runtime_arrow
+        if body.get("type") == "BlockStatement" and body.get("body") == []:
+            return set() if len(nodes) == 2 else None
+
+    runtime_arrow = _http_runtime_sync_arrow(
+        runtime,
+        parameter_count=1,
+        expression=False,
+    )
+    if runtime_arrow is None:
+        return None
+    runtime_params, runtime_body = runtime_arrow
+    statements = runtime_body.get("body")
+    if (
+        runtime_body.get("type") != "BlockStatement"
+        or type(statements) is not list
+        or len(statements) != 2
+    ):
+        return None
+    loader_declaration = runtime_params[0]
+    loader_name = _http_identifier_name(loader_declaration)
+
+    declaration_statement = statements[0]
+    declarations = (
+        declaration_statement.get("declarations")
+        if isinstance(declaration_statement, dict)
+        else None
+    )
+    if (
+        not isinstance(declaration_statement, dict)
+        or declaration_statement.get("type") != "VariableDeclaration"
+        or declaration_statement.get("kind") != "var"
+        or type(declarations) is not list
+        or len(declarations) != 1
+    ):
+        return None
+    declarator = declarations[0]
+    helper_declaration = declarator.get("id") if isinstance(declarator, dict) else None
+    helper = declarator.get("init") if isinstance(declarator, dict) else None
+    helper_arrow = _http_runtime_sync_arrow(
+        helper,
+        parameter_count=1,
+        expression=True,
+    )
+    if (
+        not isinstance(declarator, dict)
+        or declarator.get("type") != "VariableDeclarator"
+        or _http_identifier_name(helper_declaration) is None
+        or helper_arrow is None
+    ):
+        return None
+    helper_params, helper_body = helper_arrow
+    helper_parameter = helper_params[0]
+    helper_call = _http_runtime_call(helper_body, argument_count=1)
+    if helper_call is None:
+        return None
+    helper_callee, helper_arguments = helper_call
+    controlled_assignment = helper_arguments[0]
+    controlled_member = (
+        controlled_assignment.get("left")
+        if isinstance(controlled_assignment, dict)
+        and controlled_assignment.get("type") == "AssignmentExpression"
+        and controlled_assignment.get("operator") == "="
+        else None
+    )
+    controlled = _http_runtime_static_member(controlled_member)
+    controlled_right = (
+        controlled_assignment.get("right")
+        if isinstance(controlled_assignment, dict)
+        else None
+    )
+    if (
+        _http_identifier_name(helper_callee) != loader_name
+        or controlled is None
+        or controlled[0] != "s"
+        or _http_identifier_name(controlled[1]) != loader_name
+        or _http_identifier_name(controlled_right)
+        != _http_identifier_name(helper_parameter)
+    ):
+        return None
+
+    expression_statement = statements[1]
+    sequence = (
+        expression_statement.get("expression")
+        if isinstance(expression_statement, dict)
+        and expression_statement.get("type") == "ExpressionStatement"
+        else None
+    )
+    expressions = (
+        sequence.get("expressions")
+        if isinstance(sequence, dict) and sequence.get("type") == "SequenceExpression"
+        else None
+    )
+    if type(expressions) is not list or len(expressions) != 2:
+        return None
+    scheduled = _http_runtime_call(expressions[0], argument_count=3)
+    terminal = _http_runtime_call(expressions[1], argument_count=0)
+    if scheduled is None or terminal is None:
+        return None
+    scheduled_callee, scheduled_arguments = scheduled
+    terminal_callee, _terminal_arguments = terminal
+    scheduled_member = _http_runtime_static_member(scheduled_callee)
+    terminal_member = _http_runtime_static_member(terminal_callee)
+    chunks = scheduled_arguments[1]
+    chunk_elements = (
+        chunks.get("elements")
+        if isinstance(chunks, dict) and chunks.get("type") == "ArrayExpression"
+        else None
+    )
+    callback = scheduled_arguments[2]
+    callback_arrow = _http_runtime_sync_arrow(
+        callback,
+        parameter_count=0,
+        expression=True,
+    )
+    if (
+        scheduled_member is None
+        or terminal_member is None
+        or scheduled_member[0] != terminal_member[0]
+        or scheduled_member[0] == "s"
+        or _http_identifier_name(scheduled_member[1]) != loader_name
+        or _http_identifier_name(terminal_member[1]) != loader_name
+        or not _http_runtime_nonnegative_integer(scheduled_arguments[0])
+        or type(chunk_elements) is not list
+        or not (1 <= len(chunk_elements) <= MAX_HTTP_RUNTIME_CHUNK_IDS)
+        or not all(_http_runtime_nonnegative_integer(item) for item in chunk_elements)
+        or len({item["value"] for item in chunk_elements}) != len(chunk_elements)
+        or callback_arrow is None
+    ):
+        return None
+    _callback_params, callback_body = callback_arrow
+    callback_expressions = (
+        callback_body.get("expressions")
+        if callback_body.get("type") == "SequenceExpression"
+        else None
+    )
+    if type(callback_expressions) is not list or len(callback_expressions) != 3:
+        return None
+    callback_reads: list[dict[str, Any]] = []
+    callback_literals: list[dict[str, Any]] = []
+    for expression in callback_expressions:
+        helper_invocation = _http_runtime_call(expression, argument_count=1)
+        if helper_invocation is None:
+            return None
+        callback_callee, callback_arguments = helper_invocation
+        if (
+            _http_identifier_name(callback_callee)
+            != _http_identifier_name(helper_declaration)
+            or not _http_runtime_nonnegative_integer(callback_arguments[0])
+        ):
+            return None
+        callback_reads.append(callback_callee)
+        callback_literals.append(callback_arguments[0])
+    if len({item["value"] for item in callback_literals}) != 3:
+        return None
+
+    calls = {
+        id(node)
+        for node in nodes
+        if node.get("type") == "CallExpression"
+    }
+    assignments = {
+        id(node)
+        for node in nodes
+        if node.get("type") == "AssignmentExpression"
+    }
+    expected_calls = {
+        id(helper_body),
+        id(expressions[0]),
+        id(expressions[1]),
+        *(id(expression) for expression in callback_expressions),
+    }
+    if (
+        len(nodes) != 38 + len(chunk_elements)
+        or calls != expected_calls
+        or assignments != {id(controlled_assignment)}
+    ):
+        return None
+
+    identifier_nodes = {
+        id(node)
+        for node in nodes
+        if node.get("type") == "Identifier"
+    }
+    expected_identifiers = {
+        id(loader_declaration),
+        id(helper_declaration),
+        id(helper_parameter),
+        id(helper_callee),
+        id(controlled[1]),
+        id(controlled[2]),
+        id(controlled_right),
+        id(scheduled_member[1]),
+        id(scheduled_member[2]),
+        id(terminal_member[1]),
+        id(terminal_member[2]),
+        *(id(reference) for reference in callback_reads),
+    }
+    if identifier_nodes != expected_identifiers:
+        return None
+
+    runtime_analyzer = _http_runtime_subtree_analyzer(
+        runtime,
+        outer_analyzer=analyzer,
+    )
+    if not _http_runtime_exact_binding_reads(
+        loader_declaration,
+        expected_kind="parameter",
+        reads={
+            id(helper_callee),
+            id(controlled[1]),
+            id(scheduled_member[1]),
+            id(terminal_member[1]),
+        },
+        expect_member_write=True,
+        analyzer=runtime_analyzer,
+    ):
+        return None
+    if not _http_runtime_exact_binding_reads(
+        helper_declaration,
+        expected_kind="variable",
+        reads={id(reference) for reference in callback_reads},
+        expect_member_write=False,
+        analyzer=runtime_analyzer,
+    ):
+        return None
+    if not _http_runtime_exact_binding_reads(
+        helper_parameter,
+        expected_kind="parameter",
+        reads={id(controlled_right)},
+        expect_member_write=False,
+        analyzer=runtime_analyzer,
+    ):
+        return None
+    return set()
+
+
+def _http_program_shadowed_browser_globals(root: dict[str, Any]) -> set[str]:
+    statements = root.get("body")
+    shadowed: set[str] = set()
+    if type(statements) is not list:
+        return shadowed
+    for statement in statements:
+        if not isinstance(statement, dict):
+            continue
+        candidates: list[Any] = []
+        if statement.get("type") == "VariableDeclaration":
+            declarations = statement.get("declarations")
+            if type(declarations) is list:
+                candidates.extend(
+                    declaration.get("id")
+                    for declaration in declarations
+                    if isinstance(declaration, dict)
+                )
+        elif statement.get("type") in {"FunctionDeclaration", "ClassDeclaration"}:
+            candidates.append(statement.get("id"))
+        elif statement.get("type") == "ImportDeclaration":
+            specifiers = statement.get("specifiers")
+            if type(specifiers) is list:
+                candidates.extend(
+                    specifier.get("local")
+                    for specifier in specifiers
+                    if isinstance(specifier, dict)
+                )
+        shadowed.update(
+            name
+            for candidate in candidates
+            if (name := _http_identifier_name(candidate))
+            in {"globalThis", "self", "window"}
+        )
+    return shadowed
+
+
+def _http_shallow_inventory(
+    analyzer: _SemanticEvidenceAnalyzer,
+    *,
+    source_file_sha256: str,
+    authority_binding_key: bytes,
+) -> _HttpShallowInventory:
+    root = analyzer.root
+    statements = root.get("body") if isinstance(root, dict) else None
+    if not isinstance(root, dict) or type(statements) is not list:
+        raise _HttpAuthoritySourceRejected
+    shadowed_roots = _http_program_shadowed_browser_globals(root)
+    allowed_realm_nodes: set[int] = set()
+    records: list[_HttpWebpackFactory] = []
+    observations_by_module: dict[tuple[str, str], HttpModuleObservationV1] = {}
+    raw_record_keys: dict[tuple[str, int], list[_HttpWebpackFactory]] = defaultdict(list)
+    conflicts: dict[tuple[str, str, str], HttpRealmConflictV1] = {}
+    blocked_realms: set[str] = set()
+    unknown_realm_conflict = False
+
+    def add_conflict(
+        node: dict[str, Any],
+        reason: HttpRealmConflictReason,
+        realm: str | None,
+    ) -> None:
+        nonlocal unknown_realm_conflict
+        if realm is None:
+            unknown_realm_conflict = True
+        else:
+            blocked_realms.add(realm)
+        realm_sha256 = (
+            derive_http_realm_sha256(
+                realm,
+                authority_binding_key=authority_binding_key,
+            )
+            if realm is not None
+            else derive_http_unknown_realm_sha256(authority_binding_key)
+        )
+        span = _http_shallow_span(
+            node,
+            source_file_sha256=source_file_sha256,
+            analyzer=analyzer,
+        )
+        conflict = HttpRealmConflictV1(realm_sha256, span, reason)
+        conflicts[(realm_sha256, span.span_ref_sha256, reason.value)] = conflict
+        if len(observations_by_module) + len(conflicts) > MAX_HTTP_AUTHORITY_OUTPUT_UNITS:
+            raise _HttpAuthorityOutputCap
+
+    for statement in statements:
+        if not analyzer._spend_relation_work():
+            raise _HttpAuthorityBudgetExhausted
+        expression = statement.get("expression") if isinstance(statement, dict) else None
+        if not isinstance(expression, dict) or expression.get("type") != "CallExpression":
+            continue
+        callee = expression.get("callee")
+        if _http_member_name(callee) != "push":
+            continue
+        receiver = callee.get("object") if isinstance(callee, dict) else None
+        if not isinstance(receiver, dict) or receiver.get("type") != "AssignmentExpression":
+            continue
+        left = receiver.get("left")
+        realm_path = _http_shallow_realm_path(left)
+        if realm_path is None:
+            continue
+        realm_root, realm_members = realm_path
+        realm = _http_canonical_realm(realm_path)
+        if expression.get("optional") not in {None, False}:
+            add_conflict(expression, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, realm)
+            continue
+        if realm_root in shadowed_roots:
+            add_conflict(expression, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, None)
+            continue
+        logical = receiver.get("right")
+        if (
+            receiver.get("operator") != "="
+            or not isinstance(logical, dict)
+            or logical.get("type") != "LogicalExpression"
+            or logical.get("operator") != "||"
+            or _http_shallow_realm_path(logical.get("left")) != realm_path
+            or not isinstance(logical.get("right"), dict)
+            or logical["right"].get("type") != "ArrayExpression"
+            or logical["right"].get("elements") != []
+        ):
+            add_conflict(expression, HttpRealmConflictReason.REALM_MUTATION, realm)
+            continue
+        allowed_realm_nodes.update((id(left), id(logical["left"])))
+        arguments = expression.get("arguments")
+        payload_node = (
+            arguments[0]
+            if type(arguments) is list and len(arguments) == 1
+            else None
+        )
+        payload = (
+            payload_node.get("elements")
+            if isinstance(payload_node, dict)
+            and payload_node.get("type") == "ArrayExpression"
+            else None
+        )
+        if type(payload) is not list or len(payload) not in {2, 3}:
+            add_conflict(expression, HttpRealmConflictReason.RUNTIME_PAYLOAD, realm)
+            continue
+        chunk_ids, registry = payload[:2]
+        raw_chunk_ids = (
+            chunk_ids.get("elements")
+            if isinstance(chunk_ids, dict) and chunk_ids.get("type") == "ArrayExpression"
+            else None
+        )
+        canonical_chunk_ids: set[tuple[type[Any], Any]] = set()
+        if type(raw_chunk_ids) is not list or not raw_chunk_ids:
+            add_conflict(payload_node, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, realm)
+        else:
+            for chunk_id in raw_chunk_ids:
+                value = chunk_id.get("value") if isinstance(chunk_id, dict) else None
+                identity = (type(value), value)
+                if (
+                    not isinstance(chunk_id, dict)
+                    or chunk_id.get("type") != "Literal"
+                    or isinstance(value, bool)
+                    or not isinstance(value, (int, str))
+                    or value == ""
+                    or identity in canonical_chunk_ids
+                ):
+                    add_conflict(
+                        chunk_id if isinstance(chunk_id, dict) else payload_node,
+                        HttpRealmConflictReason.AMBIGUOUS_REGISTRY,
+                        realm,
+                    )
+                    break
+                canonical_chunk_ids.add(identity)
+        if len(payload) == 3:
+            runtime = payload[2]
+            allowed_runtime_nodes = _http_runtime_integrity(
+                runtime,
+                analyzer=analyzer,
+            )
+            if allowed_runtime_nodes is None:
+                add_conflict(
+                    runtime if isinstance(runtime, dict) else payload_node,
+                    HttpRealmConflictReason.RUNTIME_PAYLOAD,
+                    realm,
+                )
+            else:
+                allowed_realm_nodes.update(allowed_runtime_nodes)
+        properties = (
+            registry.get("properties")
+            if isinstance(registry, dict) and registry.get("type") == "ObjectExpression"
+            else None
+        )
+        if type(properties) is not list:
+            add_conflict(payload_node, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, realm)
+            continue
+        realm_sha256 = derive_http_realm_sha256(
+            realm,
+            authority_binding_key=authority_binding_key,
+        )
+        for prop in properties:
+            if not isinstance(prop, dict) or prop.get("type") != "Property":
+                add_conflict(
+                    prop if isinstance(prop, dict) else registry,
+                    HttpRealmConflictReason.AMBIGUOUS_REGISTRY,
+                    realm,
+                )
+                continue
+            key = prop.get("key")
+            module = key.get("value") if isinstance(key, dict) else None
+            factory = prop.get("value")
+            if (
+                prop.get("computed") is not False
+                or type(module) is not int
+                or module < 0
+                or not isinstance(factory, dict)
+            ):
+                add_conflict(prop, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, realm)
+                continue
+            module_sha256 = derive_http_module_sha256(
+                str(module),
+                authority_binding_key=authority_binding_key,
+            )
+            observation = HttpModuleObservationV1(
+                realm_sha256,
+                module_sha256,
+                _http_shallow_span(
+                    factory,
+                    source_file_sha256=source_file_sha256,
+                    analyzer=analyzer,
+                ),
+            )
+            observation_key = (realm_sha256, module_sha256)
+            if observation_key in observations_by_module:
+                add_conflict(factory, HttpRealmConflictReason.MODULE_COLLISION, realm)
+            else:
+                observations_by_module[observation_key] = observation
+            if (
+                prop.get("kind") != "init"
+                or not _http_registry_method_flag_is_canonical(prop)
+                or not _http_optional_estree_false_or_null(prop, "shorthand")
+                or factory.get("type") != "FunctionExpression"
+                or factory.get("async") is not False
+                or factory.get("generator") is not False
+            ):
+                add_conflict(prop, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, realm)
+                continue
+            params = factory.get("params")
+            if (
+                factory.get("type") == "FunctionExpression"
+                and factory.get("async") is not True
+                and factory.get("generator") is not True
+                and type(params) is list
+                and len(params) == 3
+                and all(_http_identifier_name(parameter) is not None for parameter in params)
+                and len({parameter["name"] for parameter in params}) == 3
+            ):
+                record = _HttpWebpackFactory(
+                    realm=realm,
+                    realm_root=realm_root,
+                    realm_members=realm_members,
+                    module=module,
+                    factory=factory,
+                )
+                raw_record_keys[(realm, module)].append(record)
+    walked = _http_shallow_walk(analyzer)
+    parent_contexts = {
+        id(node): (parent, field_name)
+        for node, parent, field_name, _index in walked
+    }
+    for node, parent, field_name, _index in walked:
+        realm_path = _http_shallow_realm_path(node)
+        if realm_path is not None:
+            realm = _http_canonical_realm(realm_path)
+            if realm_path[0] in shadowed_roots:
+                add_conflict(node, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, None)
+            elif (
+                id(node) not in allowed_realm_nodes
+                and not _http_realm_use_is_canonical_initialization(
+                    node,
+                    realm_path,
+                    parent_contexts,
+                )
+                and _http_realm_use_is_mutating(node, parent_contexts)
+            ):
+                add_conflict(node, HttpRealmConflictReason.REALM_MUTATION, realm)
+        if (
+            node.get("type") == "MemberExpression"
+            and node.get("computed") is True
+            and _http_identifier_name(node.get("object"))
+            in {"globalThis", "self", "window"}
+        ):
+            add_conflict(node, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, None)
+        if (
+            node.get("type") == "Identifier"
+            and node.get("name") in {"globalThis", "self", "window"}
+            and _http_is_write_boundary(node, parent, field_name)
+        ):
+            add_conflict(node, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, None)
+        if (
+            node.get("type") == "Identifier"
+            and node.get("name") in shadowed_roots
+            and parent is not None
+            and field_name in {"id", "local"}
+        ):
+            add_conflict(node, HttpRealmConflictReason.AMBIGUOUS_REGISTRY, None)
+    for key, candidates in raw_record_keys.items():
+        if len(candidates) == 1 and not unknown_realm_conflict and key[0] not in blocked_realms:
+            records.append(candidates[0])
+        elif candidates:
+            # The observations retain one bounded inventory row; collisions cannot produce facts.
+            realm, _module = key
+            for candidate in candidates[1:]:
+                add_conflict(
+                    candidate.factory,
+                    HttpRealmConflictReason.MODULE_COLLISION,
+                    realm,
+                )
+    observations = tuple(
+        sorted(
+            observations_by_module.values(),
+            key=lambda item: (
+                item.realm_sha256,
+                item.module_sha256,
+                item.factory_span.source_file_sha256,
+                item.factory_span.source_start,
+                item.factory_span.source_end,
+                item.factory_span.span_ref_sha256,
+            ),
+        )
+    )
+    realm_conflicts = tuple(
+        sorted(
+            conflicts.values(),
+            key=lambda item: (
+                item.realm_sha256,
+                item.conflict_span.source_file_sha256,
+                item.conflict_span.source_start,
+                item.conflict_span.source_end,
+                item.conflict_span.span_ref_sha256,
+                item.reason.value,
+            ),
+        )
+    )
+    return _HttpShallowInventory(tuple(records), observations, realm_conflicts)
+
+
+def _http_spend(analyzer: _SemanticEvidenceAnalyzer, units: int = 1) -> None:
+    if not analyzer._spend_relation_work(units):
+        raise _HttpAuthorityBudgetExhausted
+
+
+def _http_occurrences(
+    analyzer: _SemanticEvidenceAnalyzer,
+    binding: _Binding,
+) -> tuple[_ExactLexicalOccurrence, ...]:
+    occurrences = analyzer._exact_lexical_occurrences(binding)
+    if occurrences is None:
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    return occurrences
+
+
+def _http_binding_reference(
+    node: Any,
+    binding: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    if not isinstance(node, dict) or node.get("type") != "Identifier":
+        return False
+    resolved = analyzer.binding_by_reference.get(id(node))
+    if resolved is binding:
+        return True
+    if resolved is not None or node.get("name") != binding.name:
+        return False
+    return any(
+        occurrence is node and kind == "read"
+        for occurrence, kind in _http_occurrences(analyzer, binding)
+    )
+
+
+def _http_member_name(node: Any) -> str | None:
+    if (
+        not isinstance(node, dict)
+        or node.get("type") != "MemberExpression"
+        or node.get("computed") is not False
+        or node.get("optional") not in {None, False}
+    ):
+        return None
+    prop = node.get("property")
+    name = prop.get("name") if isinstance(prop, dict) else None
+    return name if isinstance(name, str) and name else None
+
+
+def _http_static_realm_path(
+    node: Any,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[str, tuple[str, ...]] | None:
+    members: list[str] = []
+    current = node
+    for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+        _http_spend(analyzer)
+        if not isinstance(current, dict):
+            return None
+        if current.get("type") == "Identifier":
+            root = current.get("name")
+            if root not in {"globalThis", "self", "window"}:
+                return None
+            binding = analyzer._binding_at(root, current)
+            if analyzer.work_exhausted:
+                raise _HttpAuthorityBudgetExhausted
+            if binding is not None:
+                raise _HttpAuthorityConflict
+            result = tuple(reversed(members))
+            if (
+                len(result) != 1
+                or not result[0].startswith("webpackChunk")
+                or len(result[0]) <= len("webpackChunk")
+                or _safe_is_credential_name(result[0])
+            ):
+                return None
+            return root, result
+        if current.get("type") != "MemberExpression":
+            return None
+        name = _http_member_name(current)
+        if name is None:
+            return None
+        members.append(name)
+        current = current.get("object")
+    analyzer._record_incomplete(
+        "resolve_depth_cap",
+        limit=MAX_SEMANTIC_RESOLVE_DEPTH,
+    )
+    raise _HttpAuthorityConflict
+
+
+def _http_chunk_factories(
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[_HttpWebpackFactory, ...]:
+    root = analyzer.root
+    statements = root.get("body") if isinstance(root, dict) else None
+    if type(statements) is not list:
+        raise _HttpAuthorityConflict
+    factories: list[_HttpWebpackFactory] = []
+    allowed_realm_writes: dict[tuple[str, tuple[str, ...]], set[int]] = defaultdict(set)
+    seen_modules: set[tuple[str, int]] = set()
+    for statement in statements:
+        _http_spend(analyzer)
+        if not isinstance(statement, dict) or statement.get("type") != "ExpressionStatement":
+            continue
+        call = statement.get("expression")
+        if not isinstance(call, dict) or call.get("type") != "CallExpression":
+            continue
+        callee = call.get("callee")
+        if _http_member_name(callee) != "push":
+            continue
+        receiver = callee.get("object") if isinstance(callee, dict) else None
+        if not isinstance(receiver, dict) or receiver.get("type") != "AssignmentExpression":
+            continue
+        left = receiver.get("left")
+        realm_path = _http_static_realm_path(left, analyzer)
+        if realm_path is None:
+            continue
+        if receiver.get("operator") != "=":
+            raise _HttpAuthorityConflict
+        logical = receiver.get("right")
+        if (
+            not isinstance(logical, dict)
+            or logical.get("type") != "LogicalExpression"
+            or logical.get("operator") != "||"
+            or _http_static_realm_path(logical.get("left"), analyzer) != realm_path
+            or not isinstance(logical.get("right"), dict)
+            or logical["right"].get("type") != "ArrayExpression"
+            or logical["right"].get("elements") != []
+        ):
+            raise _HttpAuthorityConflict
+        arguments = call.get("arguments")
+        if (
+            call.get("optional") not in {None, False}
+            or type(arguments) is not list
+            or len(arguments) not in {1}
+            or not isinstance(arguments[0], dict)
+            or arguments[0].get("type") != "ArrayExpression"
+        ):
+            raise _HttpAuthorityConflict
+        payload = arguments[0].get("elements")
+        if type(payload) is not list or len(payload) not in {2, 3}:
+            raise _HttpAuthorityConflict
+        chunk_ids = payload[0]
+        registry = payload[1]
+        if (
+            not isinstance(chunk_ids, dict)
+            or chunk_ids.get("type") != "ArrayExpression"
+            or type(chunk_ids.get("elements")) is not list
+            or not chunk_ids["elements"]
+            or not isinstance(registry, dict)
+            or registry.get("type") != "ObjectExpression"
+        ):
+            raise _HttpAuthorityConflict
+        canonical_chunk_ids: set[tuple[type[Any], Any]] = set()
+        for chunk_id in chunk_ids["elements"]:
+            _http_spend(analyzer)
+            value = chunk_id.get("value") if isinstance(chunk_id, dict) else None
+            if (
+                not isinstance(chunk_id, dict)
+                or chunk_id.get("type") != "Literal"
+                or isinstance(value, bool)
+                or not isinstance(value, (int, str))
+                or value == ""
+            ):
+                raise _HttpAuthorityConflict
+            identity = (type(value), value)
+            if identity in canonical_chunk_ids:
+                raise _HttpAuthorityConflict
+            canonical_chunk_ids.add(identity)
+        realm_root, realm_members = realm_path
+        realm = ".".join((realm_root, *realm_members))
+        allowed_realm_writes[realm_path].add(id(left))
+        properties = registry.get("properties")
+        if type(properties) is not list or not properties:
+            raise _HttpAuthorityConflict
+        local_modules: set[int] = set()
+        for prop in properties:
+            _http_spend(analyzer)
+            if not isinstance(prop, dict) or prop.get("type") != "Property":
+                raise _HttpAuthorityConflict
+            key = prop.get("key")
+            module = key.get("value") if isinstance(key, dict) else None
+            if (
+                prop.get("computed") is not False
+                or prop.get("kind") != "init"
+                or prop.get("method") is not False
+                or prop.get("shorthand") is not False
+                or type(module) is not int
+                or module < 0
+            ):
+                raise _HttpAuthorityConflict
+            if module in local_modules or (realm, module) in seen_modules:
+                raise _HttpAuthorityConflict
+            local_modules.add(module)
+            seen_modules.add((realm, module))
+            factory = prop.get("value")
+            params = factory.get("params") if isinstance(factory, dict) else None
+            if (
+                not isinstance(factory, dict)
+                or factory.get("type") not in _FUNCTION_TYPES
+                or factory.get("async") is True
+                or factory.get("generator") is True
+            ):
+                raise _HttpAuthorityConflict
+            if (
+                factory.get("type") != "FunctionExpression"
+                or type(params) is not list
+                or len(params) != 3
+                or any(
+                    not isinstance(parameter, dict)
+                    or parameter.get("type") != "Identifier"
+                    or not isinstance(parameter.get("name"), str)
+                    or not parameter.get("name")
+                    for parameter in params
+                )
+                or len({parameter["name"] for parameter in params}) != 3
+            ):
+                continue
+            factories.append(
+                _HttpWebpackFactory(
+                    realm=realm,
+                    realm_root=realm_root,
+                    realm_members=realm_members,
+                    module=module,
+                    factory=factory,
+                )
+            )
+    for realm_path, allowed_ids in allowed_realm_writes.items():
+        realm_root, realm_members = realm_path
+        writes = analyzer.member_writes.get(realm_root, ())
+        _http_spend(analyzer, max(1, len(writes)))
+        for write in writes:
+            if write.path is None or write.path == realm_members:
+                if id(write.node) not in allowed_ids:
+                    raise _HttpAuthorityConflict
+    return tuple(factories)
+
+
+def _http_factory_context(
+    record: _HttpWebpackFactory,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> _HttpFactoryContext:
+    factory = record.factory
+    params = factory.get("params")
+    if type(params) is not list or len(params) != 3:
+        raise _HttpAuthorityConflict
+    bindings: list[_Binding] = []
+    for parameter in params:
+        _http_spend(analyzer)
+        binding = analyzer.bindings_by_declaration.get(id(parameter))
+        if (
+            not isinstance(binding, _Binding)
+            or binding.kind != "parameter"
+            or binding.scope_id != id(factory)
+            or len(analyzer.bindings.get((id(factory), binding.name), ())) != 1
+        ):
+            raise _HttpAuthorityConflict
+        bindings.append(binding)
+    factory_range = analyzer._node_range(factory)
+    if factory_range is None:
+        raise _HttpAuthorityConflict
+    _http_spend(analyzer, max(1, len(analyzer.dynamic_scope_hazard_owners)))
+    if any(
+        isinstance(owner, dict)
+        and (owner_range := analyzer._node_range(owner)) is not None
+        and factory_range[0] <= owner_range[0] < owner_range[1] <= factory_range[1]
+        for owner_id in analyzer.dynamic_scope_hazard_owners
+        for owner in (analyzer.nodes_by_id.get(owner_id),)
+    ):
+        raise _HttpAuthorityConflict
+    if analyzer._factory_has_unbound_arguments(factory):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    context = _HttpFactoryContext(record, bindings[0], bindings[1], bindings[2])
+    _http_validate_module_binding(context, analyzer)
+    _http_validate_loader_binding(context, analyzer)
+    _http_validate_exports_binding(context, analyzer)
+    return context
+
+
+def _http_module_named_class_expression_shadow_ids(
+    context: _HttpFactoryContext,
+    binding: _Binding,
+    occurrences: tuple[_ExactLexicalOccurrence, ...],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> frozenset[int]:
+    factory = context.record.factory
+    factory_range = analyzer._node_source_range(factory)
+    _http_spend(
+        analyzer,
+        max(1, len(occurrences) * (MAX_SEMANTIC_RESOLVE_DEPTH + 8)),
+    )
+    if factory_range is None:
+        raise _HttpAuthorityConflict
+
+    anchors: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+    shadow_ids: set[int] = set()
+    for occurrence, kind in occurrences:
+        if kind != "nonref":
+            continue
+        edge = analyzer._parent_edge(occurrence)
+        class_expression = edge.parent if edge is not None else None
+        class_body = (
+            class_expression.get("body")
+            if isinstance(class_expression, dict)
+            else None
+        )
+        if (
+            edge is None
+            or edge.field != "id"
+            or edge.index is not None
+            or not isinstance(class_expression, dict)
+            or class_expression.get("type") != "ClassExpression"
+            or class_expression.get("id") is not occurrence
+            or occurrence.get("type") != "Identifier"
+            or occurrence.get("name") != binding.name
+        ):
+            continue
+        class_range = analyzer._node_source_range(class_expression)
+        body_range = (
+            analyzer._node_source_range(class_body)
+            if isinstance(class_body, dict)
+            else None
+        )
+        if (
+            not isinstance(class_body, dict)
+            or class_body.get("type") != "ClassBody"
+            or class_range is None
+            or body_range is None
+            or not (
+                factory_range[0]
+                < class_range[0]
+                < body_range[0]
+                < body_range[1]
+                <= class_range[1]
+                < factory_range[1]
+            )
+            or id(class_expression) in anchors
+        ):
+            raise _HttpAuthorityConflict
+        anchors[id(class_expression)] = (class_expression, class_body)
+        shadow_ids.add(id(occurrence))
+
+    for occurrence, kind in occurrences:
+        if kind != "read":
+            continue
+        current = occurrence
+        visited: set[int] = set()
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            if current is factory:
+                break
+            current_id = id(current)
+            if current_id in visited:
+                raise _HttpAuthorityConflict
+            visited.add(current_id)
+            edge = analyzer._parent_edge(current)
+            if edge is None or not isinstance(edge.parent, dict):
+                raise _HttpAuthorityConflict
+            parent = edge.parent
+            class_identifier = (
+                parent.get("id")
+                if parent.get("type") == "ClassExpression"
+                else None
+            )
+            if (
+                isinstance(class_identifier, dict)
+                and class_identifier.get("type") == "Identifier"
+                and class_identifier.get("name") == binding.name
+            ):
+                anchor = anchors.get(id(parent))
+                occurrence_range = analyzer._node_source_range(occurrence)
+                if anchor is None:
+                    break
+                class_expression, class_body = anchor
+                class_range = analyzer._node_source_range(class_expression)
+                body_range = analyzer._node_source_range(class_body)
+                if (
+                    edge.field != "body"
+                    or edge.index is not None
+                    or current is not class_body
+                    or parent.get("body") is not class_body
+                    or occurrence_range is None
+                    or class_range is None
+                    or body_range is None
+                    or not (
+                        factory_range[0]
+                        < class_range[0]
+                        < body_range[0]
+                        < occurrence_range[0]
+                        < occurrence_range[1]
+                        < body_range[1]
+                        <= class_range[1]
+                        < factory_range[1]
+                    )
+                ):
+                    raise _HttpAuthorityConflict
+                shadow_ids.add(id(occurrence))
+                break
+            current = parent
+        else:
+            analyzer._record_incomplete(
+                "resolve_depth_cap",
+                limit=MAX_SEMANTIC_RESOLVE_DEPTH,
+            )
+            raise _HttpAuthorityConflict
+    return frozenset(shadow_ids)
+
+
+def _http_validate_module_binding(
+    context: _HttpFactoryContext,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> None:
+    binding = context.module_binding
+    declaration = analyzer._binding_declaration_identifier(binding)
+    occurrences = _http_occurrences(analyzer, binding)
+    if analyzer._binding_has_member_write(binding, occurrences):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    shadow_ids = _http_module_named_class_expression_shadow_ids(
+        context,
+        binding,
+        occurrences,
+        analyzer,
+    )
+    residual = tuple(
+        (occurrence, kind)
+        for occurrence, kind in occurrences
+        if id(occurrence) not in shadow_ids
+    )
+    if residual != ((declaration, "declaration"),):
+        raise _HttpAuthorityConflict
+
+
+def _http_candidate_factory_ids(
+    records: tuple[_HttpWebpackFactory, ...],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> frozenset[int]:
+    """Select only factories that syntactically expose or import the target HTTP surface."""
+
+    loader_by_factory: dict[int, _Binding] = {}
+    for record in records:
+        _http_spend(analyzer)
+        params = record.factory.get("params")
+        loader_node = params[2] if type(params) is list and len(params) == 3 else None
+        loader = (
+            analyzer.bindings_by_declaration.get(id(loader_node))
+            if isinstance(loader_node, dict)
+            else None
+        )
+        if isinstance(loader, _Binding) and loader.kind == "parameter":
+            loader_by_factory[id(record.factory)] = loader
+    candidates: set[int] = set()
+    for factory_id, loader in loader_by_factory.items():
+        for effect in analyzer.effect_nodes_by_owner.get(factory_id, ()):
+            _http_spend(analyzer)
+            callee = effect.get("callee") if effect.get("type") == "CallExpression" else None
+            owner = callee.get("object") if isinstance(callee, dict) else None
+            if _http_member_name(callee) == "d" and _http_binding_reference(
+                owner,
+                loader,
+                analyzer,
+            ):
+                candidates.add(factory_id)
+                break
+    for binding in analyzer.bindings_by_declaration.values():
+        _http_spend(analyzer)
+        initializer = binding.value
+        if (
+            binding.kind != "variable"
+            or not isinstance(initializer, dict)
+            or initializer.get("type") != "CallExpression"
+        ):
+            continue
+        callee_binding = analyzer.binding_by_reference.get(id(initializer.get("callee")))
+        owner_id = analyzer._execution_owner(binding.node)
+        if loader_by_factory.get(owner_id) is not callee_binding:
+            continue
+        arguments = initializer.get("arguments")
+        module = (
+            arguments[0].get("value")
+            if type(arguments) is list
+            and len(arguments) == 1
+            and isinstance(arguments[0], dict)
+            and arguments[0].get("type") == "Literal"
+            else None
+        )
+        if type(module) is int and module >= 0:
+            candidates.add(owner_id)
+    return frozenset(candidates)
+
+
+def _http_validate_loader_binding(
+    context: _HttpFactoryContext,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> None:
+    binding = context.loader_binding
+    occurrences = _http_occurrences(analyzer, binding)
+    if analyzer._binding_has_member_write(binding, occurrences):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    saw_declaration = False
+    for occurrence, kind in occurrences:
+        _http_spend(analyzer)
+        if occurrence is binding.node:
+            if kind != "declaration":
+                raise _HttpAuthorityConflict
+            saw_declaration = True
+            continue
+        if kind != "read":
+            raise _HttpAuthorityConflict
+        edge = analyzer._parent_edge(occurrence)
+        if edge is None:
+            raise _HttpAuthorityConflict
+        parent = edge.parent
+        if parent.get("type") == "CallExpression" and edge.field == "callee":
+            continue
+        if parent.get("type") != "MemberExpression" or edge.field != "object":
+            raise _HttpAuthorityConflict
+        if _http_member_name(parent) is None:
+            raise _HttpAuthorityConflict
+        call_edge = analyzer._parent_edge(parent)
+        if (
+            call_edge is None
+            or call_edge.parent.get("type") != "CallExpression"
+            or call_edge.field != "callee"
+        ):
+            raise _HttpAuthorityConflict
+    if not saw_declaration:
+        raise _HttpAuthorityConflict
+
+
+def _http_validate_exports_binding(
+    context: _HttpFactoryContext,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> None:
+    binding = context.exports_binding
+    occurrences = _http_occurrences(analyzer, binding)
+    if analyzer._binding_has_member_write(binding, occurrences):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    for occurrence, kind in occurrences:
+        _http_spend(analyzer)
+        if occurrence is binding.node:
+            if kind != "declaration":
+                raise _HttpAuthorityConflict
+            continue
+        if kind != "read":
+            raise _HttpAuthorityConflict
+        edge = analyzer._parent_edge(occurrence)
+        call = edge.parent if edge is not None else None
+        if (
+            edge is None
+            or not isinstance(call, dict)
+            or call.get("type") != "CallExpression"
+            or edge.field != "arguments"
+        ):
+            raise _HttpAuthorityConflict
+        callee = call.get("callee")
+        owner = callee.get("object") if isinstance(callee, dict) else None
+        if _http_member_name(callee) is None or not _http_binding_reference(
+            owner,
+            context.loader_binding,
+            analyzer,
+        ):
+            raise _HttpAuthorityConflict
+
+
+def _http_exported_classes(
+    context: _HttpFactoryContext,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[_HttpExportedClass, ...]:
+    exports: list[_HttpExportedClass] = []
+    seen_names: set[str] = set()
+    saw_registration = False
+    registration_count = 0
+    for effect in analyzer.effect_nodes_by_owner.get(id(context.record.factory), ()):
+        _http_spend(analyzer)
+        if effect.get("type") != "CallExpression":
+            continue
+        callee = effect.get("callee")
+        owner = callee.get("object") if isinstance(callee, dict) else None
+        if _http_member_name(callee) != "d" or not _http_binding_reference(
+            owner,
+            context.loader_binding,
+            analyzer,
+        ):
+            continue
+        saw_registration = True
+        registration_count += 1
+        expression_edge = analyzer._parent_edge(effect)
+        expression_statement = expression_edge.parent if expression_edge is not None else None
+        block_edge = (
+            analyzer._parent_edge(expression_statement)
+            if isinstance(expression_statement, dict)
+            else None
+        )
+        if (
+            expression_edge is None
+            or not isinstance(expression_statement, dict)
+            or expression_statement.get("type") != "ExpressionStatement"
+            or expression_edge.field != "expression"
+            or block_edge is None
+            or block_edge.parent is not context.record.factory.get("body")
+            or block_edge.field != "body"
+        ):
+            raise _HttpAuthorityConflict
+        arguments = effect.get("arguments")
+        if (
+            effect.get("optional") not in {None, False}
+            or type(arguments) is not list
+            or len(arguments) != 2
+            or not _http_binding_reference(
+                arguments[0],
+                context.exports_binding,
+                analyzer,
+            )
+            or not isinstance(arguments[1], dict)
+            or arguments[1].get("type") != "ObjectExpression"
+        ):
+            raise _HttpAuthorityConflict
+        properties = arguments[1].get("properties")
+        if type(properties) is not list or not properties:
+            raise _HttpAuthorityConflict
+        if len(properties) > MAX_SEMANTIC_PUBLIC_FACTS:
+            raise _HttpAuthorityOutputCap
+        _http_spend(analyzer, len(properties))
+        validated: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for prop in properties:
+            key = prop.get("key") if isinstance(prop, dict) else None
+            export_name = (
+                key.get("name")
+                if isinstance(key, dict) and key.get("type") == "Identifier"
+                else key.get("value")
+                if isinstance(key, dict)
+                and key.get("type") == "Literal"
+                and type(key.get("value")) is str
+                else None
+            )
+            getter = prop.get("value") if isinstance(prop, dict) else None
+            reference = getter.get("body") if isinstance(getter, dict) else None
+            if (
+                not isinstance(prop, dict)
+                or prop.get("type") != "Property"
+                or prop.get("computed") is not False
+                or prop.get("kind") != "init"
+                or prop.get("method") is not False
+                or prop.get("shorthand") is not False
+                or not isinstance(export_name, str)
+                or not export_name
+                or export_name == "__proto__"
+                or _safe_is_credential_name(export_name)
+                or export_name in seen_names
+                or not isinstance(getter, dict)
+                or getter.get("type") != "ArrowFunctionExpression"
+                or getter.get("async") is not False
+                or getter.get("generator") is not False
+                or getter.get("expression") is not True
+                or getter.get("params") != []
+                or not isinstance(reference, dict)
+                or reference.get("type") != "Identifier"
+            ):
+                raise _HttpAuthorityConflict
+            seen_names.add(export_name)
+            validated.append((export_name, getter, reference))
+        for export_name, getter, reference in validated:
+            class_binding = analyzer.binding_by_reference.get(id(reference))
+            if class_binding is None:
+                exact_candidates: list[_Binding] = []
+                for scope_id in analyzer._scope_chain(reference):
+                    _http_spend(analyzer)
+                    scoped = analyzer.bindings.get(
+                        (scope_id, _http_identifier_name(reference) or ""),
+                        (),
+                    )
+                    if scoped:
+                        exact_candidates = [
+                            candidate
+                            for candidate in scoped
+                            if candidate.kind == "class"
+                            and _http_binding_reference(reference, candidate, analyzer)
+                        ]
+                        break
+                if len(exact_candidates) > 1:
+                    raise _HttpAuthorityConflict
+                class_binding = exact_candidates[0] if exact_candidates else None
+            if (
+                not isinstance(class_binding, _Binding)
+                or class_binding.kind != "class"
+                or class_binding.node.get("type") != "ClassDeclaration"
+                or analyzer._execution_owner(class_binding.node)
+                != id(context.record.factory)
+            ):
+                continue
+            exports.append(
+                _HttpExportedClass(
+                    export_name=export_name,
+                    class_binding=class_binding,
+                    getter=getter,
+                    registration=effect,
+                )
+            )
+    if saw_registration:
+        if registration_count != 1:
+            raise _HttpAuthorityConflict
+        _http_validate_exports_binding(context, analyzer)
+    return tuple(exports)
+
+
+def _http_single_function_result(function: dict[str, Any]) -> dict[str, Any] | None:
+    body = function.get("body")
+    if not isinstance(body, dict):
+        return None
+    if body.get("type") != "BlockStatement":
+        return body
+    statements = body.get("body")
+    if (
+        type(statements) is not list
+        or len(statements) != 1
+        or not isinstance(statements[0], dict)
+        or statements[0].get("type") != "ReturnStatement"
+        or not isinstance(statements[0].get("argument"), dict)
+    ):
+        return None
+    return statements[0]["argument"]
+
+
+def _http_rest_binding(
+    function: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> _Binding | None:
+    params = function.get("params")
+    if type(params) is not list or len(params) != 1:
+        return None
+    rest = params[0]
+    argument = rest.get("argument") if isinstance(rest, dict) else None
+    if (
+        not isinstance(rest, dict)
+        or rest.get("type") != "RestElement"
+        or not isinstance(argument, dict)
+        or argument.get("type") != "Identifier"
+    ):
+        return None
+    binding = analyzer.bindings_by_declaration.get(id(argument))
+    if (
+        not isinstance(binding, _Binding)
+        or binding.kind != "parameter"
+        or binding.scope_id != id(function)
+        or len(analyzer.bindings.get((id(function), binding.name), ())) != 1
+    ):
+        return None
+    return binding
+
+
+def _http_validate_exact_binding_reads(
+    binding: _Binding,
+    allowed_reads: set[int],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    occurrences = _http_occurrences(analyzer, binding)
+    if analyzer._binding_has_member_write(binding, occurrences):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    observed: set[int] = set()
+    saw_declaration = False
+    for occurrence, kind in occurrences:
+        _http_spend(analyzer)
+        if occurrence is analyzer._binding_declaration_identifier(binding):
+            saw_declaration = kind == "declaration"
+            if not saw_declaration:
+                raise _HttpAuthorityConflict
+        elif kind == "read":
+            observed.add(id(occurrence))
+        elif kind != "nonref":
+            raise _HttpAuthorityConflict
+    return saw_declaration and observed == allowed_reads
+
+
+def _http_exact_spread_call(
+    call: Any,
+    binding: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> dict[str, Any] | None:
+    if not isinstance(call, dict) or call.get("type") != "CallExpression":
+        return None
+    arguments = call.get("arguments")
+    if type(arguments) is not list or len(arguments) != 1:
+        return None
+    spread = arguments[0]
+    reference = spread.get("argument") if isinstance(spread, dict) else None
+    return (
+        reference
+        if isinstance(spread, dict)
+        and spread.get("type") == "SpreadElement"
+        and _http_binding_reference(reference, binding, analyzer)
+        else None
+    )
+
+
+def _http_static_class_call(
+    call: Any,
+    class_read_ids: set[int],
+) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(call, dict) or call.get("type") != "CallExpression":
+        return None
+    callee = call.get("callee")
+    name = _http_member_name(callee)
+    owner = callee.get("object") if isinstance(callee, dict) else None
+    if (
+        name is None
+        or not isinstance(owner, dict)
+        or owner.get("type") != "Identifier"
+        or id(owner) not in class_read_ids
+    ):
+        return None
+    return name, owner
+
+
+def _http_wrapper_method(
+    function: dict[str, Any],
+    verb: HttpMethod,
+    class_read_ids: set[int],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[str, set[int]] | None:
+    rest = _http_rest_binding(function, analyzer)
+    result = _http_single_function_result(function)
+    if rest is None or not isinstance(result, dict) or result.get("type") != "CallExpression":
+        return None
+    callee = result.get("callee")
+    if _http_member_name(callee) != "method":
+        return None
+    arguments = result.get("arguments")
+    if (
+        type(arguments) is not list
+        or len(arguments) != 1
+        or not isinstance(arguments[0], dict)
+        or arguments[0].get("type") != "Literal"
+        or arguments[0].get("value") != verb.value
+    ):
+        return None
+    url_call = callee.get("object") if isinstance(callee, dict) else None
+    static_call = _http_static_class_call(url_call, class_read_ids)
+    if static_call is None:
+        return None
+    url_name, class_reference = static_call
+    rest_reference = _http_exact_spread_call(url_call, rest, analyzer)
+    if rest_reference is None or not _http_validate_exact_binding_reads(
+        rest,
+        {id(rest_reference)},
+        analyzer,
+    ):
+        return None
+    return url_name, {id(class_reference)}
+
+
+def _http_url_method(
+    function: dict[str, Any],
+    class_read_ids: set[int],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[str, set[int]] | None:
+    rest = _http_rest_binding(function, analyzer)
+    result = _http_single_function_result(function)
+    if rest is None or not isinstance(result, dict) or result.get("type") != "NewExpression":
+        return None
+    class_reference = result.get("callee")
+    if (
+        not isinstance(class_reference, dict)
+        or class_reference.get("type") != "Identifier"
+        or id(class_reference) not in class_read_ids
+    ):
+        return None
+    arguments = result.get("arguments")
+    if type(arguments) is not list or len(arguments) != 1:
+        return None
+    normalizer_call = arguments[0]
+    static_call = _http_static_class_call(normalizer_call, class_read_ids)
+    if static_call is None:
+        return None
+    normalizer_name, normalizer_class_reference = static_call
+    rest_reference = _http_exact_spread_call(normalizer_call, rest, analyzer)
+    if rest_reference is None or not _http_validate_exact_binding_reads(
+        rest,
+        {id(rest_reference)},
+        analyzer,
+    ):
+        return None
+    return normalizer_name, {id(class_reference), id(normalizer_class_reference)}
+
+
+def _http_filter_callback(
+    callback: Any,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    if (
+        not isinstance(callback, dict)
+        or callback.get("type") not in {"ArrowFunctionExpression", "FunctionExpression"}
+        or callback.get("async") is True
+        or callback.get("generator") is True
+    ):
+        return False
+    params = callback.get("params")
+    if (
+        type(params) is not list
+        or len(params) != 1
+        or not isinstance(params[0], dict)
+        or params[0].get("type") != "Identifier"
+    ):
+        return False
+    binding = analyzer.bindings_by_declaration.get(id(params[0]))
+    result = _http_single_function_result(callback)
+    if (
+        not isinstance(binding, _Binding)
+        or binding.kind != "parameter"
+        or binding.scope_id != id(callback)
+        or not isinstance(result, dict)
+        or result.get("type") != "BinaryExpression"
+        or result.get("operator") != ">"
+    ):
+        return False
+    left = result.get("left")
+    right = result.get("right")
+    reference = left.get("object") if isinstance(left, dict) else None
+    if (
+        _http_member_name(left) != "length"
+        or not _http_binding_reference(reference, binding, analyzer)
+        or not isinstance(right, dict)
+        or right.get("type") != "Literal"
+        or type(right.get("value")) is not int
+        or right.get("value") != 0
+    ):
+        return False
+    return _http_validate_exact_binding_reads(binding, {id(reference)}, analyzer)
+
+
+def _http_exact_regex_replace_call(
+    call: Any,
+    *,
+    owner: Any,
+    pattern: str,
+    replacement: str,
+) -> bool:
+    callee = call.get("callee") if isinstance(call, dict) else None
+    arguments = call.get("arguments") if isinstance(call, dict) else None
+    regex = arguments[0] if type(arguments) is list and len(arguments) == 2 else None
+    replacement_node = arguments[1] if type(arguments) is list and len(arguments) == 2 else None
+    regex_descriptor = regex.get("regex") if isinstance(regex, dict) else None
+    return bool(
+        isinstance(call, dict)
+        and call.get("type") == "CallExpression"
+        and _http_optional_estree_false_or_null(call, "optional")
+        and _http_member_name(callee) == "replace"
+        and isinstance(callee, dict)
+        and callee.get("object") is owner
+        and isinstance(regex, dict)
+        and regex.get("type") == "Literal"
+        and regex.get("value") is None
+        and isinstance(regex_descriptor, dict)
+        and regex_descriptor.get("pattern") == pattern
+        and regex_descriptor.get("flags") == "g"
+        and isinstance(replacement_node, dict)
+        and replacement_node.get("type") == "Literal"
+        and replacement_node.get("value") == replacement
+    )
+
+
+def _http_normalizer_companion_method(
+    function: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    params = function.get("params")
+    parameter = params[0] if type(params) is list and len(params) == 1 else None
+    binding = (
+        analyzer.bindings_by_declaration.get(id(parameter))
+        if isinstance(parameter, dict)
+        else None
+    )
+    body = function.get("body")
+    statements = body.get("body") if isinstance(body, dict) else None
+    return_statement = (
+        statements[0] if type(statements) is list and len(statements) == 1 else None
+    )
+    outer_call = (
+        return_statement.get("argument")
+        if isinstance(return_statement, dict)
+        else None
+    )
+    outer_callee = outer_call.get("callee") if isinstance(outer_call, dict) else None
+    outer_assignment = (
+        outer_callee.get("object") if isinstance(outer_callee, dict) else None
+    )
+    outer_left = (
+        outer_assignment.get("left") if isinstance(outer_assignment, dict) else None
+    )
+    middle_call = (
+        outer_assignment.get("right") if isinstance(outer_assignment, dict) else None
+    )
+    middle_callee = middle_call.get("callee") if isinstance(middle_call, dict) else None
+    middle_assignment = (
+        middle_callee.get("object") if isinstance(middle_callee, dict) else None
+    )
+    middle_left = (
+        middle_assignment.get("left") if isinstance(middle_assignment, dict) else None
+    )
+    inner_call = (
+        middle_assignment.get("right") if isinstance(middle_assignment, dict) else None
+    )
+    inner_callee = inner_call.get("callee") if isinstance(inner_call, dict) else None
+    inner_owner = inner_callee.get("object") if isinstance(inner_callee, dict) else None
+    if (
+        function.get("type") != "FunctionExpression"
+        or function.get("async") is not False
+        or function.get("generator") is not False
+        or id(function) in analyzer.dynamic_scope_hazard_owners
+        or not isinstance(parameter, dict)
+        or parameter.get("type") != "Identifier"
+        or not isinstance(binding, _Binding)
+        or binding.kind != "parameter"
+        or binding.scope_id != id(function)
+        or not isinstance(body, dict)
+        or body.get("type") != "BlockStatement"
+        or not isinstance(return_statement, dict)
+        or return_statement.get("type") != "ReturnStatement"
+        or not isinstance(outer_assignment, dict)
+        or outer_assignment.get("type") != "AssignmentExpression"
+        or outer_assignment.get("operator") != "="
+        or not isinstance(middle_assignment, dict)
+        or middle_assignment.get("type") != "AssignmentExpression"
+        or middle_assignment.get("operator") != "="
+        or not _http_binding_reference(inner_owner, binding, analyzer)
+        or not _http_exact_regex_replace_call(
+            inner_call,
+            owner=inner_owner,
+            pattern=r":\/",
+            replacement="://",
+        )
+        or not _http_exact_regex_replace_call(
+            middle_call,
+            owner=middle_assignment,
+            pattern=r"([^:\s])\/+",
+            replacement="$1/",
+        )
+        or not _http_exact_regex_replace_call(
+            outer_call,
+            owner=outer_assignment,
+            pattern=r"\/(\?|#)",
+            replacement="$1",
+        )
+    ):
+        return False
+    occurrences = _http_occurrences(analyzer, binding)
+    if analyzer._binding_has_member_write(binding, occurrences):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    _http_spend(analyzer, max(1, len(occurrences)))
+    declaration = analyzer._binding_declaration_identifier(binding)
+    return analyzer._lexical_occurrences_equal(
+        occurrences,
+        (
+            (declaration, "declaration"),
+            (inner_owner, "read"),
+            (middle_left, "write"),
+            (outer_left, "write"),
+        ),
+    )
+
+
+def _http_actual_normalizer_method(
+    function: dict[str, Any],
+    rest: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    body = function.get("body")
+    statements = body.get("body") if isinstance(body, dict) else None
+    declaration = statements[0] if type(statements) is list and len(statements) == 2 else None
+    return_statement = statements[1] if type(statements) is list and len(statements) == 2 else None
+    declarations = declaration.get("declarations") if isinstance(declaration, dict) else None
+    declarator = declarations[0] if type(declarations) is list and len(declarations) == 1 else None
+    local_identifier = declarator.get("id") if isinstance(declarator, dict) else None
+    initializer = declarator.get("init") if isinstance(declarator, dict) else None
+    local_binding = (
+        analyzer._binding_at(local_identifier.get("name"), local_identifier)
+        if isinstance(local_identifier, dict)
+        else None
+    )
+    join_callee = initializer.get("callee") if isinstance(initializer, dict) else None
+    join_arguments = initializer.get("arguments") if isinstance(initializer, dict) else None
+    slice_call = join_callee.get("object") if isinstance(join_callee, dict) else None
+    slice_arguments = slice_call.get("arguments") if isinstance(slice_call, dict) else None
+    call_callee = slice_call.get("callee") if isinstance(slice_call, dict) else None
+    slice_member = call_callee.get("object") if isinstance(call_callee, dict) else None
+    array_receiver = slice_member.get("object") if isinstance(slice_member, dict) else None
+    filter_call = slice_arguments[0] if type(slice_arguments) is list and len(slice_arguments) == 2 else None
+    filter_callee = filter_call.get("callee") if isinstance(filter_call, dict) else None
+    filter_arguments = filter_call.get("arguments") if isinstance(filter_call, dict) else None
+    rest_reference = filter_callee.get("object") if isinstance(filter_callee, dict) else None
+    return_call = (
+        return_statement.get("argument")
+        if isinstance(return_statement, dict)
+        else None
+    )
+    return_callee = return_call.get("callee") if isinstance(return_call, dict) else None
+    return_arguments = return_call.get("arguments") if isinstance(return_call, dict) else None
+    class_reference = return_callee.get("object") if isinstance(return_callee, dict) else None
+    local_reference = return_arguments[0] if type(return_arguments) is list and len(return_arguments) == 1 else None
+    method_edge = analyzer._parent_edge(function)
+    method = method_edge.parent if method_edge is not None else None
+    body_edge = analyzer._parent_edge(method) if isinstance(method, dict) else None
+    class_body = body_edge.parent if body_edge is not None else None
+    class_edge = analyzer._parent_edge(class_body) if isinstance(class_body, dict) else None
+    class_node = class_edge.parent if class_edge is not None else None
+    class_binding = (
+        analyzer.binding_by_reference.get(id(class_reference))
+        if isinstance(class_reference, dict)
+        else None
+    )
+    helper_name = _http_member_name(return_callee)
+    elements = class_body.get("body") if isinstance(class_body, dict) else None
+    if (
+        id(function) in analyzer.dynamic_scope_hazard_owners
+        or not isinstance(body, dict)
+        or body.get("type") != "BlockStatement"
+        or type(statements) is not list
+        or len(statements) != 2
+        or not isinstance(declaration, dict)
+        or declaration.get("type") != "VariableDeclaration"
+        or declaration.get("kind") != "const"
+        or not isinstance(declarator, dict)
+        or declarator.get("type") != "VariableDeclarator"
+        or not isinstance(local_identifier, dict)
+        or local_identifier.get("type") != "Identifier"
+        or not isinstance(local_binding, _Binding)
+        or local_binding.kind != "variable"
+        or local_binding.scope_id != id(body)
+        or local_binding.value is not initializer
+        or analyzer._binding_declaration_identifier(local_binding) is not local_identifier
+        or not isinstance(initializer, dict)
+        or initializer.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(initializer, "optional")
+        or _http_member_name(join_callee) != "join"
+        or type(join_arguments) is not list
+        or len(join_arguments) != 1
+        or not isinstance(join_arguments[0], dict)
+        or join_arguments[0].get("type") != "Literal"
+        or join_arguments[0].get("value") != "/"
+        or not isinstance(slice_call, dict)
+        or slice_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(slice_call, "optional")
+        or _http_member_name(call_callee) != "call"
+        or _http_member_name(slice_member) != "slice"
+        or not isinstance(array_receiver, dict)
+        or array_receiver.get("type") != "ArrayExpression"
+        or array_receiver.get("elements") != []
+        or type(slice_arguments) is not list
+        or len(slice_arguments) != 2
+        or not isinstance(slice_arguments[1], dict)
+        or slice_arguments[1].get("type") != "Literal"
+        or type(slice_arguments[1].get("value")) is not int
+        or slice_arguments[1].get("value") != 0
+        or not isinstance(filter_call, dict)
+        or filter_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(filter_call, "optional")
+        or _http_member_name(filter_callee) != "filter"
+        or type(filter_arguments) is not list
+        or len(filter_arguments) != 1
+        or not _http_binding_reference(rest_reference, rest, analyzer)
+        or not _http_filter_callback(filter_arguments[0], analyzer)
+        or not isinstance(return_statement, dict)
+        or return_statement.get("type") != "ReturnStatement"
+        or not isinstance(return_call, dict)
+        or return_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(return_call, "optional")
+        or not isinstance(helper_name, str)
+        or not helper_name
+        or not _http_binding_reference(local_reference, local_binding, analyzer)
+        or method_edge is None
+        or method_edge.field != "value"
+        or not isinstance(method, dict)
+        or method.get("type") != "MethodDefinition"
+        or method.get("value") is not function
+        or method.get("static") is not True
+        or body_edge is None
+        or body_edge.field != "body"
+        or not isinstance(class_body, dict)
+        or class_body.get("type") != "ClassBody"
+        or class_body.get("body") is not elements
+        or class_edge is None
+        or class_edge.field != "body"
+        or not isinstance(class_node, dict)
+        or class_node.get("type") != "ClassDeclaration"
+        or class_node.get("body") is not class_body
+        or not isinstance(class_binding, _Binding)
+        or class_binding.kind != "class"
+        or class_binding.value is not class_node
+        or type(elements) is not list
+    ):
+        return False
+    _http_spend(analyzer, max(1, len(elements)))
+    helpers = [
+        element
+        for element in elements
+        if isinstance(element, dict)
+        and element.get("type") == "MethodDefinition"
+        and element.get("computed") is False
+        and element.get("static") is True
+        and element.get("kind") == "method"
+        and _safe_property_name(element.get("key")) == helper_name
+    ]
+    helper_function = helpers[0].get("value") if len(helpers) == 1 else None
+    if (
+        not isinstance(helper_function, dict)
+        or helper_function is function
+        or not _http_normalizer_companion_method(helper_function, analyzer)
+        or not _http_validate_exact_binding_reads(
+            rest,
+            {id(rest_reference)},
+            analyzer,
+        )
+        or not _http_validate_exact_binding_reads(
+            local_binding,
+            {id(local_reference)},
+            analyzer,
+        )
+    ):
+        return False
+    return True
+
+
+def _http_normalizer_method(
+    function: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    rest = _http_rest_binding(function, analyzer)
+    result = _http_single_function_result(function)
+    if rest is None:
+        return False
+    if result is None:
+        return _http_actual_normalizer_method(function, rest, analyzer)
+    if not isinstance(result, dict) or result.get("type") != "CallExpression":
+        return False
+    join_callee = result.get("callee")
+    if _http_member_name(join_callee) != "join":
+        return False
+    join_arguments = result.get("arguments")
+    if (
+        type(join_arguments) is not list
+        or len(join_arguments) != 1
+        or not isinstance(join_arguments[0], dict)
+        or join_arguments[0].get("type") != "Literal"
+        or join_arguments[0].get("value") != "/"
+    ):
+        return False
+    filter_call = join_callee.get("object") if isinstance(join_callee, dict) else None
+    if not isinstance(filter_call, dict) or filter_call.get("type") != "CallExpression":
+        return False
+    filter_callee = filter_call.get("callee")
+    if _http_member_name(filter_callee) != "filter":
+        return False
+    filter_arguments = filter_call.get("arguments")
+    if type(filter_arguments) is not list or len(filter_arguments) != 1:
+        return False
+    receiver = filter_callee.get("object") if isinstance(filter_callee, dict) else None
+    rest_reference: dict[str, Any] | None = None
+    if _http_binding_reference(receiver, rest, analyzer):
+        rest_reference = receiver
+    elif isinstance(receiver, dict) and receiver.get("type") == "ArrayExpression":
+        elements = receiver.get("elements")
+        if type(elements) is list and len(elements) == 1:
+            spread = elements[0]
+            candidate = spread.get("argument") if isinstance(spread, dict) else None
+            if (
+                isinstance(spread, dict)
+                and spread.get("type") == "SpreadElement"
+                and _http_binding_reference(candidate, rest, analyzer)
+            ):
+                rest_reference = candidate
+    if (
+        rest_reference is None
+        or not _http_filter_callback(filter_arguments[0], analyzer)
+        or not _http_validate_exact_binding_reads(
+            rest,
+            {id(rest_reference)},
+            analyzer,
+        )
+    ):
+        return False
+    return True
+
+
+def _http_this_member_name(node: Any) -> str | None:
+    if _http_member_name(node) is None or not isinstance(node, dict):
+        return None
+    owner = node.get("object")
+    return (
+        _http_member_name(node)
+        if isinstance(owner, dict) and owner.get("type") == "ThisExpression"
+        else None
+    )
+
+
+def _http_parameter_identifier(
+    parameter: Any,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> dict[str, Any] | None:
+    if not isinstance(parameter, dict):
+        return None
+    if parameter.get("type") == "Identifier":
+        return parameter
+    if parameter.get("type") == "AssignmentPattern":
+        left = parameter.get("left")
+        right = parameter.get("right")
+        if not isinstance(left, dict) or left.get("type") != "Identifier":
+            return None
+        if isinstance(right, dict) and right.get("type") in {
+            "Literal",
+            "ArrayExpression",
+            "ObjectExpression",
+            "UnaryExpression",
+        }:
+            return left
+        callee = right.get("callee") if isinstance(right, dict) else None
+        writes = tuple(analyzer.identifier_writes.get("URLSearchParams", ()))
+        _http_spend(analyzer, max(1, len(writes)))
+        if (
+            isinstance(right, dict)
+            and right.get("type") == "NewExpression"
+            and _http_optional_estree_false_or_null(right, "optional")
+            and right.get("arguments") == []
+            and _http_identifier_name(callee) == "URLSearchParams"
+            and analyzer.binding_by_reference.get(id(callee)) is None
+            and analyzer._binding_at("URLSearchParams", callee) is None
+            and not writes
+            and analyzer._execution_owner(callee)
+            not in analyzer.dynamic_scope_hazard_owners
+        ):
+            return left
+    return None
+
+
+def _http_constructor_method_slot(
+    function: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> str | None:
+    params = function.get("params")
+    body = function.get("body")
+    statements = body.get("body") if isinstance(body, dict) else None
+    if (
+        type(params) is not list
+        or len(params) != 9
+        or type(statements) is not list
+        or len(statements) != 1
+        or not isinstance(statements[0], dict)
+        or statements[0].get("type") != "ExpressionStatement"
+    ):
+        return None
+    expression = statements[0].get("expression")
+    assignments = expression.get("expressions") if isinstance(expression, dict) else None
+    if (
+        not isinstance(expression, dict)
+        or expression.get("type") != "SequenceExpression"
+        or type(assignments) is not list
+        or len(assignments) != 9
+    ):
+        return None
+    slot_names: list[str] = []
+    for parameter, assignment in zip(params, assignments, strict=True):
+        identifier = _http_parameter_identifier(parameter, analyzer)
+        binding = (
+            analyzer.bindings_by_declaration.get(id(identifier))
+            if isinstance(identifier, dict)
+            else None
+        )
+        left = assignment.get("left") if isinstance(assignment, dict) else None
+        right = assignment.get("right") if isinstance(assignment, dict) else None
+        slot_name = _http_this_member_name(left)
+        if (
+            not isinstance(binding, _Binding)
+            or binding.kind != "parameter"
+            or binding.scope_id != id(function)
+            or not isinstance(assignment, dict)
+            or assignment.get("type") != "AssignmentExpression"
+            or assignment.get("operator") != "="
+            or not isinstance(slot_name, str)
+            or (
+                _safe_is_credential_name(slot_name)
+                and slot_name.lstrip("_").lower() != "cookies"
+            )
+            or not _http_binding_reference(right, binding, analyzer)
+            or not _http_validate_exact_binding_reads(binding, {id(right)}, analyzer)
+        ):
+            return None
+        slot_names.append(slot_name)
+    if len(set(slot_names)) != 9:
+        return None
+    semantic_slots = {
+        slot_name.lstrip("_").replace("-", "").lower(): slot_name
+        for slot_name in slot_names
+    }
+    method_slots = [
+        raw_name for normalized, raw_name in semantic_slots.items() if normalized == "method"
+    ]
+    url_slots = [raw_name for normalized, raw_name in semantic_slots.items() if normalized == "url"]
+    if len(method_slots) != 1 or len(url_slots) != 1:
+        return None
+    return method_slots[0]
+
+
+def _http_throw_error_statement(statement: Any) -> bool:
+    if isinstance(statement, dict) and statement.get("type") == "BlockStatement":
+        statements = statement.get("body")
+        statement = (
+            statements[0]
+            if type(statements) is list and len(statements) == 1
+            else None
+        )
+    argument = statement.get("argument") if isinstance(statement, dict) else None
+    callee = argument.get("callee") if isinstance(argument, dict) else None
+    return bool(
+        isinstance(statement, dict)
+        and statement.get("type") == "ThrowStatement"
+        and isinstance(argument, dict)
+        and argument.get("type") == "NewExpression"
+        and _http_identifier_name(callee) == "Error"
+    )
+
+
+def _http_instance_method_existing_guard(
+    existing: Any,
+    *,
+    method_slot: str,
+    function: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    if _http_this_member_name(existing) == method_slot:
+        return True
+    callee = existing.get("callee") if isinstance(existing, dict) else None
+    arguments = existing.get("arguments") if isinstance(existing, dict) else None
+    boolean_writes = tuple(analyzer.identifier_writes.get("Boolean", ()))
+    _http_spend(analyzer, max(1, len(boolean_writes)))
+    return (
+        isinstance(existing, dict)
+        and existing.get("type") == "CallExpression"
+        and _http_optional_estree_false_or_null(existing, "optional")
+        and _http_identifier_name(callee) == "Boolean"
+        and analyzer.binding_by_reference.get(id(callee)) is None
+        and analyzer._binding_at("Boolean", callee) is None
+        and not boolean_writes
+        and analyzer._execution_owner(existing) == id(function)
+        and id(function) not in analyzer.dynamic_scope_hazard_owners
+        and type(arguments) is list
+        and len(arguments) == 1
+        and _http_this_member_name(arguments[0]) == method_slot
+    )
+
+
+def _http_instance_method_error_guard(
+    statement: Any,
+    *,
+    method_slot: str,
+    parameter_binding: _Binding,
+    function: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[bool, dict[str, Any] | None]:
+    if isinstance(statement, dict) and statement.get("type") == "BlockStatement":
+        statements = statement.get("body")
+        statement = (
+            statements[0]
+            if type(statements) is list and len(statements) == 1
+            else None
+        )
+    argument = statement.get("argument") if isinstance(statement, dict) else None
+    callee = argument.get("callee") if isinstance(argument, dict) else None
+    arguments = argument.get("arguments") if isinstance(argument, dict) else None
+    error_writes = tuple(analyzer.identifier_writes.get("Error", ()))
+    _http_spend(analyzer, max(1, len(error_writes)))
+    if (
+        not isinstance(statement, dict)
+        or statement.get("type") != "ThrowStatement"
+        or not isinstance(argument, dict)
+        or argument.get("type") != "NewExpression"
+        or not _http_optional_estree_false_or_null(argument, "optional")
+        or _http_identifier_name(callee) != "Error"
+        or analyzer.binding_by_reference.get(id(callee)) is not None
+        or analyzer._binding_at("Error", callee) is not None
+        or error_writes
+        or analyzer._execution_owner(argument) != id(function)
+        or id(function) in analyzer.dynamic_scope_hazard_owners
+        or type(arguments) is not list
+        or len(arguments) != 1
+    ):
+        return False, None
+    diagnostic = arguments[0]
+    if (
+        isinstance(diagnostic, dict)
+        and diagnostic.get("type") == "Literal"
+        and type(diagnostic.get("value")) is str
+        and bool(diagnostic.get("value"))
+    ):
+        return True, None
+    suffix = diagnostic.get("right") if isinstance(diagnostic, dict) else None
+    prefix = diagnostic.get("left") if isinstance(diagnostic, dict) else None
+    middle_literal = prefix.get("right") if isinstance(prefix, dict) else None
+    slot_prefix = prefix.get("left") if isinstance(prefix, dict) else None
+    slot = slot_prefix.get("right") if isinstance(slot_prefix, dict) else None
+    leading_literal = slot_prefix.get("left") if isinstance(slot_prefix, dict) else None
+    if (
+        not isinstance(diagnostic, dict)
+        or diagnostic.get("type") != "BinaryExpression"
+        or diagnostic.get("operator") != "+"
+        or not isinstance(prefix, dict)
+        or prefix.get("type") != "BinaryExpression"
+        or prefix.get("operator") != "+"
+        or not isinstance(slot_prefix, dict)
+        or slot_prefix.get("type") != "BinaryExpression"
+        or slot_prefix.get("operator") != "+"
+        or not isinstance(leading_literal, dict)
+        or leading_literal.get("type") != "Literal"
+        or type(leading_literal.get("value")) is not str
+        or not leading_literal.get("value")
+        or _http_this_member_name(slot) != method_slot
+        or not isinstance(middle_literal, dict)
+        or middle_literal.get("type") != "Literal"
+        or type(middle_literal.get("value")) is not str
+        or not middle_literal.get("value")
+        or not _http_binding_reference(suffix, parameter_binding, analyzer)
+    ):
+        return False, None
+    return True, suffix
+
+
+def _http_instance_method_shape(
+    function: dict[str, Any],
+    *,
+    method_slot: str,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    params = function.get("params")
+    parameter = params[0] if type(params) is list and len(params) == 1 else None
+    binding = (
+        analyzer.bindings_by_declaration.get(id(parameter))
+        if isinstance(parameter, dict)
+        else None
+    )
+    body = function.get("body")
+    statements = body.get("body") if isinstance(body, dict) else None
+    if (
+        not isinstance(binding, _Binding)
+        or binding.kind != "parameter"
+        or binding.scope_id != id(function)
+        or type(statements) is not list
+        or len(statements) != 2
+    ):
+        return False
+    guard, return_statement = statements
+    test = guard.get("test") if isinstance(guard, dict) else None
+    existing = test.get("left") if isinstance(test, dict) else None
+    comparison = test.get("right") if isinstance(test, dict) else None
+    compared_slot = comparison.get("left") if isinstance(comparison, dict) else None
+    compared_parameter = comparison.get("right") if isinstance(comparison, dict) else None
+    returned = (
+        return_statement.get("argument") if isinstance(return_statement, dict) else None
+    )
+    expressions = returned.get("expressions") if isinstance(returned, dict) else None
+    assignment = expressions[0] if type(expressions) is list and len(expressions) == 2 else None
+    assignment_left = assignment.get("left") if isinstance(assignment, dict) else None
+    assignment_right = assignment.get("right") if isinstance(assignment, dict) else None
+    error_guard, diagnostic_parameter = _http_instance_method_error_guard(
+        guard.get("consequent") if isinstance(guard, dict) else None,
+        method_slot=method_slot,
+        parameter_binding=binding,
+        function=function,
+        analyzer=analyzer,
+    )
+    if (
+        not isinstance(guard, dict)
+        or guard.get("type") != "IfStatement"
+        or guard.get("alternate") is not None
+        or not error_guard
+        or not isinstance(test, dict)
+        or test.get("type") != "LogicalExpression"
+        or test.get("operator") != "&&"
+        or not _http_instance_method_existing_guard(
+            existing,
+            method_slot=method_slot,
+            function=function,
+            analyzer=analyzer,
+        )
+        or not isinstance(comparison, dict)
+        or comparison.get("type") != "BinaryExpression"
+        or comparison.get("operator") != "!=="
+        or _http_this_member_name(compared_slot) != method_slot
+        or not _http_binding_reference(compared_parameter, binding, analyzer)
+        or not isinstance(return_statement, dict)
+        or return_statement.get("type") != "ReturnStatement"
+        or not isinstance(returned, dict)
+        or returned.get("type") != "SequenceExpression"
+        or type(expressions) is not list
+        or len(expressions) != 2
+        or not isinstance(assignment, dict)
+        or assignment.get("type") != "AssignmentExpression"
+        or assignment.get("operator") != "="
+        or _http_this_member_name(assignment_left) != method_slot
+        or not _http_binding_reference(assignment_right, binding, analyzer)
+        or not isinstance(expressions[1], dict)
+        or expressions[1].get("type") != "ThisExpression"
+    ):
+        return False
+    allowed_parameter_reads = {id(compared_parameter), id(assignment_right)}
+    if diagnostic_parameter is not None:
+        allowed_parameter_reads.add(id(diagnostic_parameter))
+    return _http_validate_exact_binding_reads(
+        binding,
+        allowed_parameter_reads,
+        analyzer,
+    )
+
+
+MAX_HTTP_CLASS_POST_SEQUENCE_EXPRESSIONS = 64
+MAX_HTTP_CLASS_POST_SEQUENCE_NODES = 256
+MAX_HTTP_CLASS_ADJUNCT_ARROW_NODES = 256
+MAX_HTTP_CLASS_ADJUNCT_ARROW_PARAMS = 64
+_HTTP_CLASS_ADJUNCT_RESERVED_KEYS = frozenset(
+    {
+        "__proto__",
+        "prototype",
+        "constructor",
+        "name",
+        "length",
+        "caller",
+        "arguments",
+        "call",
+        "apply",
+        "bind",
+        "toString",
+        "valueOf",
+        "then",
+        "hasOwnProperty",
+        "toLocaleString",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "__defineGetter__",
+        "__defineSetter__",
+        "__lookupGetter__",
+        "__lookupSetter__",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _HttpPostClassProof:
+    class_read: dict[str, Any]
+    class_write: dict[str, Any]
+    proof_nodes: tuple[dict[str, Any], ...] = ()
+    adjunct_keys: tuple[str, ...] = ()
+
+
+def _http_exact_post_class_self_write(
+    candidate: Any,
+    candidate_node_ids: frozenset[int],
+    binding: _Binding,
+    occurrences: tuple[_ExactLexicalOccurrence, ...],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    if not isinstance(candidate, dict):
+        return None
+    if candidate.get("type") == "LogicalExpression":
+        logical = candidate
+        assignment = logical.get("right")
+        fallback = assignment.get("right") if isinstance(assignment, dict) else None
+    elif candidate.get("type") == "AssignmentExpression":
+        assignment = candidate
+        logical = assignment.get("right")
+        fallback = logical.get("right") if isinstance(logical, dict) else None
+    else:
+        return None
+    read = logical.get("left") if isinstance(logical, dict) else None
+    write = assignment.get("left") if isinstance(assignment, dict) else None
+    write_is_exact = isinstance(write, dict) and any(
+        occurrence is write and kind == "write"
+        for occurrence, kind in occurrences
+    )
+    candidate_occurrence_ids = candidate_node_ids & {
+        id(occurrence) for occurrence, _kind in occurrences
+    }
+    if (
+        not isinstance(assignment, dict)
+        or assignment.get("type") != "AssignmentExpression"
+        or assignment.get("operator") != "="
+        or not isinstance(logical, dict)
+        or logical.get("type") != "LogicalExpression"
+        or logical.get("operator") != "||"
+        or not _http_binding_reference(read, binding, analyzer)
+        or not write_is_exact
+        or not isinstance(fallback, dict)
+        or candidate_occurrence_ids != {id(read), id(write)}
+    ):
+        return None
+    return read, write
+
+
+def _http_bounded_post_class_sequence_nodes(
+    expressions: list[Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[frozenset[int], ...]:
+    if not (1 <= len(expressions) <= MAX_HTTP_CLASS_POST_SEQUENCE_EXPRESSIONS):
+        raise _HttpAuthorityConflict
+    nodes_by_expression: list[set[int]] = [set() for _item in expressions]
+    pending: list[tuple[int, dict[str, Any]]] = []
+    for index, expression in enumerate(expressions):
+        if not isinstance(expression, dict):
+            raise _HttpAuthorityConflict
+        pending.append((index, expression))
+    seen: set[int] = set()
+    while pending:
+        if len(seen) >= MAX_HTTP_CLASS_POST_SEQUENCE_NODES:
+            raise _HttpAuthorityConflict
+        index, node = pending.pop()
+        node_id = id(node)
+        if node_id in seen or not isinstance(node.get("type"), str):
+            raise _HttpAuthorityConflict
+        seen.add(node_id)
+        nodes_by_expression[index].add(node_id)
+        pending.extend(
+            (index, child)
+            for child, _field, _child_index in _http_ast_children(node)
+        )
+    _http_spend(analyzer, max(1, len(seen)))
+    return tuple(frozenset(nodes) for nodes in nodes_by_expression)
+
+
+def _http_adjunct_empty_object(node: Any) -> bool:
+    return (
+        isinstance(node, dict)
+        and node.get("type") == "ObjectExpression"
+        and node.get("properties") == []
+    )
+
+
+def _http_adjunct_factory_binding(
+    identifier: Any,
+    *,
+    class_binding: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> _Binding | None:
+    if not isinstance(identifier, dict) or identifier.get("type") != "Identifier":
+        return None
+    name = identifier.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    binding = analyzer._binding_at(name, identifier)
+    if analyzer.work_exhausted:
+        raise _HttpAuthorityBudgetExhausted
+    factory_id = analyzer._execution_owner(class_binding.node)
+    records = analyzer.bindings.get((factory_id, name), ())
+    declaration = (
+        analyzer._binding_declaration_identifier(binding)
+        if isinstance(binding, _Binding)
+        else None
+    )
+    if (
+        not isinstance(binding, _Binding)
+        or binding.kind != "variable"
+        or binding.scope_id != factory_id
+        or binding.declaration_kind != "var"
+        or binding.value is not None
+        or binding.node.get("type") != "VariableDeclarator"
+        or binding.node.get("init") is not None
+        or binding.position >= class_binding.position
+        or len(records) != 1
+        or records[0] is not binding
+        or not isinstance(declaration, dict)
+        or declaration.get("type") != "Identifier"
+        or analyzer._execution_owner(binding.node) != factory_id
+    ):
+        return None
+    return binding
+
+
+def _http_adjunct_exact_identifier_write(
+    binding: _Binding,
+    *,
+    node: dict[str, Any],
+    value: dict[str, Any],
+    owner_id: int,
+    conditional: bool,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    writes = tuple(analyzer.writes_by_binding.get(id(binding), ()))
+    _http_spend(analyzer, max(1, len(writes)))
+    return (
+        len(writes) == 1
+        and writes[0].node is node
+        and writes[0].value is value
+        and writes[0].owner_id == owner_id
+        and writes[0].conditional is conditional
+    )
+
+
+def _http_adjunct_member_writes(
+    binding: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[_MemberWrite, ...]:
+    candidates = tuple(analyzer.member_writes.get(binding.name, ()))
+    _http_spend(
+        analyzer,
+        max(1, len(candidates) * (MAX_SEMANTIC_RESOLVE_DEPTH + 2)),
+    )
+    records: list[_MemberWrite] = []
+    for record in candidates:
+        root = analyzer._member_write_root_identifier(record.node)
+        if root is not None and _http_binding_reference(root, binding, analyzer):
+            records.append(record)
+    return tuple(records)
+
+
+def _http_adjunct_arrow_params_are_exact(arrow: dict[str, Any]) -> bool:
+    params = arrow.get("params")
+    if type(params) is not list or len(params) > MAX_HTTP_CLASS_ADJUNCT_ARROW_PARAMS:
+        return False
+    names: set[str] = set()
+    for parameter in params:
+        identifier = (
+            parameter
+            if isinstance(parameter, dict) and parameter.get("type") == "Identifier"
+            else parameter.get("argument")
+            if isinstance(parameter, dict) and parameter.get("type") == "RestElement"
+            else None
+        )
+        name = identifier.get("name") if isinstance(identifier, dict) else None
+        if (
+            not isinstance(identifier, dict)
+            or identifier.get("type") != "Identifier"
+            or not isinstance(name, str)
+            or not name
+            or name in names
+        ):
+            return False
+        names.add(name)
+    return True
+
+
+def _http_adjunct_arrow_is_noninterfering(
+    arrow: Any,
+    *,
+    protected_occurrence_ids: frozenset[int],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    if not isinstance(arrow, dict) or arrow.get("type") != "ArrowFunctionExpression":
+        return False
+    pending = [arrow]
+    seen: set[int] = set()
+    while pending:
+        if len(seen) >= MAX_HTTP_CLASS_ADJUNCT_ARROW_NODES:
+            return False
+        node = pending.pop()
+        node_id = id(node)
+        node_type = node.get("type")
+        if node_id in seen or not isinstance(node_type, str):
+            return False
+        seen.add(node_id)
+        if node_id in protected_occurrence_ids:
+            return False
+        if node_type == "ArrowFunctionExpression":
+            if (
+                node.get("async") is not False
+                or node.get("generator") is not False
+                or not _http_adjunct_arrow_params_are_exact(node)
+            ):
+                return False
+        elif node_type in _FUNCTION_TYPES or node_type in {
+            "ClassDeclaration",
+            "ClassExpression",
+        }:
+            return False
+        if node_type in {"ThisExpression", "Super"}:
+            return False
+        if (
+            node_type == "Identifier"
+            and node.get("name") == "arguments"
+            and analyzer._identifier_is_reference(node)
+        ):
+            return False
+        if node_type == "MetaProperty":
+            meta = node.get("meta")
+            prop = node.get("property")
+            if (
+                isinstance(meta, dict)
+                and meta.get("type") == "Identifier"
+                and meta.get("name") == "new"
+                and isinstance(prop, dict)
+                and prop.get("type") == "Identifier"
+                and prop.get("name") == "target"
+            ):
+                return False
+        if node_type == "CallExpression":
+            callee = node.get("callee")
+            if (
+                isinstance(callee, dict)
+                and callee.get("type") == "Identifier"
+                and callee.get("name") == "eval"
+                and analyzer.binding_by_reference.get(id(callee)) is None
+            ):
+                return False
+        pending.extend(
+            child for child, _field, _child_index in _http_ast_children(node)
+        )
+    _http_spend(analyzer, max(1, len(seen)))
+    return True
+
+
+def _http_adjunct_holder_deferred_member1_read(
+    occurrence: dict[str, Any],
+    *,
+    holder_binding: _Binding,
+    member1_name: str,
+    arrow2: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    member_edge = analyzer._parent_edge(occurrence)
+    member = member_edge.parent if member_edge is not None else None
+    sequence_edge = analyzer._parent_edge(member) if isinstance(member, dict) else None
+    sequence = sequence_edge.parent if sequence_edge is not None else None
+    expressions = sequence.get("expressions") if isinstance(sequence, dict) else None
+    direct_call_edge = (
+        analyzer._parent_edge(sequence) if isinstance(sequence, dict) else None
+    )
+    direct_call = direct_call_edge.parent if direct_call_edge is not None else None
+    direct_arguments = (
+        direct_call.get("arguments") if isinstance(direct_call, dict) else None
+    )
+    direct_argument = (
+        direct_arguments[0]
+        if type(direct_arguments) is list and len(direct_arguments) == 1
+        else None
+    )
+    argument_binding = (
+        analyzer.binding_by_reference.get(id(direct_argument))
+        if isinstance(direct_argument, dict)
+        else None
+    )
+    outer_call_edge = (
+        analyzer._parent_edge(direct_call) if isinstance(direct_call, dict) else None
+    )
+    outer_call = outer_call_edge.parent if outer_call_edge is not None else None
+    outer_arguments = outer_call.get("arguments") if isinstance(outer_call, dict) else None
+    outer_callee = outer_call.get("callee") if isinstance(outer_call, dict) else None
+    outer_argument0 = (
+        outer_arguments[0]
+        if type(outer_arguments) is list and len(outer_arguments) == 2
+        else None
+    )
+    inner_arrow_edge = (
+        analyzer._parent_edge(outer_call) if isinstance(outer_call, dict) else None
+    )
+    inner_arrow = inner_arrow_edge.parent if inner_arrow_edge is not None else None
+    arrow2_edge = (
+        analyzer._parent_edge(inner_arrow) if isinstance(inner_arrow, dict) else None
+    )
+    zero = expressions[0] if type(expressions) is list and len(expressions) == 2 else None
+    return (
+        member_edge is not None
+        and member_edge.field == "object"
+        and isinstance(member, dict)
+        and member.get("type") == "MemberExpression"
+        and member.get("computed") is False
+        and _http_optional_estree_false_or_null(member, "optional")
+        and _http_member_name(member) == member1_name
+        and _http_binding_reference(occurrence, holder_binding, analyzer)
+        and sequence_edge is not None
+        and sequence_edge.field == "expressions"
+        and sequence_edge.index == 1
+        and isinstance(sequence, dict)
+        and sequence.get("type") == "SequenceExpression"
+        and type(expressions) is list
+        and len(expressions) == 2
+        and expressions[1] is member
+        and isinstance(zero, dict)
+        and zero.get("type") == "Literal"
+        and type(zero.get("value")) is int
+        and zero.get("value") == 0
+        and direct_call_edge is not None
+        and direct_call_edge.field == "callee"
+        and isinstance(direct_call, dict)
+        and direct_call.get("type") == "CallExpression"
+        and _http_optional_estree_false_or_null(direct_call, "optional")
+        and type(direct_arguments) is list
+        and len(direct_arguments) == 1
+        and isinstance(direct_argument, dict)
+        and direct_argument.get("type") == "Identifier"
+        and isinstance(argument_binding, _Binding)
+        and argument_binding.kind == "parameter"
+        and outer_call_edge is not None
+        and outer_call_edge.field == "arguments"
+        and outer_call_edge.index == 1
+        and isinstance(outer_call, dict)
+        and outer_call.get("type") == "CallExpression"
+        and _http_optional_estree_false_or_null(outer_call, "optional")
+        and type(outer_arguments) is list
+        and len(outer_arguments) == 2
+        and outer_arguments[1] is direct_call
+        and _http_member_name(outer_callee) is not None
+        and _http_member_name(outer_argument0) is not None
+        and inner_arrow_edge is not None
+        and inner_arrow_edge.field == "body"
+        and isinstance(inner_arrow, dict)
+        and inner_arrow.get("type") == "ArrowFunctionExpression"
+        and arrow2_edge is not None
+        and arrow2_edge.field == "body"
+        and arrow2_edge.parent is arrow2
+        and argument_binding.scope_id in {id(inner_arrow), id(arrow2)}
+    )
+
+
+def _http_post_class_adjunct(
+    class_binding: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> _HttpPostClassProof | None:
+    class_node = class_binding.node
+    block = analyzer._parent(class_node)
+    statements = block.get("body") if isinstance(block, dict) else None
+    if type(statements) is not list:
+        return None
+    indices = [index for index, statement in enumerate(statements) if statement is class_node]
+    if len(indices) != 1 or indices[0] + 1 >= len(statements):
+        return None
+    statement = statements[indices[0] + 1]
+    sequence = statement.get("expression") if isinstance(statement, dict) else None
+    expressions = sequence.get("expressions") if isinstance(sequence, dict) else None
+    if (
+        not isinstance(statement, dict)
+        or statement.get("type") != "ExpressionStatement"
+        or not isinstance(sequence, dict)
+        or sequence.get("type") != "SequenceExpression"
+        or type(expressions) is not list
+        or len(expressions) != 3
+    ):
+        return None
+    nodes_by_expression = _http_bounded_post_class_sequence_nodes(expressions, analyzer)
+    element0, element1, element2 = expressions
+    logical0 = element0.get("right") if isinstance(element0, dict) else None
+    class_read = logical0.get("left") if isinstance(logical0, dict) else None
+    class_assignment = logical0.get("right") if isinstance(logical0, dict) else None
+    class_write = (
+        class_assignment.get("left") if isinstance(class_assignment, dict) else None
+    )
+    class_fallback = (
+        class_assignment.get("right") if isinstance(class_assignment, dict) else None
+    )
+    class_occurrences = _http_occurrences(analyzer, class_binding)
+    element0_left = element0.get("left") if isinstance(element0, dict) else None
+    element0_left_is_class_write = any(
+        occurrence is element0_left and kind == "write"
+        for occurrence, kind in class_occurrences
+    )
+    if element0_left_is_class_write:
+        return None
+    if not _http_binding_reference(class_read, class_binding, analyzer):
+        return None
+    class_write_is_exact = isinstance(class_write, dict) and any(
+        occurrence is class_write and kind == "write"
+        for occurrence, kind in class_occurrences
+    )
+    if (
+        not isinstance(element0, dict)
+        or element0.get("type") != "AssignmentExpression"
+        or element0.get("operator") != "="
+        or not isinstance(element0_left, dict)
+        or element0_left.get("type") != "Identifier"
+        or not isinstance(logical0, dict)
+        or logical0.get("type") != "LogicalExpression"
+        or logical0.get("operator") != "||"
+        or not isinstance(class_assignment, dict)
+        or class_assignment.get("type") != "AssignmentExpression"
+        or class_assignment.get("operator") != "="
+        or not class_write_is_exact
+        or not _http_adjunct_empty_object(class_fallback)
+    ):
+        raise _HttpAuthorityConflict
+    class_occurrence_ids = {
+        id(node) for node, kind in class_occurrences if kind != "nonref"
+    }
+    if (
+        nodes_by_expression[0] & class_occurrence_ids
+        != {id(class_read), id(class_write)}
+        or nodes_by_expression[1] & class_occurrence_ids
+        or nodes_by_expression[2] & class_occurrence_ids
+    ):
+        raise _HttpAuthorityConflict
+
+    alias_binding = _http_adjunct_factory_binding(
+        element0_left,
+        class_binding=class_binding,
+        analyzer=analyzer,
+    )
+    if alias_binding is None or alias_binding is class_binding:
+        raise _HttpAuthorityConflict
+    element1_left = element1.get("left") if isinstance(element1, dict) else None
+    member1_name = _http_member_name(element1_left)
+    holder_assignment = (
+        element1_left.get("object") if isinstance(element1_left, dict) else None
+    )
+    holder_write = (
+        holder_assignment.get("left") if isinstance(holder_assignment, dict) else None
+    )
+    holder_logical = (
+        holder_assignment.get("right") if isinstance(holder_assignment, dict) else None
+    )
+    alias_guard = (
+        holder_logical.get("left") if isinstance(holder_logical, dict) else None
+    )
+    alias_initialize = (
+        holder_logical.get("right") if isinstance(holder_logical, dict) else None
+    )
+    alias_guard_owner = alias_guard.get("object") if isinstance(alias_guard, dict) else None
+    alias_initialize_left = (
+        alias_initialize.get("left") if isinstance(alias_initialize, dict) else None
+    )
+    alias_initialize_owner = (
+        alias_initialize_left.get("object")
+        if isinstance(alias_initialize_left, dict)
+        else None
+    )
+    alias_key = _http_member_name(alias_guard)
+    alias_write_key = _http_member_name(alias_initialize_left)
+    alias_fallback = (
+        alias_initialize.get("right") if isinstance(alias_initialize, dict) else None
+    )
+    arrow1 = element1.get("right") if isinstance(element1, dict) else None
+    if (
+        not isinstance(element1, dict)
+        or element1.get("type") != "AssignmentExpression"
+        or element1.get("operator") != "="
+        or not isinstance(element1_left, dict)
+        or element1_left.get("type") != "MemberExpression"
+        or element1_left.get("computed") is not False
+        or not _http_optional_estree_false_or_null(element1_left, "optional")
+        or not isinstance(member1_name, str)
+        or not isinstance(holder_assignment, dict)
+        or holder_assignment.get("type") != "AssignmentExpression"
+        or holder_assignment.get("operator") != "="
+        or not isinstance(holder_write, dict)
+        or holder_write.get("type") != "Identifier"
+        or not isinstance(holder_logical, dict)
+        or holder_logical.get("type") != "LogicalExpression"
+        or holder_logical.get("operator") != "||"
+        or not isinstance(alias_guard, dict)
+        or alias_guard.get("type") != "MemberExpression"
+        or alias_guard.get("computed") is not False
+        or not _http_optional_estree_false_or_null(alias_guard, "optional")
+        or not isinstance(alias_initialize, dict)
+        or alias_initialize.get("type") != "AssignmentExpression"
+        or alias_initialize.get("operator") != "="
+        or not isinstance(alias_initialize_left, dict)
+        or alias_initialize_left.get("type") != "MemberExpression"
+        or alias_initialize_left.get("computed") is not False
+        or not _http_optional_estree_false_or_null(alias_initialize_left, "optional")
+        or not isinstance(alias_key, str)
+        or alias_write_key != alias_key
+        or not _http_adjunct_empty_object(alias_fallback)
+        or not isinstance(arrow1, dict)
+        or arrow1.get("type") != "ArrowFunctionExpression"
+    ):
+        raise _HttpAuthorityConflict
+    if not _http_binding_reference(alias_guard_owner, alias_binding, analyzer) or not (
+        _http_binding_reference(alias_initialize_owner, alias_binding, analyzer)
+    ):
+        raise _HttpAuthorityConflict
+
+    holder_binding = _http_adjunct_factory_binding(
+        holder_write,
+        class_binding=class_binding,
+        analyzer=analyzer,
+    )
+    element2_left = element2.get("left") if isinstance(element2, dict) else None
+    holder_read = element2_left.get("object") if isinstance(element2_left, dict) else None
+    member2_name = _http_member_name(element2_left)
+    arrow2 = element2.get("right") if isinstance(element2, dict) else None
+    if (
+        holder_binding is None
+        or holder_binding is class_binding
+        or holder_binding is alias_binding
+        or not isinstance(element2, dict)
+        or element2.get("type") != "AssignmentExpression"
+        or element2.get("operator") != "="
+        or not isinstance(element2_left, dict)
+        or element2_left.get("type") != "MemberExpression"
+        or element2_left.get("computed") is not False
+        or not _http_optional_estree_false_or_null(element2_left, "optional")
+        or not _http_binding_reference(holder_read, holder_binding, analyzer)
+        or not isinstance(member2_name, str)
+        or not isinstance(arrow2, dict)
+        or arrow2.get("type") != "ArrowFunctionExpression"
+    ):
+        raise _HttpAuthorityConflict
+
+    keys = (alias_key, member1_name, member2_name)
+    if (
+        len(set(keys)) != 3
+        or any(
+            not key
+            or key in _HTTP_CLASS_ADJUNCT_RESERVED_KEYS
+            or _safe_is_credential_name(key)
+            for key in keys
+        )
+    ):
+        raise _HttpAuthorityConflict
+    alias_occurrences = _http_occurrences(analyzer, alias_binding)
+    holder_occurrences = _http_occurrences(analyzer, holder_binding)
+    alias_declaration = analyzer._binding_declaration_identifier(alias_binding)
+    holder_declaration = analyzer._binding_declaration_identifier(holder_binding)
+    holder_deferred_reads = tuple(
+        node
+        for node, kind in holder_occurrences
+        if kind == "read" and node is not holder_read
+    )
+    if len(holder_deferred_reads) > 1 or (
+        holder_deferred_reads
+        and not _http_adjunct_holder_deferred_member1_read(
+            holder_deferred_reads[0],
+            holder_binding=holder_binding,
+            member1_name=member1_name,
+            arrow2=arrow2,
+            analyzer=analyzer,
+        )
+    ):
+        raise _HttpAuthorityConflict
+    holder_deferred_read = holder_deferred_reads[0] if holder_deferred_reads else None
+    holder_allowed_occurrences = (
+        (holder_declaration, "declaration"),
+        (holder_write, "write"),
+        (holder_read, "read"),
+    ) + (
+        ((holder_deferred_read, "read"),)
+        if holder_deferred_read is not None
+        else ()
+    )
+    if (
+        not isinstance(alias_declaration, dict)
+        or not isinstance(holder_declaration, dict)
+        or not analyzer._lexical_occurrences_equal(
+            alias_occurrences,
+            (
+                (alias_declaration, "declaration"),
+                (element0_left, "write"),
+                (alias_guard_owner, "read"),
+                (alias_initialize_owner, "read"),
+            ),
+        )
+        or not analyzer._lexical_occurrences_equal(
+            holder_occurrences,
+            holder_allowed_occurrences,
+        )
+    ):
+        raise _HttpAuthorityConflict
+    factory_id = analyzer._execution_owner(class_binding.node)
+    if (
+        not _http_adjunct_exact_identifier_write(
+            class_binding,
+            node=class_write,
+            value=class_fallback,
+            owner_id=factory_id,
+            conditional=True,
+            analyzer=analyzer,
+        )
+        or not _http_adjunct_exact_identifier_write(
+            alias_binding,
+            node=element0_left,
+            value=logical0,
+            owner_id=factory_id,
+            conditional=False,
+            analyzer=analyzer,
+        )
+        or not _http_adjunct_exact_identifier_write(
+            holder_binding,
+            node=holder_write,
+            value=holder_logical,
+            owner_id=factory_id,
+            conditional=False,
+            analyzer=analyzer,
+        )
+    ):
+        raise _HttpAuthorityConflict
+
+    alias_member_writes = _http_adjunct_member_writes(alias_binding, analyzer)
+    if (
+        len(alias_member_writes) != 1
+        or alias_member_writes[0].node is not alias_initialize_left
+        or alias_member_writes[0].path != (alias_key,)
+        or alias_member_writes[0].value is not alias_fallback
+        or alias_member_writes[0].owner_id != factory_id
+        or alias_member_writes[0].conditional is not True
+    ):
+        raise _HttpAuthorityConflict
+    holder_member_writes = _http_adjunct_member_writes(holder_binding, analyzer)
+    allowed_holder_member_nodes = {id(element1_left), id(element2_left)}
+    if any(id(record.node) not in allowed_holder_member_nodes for record in holder_member_writes):
+        raise _HttpAuthorityConflict
+    holder_records_by_node = {id(record.node): record for record in holder_member_writes}
+    if len(holder_records_by_node) != len(holder_member_writes):
+        raise _HttpAuthorityConflict
+    indexed_member2 = holder_records_by_node.get(id(element2_left))
+    indexed_member1 = holder_records_by_node.get(id(element1_left))
+    if (
+        indexed_member2 is None
+        or indexed_member2.path != (member2_name,)
+        or indexed_member2.value is not arrow2
+        or indexed_member2.owner_id != factory_id
+        or indexed_member2.conditional is not False
+        or (
+            indexed_member1 is not None
+            and (
+                indexed_member1.path != (member1_name,)
+                or indexed_member1.value is not arrow1
+                or indexed_member1.owner_id != factory_id
+                or indexed_member1.conditional is not False
+            )
+        )
+        or {id(element1_left), *holder_records_by_node} != allowed_holder_member_nodes
+    ):
+        raise _HttpAuthorityConflict
+    factory_effects = tuple(analyzer.effect_nodes_by_owner.get(factory_id, ()))
+    _http_spend(analyzer, max(1, len(factory_effects)))
+    if not any(effect is element1 for effect in factory_effects):
+        raise _HttpAuthorityConflict
+
+    protected_occurrence_ids = frozenset(
+        id(node)
+        for occurrence_set in (
+            class_occurrences,
+            alias_occurrences,
+            holder_occurrences,
+        )
+        for node, kind in occurrence_set
+        if kind != "nonref" and node is not holder_deferred_read
+    )
+    if not _http_adjunct_arrow_is_noninterfering(
+        arrow1,
+        protected_occurrence_ids=protected_occurrence_ids,
+        analyzer=analyzer,
+    ) or not _http_adjunct_arrow_is_noninterfering(
+        arrow2,
+        protected_occurrence_ids=protected_occurrence_ids,
+        analyzer=analyzer,
+    ):
+        raise _HttpAuthorityConflict
+    return _HttpPostClassProof(
+        class_read=class_read,
+        class_write=class_write,
+        proof_nodes=(element0, element1, element2),
+        adjunct_keys=keys,
+    )
+
+
+def _http_post_class_self_write(
+    binding: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    class_node = binding.node
+    block = analyzer._parent(class_node)
+    statements = block.get("body") if isinstance(block, dict) else None
+    if type(statements) is not list:
+        return None
+    indices = [index for index, statement in enumerate(statements) if statement is class_node]
+    if len(indices) != 1 or indices[0] + 1 >= len(statements):
+        return None
+    statement = statements[indices[0] + 1]
+    expression = statement.get("expression") if isinstance(statement, dict) else None
+    if not isinstance(statement, dict) or statement.get("type") != "ExpressionStatement":
+        return None
+    occurrences = _http_occurrences(analyzer, binding)
+    sequence_expressions = (
+        expression.get("expressions")
+        if isinstance(expression, dict) and expression.get("type") == "SequenceExpression"
+        else None
+    )
+    expressions = sequence_expressions if type(sequence_expressions) is list else [expression]
+    nodes_by_expression = _http_bounded_post_class_sequence_nodes(
+        expressions,
+        analyzer,
+    )
+    matches: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    for index, candidate in enumerate(expressions):
+        matched = _http_exact_post_class_self_write(
+            candidate,
+            nodes_by_expression[index],
+            binding,
+            occurrences,
+            analyzer,
+        )
+        if matched is not None:
+            matches.append((index, *matched))
+    occurrence_ids = {id(occurrence) for occurrence, _kind in occurrences}
+    if len(matches) != 1:
+        if any(nodes & occurrence_ids for nodes in nodes_by_expression):
+            raise _HttpAuthorityConflict
+        return None
+    match_index, read, write = matches[0]
+    if nodes_by_expression[match_index] & occurrence_ids != {id(read), id(write)}:
+        raise _HttpAuthorityConflict
+    if any(
+        index != match_index and nodes & occurrence_ids
+        for index, nodes in enumerate(nodes_by_expression)
+    ):
+        raise _HttpAuthorityConflict
+    return read, write
+
+
+def _http_post_class_proof(
+    binding: _Binding,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> _HttpPostClassProof | None:
+    adjunct = _http_post_class_adjunct(binding, analyzer)
+    if adjunct is not None:
+        return adjunct
+    self_write = _http_post_class_self_write(binding, analyzer)
+    if self_write is None:
+        return None
+    class_read, class_write = self_write
+    return _HttpPostClassProof(class_read=class_read, class_write=class_write)
+
+
+def _http_extra_class_read_is_static_internal_call(
+    occurrence: dict[str, Any],
+    *,
+    methods: dict[tuple[bool, str], tuple[dict[str, Any], dict[str, Any]]],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    static_method_by_owner = {
+        id(function): element
+        for (static, _name), (element, function) in methods.items()
+        if static
+        and element.get("kind") == "method"
+        and element.get("computed") is False
+        and element.get("static") is True
+        and element.get("value") is function
+    }
+    if analyzer._execution_owner(occurrence) not in static_method_by_owner:
+        return False
+    edge = analyzer._parent_edge(occurrence)
+    if edge is None:
+        return False
+    parent = edge.parent
+    if (
+        parent.get("type") == "NewExpression"
+        and edge.field == "callee"
+        and _http_optional_estree_false_or_null(parent, "optional")
+    ):
+        return True
+    if (
+        parent.get("type") != "MemberExpression"
+        or edge.field != "object"
+        or parent.get("computed") is not False
+        or not _http_optional_estree_false_or_null(parent, "optional")
+    ):
+        return False
+    member_name = _http_member_name(parent)
+    if member_name is None or (True, member_name) not in methods:
+        return False
+    call_edge = analyzer._parent_edge(parent)
+    call = call_edge.parent if call_edge is not None else None
+    return (
+        call_edge is not None
+        and call_edge.field == "callee"
+        and isinstance(call, dict)
+        and call.get("type") == "CallExpression"
+        and _http_optional_estree_false_or_null(call, "optional")
+    )
+
+
+MAX_HTTP_INTERNAL_DISPATCH_DIAGNOSTIC_NODES = 16
+
+
+def _http_exact_direct_this_member(node: Any, name: str) -> bool:
+    return bool(
+        isinstance(node, dict)
+        and node.get("type") == "MemberExpression"
+        and node.get("computed") is False
+        and _http_optional_estree_false_or_null(node, "optional")
+        and _http_member_name(node) == name
+        and isinstance(node.get("object"), dict)
+        and node["object"].get("type") == "ThisExpression"
+    )
+
+
+def _http_internal_dispatch_error_diagnostic(
+    node: Any,
+    *,
+    slot_name: str,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    _http_spend(analyzer, MAX_HTTP_INTERNAL_DISPATCH_DIAGNOSTIC_NODES)
+    pending = [node]
+    seen: set[int] = set()
+    string_literals = 0
+    slot_reads = 0
+    while pending:
+        if len(seen) >= MAX_HTTP_INTERNAL_DISPATCH_DIAGNOSTIC_NODES:
+            return False
+        current = pending.pop()
+        if not isinstance(current, dict) or id(current) in seen:
+            return False
+        seen.add(id(current))
+        if _http_exact_direct_this_member(current, slot_name):
+            slot_reads += 1
+            continue
+        if current.get("type") == "Literal":
+            value = current.get("value")
+            if type(value) is not str or not value:
+                return False
+            string_literals += 1
+            continue
+        if current.get("type") != "BinaryExpression" or current.get("operator") != "+":
+            return False
+        left = current.get("left")
+        right = current.get("right")
+        if not isinstance(left, dict) or not isinstance(right, dict):
+            return False
+        pending.extend((right, left))
+    return string_literals >= 1 and slot_reads == 1
+
+
+def _http_extra_class_read_is_internal_instance_dispatch(
+    occurrence: dict[str, Any],
+    *,
+    class_binding: _Binding,
+    methods: dict[tuple[bool, str], tuple[dict[str, Any], dict[str, Any]]],
+    normalizer_name: str,
+    normalizer_record: tuple[dict[str, Any], dict[str, Any]],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    _http_spend(analyzer, 64)
+    class_node = class_binding.node
+    class_body = class_node.get("body") if isinstance(class_node, dict) else None
+    elements = class_body.get("body") if isinstance(class_body, dict) else None
+    target_record = methods.get((True, normalizer_name))
+    dispatch_record = methods.get((False, normalizer_name))
+    owner_element = (
+        elements[10] if type(elements) is list and len(elements) == 27 else None
+    )
+    owner_function = (
+        owner_element.get("value") if isinstance(owner_element, dict) else None
+    )
+    owner_name = _safe_property_name(
+        owner_element.get("key") if isinstance(owner_element, dict) else None
+    )
+    owner_record = methods.get((False, owner_name or ""))
+    target_element = target_record[0] if target_record is not None else None
+    target_function = target_record[1] if target_record is not None else None
+    dispatch_element = dispatch_record[0] if dispatch_record is not None else None
+    dispatch_function = dispatch_record[1] if dispatch_record is not None else None
+    if (
+        class_binding.kind != "class"
+        or not isinstance(class_node, dict)
+        or class_node.get("type") != "ClassDeclaration"
+        or not isinstance(class_body, dict)
+        or class_body.get("type") != "ClassBody"
+        or type(elements) is not list
+        or len(elements) != 27
+        or target_record is not normalizer_record
+        or not isinstance(normalizer_name, str)
+        or not normalizer_name
+        or target_element is not elements[1]
+        or not isinstance(target_element, dict)
+        or target_element.get("type") != "MethodDefinition"
+        or target_element.get("computed") is not False
+        or target_element.get("static") is not True
+        or target_element.get("kind") != "method"
+        or target_element.get("value") is not target_function
+        or not isinstance(target_function, dict)
+        or target_function.get("type") != "FunctionExpression"
+        or dispatch_record is None
+        or dispatch_element is not elements[13]
+        or not isinstance(dispatch_element, dict)
+        or dispatch_element.get("type") != "MethodDefinition"
+        or dispatch_element.get("computed") is not False
+        or dispatch_element.get("static") is not False
+        or dispatch_element.get("kind") != "method"
+        or dispatch_element.get("value") is not dispatch_function
+        or not isinstance(dispatch_function, dict)
+        or dispatch_function.get("type") != "FunctionExpression"
+        or owner_record is None
+        or owner_record[0] is not owner_element
+        or owner_record[1] is not owner_function
+        or not isinstance(owner_element, dict)
+        or owner_element.get("type") != "MethodDefinition"
+        or owner_element.get("computed") is not False
+        or owner_element.get("static") is not False
+        or owner_element.get("kind") != "method"
+        or owner_element.get("value") is not owner_function
+        or not isinstance(owner_name, str)
+        or not owner_name
+        or owner_name == normalizer_name
+        or not isinstance(owner_function, dict)
+        or owner_function.get("type") != "FunctionExpression"
+        or owner_function.get("id") is not None
+        or not _http_optional_estree_false_or_null(owner_function, "async")
+        or not _http_optional_estree_false_or_null(owner_function, "generator")
+        or id(owner_function) in analyzer.dynamic_scope_hazard_owners
+        or dispatch_function.get("id") is not None
+        or not _http_optional_estree_false_or_null(dispatch_function, "async")
+        or not _http_optional_estree_false_or_null(dispatch_function, "generator")
+        or id(dispatch_function) in analyzer.dynamic_scope_hazard_owners
+    ):
+        return False
+
+    owner_rest = _http_rest_binding(owner_function, analyzer)
+    owner_body = owner_function.get("body")
+    owner_statements = owner_body.get("body") if isinstance(owner_body, dict) else None
+    guard = owner_statements[0] if type(owner_statements) is list and len(owner_statements) == 2 else None
+    owner_return = owner_statements[1] if type(owner_statements) is list and len(owner_statements) == 2 else None
+    guard_test = guard.get("test") if isinstance(guard, dict) else None
+    expected_literal = guard_test.get("left") if isinstance(guard_test, dict) else None
+    guarded_slot = guard_test.get("right") if isinstance(guard_test, dict) else None
+    slot_name = _http_member_name(guarded_slot)
+    throw_statement = guard.get("consequent") if isinstance(guard, dict) else None
+    error = throw_statement.get("argument") if isinstance(throw_statement, dict) else None
+    error_callee = error.get("callee") if isinstance(error, dict) else None
+    error_arguments = error.get("arguments") if isinstance(error, dict) else None
+    error_writes = tuple(analyzer.identifier_writes.get("Error", ()))
+    _http_spend(analyzer, max(1, len(error_writes)))
+    owner_result = owner_return.get("argument") if isinstance(owner_return, dict) else None
+    owner_callee = owner_result.get("callee") if isinstance(owner_result, dict) else None
+    owner_arguments = owner_result.get("arguments") if isinstance(owner_result, dict) else None
+    owner_target_call = owner_arguments[0] if type(owner_arguments) is list and len(owner_arguments) == 1 else None
+    owner_target_callee = owner_target_call.get("callee") if isinstance(owner_target_call, dict) else None
+    owner_class_reference = owner_target_callee.get("object") if isinstance(owner_target_callee, dict) else None
+    owner_target_arguments = owner_target_call.get("arguments") if isinstance(owner_target_call, dict) else None
+    owner_spread = owner_target_arguments[0] if type(owner_target_arguments) is list and len(owner_target_arguments) == 1 else None
+    owner_rest_reference = owner_spread.get("argument") if isinstance(owner_spread, dict) else None
+    if (
+        owner_rest is None
+        or not isinstance(owner_body, dict)
+        or owner_body.get("type") != "BlockStatement"
+        or type(owner_statements) is not list
+        or owner_statements != [guard, owner_return]
+        or not isinstance(guard, dict)
+        or guard.get("type") != "IfStatement"
+        or guard.get("alternate") is not None
+        or not isinstance(guard_test, dict)
+        or guard_test.get("type") != "BinaryExpression"
+        or guard_test.get("operator") != "!=="
+        or not isinstance(expected_literal, dict)
+        or expected_literal.get("type") != "Literal"
+        or type(expected_literal.get("value")) is not str
+        or not isinstance(slot_name, str)
+        or not slot_name
+        or not _http_exact_direct_this_member(guarded_slot, slot_name)
+        or not isinstance(throw_statement, dict)
+        or throw_statement.get("type") != "ThrowStatement"
+        or not isinstance(error, dict)
+        or error.get("type") != "NewExpression"
+        or not _http_optional_estree_false_or_null(error, "optional")
+        or _http_identifier_name(error_callee) != "Error"
+        or analyzer.binding_by_reference.get(id(error_callee)) is not None
+        or analyzer._binding_at("Error", error_callee) is not None
+        or error_writes
+        or analyzer._execution_owner(error) != id(owner_function)
+        or type(error_arguments) is not list
+        or len(error_arguments) != 1
+        or not _http_internal_dispatch_error_diagnostic(error_arguments[0], slot_name=slot_name, analyzer=analyzer)
+        or not isinstance(owner_return, dict)
+        or owner_return.get("type") != "ReturnStatement"
+        or not isinstance(owner_result, dict)
+        or owner_result.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(owner_result, "optional")
+        or not isinstance(owner_callee, dict)
+        or owner_callee.get("type") != "MemberExpression"
+        or owner_callee.get("computed") is not False
+        or not _http_optional_estree_false_or_null(owner_callee, "optional")
+        or _http_member_name(owner_callee) != normalizer_name
+        or not isinstance(owner_callee.get("object"), dict)
+        or owner_callee["object"].get("type") != "ThisExpression"
+        or type(owner_arguments) is not list
+        or owner_arguments != [owner_target_call]
+        or not isinstance(owner_target_call, dict)
+        or owner_target_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(owner_target_call, "optional")
+        or not isinstance(owner_target_callee, dict)
+        or owner_target_callee.get("type") != "MemberExpression"
+        or owner_target_callee.get("computed") is not False
+        or not _http_optional_estree_false_or_null(owner_target_callee, "optional")
+        or _http_member_name(owner_target_callee) != normalizer_name
+        or not _http_binding_reference(owner_class_reference, class_binding, analyzer)
+        or not isinstance(owner_spread, dict)
+        or owner_spread.get("type") != "SpreadElement"
+        or not _http_binding_reference(owner_rest_reference, owner_rest, analyzer)
+        or not _http_validate_exact_binding_reads(owner_rest, {id(owner_rest_reference)}, analyzer)
+    ):
+        return False
+
+    dispatch_params = dispatch_function.get("params")
+    dispatch_parameter = dispatch_params[0] if type(dispatch_params) is list and len(dispatch_params) == 1 else None
+    dispatch_binding = analyzer.bindings_by_declaration.get(id(dispatch_parameter)) if isinstance(dispatch_parameter, dict) else None
+    dispatch_result = _http_single_function_result(dispatch_function)
+    dispatch_expressions = dispatch_result.get("expressions") if isinstance(dispatch_result, dict) else None
+    assignment = dispatch_expressions[0] if type(dispatch_expressions) is list and len(dispatch_expressions) == 2 else None
+    assignment_left = assignment.get("left") if isinstance(assignment, dict) else None
+    dispatch_call = assignment.get("right") if isinstance(assignment, dict) else None
+    dispatch_callee = dispatch_call.get("callee") if isinstance(dispatch_call, dict) else None
+    dispatch_class_reference = dispatch_callee.get("object") if isinstance(dispatch_callee, dict) else None
+    dispatch_arguments = dispatch_call.get("arguments") if isinstance(dispatch_call, dict) else None
+    existing_slot = dispatch_arguments[0] if type(dispatch_arguments) is list and len(dispatch_arguments) == 2 else None
+    dispatch_parameter_reference = dispatch_arguments[1] if type(dispatch_arguments) is list and len(dispatch_arguments) == 2 else None
+    if (
+        type(dispatch_params) is not list
+        or len(dispatch_params) != 1
+        or not isinstance(dispatch_parameter, dict)
+        or dispatch_parameter.get("type") != "Identifier"
+        or not isinstance(dispatch_binding, _Binding)
+        or dispatch_binding.kind != "parameter"
+        or dispatch_binding.scope_id != id(dispatch_function)
+        or not isinstance(dispatch_result, dict)
+        or dispatch_result.get("type") != "SequenceExpression"
+        or type(dispatch_expressions) is not list
+        or len(dispatch_expressions) != 2
+        or not isinstance(assignment, dict)
+        or assignment.get("type") != "AssignmentExpression"
+        or assignment.get("operator") != "="
+        or not _http_exact_direct_this_member(assignment_left, slot_name)
+        or not isinstance(dispatch_call, dict)
+        or dispatch_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(dispatch_call, "optional")
+        or not isinstance(dispatch_callee, dict)
+        or dispatch_callee.get("type") != "MemberExpression"
+        or dispatch_callee.get("computed") is not False
+        or not _http_optional_estree_false_or_null(dispatch_callee, "optional")
+        or _http_member_name(dispatch_callee) != normalizer_name
+        or not _http_binding_reference(dispatch_class_reference, class_binding, analyzer)
+        or type(dispatch_arguments) is not list
+        or len(dispatch_arguments) != 2
+        or not _http_exact_direct_this_member(existing_slot, slot_name)
+        or not _http_binding_reference(dispatch_parameter_reference, dispatch_binding, analyzer)
+        or not isinstance(dispatch_expressions[1], dict)
+        or dispatch_expressions[1].get("type") != "ThisExpression"
+        or not _http_validate_exact_binding_reads(dispatch_binding, {id(dispatch_parameter_reference)}, analyzer)
+    ):
+        return False
+
+    occurrences = _http_occurrences(analyzer, class_binding)
+    _http_spend(analyzer, max(1, len(occurrences) * 2))
+    for function, expected_reference in (
+        (owner_function, owner_class_reference),
+        (dispatch_function, dispatch_class_reference),
+    ):
+        function_range = analyzer._node_source_range(function)
+        if function_range is None:
+            return False
+        contained: list[_ExactLexicalOccurrence] = []
+        for node, kind in occurrences:
+            node_range = analyzer._node_source_range(node)
+            if node_range is None:
+                return False
+            if function_range[0] <= node_range[0] < node_range[1] <= function_range[1]:
+                contained.append((node, kind))
+        if len(contained) != 1 or contained[0] != (expected_reference, "read"):
+            return False
+    return (
+        occurrence is owner_class_reference or occurrence is dispatch_class_reference
+    ) and _http_binding_reference(occurrence, class_binding, analyzer)
+
+MAX_HTTP_ENCODED_SELF_NORMALIZATION_NODES = 20
+
+
+def _http_extra_class_read_is_encoded_self_normalization(
+    occurrence: dict[str, Any],
+    *,
+    class_binding: _Binding,
+    methods: dict[tuple[bool, str], tuple[dict[str, Any], dict[str, Any]]],
+    normalizer_name: str,
+    normalizer_record: tuple[dict[str, Any], dict[str, Any]],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    _http_spend(analyzer, 48)
+    class_node = class_binding.node
+    class_body = class_node.get("body") if isinstance(class_node, dict) else None
+    elements = class_body.get("body") if isinstance(class_body, dict) else None
+    owner_element = (
+        elements[14] if type(elements) is list and len(elements) == 27 else None
+    )
+    owner_function = (
+        owner_element.get("value") if isinstance(owner_element, dict) else None
+    )
+    owner_name = _safe_property_name(
+        owner_element.get("key") if isinstance(owner_element, dict) else None
+    )
+    owner_record = methods.get((False, owner_name or ""))
+    dispatch_record = methods.get((False, normalizer_name))
+    dispatch_element = dispatch_record[0] if dispatch_record is not None else None
+    dispatch_function = dispatch_record[1] if dispatch_record is not None else None
+    if (
+        class_binding.kind != "class"
+        or not isinstance(class_node, dict)
+        or class_node.get("type") != "ClassDeclaration"
+        or not isinstance(class_body, dict)
+        or class_body.get("type") != "ClassBody"
+        or type(elements) is not list
+        or len(elements) != 27
+        or methods.get((True, normalizer_name)) is not normalizer_record
+        or normalizer_record[0] is not elements[1]
+        or owner_record is None
+        or owner_record[0] is not owner_element
+        or owner_record[1] is not owner_function
+        or not isinstance(owner_element, dict)
+        or owner_element.get("type") != "MethodDefinition"
+        or owner_element.get("computed") is not False
+        or owner_element.get("static") is not False
+        or owner_element.get("kind") != "method"
+        or owner_element.get("value") is not owner_function
+        or not isinstance(owner_name, str)
+        or not owner_name
+        or owner_name == normalizer_name
+        or methods.get((True, owner_name)) is not None
+        or not isinstance(owner_function, dict)
+        or owner_function.get("type") != "FunctionExpression"
+        or owner_function.get("id") is not None
+        or not _http_optional_estree_false_or_null(owner_function, "async")
+        or not _http_optional_estree_false_or_null(owner_function, "generator")
+        or id(owner_function) in analyzer.dynamic_scope_hazard_owners
+        or analyzer._execution_owner(occurrence) != id(owner_function)
+        or not _http_binding_reference(occurrence, class_binding, analyzer)
+        or dispatch_record is None
+        or dispatch_element is not elements[13]
+        or not isinstance(dispatch_function, dict)
+    ):
+        return False
+
+    dispatch_result = _http_single_function_result(dispatch_function)
+    dispatch_expressions = (
+        dispatch_result.get("expressions")
+        if isinstance(dispatch_result, dict)
+        else None
+    )
+    dispatch_assignment = (
+        dispatch_expressions[0]
+        if type(dispatch_expressions) is list and len(dispatch_expressions) == 2
+        else None
+    )
+    dispatch_left = (
+        dispatch_assignment.get("left")
+        if isinstance(dispatch_assignment, dict)
+        else None
+    )
+    slot_name = _http_member_name(dispatch_left)
+    dispatch_call = (
+        dispatch_assignment.get("right")
+        if isinstance(dispatch_assignment, dict)
+        else None
+    )
+    dispatch_callee = (
+        dispatch_call.get("callee") if isinstance(dispatch_call, dict) else None
+    )
+    dispatch_class_reference = (
+        dispatch_callee.get("object")
+        if isinstance(dispatch_callee, dict)
+        else None
+    )
+    if (
+        not isinstance(slot_name, str)
+        or not slot_name
+        or owner_name == slot_name
+        or not _http_extra_class_read_is_internal_instance_dispatch(
+            dispatch_class_reference,
+            class_binding=class_binding,
+            methods=methods,
+            normalizer_name=normalizer_name,
+            normalizer_record=normalizer_record,
+            analyzer=analyzer,
+        )
+    ):
+        return False
+
+    params = owner_function.get("params")
+    parameter = params[0] if type(params) is list and len(params) == 1 else None
+    parameter_binding = (
+        analyzer.bindings_by_declaration.get(id(parameter))
+        if isinstance(parameter, dict)
+        else None
+    )
+    result = _http_single_function_result(owner_function)
+    expressions = result.get("expressions") if isinstance(result, dict) else None
+    assignment = (
+        expressions[0]
+        if type(expressions) is list and len(expressions) == 2
+        else None
+    )
+    assignment_left = assignment.get("left") if isinstance(assignment, dict) else None
+    normalizer_call = assignment.get("right") if isinstance(assignment, dict) else None
+    normalizer_callee = (
+        normalizer_call.get("callee")
+        if isinstance(normalizer_call, dict)
+        else None
+    )
+    class_reference = (
+        normalizer_callee.get("object")
+        if isinstance(normalizer_callee, dict)
+        else None
+    )
+    normalizer_arguments = (
+        normalizer_call.get("arguments")
+        if isinstance(normalizer_call, dict)
+        else None
+    )
+    existing_slot = (
+        normalizer_arguments[0]
+        if type(normalizer_arguments) is list and len(normalizer_arguments) == 2
+        else None
+    )
+    encoder_call = (
+        normalizer_arguments[1]
+        if type(normalizer_arguments) is list and len(normalizer_arguments) == 2
+        else None
+    )
+    encoder_callee = (
+        encoder_call.get("callee") if isinstance(encoder_call, dict) else None
+    )
+    encoder_arguments = (
+        encoder_call.get("arguments") if isinstance(encoder_call, dict) else None
+    )
+    parameter_reference = (
+        encoder_arguments[0]
+        if type(encoder_arguments) is list and len(encoder_arguments) == 1
+        else None
+    )
+    encoder_writes = tuple(analyzer.identifier_writes.get("encodeURIComponent", ()))
+    _http_spend(analyzer, max(1, len(encoder_writes)))
+    if (
+        type(params) is not list
+        or len(params) != 1
+        or not isinstance(parameter, dict)
+        or parameter.get("type") != "Identifier"
+        or not isinstance(parameter_binding, _Binding)
+        or parameter_binding.kind != "parameter"
+        or parameter_binding.scope_id != id(owner_function)
+        or len(
+            analyzer.bindings.get(
+                (id(owner_function), parameter_binding.name),
+                (),
+            )
+        )
+        != 1
+        or not isinstance(result, dict)
+        or result.get("type") != "SequenceExpression"
+        or type(expressions) is not list
+        or len(expressions) != 2
+        or not isinstance(assignment, dict)
+        or assignment.get("type") != "AssignmentExpression"
+        or assignment.get("operator") != "="
+        or not _http_exact_direct_this_member(assignment_left, slot_name)
+        or not isinstance(normalizer_call, dict)
+        or normalizer_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(normalizer_call, "optional")
+        or not isinstance(normalizer_callee, dict)
+        or normalizer_callee.get("type") != "MemberExpression"
+        or normalizer_callee.get("computed") is not False
+        or not _http_optional_estree_false_or_null(normalizer_callee, "optional")
+        or _http_member_name(normalizer_callee) != normalizer_name
+        or class_reference is not occurrence
+        or type(normalizer_arguments) is not list
+        or len(normalizer_arguments) != 2
+        or not _http_exact_direct_this_member(existing_slot, slot_name)
+        or not isinstance(encoder_call, dict)
+        or encoder_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(encoder_call, "optional")
+        or _http_identifier_name(encoder_callee) != "encodeURIComponent"
+        or analyzer.binding_by_reference.get(id(encoder_callee)) is not None
+        or analyzer._binding_at("encodeURIComponent", encoder_callee) is not None
+        or encoder_writes
+        or analyzer._execution_owner(encoder_call) != id(owner_function)
+        or type(encoder_arguments) is not list
+        or len(encoder_arguments) != 1
+        or not _http_binding_reference(
+            parameter_reference,
+            parameter_binding,
+            analyzer,
+        )
+        or not isinstance(expressions[1], dict)
+        or expressions[1].get("type") != "ThisExpression"
+        or not _http_validate_exact_binding_reads(
+            parameter_binding,
+            {id(parameter_reference)},
+            analyzer,
+        )
+    ):
+        return False
+
+    occurrences = _http_occurrences(analyzer, class_binding)
+    function_range = analyzer._node_source_range(owner_function)
+    _http_spend(analyzer, max(1, len(occurrences)))
+    if function_range is None:
+        return False
+    contained: list[_ExactLexicalOccurrence] = []
+    for node, kind in occurrences:
+        node_range = analyzer._node_source_range(node)
+        if node_range is None:
+            return False
+        if function_range[0] <= node_range[0] < node_range[1] <= function_range[1]:
+            contained.append((node, kind))
+    if contained != [(occurrence, "read")]:
+        return False
+
+    _http_spend(analyzer, MAX_HTTP_ENCODED_SELF_NORMALIZATION_NODES)
+    pending = [owner_function]
+    seen: set[int] = set()
+    node_types: list[str] = []
+    while pending:
+        if len(seen) >= MAX_HTTP_ENCODED_SELF_NORMALIZATION_NODES:
+            return False
+        node = pending.pop()
+        if id(node) in seen or not isinstance(node.get("type"), str):
+            return False
+        seen.add(id(node))
+        node_types.append(node["type"])
+        pending.extend(
+            child for child, _field, _index in _http_ast_children(node)
+        )
+    return (
+        len(seen) == MAX_HTTP_ENCODED_SELF_NORMALIZATION_NODES
+        and node_types.count("CallExpression") == 2
+        and node_types.count("AssignmentExpression") == 1
+        and node_types.count("UpdateExpression") == 0
+        and node_types.count("ReturnStatement") == 1
+        and node_types.count("SequenceExpression") == 1
+        and node_types.count("ThisExpression") == 3
+    )
+
+
+def _http_exact_static_padding_wrapper_method(
+    target_name: str,
+    target_record: tuple[dict[str, Any], dict[str, Any]],
+    *,
+    class_binding: _Binding,
+    url_name: str,
+    authoritative_static_names: frozenset[str],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    element, function = target_record
+    rest = _http_rest_binding(function, analyzer)
+    result = _http_single_function_result(function)
+    callee = result.get("callee") if isinstance(result, dict) else None
+    method_arguments = result.get("arguments") if isinstance(result, dict) else None
+    method_literal = (
+        method_arguments[0]
+        if type(method_arguments) is list and len(method_arguments) == 1
+        else None
+    )
+    method_value = (
+        method_literal.get("value") if isinstance(method_literal, dict) else None
+    )
+    url_call = callee.get("object") if isinstance(callee, dict) else None
+    url_callee = url_call.get("callee") if isinstance(url_call, dict) else None
+    class_reference = (
+        url_callee.get("object") if isinstance(url_callee, dict) else None
+    )
+    if (
+        target_name in authoritative_static_names
+        or target_name in _HTTP_CLASS_ADJUNCT_RESERVED_KEYS
+        or _safe_is_credential_name(target_name)
+        or element.get("type") != "MethodDefinition"
+        or element.get("computed") is not False
+        or element.get("static") is not True
+        or element.get("kind") != "method"
+        or element.get("value") is not function
+        or function.get("type") != "FunctionExpression"
+        or function.get("id") is not None
+        or not _http_optional_estree_false_or_null(function, "async")
+        or not _http_optional_estree_false_or_null(function, "generator")
+        or rest is None
+        or not isinstance(result, dict)
+        or result.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(result, "optional")
+        or _http_member_name(callee) != "method"
+        or type(method_arguments) is not list
+        or len(method_arguments) != 1
+        or not isinstance(method_literal, dict)
+        or method_literal.get("type") != "Literal"
+        or type(method_value) is not str
+        or not method_value
+        or len(method_value) > 16
+        or not method_value.isascii()
+        or not method_value.isalpha()
+        or method_value != method_value.upper()
+        or method_value in {verb.value for verb in HttpMethod}
+        or not isinstance(url_call, dict)
+        or url_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(url_call, "optional")
+        or _http_member_name(url_callee) != url_name
+        or not _http_binding_reference(class_reference, class_binding, analyzer)
+    ):
+        return False
+    rest_reference = _http_exact_spread_call(url_call, rest, analyzer)
+    if rest_reference is None or not _http_validate_exact_binding_reads(
+        rest,
+        {id(rest_reference)},
+        analyzer,
+    ):
+        return False
+    function_range = analyzer._node_source_range(function)
+    occurrences = _http_occurrences(analyzer, class_binding)
+    _http_spend(analyzer, max(1, len(occurrences)))
+    if function_range is None:
+        return False
+    contained: list[_ExactLexicalOccurrence] = []
+    for node, kind in occurrences:
+        node_range = analyzer._node_source_range(node)
+        if node_range is None:
+            return False
+        if function_range[0] <= node_range[0] < node_range[1] <= function_range[1]:
+            contained.append((node, kind))
+    return contained == [(class_reference, "read")]
+
+
+def _http_extra_class_read_is_foreign_static_wrapper(
+    occurrence: dict[str, Any],
+    *,
+    class_binding: _Binding,
+    methods: dict[tuple[bool, str], tuple[dict[str, Any], dict[str, Any]]],
+    url_name: str,
+    authoritative_static_names: frozenset[str],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    # Reserve the complete fixed owner-ancestry proof before following parent relations.
+    _http_spend(analyzer, 12)
+    member_edge = analyzer._parent_edge(occurrence)
+    member = member_edge.parent if member_edge is not None else None
+    target_name = _http_member_name(member)
+    target_record = methods.get((True, target_name or ""))
+    target_call_edge = analyzer._parent_edge(member) if isinstance(member, dict) else None
+    target_call = target_call_edge.parent if target_call_edge is not None else None
+    target_arguments = (
+        target_call.get("arguments") if isinstance(target_call, dict) else None
+    )
+    spread = (
+        target_arguments[0]
+        if type(target_arguments) is list and len(target_arguments) == 1
+        else None
+    )
+    spread_argument = spread.get("argument") if isinstance(spread, dict) else None
+    terminal_edge = (
+        analyzer._parent_edge(target_call) if isinstance(target_call, dict) else None
+    )
+    terminal_member = terminal_edge.parent if terminal_edge is not None else None
+    terminal_name = _http_member_name(terminal_member)
+    terminal_record = methods.get((False, terminal_name or ""))
+    terminal_call_edge = (
+        analyzer._parent_edge(terminal_member)
+        if isinstance(terminal_member, dict)
+        else None
+    )
+    terminal_call = terminal_call_edge.parent if terminal_call_edge is not None else None
+    terminal_arguments = (
+        terminal_call.get("arguments") if isinstance(terminal_call, dict) else None
+    )
+    return_edge = (
+        analyzer._parent_edge(terminal_call) if isinstance(terminal_call, dict) else None
+    )
+    return_statement = return_edge.parent if return_edge is not None else None
+    block_edge = (
+        analyzer._parent_edge(return_statement)
+        if isinstance(return_statement, dict)
+        else None
+    )
+    block = block_edge.parent if block_edge is not None else None
+    block_body = block.get("body") if isinstance(block, dict) else None
+    function_edge = analyzer._parent_edge(block) if isinstance(block, dict) else None
+    function = function_edge.parent if function_edge is not None else None
+    params = function.get("params") if isinstance(function, dict) else None
+    rest = params[0] if type(params) is list and len(params) == 1 else None
+    rest_identifier = rest.get("argument") if isinstance(rest, dict) else None
+    method_edge = analyzer._parent_edge(function) if isinstance(function, dict) else None
+    foreign_method = method_edge.parent if method_edge is not None else None
+    foreign_name = _safe_property_name(
+        foreign_method.get("key") if isinstance(foreign_method, dict) else None
+    )
+    body_edge = (
+        analyzer._parent_edge(foreign_method)
+        if isinstance(foreign_method, dict)
+        else None
+    )
+    foreign_body = body_edge.parent if body_edge is not None else None
+    class_edge = (
+        analyzer._parent_edge(foreign_body) if isinstance(foreign_body, dict) else None
+    )
+    foreign_class = class_edge.parent if class_edge is not None else None
+    class_body = class_binding.node.get("body")
+    class_elements = class_body.get("body") if isinstance(class_body, dict) else None
+    core_target = target_name in {"get", "post", "put"}
+    padding_target = bool(
+        not core_target
+        and isinstance(target_name, str)
+        and target_record is not None
+        and terminal_record is not None
+        and type(class_elements) is list
+        and len(class_elements) == 27
+        and terminal_record[0] is class_elements[26]
+        and _http_exact_static_padding_wrapper_method(
+            target_name,
+            target_record,
+            class_binding=class_binding,
+            url_name=url_name,
+            authoritative_static_names=authoritative_static_names,
+            analyzer=analyzer,
+        )
+    )
+    if (
+        member_edge is None
+        or member_edge.field != "object"
+        or not isinstance(member, dict)
+        or member.get("type") != "MemberExpression"
+        or member.get("computed") is not False
+        or not _http_optional_estree_false_or_null(member, "optional")
+        or not (core_target or padding_target)
+        or target_record is None
+        or target_call_edge is None
+        or target_call_edge.field != "callee"
+        or not isinstance(target_call, dict)
+        or target_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(target_call, "optional")
+        or type(target_arguments) is not list
+        or len(target_arguments) != 1
+        or not isinstance(spread, dict)
+        or spread.get("type") != "SpreadElement"
+        or terminal_edge is None
+        or terminal_edge.field != "object"
+        or not isinstance(terminal_member, dict)
+        or terminal_member.get("type") != "MemberExpression"
+        or terminal_member.get("computed") is not False
+        or not _http_optional_estree_false_or_null(terminal_member, "optional")
+        or not isinstance(terminal_name, str)
+        or not terminal_name
+        or terminal_name in {"constructor", "method"}
+        or terminal_record is None
+        or terminal_record[0].get("kind") != "method"
+        or terminal_record[0].get("static") is not False
+        or terminal_call_edge is None
+        or terminal_call_edge.field != "callee"
+        or not isinstance(terminal_call, dict)
+        or terminal_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(terminal_call, "optional")
+        or terminal_arguments != []
+        or return_edge is None
+        or return_edge.field != "argument"
+        or not isinstance(return_statement, dict)
+        or return_statement.get("type") != "ReturnStatement"
+        or return_statement.get("argument") is not terminal_call
+        or block_edge is None
+        or block_edge.field != "body"
+        or block_edge.index != 0
+        or not isinstance(block, dict)
+        or block.get("type") != "BlockStatement"
+        or block_body != [return_statement]
+        or function_edge is None
+        or function_edge.field != "body"
+        or not isinstance(function, dict)
+        or function.get("type") != "FunctionExpression"
+        or function.get("id") is not None
+        or not _http_optional_estree_false_or_null(function, "async")
+        or not _http_optional_estree_false_or_null(function, "generator")
+        or type(params) is not list
+        or len(params) != 1
+        or not isinstance(rest, dict)
+        or rest.get("type") != "RestElement"
+        or not isinstance(rest_identifier, dict)
+        or rest_identifier.get("type") != "Identifier"
+        or method_edge is None
+        or method_edge.field != "value"
+        or not isinstance(foreign_method, dict)
+        or foreign_method.get("type") != "MethodDefinition"
+        or foreign_method.get("computed") is not False
+        or foreign_method.get("static") is not True
+        or foreign_method.get("kind") != "method"
+        or foreign_method.get("value") is not function
+        or foreign_name != target_name
+        or body_edge is None
+        or body_edge.field != "body"
+        or not isinstance(foreign_body, dict)
+        or foreign_body.get("type") != "ClassBody"
+        or class_edge is None
+        or class_edge.field != "body"
+        or not isinstance(foreign_class, dict)
+        or foreign_class.get("type") != "ClassDeclaration"
+        or foreign_class is class_binding.node
+        or foreign_class.get("superClass") is not None
+        or analyzer._execution_owner(occurrence) != id(function)
+        or not _http_binding_reference(occurrence, class_binding, analyzer)
+    ):
+        return False
+
+    rest_binding = analyzer.bindings_by_declaration.get(id(rest_identifier))
+    foreign_binding = analyzer.bindings_by_declaration.get(id(foreign_class))
+    if (
+        not isinstance(rest_binding, _Binding)
+        or rest_binding.kind != "parameter"
+        or rest_binding.scope_id != id(function)
+        or not _http_binding_reference(spread_argument, rest_binding, analyzer)
+        or not _http_validate_exact_binding_reads(
+            rest_binding,
+            {id(spread_argument)},
+            analyzer,
+        )
+        or not isinstance(foreign_binding, _Binding)
+        or foreign_binding.kind != "class"
+        or foreign_binding.node is not foreign_class
+    ):
+        return False
+
+    function_range = analyzer._node_source_range(function)
+    class_occurrences = _http_occurrences(analyzer, class_binding)
+    _http_spend(analyzer, max(1, len(class_occurrences)))
+    if function_range is None:
+        return False
+    contained: list[_ExactLexicalOccurrence] = []
+    for node, kind in class_occurrences:
+        node_range = analyzer._node_source_range(node)
+        if node_range is None:
+            return False
+        if function_range[0] <= node_range[0] < node_range[1] <= function_range[1]:
+            contained.append((node, kind))
+    return contained == [(occurrence, "read")]
+
+
+def _http_extra_class_read_is_adjunct_deferred_call(
+    occurrence: dict[str, Any],
+    *,
+    class_binding: _Binding,
+    adjunct_keys: tuple[str, ...],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    if len(adjunct_keys) != 3:
+        return False
+    # Reserve the complete fixed ancestry proof before following any parent relation.
+    _http_spend(analyzer, 16)
+    alias_key, _member1_key, member2_key = adjunct_keys
+    first_edge = analyzer._parent_edge(occurrence)
+    first_member = first_edge.parent if first_edge is not None else None
+    second_edge = (
+        analyzer._parent_edge(first_member) if isinstance(first_member, dict) else None
+    )
+    second_member = second_edge.parent if second_edge is not None else None
+    call_edge = (
+        analyzer._parent_edge(second_member) if isinstance(second_member, dict) else None
+    )
+    call = call_edge.parent if call_edge is not None else None
+    conditional_edge = analyzer._parent_edge(call) if isinstance(call, dict) else None
+    conditional = conditional_edge.parent if conditional_edge is not None else None
+    property_edge = (
+        analyzer._parent_edge(conditional) if isinstance(conditional, dict) else None
+    )
+    property_node = property_edge.parent if property_edge is not None else None
+    object_edge = (
+        analyzer._parent_edge(property_node) if isinstance(property_node, dict) else None
+    )
+    object_node = object_edge.parent if object_edge is not None else None
+    owner_edge = (
+        analyzer._parent_edge(object_node) if isinstance(object_node, dict) else None
+    )
+    owner = owner_edge.parent if owner_edge is not None else None
+    mapper_edge = analyzer._parent_edge(owner) if isinstance(owner, dict) else None
+    mapper_call = mapper_edge.parent if mapper_edge is not None else None
+    return_edge = (
+        analyzer._parent_edge(mapper_call) if isinstance(mapper_call, dict) else None
+    )
+    return_statement = return_edge.parent if return_edge is not None else None
+    block_edge = (
+        analyzer._parent_edge(return_statement)
+        if isinstance(return_statement, dict)
+        else None
+    )
+    block = block_edge.parent if block_edge is not None else None
+    function_edge = analyzer._parent_edge(block) if isinstance(block, dict) else None
+    deferred_function = function_edge.parent if function_edge is not None else None
+    assignment_edge = (
+        analyzer._parent_edge(deferred_function)
+        if isinstance(deferred_function, dict)
+        else None
+    )
+    assignment = assignment_edge.parent if assignment_edge is not None else None
+
+    call_arguments = call.get("arguments") if isinstance(call, dict) else None
+    conditional_test = (
+        conditional.get("test") if isinstance(conditional, dict) else None
+    )
+    conditional_alternate = (
+        conditional.get("alternate") if isinstance(conditional, dict) else None
+    )
+    properties = object_node.get("properties") if isinstance(object_node, dict) else None
+    spread = properties[0] if type(properties) is list and len(properties) == 2 else None
+    owner_params = owner.get("params") if isinstance(owner, dict) else None
+    owner_parameter = (
+        owner_params[0] if type(owner_params) is list and len(owner_params) == 1 else None
+    )
+    mapper_arguments = (
+        mapper_call.get("arguments") if isinstance(mapper_call, dict) else None
+    )
+    mapper_callee = mapper_call.get("callee") if isinstance(mapper_call, dict) else None
+    mapper_receiver = (
+        mapper_callee.get("object") if isinstance(mapper_callee, dict) else None
+    )
+    mapper_name = _http_member_name(mapper_callee)
+    block_body = block.get("body") if isinstance(block, dict) else None
+    function_params = (
+        deferred_function.get("params") if isinstance(deferred_function, dict) else None
+    )
+    function_parameter = (
+        function_params[0]
+        if type(function_params) is list and len(function_params) == 1
+        else None
+    )
+    assignment_left = assignment.get("left") if isinstance(assignment, dict) else None
+    assignment_owner = (
+        assignment_left.get("object") if isinstance(assignment_left, dict) else None
+    )
+    result_key = _safe_property_name(
+        property_node.get("key") if isinstance(property_node, dict) else None
+    )
+    test_name = _http_member_name(conditional_test)
+    second_argument = (
+        call_arguments[1]
+        if type(call_arguments) is list and len(call_arguments) == 2
+        else None
+    )
+    second_argument_owner = (
+        second_argument.get("object") if isinstance(second_argument, dict) else None
+    )
+    second_argument_name = _http_member_name(second_argument)
+    if (
+        first_edge is None
+        or first_edge.field != "object"
+        or not isinstance(first_member, dict)
+        or first_member.get("type") != "MemberExpression"
+        or first_member.get("computed") is not False
+        or not _http_optional_estree_false_or_null(first_member, "optional")
+        or _http_member_name(first_member) != alias_key
+        or second_edge is None
+        or second_edge.field != "object"
+        or not isinstance(second_member, dict)
+        or second_member.get("type") != "MemberExpression"
+        or second_member.get("computed") is not False
+        or not _http_optional_estree_false_or_null(second_member, "optional")
+        or _http_member_name(second_member) != member2_key
+        or call_edge is None
+        or call_edge.field != "callee"
+        or not isinstance(call, dict)
+        or call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(call, "optional")
+        or type(call_arguments) is not list
+        or len(call_arguments) != 2
+        or conditional_edge is None
+        or conditional_edge.field != "consequent"
+        or not isinstance(conditional, dict)
+        or conditional.get("type") != "ConditionalExpression"
+        or conditional.get("consequent") is not call
+        or property_edge is None
+        or property_edge.field != "value"
+        or not isinstance(property_node, dict)
+        or property_node.get("type") != "Property"
+        or property_node.get("kind") != "init"
+        or property_node.get("computed") is not False
+        or not _http_optional_estree_false_or_null(property_node, "method")
+        or not _http_optional_estree_false_or_null(property_node, "shorthand")
+        or not isinstance(result_key, str)
+        or not result_key
+        or result_key in _HTTP_CLASS_ADJUNCT_RESERVED_KEYS
+        or _safe_is_credential_name(result_key)
+        or object_edge is None
+        or object_edge.field != "properties"
+        or object_edge.index != 1
+        or not isinstance(object_node, dict)
+        or object_node.get("type") != "ObjectExpression"
+        or type(properties) is not list
+        or len(properties) != 2
+        or properties[1] is not property_node
+        or not isinstance(spread, dict)
+        or spread.get("type") != "SpreadElement"
+        or owner_edge is None
+        or owner_edge.field != "body"
+        or not isinstance(owner, dict)
+        or owner.get("type") != "ArrowFunctionExpression"
+        or not _http_optional_estree_false_or_null(owner, "async")
+        or not _http_optional_estree_false_or_null(owner, "generator")
+        or owner.get("expression") is not True
+        or type(owner_params) is not list
+        or len(owner_params) != 1
+        or not isinstance(owner_parameter, dict)
+        or owner_parameter.get("type") != "Identifier"
+        or owner.get("body") is not object_node
+        or mapper_edge is None
+        or mapper_edge.field != "arguments"
+        or mapper_edge.index != 0
+        or not isinstance(mapper_call, dict)
+        or mapper_call.get("type") != "CallExpression"
+        or not _http_optional_estree_false_or_null(mapper_call, "optional")
+        or type(mapper_arguments) is not list
+        or mapper_arguments != [owner]
+        or not isinstance(mapper_callee, dict)
+        or mapper_callee.get("type") != "MemberExpression"
+        or mapper_callee.get("computed") is not False
+        or not _http_optional_estree_false_or_null(mapper_callee, "optional")
+        or not isinstance(mapper_name, str)
+        or not mapper_name
+        or mapper_name in _HTTP_CLASS_ADJUNCT_RESERVED_KEYS
+        or _safe_is_credential_name(mapper_name)
+        or not isinstance(mapper_receiver, dict)
+        or mapper_receiver.get("type") != "Identifier"
+        or not isinstance(analyzer.binding_by_reference.get(id(mapper_receiver)), _Binding)
+        or return_edge is None
+        or return_edge.field != "argument"
+        or not isinstance(return_statement, dict)
+        or return_statement.get("type") != "ReturnStatement"
+        or return_statement.get("argument") is not mapper_call
+        or block_edge is None
+        or block_edge.field != "body"
+        or block_edge.index != 0
+        or not isinstance(block, dict)
+        or block.get("type") != "BlockStatement"
+        or type(block_body) is not list
+        or block_body != [return_statement]
+        or function_edge is None
+        or function_edge.field != "body"
+        or not isinstance(deferred_function, dict)
+        or deferred_function.get("type") != "FunctionExpression"
+        or deferred_function.get("id") is not None
+        or not _http_optional_estree_false_or_null(deferred_function, "async")
+        or not _http_optional_estree_false_or_null(deferred_function, "generator")
+        or type(function_params) is not list
+        or len(function_params) != 1
+        or not isinstance(function_parameter, dict)
+        or function_parameter.get("type") != "Identifier"
+        or deferred_function.get("body") is not block
+        or assignment_edge is None
+        or assignment_edge.field != "right"
+        or not isinstance(assignment, dict)
+        or assignment.get("type") != "AssignmentExpression"
+        or assignment.get("operator") != "="
+        or assignment.get("right") is not deferred_function
+        or not isinstance(assignment_left, dict)
+        or assignment_left.get("type") != "MemberExpression"
+        or assignment_left.get("computed") is not False
+        or not _http_optional_estree_false_or_null(assignment_left, "optional")
+        or _http_member_name(assignment_left) is None
+        or not isinstance(assignment_owner, dict)
+        or assignment_owner.get("type") != "Identifier"
+        or not isinstance(analyzer.binding_by_reference.get(id(assignment_owner)), _Binding)
+        or analyzer._execution_owner(occurrence) != id(owner)
+        or not _http_binding_reference(occurrence, class_binding, analyzer)
+    ):
+        return False
+
+    owner_binding = analyzer.bindings_by_declaration.get(id(owner_parameter))
+    function_binding = analyzer.bindings_by_declaration.get(id(function_parameter))
+    test_owner = (
+        conditional_test.get("object") if isinstance(conditional_test, dict) else None
+    )
+    if (
+        not isinstance(owner_binding, _Binding)
+        or owner_binding.kind != "parameter"
+        or owner_binding.scope_id != id(owner)
+        or not isinstance(function_binding, _Binding)
+        or function_binding.kind != "parameter"
+        or function_binding.scope_id != id(deferred_function)
+        or not isinstance(test_name, str)
+        or not test_name
+        or test_name != second_argument_name
+        or test_name in _HTTP_CLASS_ADJUNCT_RESERVED_KEYS
+        or _safe_is_credential_name(test_name)
+        or not _http_binding_reference(spread.get("argument"), owner_binding, analyzer)
+        or not _http_binding_reference(test_owner, owner_binding, analyzer)
+        or not _http_binding_reference(second_argument_owner, owner_binding, analyzer)
+        or not _http_binding_reference(call_arguments[0], function_binding, analyzer)
+        or not _http_binding_reference(conditional_alternate, function_binding, analyzer)
+        or not _http_validate_exact_binding_reads(
+            owner_binding,
+            {
+                id(spread.get("argument")),
+                id(test_owner),
+                id(second_argument_owner),
+            },
+            analyzer,
+        )
+        or not _http_validate_exact_binding_reads(
+            function_binding,
+            {id(call_arguments[0]), id(conditional_alternate)},
+            analyzer,
+        )
+    ):
+        return False
+
+    deferred_range = analyzer._node_source_range(deferred_function)
+    class_occurrences = _http_occurrences(analyzer, class_binding)
+    _http_spend(analyzer, max(1, len(class_occurrences)))
+    if deferred_range is None:
+        return False
+    contained: list[_ExactLexicalOccurrence] = []
+    for node, kind in class_occurrences:
+        node_range = analyzer._node_source_range(node)
+        if node_range is None:
+            return False
+        if deferred_range[0] <= node_range[0] < node_range[1] <= deferred_range[1]:
+            contained.append((node, kind))
+    return contained == [(occurrence, "read")]
+
+
+def _http_class_fact(
+    exported: _HttpExportedClass,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[tuple[HttpMethod, ...], tuple[dict[str, Any], ...]] | None:
+    binding = exported.class_binding
+    class_node = binding.node
+    body = class_node.get("body")
+    elements = body.get("body") if isinstance(body, dict) else None
+    if (
+        class_node.get("type") != "ClassDeclaration"
+        or class_node.get("superClass") is not None
+        or type(elements) is not list
+        or len(elements) != 27
+    ):
+        return None
+    occurrences = _http_occurrences(analyzer, binding)
+    if analyzer._binding_has_member_write(binding, occurrences):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    post_class = _http_post_class_proof(binding, analyzer)
+    if post_class is None:
+        return None
+    post_class_read = post_class.class_read
+    post_class_write = post_class.class_write
+    class_read_ids = {
+        id(occurrence)
+        for occurrence, kind in occurrences
+        if kind == "read"
+    }
+    getter_reference = exported.getter.get("body")
+    if id(getter_reference) not in class_read_ids:
+        return None
+    if any(
+        kind in {"write", "read_write"} and occurrence is not post_class_write
+        for occurrence, kind in occurrences
+    ):
+        raise _HttpAuthorityConflict
+    methods: dict[tuple[bool, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    seen_names: set[tuple[bool, str]] = set()
+    for element in elements:
+        _http_spend(analyzer)
+        if not isinstance(element, dict):
+            raise _HttpAuthorityConflict
+        if element.get("type") != "MethodDefinition":
+            raise _HttpAuthorityConflict
+        if element.get("computed") is not False:
+            raise _HttpAuthorityConflict
+        name = _safe_property_name(element.get("key"))
+        function = element.get("value")
+        static = element.get("static") is True
+        identity = (static, name or "")
+        if (
+            not isinstance(name, str)
+            or not name
+            or (static and _safe_is_credential_name(name))
+            or not isinstance(function, dict)
+            or function.get("type") != "FunctionExpression"
+            or function.get("async") is True
+            or function.get("generator") is True
+            or element.get("kind") not in {"constructor", "method"}
+            or identity in seen_names
+        ):
+            raise _HttpAuthorityConflict
+        seen_names.add(identity)
+        methods[identity] = (element, function)
+    if set(post_class.adjunct_keys) & {
+        exported.export_name,
+        *(name for _static, name in methods),
+    }:
+        raise _HttpAuthorityConflict
+    constructor = methods.get((False, "constructor"))
+    instance_method = methods.get((False, "method"))
+    if constructor is None or instance_method is None:
+        return None
+    method_slot = _http_constructor_method_slot(constructor[1], analyzer)
+    if method_slot is None or not _http_instance_method_shape(
+        instance_method[1],
+        method_slot=method_slot,
+        analyzer=analyzer,
+    ):
+        return None
+    expected = (
+        ("get", HttpMethod.GET),
+        ("post", HttpMethod.POST),
+        ("put", HttpMethod.PUT),
+    )
+    allowed_class_reads = {id(getter_reference), id(post_class_read)}
+    proof_nodes: list[dict[str, Any]] = [
+        exported.registration,
+        exported.getter,
+        class_node,
+    ]
+    proof_nodes.extend(post_class.proof_nodes)
+    url_names: set[str] = set()
+    for method_name, verb in expected:
+        record = methods.get((True, method_name))
+        if record is None:
+            return None
+        element, function = record
+        wrapper = _http_wrapper_method(function, verb, class_read_ids, analyzer)
+        if wrapper is None:
+            return None
+        url_name, class_references = wrapper
+        url_names.add(url_name)
+        allowed_class_reads.update(class_references)
+        proof_nodes.append(element)
+    if len(url_names) != 1:
+        return None
+    url_name = next(iter(url_names))
+    url_record = methods.get((True, url_name))
+    if url_record is None or url_name in {name for name, _verb in expected}:
+        return None
+    url_element, url_function = url_record
+    url_shape = _http_url_method(url_function, class_read_ids, analyzer)
+    if url_shape is None:
+        return None
+    normalizer_name, url_class_references = url_shape
+    allowed_class_reads.update(url_class_references)
+    normalizer_record = methods.get((True, normalizer_name))
+    if (
+        normalizer_record is None
+        or normalizer_name in {url_name, *(name for name, _verb in expected)}
+    ):
+        return None
+    normalizer_element, normalizer_function = normalizer_record
+    if not _http_normalizer_method(normalizer_function, analyzer):
+        return None
+    proof_nodes.extend((url_element, normalizer_element))
+    _http_spend(
+        analyzer,
+        max(1, len(occurrences) * max(1, len(methods))),
+    )
+    extra_class_reads = [
+        occurrence
+        for occurrence, kind in occurrences
+        if kind == "read" and id(occurrence) not in allowed_class_reads
+    ]
+    for occurrence in extra_class_reads:
+        if not (
+            _http_extra_class_read_is_static_internal_call(
+                occurrence,
+                methods=methods,
+                analyzer=analyzer,
+            )
+            or _http_extra_class_read_is_adjunct_deferred_call(
+                occurrence,
+                class_binding=binding,
+                adjunct_keys=post_class.adjunct_keys,
+                analyzer=analyzer,
+            )
+            or _http_extra_class_read_is_internal_instance_dispatch(
+                occurrence,
+                class_binding=binding,
+                methods=methods,
+                normalizer_name=normalizer_name,
+                normalizer_record=normalizer_record,
+                analyzer=analyzer,
+            )
+            or _http_extra_class_read_is_encoded_self_normalization(
+                occurrence,
+                class_binding=binding,
+                methods=methods,
+                normalizer_name=normalizer_name,
+                normalizer_record=normalizer_record,
+                analyzer=analyzer,
+            )
+            or _http_extra_class_read_is_foreign_static_wrapper(
+                occurrence,
+                class_binding=binding,
+                methods=methods,
+                url_name=url_name,
+                authoritative_static_names=frozenset(
+                    {"get", "post", "put", url_name, normalizer_name}
+                ),
+                analyzer=analyzer,
+            )
+        ):
+            raise _HttpAuthorityConflict
+        allowed_class_reads.add(id(occurrence))
+    if class_read_ids != allowed_class_reads:
+        raise _HttpAuthorityConflict
+    return tuple(verb for _name, verb in expected), tuple(proof_nodes)
+
+
+def _http_authenticated_span(
+    node: dict[str, Any],
+    *,
+    source_file_sha256: str,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> HttpAuthenticatedSpanV1:
+    source_range = analyzer._node_source_range(node)
+    if source_range is None or not (
+        0 <= source_range[0] < source_range[1] <= len(analyzer.source_content)
+    ):
+        raise _HttpAuthorityConflict
+    return HttpAuthenticatedSpanV1(
+        source_file_sha256=source_file_sha256,
+        source_start=source_range[0],
+        source_end=source_range[1],
+        span_ref_sha256=derive_http_span_ref_sha256(
+            source_file_sha256,
+            source_range[0],
+            source_range[1],
+        ),
+    )
+
+
+def _http_join_key(
+    record: _HttpWebpackFactory,
+    export_name: str,
+    *,
+    authority_binding_key: bytes,
+) -> HttpAuthorityJoinKeyV1:
+    return HttpAuthorityJoinKeyV1(
+        realm_sha256=derive_http_realm_sha256(
+            record.realm,
+            authority_binding_key=authority_binding_key,
+        ),
+        module_sha256=derive_http_module_sha256(
+            str(record.module),
+            authority_binding_key=authority_binding_key,
+        ),
+        export_sha256=derive_http_export_sha256(
+            export_name,
+            authority_binding_key=authority_binding_key,
+        ),
+    )
+
+
+def _http_producer_facts(
+    contexts: tuple[_HttpFactoryContext, ...],
+    *,
+    source_file_sha256: str,
+    authority_binding_key: bytes,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[HttpRestProducerFactV1, ...]:
+    facts: list[HttpRestProducerFactV1] = []
+    seen_keys: set[tuple[str, str, str]] = set()
+    for context in contexts:
+        _http_spend(analyzer)
+        for exported in _http_exported_classes(context, analyzer):
+            _http_spend(analyzer)
+            class_fact = _http_class_fact(exported, analyzer)
+            if class_fact is None:
+                continue
+            methods, proof_nodes = class_fact
+            key = _http_join_key(
+                context.record,
+                exported.export_name,
+                authority_binding_key=authority_binding_key,
+            )
+            key_identity = (key.realm_sha256, key.module_sha256, key.export_sha256)
+            if key_identity in seen_keys:
+                raise _HttpAuthorityConflict
+            seen_keys.add(key_identity)
+            proof_spans = tuple(
+                sorted(
+                    {
+                        _http_authenticated_span(
+                            node,
+                            source_file_sha256=source_file_sha256,
+                            analyzer=analyzer,
+                        )
+                        for node in proof_nodes
+                    },
+                    key=lambda span: (
+                        span.source_file_sha256,
+                        span.source_start,
+                        span.source_end,
+                        span.span_ref_sha256,
+                    ),
+                )
+            )
+            if len(facts) >= MAX_SEMANTIC_PUBLIC_FACTS:
+                raise _HttpAuthorityOutputCap
+            facts.append(
+                HttpRestProducerFactV1(
+                    key=key,
+                    methods=methods,
+                    factory_span=_http_authenticated_span(
+                        context.record.factory,
+                        source_file_sha256=source_file_sha256,
+                        analyzer=analyzer,
+                    ),
+                    proof_spans=proof_spans,
+                )
+            )
+    facts.sort(
+        key=lambda fact: (
+            fact.key.realm_sha256,
+            fact.key.module_sha256,
+            fact.key.export_sha256,
+        )
+    )
+    return tuple(facts)
+
+
+def _http_finding_source_range(finding: Finding) -> tuple[int, int] | None:
+    metadata = finding.metadata
+    start = metadata.get("source_start") if type(metadata) is dict else None
+    end = metadata.get("source_end") if type(metadata) is dict else None
+    return (start, end) if type(start) is int and type(end) is int and start < end else None
+
+
+def _http_authenticated_literal_findings(
+    findings: list[Finding],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[dict[int, _PotentialAuthority], tuple[tuple[int, int], ...]]:
+    if len(findings) > MAX_SEMANTIC_PUBLIC_FACTS:
+        raise _HttpAuthorityOutputCap
+    authorities: dict[int, _PotentialAuthority] = {}
+    protected_ranges: set[tuple[int, int]] = set()
+    for finding in findings:
+        _http_spend(analyzer)
+        if type(finding) is not Finding:
+            continue
+        source_range = _http_finding_source_range(finding)
+        if (
+            finding.category is Category.SECRET
+            and finding.value_type != "potential_secret"
+            and finding.evidence.file_hash == analyzer.ir.file_hash
+            and source_range is not None
+        ):
+            protected_ranges.add(source_range)
+        if (
+            finding.category is not Category.SECRET
+            or finding.value_type != "potential_secret"
+            or "entropy" not in set(finding.tags or ())
+        ):
+            continue
+        authority = analyzer._potential_authority(finding)
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        if authority is None or authority.source_node.get("type") != "Literal":
+            continue
+        node_id = id(authority.source_node)
+        if node_id in authorities:
+            raise _HttpAuthorityConflict
+        authorities[node_id] = authority
+    return authorities, tuple(sorted(protected_ranges))
+
+
+def _http_target_like_literal_authorities(
+    authenticated_literals: dict[int, _PotentialAuthority],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> dict[int, _PotentialAuthority]:
+    selected: dict[int, _PotentialAuthority] = {}
+    for node_id, authority in authenticated_literals.items():
+        _http_spend(analyzer)
+        literal = authority.source_node
+        edge = analyzer._parent_edge(literal)
+        call = edge.parent if edge is not None else None
+        arguments = call.get("arguments") if isinstance(call, dict) else None
+        callee = call.get("callee") if isinstance(call, dict) else None
+        export_member = callee.get("object") if isinstance(callee, dict) else None
+        imported_root = (
+            export_member.get("object")
+            if isinstance(export_member, dict)
+            else None
+        )
+        export_name = _http_member_name(export_member)
+        if (
+            id(literal) != node_id
+            or edge is None
+            or not isinstance(call, dict)
+            or call.get("type") != "CallExpression"
+            or edge.field != "arguments"
+            or type(arguments) is not list
+            or len(arguments) != 2
+            or arguments[1] is not literal
+            or not isinstance(arguments[0], dict)
+            or arguments[0].get("type") == "SpreadElement"
+            or not _http_optional_estree_false_or_null(call, "optional")
+            or not isinstance(callee, dict)
+            or callee.get("computed") is not False
+            or not _http_optional_estree_false_or_null(callee, "optional")
+            or _http_member_name(callee) not in {"get", "post", "put"}
+            or not isinstance(export_member, dict)
+            or export_member.get("computed") is not False
+            or not _http_optional_estree_false_or_null(export_member, "optional")
+            or not isinstance(export_name, str)
+            or _safe_is_credential_name(export_name)
+            or _http_identifier_name(imported_root) is None
+        ):
+            continue
+        selected[node_id] = authority
+    return selected
+
+
+def _http_consumer_owning_factory_ids(
+    records: tuple[_HttpWebpackFactory, ...],
+    candidate_factory_ids: frozenset[int],
+    target_literals: dict[int, _PotentialAuthority],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> frozenset[int]:
+    records_by_factory: dict[int, _HttpWebpackFactory] = {}
+    for record in records:
+        _http_spend(analyzer)
+        factory_id = id(record.factory)
+        if factory_id in records_by_factory:
+            raise _HttpAuthorityConflict
+        records_by_factory[factory_id] = record
+    selected: set[int] = set()
+    for authority in target_literals.values():
+        literal = authority.source_node
+        literal_range = analyzer._node_range(literal)
+        if literal_range is None:
+            raise _HttpAuthorityConflict
+        owners: list[int] = []
+        current: dict[str, Any] | None = literal
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            _http_spend(analyzer)
+            current = analyzer._parent(current) if current is not None else None
+            if current is None:
+                break
+            current_id = id(current)
+            if current_id in records_by_factory and current_id in candidate_factory_ids:
+                owners.append(current_id)
+        else:
+            raise _HttpAuthorityConflict
+        if not owners:
+            continue
+        if len(owners) != 1:
+            raise _HttpAuthorityConflict
+        owner_id = owners[0]
+        factory_range = analyzer._node_range(records_by_factory[owner_id].factory)
+        if (
+            factory_range is None
+            or not factory_range[0]
+            <= literal_range[0]
+            < literal_range[1]
+            <= factory_range[1]
+        ):
+            raise _HttpAuthorityConflict
+        selected.add(owner_id)
+    return frozenset(selected)
+
+
+def _http_source_range_is_protected(
+    source_range: tuple[int, int],
+    protected_ranges: tuple[tuple[int, int], ...],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    _http_spend(analyzer, max(1, len(protected_ranges)))
+    return any(
+        max(source_range[0], protected[0]) < min(source_range[1], protected[1])
+        for protected in protected_ranges
+    )
+
+
+def _http_enclosing_method_definition(
+    node: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> dict[str, Any] | None:
+    current: dict[str, Any] | None = node
+    for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+        parent = analyzer._parent(current) if current is not None else None
+        if parent is None:
+            return None
+        if parent.get("type") == "MethodDefinition":
+            return parent
+        current = parent
+    return None
+
+
+def _http_this_member_use_is_call_receiver(
+    member: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    edge = analyzer._parent_edge(member)
+    method_member = edge.parent if edge is not None else None
+    call_edge = (
+        analyzer._parent_edge(method_member)
+        if isinstance(method_member, dict)
+        else None
+    )
+    return bool(
+        edge is not None
+        and isinstance(method_member, dict)
+        and method_member.get("type") == "MemberExpression"
+        and edge.field == "object"
+        and _http_member_name(method_member) is not None
+        and call_edge is not None
+        and call_edge.parent.get("type") == "CallExpression"
+        and call_edge.field == "callee"
+    )
+
+
+def _http_executor_class_shape(
+    method_definition: dict[str, Any],
+    *,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> bool:
+    class_body = analyzer._parent(method_definition)
+    class_node = analyzer._parent(class_body) if isinstance(class_body, dict) else None
+    elements = class_body.get("body") if isinstance(class_body, dict) else None
+    if (
+        not isinstance(class_node, dict)
+        or class_node.get("type") not in {"ClassDeclaration", "ClassExpression"}
+        or type(elements) is not list
+    ):
+        return False
+    constructors = [
+        element
+        for element in elements
+        if isinstance(element, dict)
+        and element.get("type") == "MethodDefinition"
+        and element.get("kind") == "constructor"
+        and element.get("static") is not True
+    ]
+    if len(constructors) != 1:
+        return False
+    constructor_function = constructors[0].get("value")
+    constructor_range = (
+        analyzer._node_range(constructor_function)
+        if isinstance(constructor_function, dict)
+        else None
+    )
+    class_range = analyzer._node_range(class_node)
+    if constructor_range is None or class_range is None:
+        return False
+    ajax_assignments: list[dict[str, Any]] = []
+    ajax_factory_members: list[dict[str, Any]] = []
+    ajax_members: list[dict[str, Any]] = []
+    for node in analyzer.nodes:
+        node_range = analyzer._node_range(node)
+        if (
+            node_range is None
+            or not class_range[0] <= node_range[0] < node_range[1] <= class_range[1]
+        ):
+            continue
+        if (
+            node.get("type") == "MemberExpression"
+            and node.get("computed") is True
+            and isinstance(node.get("object"), dict)
+            and node["object"].get("type") == "ThisExpression"
+        ):
+            return False
+        name = _http_this_member_name(node)
+        if name == "_ajax":
+            ajax_members.append(node)
+            edge = analyzer._parent_edge(node)
+            if (
+                edge is not None
+                and edge.parent.get("type") == "AssignmentExpression"
+                and edge.field == "left"
+            ):
+                ajax_assignments.append(edge.parent)
+            elif not _http_this_member_use_is_call_receiver(node, analyzer):
+                return False
+        elif name == "_ajaxFactory":
+            ajax_factory_members.append(node)
+    if len(ajax_assignments) != 1 or len(ajax_factory_members) != 1:
+        return False
+    assignment = ajax_assignments[0]
+    assignment_range = analyzer._node_range(assignment)
+    right = assignment.get("right")
+    callee = right.get("callee") if isinstance(right, dict) else None
+    arguments = right.get("arguments") if isinstance(right, dict) else None
+    if (
+        assignment.get("operator") != "="
+        or assignment_range is None
+        or not constructor_range[0]
+        <= assignment_range[0]
+        < assignment_range[1]
+        <= constructor_range[1]
+        or not isinstance(right, dict)
+        or right.get("type") != "CallExpression"
+        or callee is not ajax_factory_members[0]
+        or type(arguments) is not list
+        or len(arguments) != 1
+        or not isinstance(arguments[0], dict)
+        or arguments[0].get("type") != "ObjectExpression"
+    ):
+        return False
+    return bool(ajax_members)
+
+
+def _http_external_executor_call(
+    reference: dict[str, Any],
+    *,
+    declarator: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> dict[str, Any] | None:
+    edge = analyzer._parent_edge(reference)
+    call = edge.parent if edge is not None else None
+    if (
+        edge is None
+        or not isinstance(call, dict)
+        or call.get("type") != "CallExpression"
+        or edge.field != "arguments"
+        or edge.index != 0
+        or call.get("optional") not in {None, False}
+    ):
+        return None
+    callee = call.get("callee")
+    name = _http_member_name(callee)
+    receiver = callee.get("object") if isinstance(callee, dict) else None
+    declaration_owner = _http_enclosing_method_definition(declarator, analyzer)
+    call_owner = _http_enclosing_method_definition(call, analyzer)
+    if (
+        name not in {"file", "json"}
+        or _http_this_member_name(receiver) != "_ajax"
+        or declaration_owner is None
+        or declaration_owner is not call_owner
+        or not _http_executor_class_shape(call_owner, analyzer=analyzer)
+    ):
+        return None
+    return call
+
+
+def _http_consumer_disposition(
+    builder_call: dict[str, Any],
+    *,
+    protected: bool,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[HttpConsumerDisposition, dict[str, Any]]:
+    edge = analyzer._parent_edge(builder_call)
+    if edge is not None and edge.parent.get("type") == "MemberExpression" and edge.field == "object":
+        member = edge.parent
+        terminal_edge = analyzer._parent_edge(member)
+        terminal_call = terminal_edge.parent if terminal_edge is not None else None
+        name = _http_member_name(member)
+        if (
+            terminal_edge is not None
+            and isinstance(terminal_call, dict)
+            and terminal_call.get("type") == "CallExpression"
+            and terminal_edge.field == "callee"
+        ):
+            if name == "cookie":
+                return HttpConsumerDisposition.COOKIE_ESCAPE, terminal_call
+            if not protected and name in {"json", "multipartFormData", "queryParam"}:
+                return HttpConsumerDisposition.DIRECT_REQUEST_MEMBER, terminal_call
+            return HttpConsumerDisposition.UNPROVEN_ESCAPE, terminal_call
+    if edge is not None and edge.parent.get("type") == "VariableDeclarator" and edge.field == "init":
+        declarator = edge.parent
+        binding = analyzer.bindings_by_declaration.get(id(declarator))
+        if (
+            isinstance(binding, _Binding)
+            and binding.kind == "variable"
+            and binding.value is builder_call
+            and not analyzer._binding_is_directly_exported(binding)
+            and analyzer._execution_owner(declarator) == analyzer._execution_owner(builder_call)
+        ):
+            occurrences = _http_occurrences(analyzer, binding)
+            reads = [node for node, kind in occurrences if kind == "read"]
+            has_write = bool(
+                analyzer.writes_by_binding.get(id(binding))
+                or any(kind in {"write", "read_write"} for _node, kind in occurrences)
+                or analyzer._binding_has_member_write(binding, occurrences)
+            )
+            if analyzer.work_exhausted:
+                raise _HttpAuthorityBudgetExhausted
+            if not has_write and len(reads) == 1:
+                external = _http_external_executor_call(
+                    reads[0],
+                    declarator=declarator,
+                    analyzer=analyzer,
+                )
+                if external is not None and not protected:
+                    return HttpConsumerDisposition.EXTERNAL_EXECUTOR_ARG0, external
+                read_edge = analyzer._parent_edge(reads[0])
+                read_parent = read_edge.parent if read_edge is not None else None
+                if (
+                    read_edge is not None
+                    and isinstance(read_parent, dict)
+                    and read_parent.get("type") == "CallExpression"
+                    and read_edge.field == "arguments"
+                ):
+                    return HttpConsumerDisposition.CALLBACK_ESCAPE, read_parent
+        return HttpConsumerDisposition.UNPROVEN_ESCAPE, builder_call
+    if (
+        edge is not None
+        and edge.parent.get("type") in {"CallExpression", "NewExpression"}
+        and edge.field == "arguments"
+    ):
+        return HttpConsumerDisposition.CALLBACK_ESCAPE, edge.parent
+    return HttpConsumerDisposition.UNPROVEN_ESCAPE, builder_call
+
+
+def _http_target_root_binding_ids(
+    authenticated_literals: dict[int, _PotentialAuthority],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> frozenset[int]:
+    binding_ids: set[int] = set()
+    for literal_id, authority in authenticated_literals.items():
+        _http_spend(analyzer)
+        literal = authority.source_node
+        if id(literal) != literal_id:
+            raise _HttpAuthorityConflict
+        edge = analyzer._parent_edge(literal)
+        call = edge.parent if edge is not None else None
+        arguments = call.get("arguments") if isinstance(call, dict) else None
+        callee = call.get("callee") if isinstance(call, dict) else None
+        method_name = _http_member_name(callee)
+        export_member = callee.get("object") if isinstance(callee, dict) else None
+        export_name = _http_member_name(export_member)
+        root = export_member.get("object") if isinstance(export_member, dict) else None
+        binding = (
+            analyzer.binding_by_reference.get(id(root))
+            if isinstance(root, dict)
+            else None
+        )
+        if (
+            edge is None
+            or edge.field != "arguments"
+            or edge.index != 1
+            or not isinstance(call, dict)
+            or call.get("type") != "CallExpression"
+            or not _http_optional_estree_false_or_null(call, "optional")
+            or type(arguments) is not list
+            or len(arguments) != 2
+            or arguments[1] is not literal
+            or method_name not in {"get", "post", "put"}
+            or not isinstance(export_name, str)
+            or not export_name
+            or _safe_is_credential_name(export_name)
+            or not isinstance(root, dict)
+            or root.get("type") != "Identifier"
+            or not isinstance(binding, _Binding)
+        ):
+            continue
+        binding_ids.add(id(binding))
+    return frozenset(binding_ids)
+
+
+def _http_root_calls(
+    binding: _Binding,
+    factory: dict[str, Any],
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[tuple[dict[str, Any], str, HttpMethod], ...]:
+    occurrences = _http_occurrences(analyzer, binding)
+    if analyzer.writes_by_binding.get(id(binding)) or analyzer._binding_has_member_write(
+        binding,
+        occurrences,
+    ):
+        if analyzer.work_exhausted:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthorityConflict
+    calls: list[tuple[dict[str, Any], str, HttpMethod]] = []
+    method_by_name = {
+        "get": HttpMethod.GET,
+        "post": HttpMethod.POST,
+        "put": HttpMethod.PUT,
+    }
+
+    def within_factory(node: dict[str, Any]) -> bool:
+        current: dict[str, Any] | None = node
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            if current is factory:
+                return True
+            current = analyzer._parent(current) if current is not None else None
+            if current is None:
+                return False
+        return False
+
+    for occurrence, kind in occurrences:
+        _http_spend(analyzer)
+        if occurrence is analyzer._binding_declaration_identifier(binding):
+            if kind != "declaration":
+                raise _HttpAuthorityConflict
+            continue
+        if kind != "read" or not within_factory(occurrence):
+            raise _HttpAuthorityConflict
+        export_edge = analyzer._parent_edge(occurrence)
+        export_member = export_edge.parent if export_edge is not None else None
+        if (
+            export_edge is None
+            or export_edge.index is not None
+            or not isinstance(export_member, dict)
+            or export_member.get("type") != "MemberExpression"
+            or export_edge.field != "object"
+            or export_member.get("object") is not occurrence
+        ):
+            raise _HttpAuthorityConflict
+        export_name = _http_member_name(export_member)
+        method_edge = analyzer._parent_edge(export_member)
+        method_member = method_edge.parent if method_edge is not None else None
+        if (
+            not isinstance(export_name, str)
+            or _safe_is_credential_name(export_name)
+            or method_edge is None
+            or method_edge.index is not None
+            or not isinstance(method_member, dict)
+            or method_member.get("type") != "MemberExpression"
+            or method_edge.field != "object"
+            or method_member.get("object") is not export_member
+        ):
+            raise _HttpAuthorityConflict
+        method_name = _http_member_name(method_member)
+        call_edge = analyzer._parent_edge(method_member)
+        call = call_edge.parent if call_edge is not None else None
+        if (
+            not isinstance(method_name, str)
+            or not method_name
+            or _safe_is_credential_name(method_name)
+            or call_edge is None
+            or call_edge.index is not None
+            or not isinstance(call, dict)
+            or call.get("type") != "CallExpression"
+            or call_edge.field != "callee"
+            or call.get("callee") is not method_member
+            or not _http_optional_estree_false_or_null(call, "optional")
+        ):
+            raise _HttpAuthorityConflict
+        method = method_by_name.get(method_name)
+        if method is None:
+            continue
+        calls.append((call, export_name, method))
+    return tuple(calls)
+
+
+def _http_consumer_claims(
+    contexts: tuple[_HttpFactoryContext, ...],
+    *,
+    source_file_sha256: str,
+    authenticated_literals: dict[int, _PotentialAuthority],
+    protected_ranges: tuple[tuple[int, int], ...],
+    authority_binding_key: bytes,
+    analyzer: _SemanticEvidenceAnalyzer,
+) -> tuple[HttpRestConsumerClaimV1, ...]:
+    claims: list[HttpRestConsumerClaimV1] = []
+    seen_claims: set[tuple[str, str, str, str, int, int]] = set()
+    target_root_binding_ids = _http_target_root_binding_ids(
+        authenticated_literals,
+        analyzer,
+    )
+    for context in contexts:
+        factory = context.record.factory
+        for binding in analyzer.bindings_by_declaration.values():
+            _http_spend(analyzer)
+            if id(binding) not in target_root_binding_ids:
+                continue
+            initializer = binding.value
+            if (
+                binding.kind != "variable"
+                or binding.declaration_kind != "var"
+                or binding.scope_id != id(factory)
+                or analyzer._execution_owner(binding.node) != id(factory)
+                or not isinstance(initializer, dict)
+                or initializer.get("type") != "CallExpression"
+                or not _http_binding_reference(
+                    initializer.get("callee"),
+                    context.loader_binding,
+                    analyzer,
+                )
+            ):
+                continue
+            arguments = initializer.get("arguments")
+            module = (
+                arguments[0].get("value")
+                if type(arguments) is list
+                and len(arguments) == 1
+                and isinstance(arguments[0], dict)
+                and arguments[0].get("type") == "Literal"
+                else None
+            )
+            if type(module) is not int or module < 0:
+                continue
+            if analyzer.writes_by_binding.get(id(binding)) or analyzer._binding_is_directly_exported(
+                binding
+            ):
+                raise _HttpAuthorityConflict
+            imported_record = _HttpWebpackFactory(
+                realm=context.record.realm,
+                realm_root=context.record.realm_root,
+                realm_members=context.record.realm_members,
+                module=module,
+                factory=factory,
+            )
+            for call, export_name, method in _http_root_calls(binding, factory, analyzer):
+                _http_spend(analyzer)
+                call_arguments = call.get("arguments")
+                if type(call_arguments) is not list or len(call_arguments) != 2:
+                    continue
+                literal = call_arguments[1]
+                if not isinstance(literal, dict) or id(literal) not in authenticated_literals:
+                    continue
+                occurrence_range = analyzer._node_source_range(literal)
+                if occurrence_range is None:
+                    raise _HttpAuthorityConflict
+                protected = _http_source_range_is_protected(
+                    occurrence_range,
+                    protected_ranges,
+                    analyzer,
+                )
+                disposition, terminal = _http_consumer_disposition(
+                    call,
+                    protected=protected,
+                    analyzer=analyzer,
+                )
+                key = _http_join_key(
+                    imported_record,
+                    export_name,
+                    authority_binding_key=authority_binding_key,
+                )
+                identity = (
+                    key.realm_sha256,
+                    key.module_sha256,
+                    key.export_sha256,
+                    method.value,
+                    occurrence_range[0],
+                    occurrence_range[1],
+                )
+                if identity in seen_claims:
+                    raise _HttpAuthorityConflict
+                seen_claims.add(identity)
+                if len(claims) >= MAX_SEMANTIC_PUBLIC_FACTS:
+                    raise _HttpAuthorityOutputCap
+                claims.append(
+                    HttpRestConsumerClaimV1(
+                        key=key,
+                        method=method,
+                        occurrence=_http_authenticated_span(
+                            literal,
+                            source_file_sha256=source_file_sha256,
+                            analyzer=analyzer,
+                        ),
+                        call_span=_http_authenticated_span(
+                            call,
+                            source_file_sha256=source_file_sha256,
+                            analyzer=analyzer,
+                        ),
+                        terminal_span=_http_authenticated_span(
+                            terminal,
+                            source_file_sha256=source_file_sha256,
+                            analyzer=analyzer,
+                        ),
+                        disposition=disposition,
+                    )
+                )
+    claims.sort(
+        key=lambda claim: (
+            claim.key.realm_sha256,
+            claim.key.module_sha256,
+            claim.key.export_sha256,
+            claim.method.value,
+            claim.occurrence.source_file_sha256,
+            claim.occurrence.source_start,
+            claim.occurrence.source_end,
+            claim.disposition.value,
+        )
+    )
+    return tuple(claims)
+
+
+def _http_authority_envelope(
+    *,
+    source_file_sha256: str,
+    status: HttpAuthorityStatus,
+    relation_work: int,
+    module_observations: tuple[HttpModuleObservationV1, ...] = (),
+    producer_facts: tuple[HttpRestProducerFactV1, ...] = (),
+    consumer_claims: tuple[HttpRestConsumerClaimV1, ...] = (),
+    realm_conflicts: tuple[HttpRealmConflictV1, ...] = (),
+    incomplete_reasons: tuple[HttpAuthorityIncompleteReason, ...] = (),
+) -> HttpAssetAuthorityEnvelopeV1:
+    return HttpAssetAuthorityEnvelopeV1(
+        schema_revision=HTTP_AUTHORITY_SCHEMA_REVISION,
+        source_file_sha256=source_file_sha256,
+        status=status,
+        relation_work=relation_work,
+        relation_work_limit=MAX_SEMANTIC_RELATION_WORK,
+        module_observations=module_observations,
+        producer_facts=producer_facts,
+        consumer_claims=consumer_claims,
+        realm_conflicts=realm_conflicts,
+        incomplete_reasons=incomplete_reasons,
+    )
+
+
+def _http_output_units(
+    module_observations: tuple[HttpModuleObservationV1, ...],
+    producer_facts: tuple[HttpRestProducerFactV1, ...],
+    consumer_claims: tuple[HttpRestConsumerClaimV1, ...],
+    realm_conflicts: tuple[HttpRealmConflictV1, ...],
+) -> int:
+    units = (
+        2 * len(module_observations)
+        + 4 * len(consumer_claims)
+        + 2 * len(realm_conflicts)
+        + sum(2 + len(fact.proof_spans) for fact in producer_facts)
+    )
+    if units > MAX_HTTP_AUTHORITY_OUTPUT_UNITS:
+        raise _HttpAuthorityOutputCap
+    return units
+
+
+def _http_record_maybe_producer(record: _HttpWebpackFactory) -> bool:
+    params = record.factory.get("params")
+    loader_name = (
+        _http_identifier_name(params[2]) if type(params) is list and len(params) == 3 else None
+    )
+    body = record.factory.get("body")
+    statements = body.get("body") if isinstance(body, dict) else None
+    if loader_name is None or type(statements) is not list:
+        return False
+    saw_registration = False
+    saw_surface = False
+    pending = [record.factory]
+    while pending:
+        node = pending.pop()
+        if node.get("type") == "ClassDeclaration":
+            class_body = node.get("body")
+            elements = class_body.get("body") if isinstance(class_body, dict) else None
+            if type(elements) is list:
+                static_names = {
+                    _safe_property_name(element.get("key"))
+                    for element in elements
+                    if isinstance(element, dict)
+                    and element.get("type") == "MethodDefinition"
+                    and element.get("static") is True
+                    and element.get("computed") is False
+                }
+                saw_surface = saw_surface or {"get", "post", "put"}.issubset(static_names)
+        pending.extend(child for child, _field, _index in _http_ast_children(node))
+    for statement in statements:
+        expression = statement.get("expression") if isinstance(statement, dict) else None
+        callee = expression.get("callee") if isinstance(expression, dict) else None
+        if (
+            isinstance(expression, dict)
+            and expression.get("type") == "CallExpression"
+            and _http_member_name(callee) == "d"
+            and _http_identifier_name(callee.get("object") if isinstance(callee, dict) else None)
+            == loader_name
+        ):
+            saw_registration = True
+    return saw_registration and saw_surface
+
+
+def _http_factory_subtree_analyzer(
+    record: _HttpWebpackFactory,
+    *,
+    ir: IntermediateRepresentation,
+    source_content: str,
+    analysis_file_hash: str | None,
+    analysis_metadata: dict[str, Any] | None,
+) -> _SemanticEvidenceAnalyzer:
+    root = ir.raw_ast
+    if not isinstance(root, dict):
+        raise _HttpAuthoritySourceRejected
+    synthetic_root = dict(root)
+    synthetic_root["body"] = [record.factory]
+    synthetic_ir = ir.model_copy(update={"raw_ast": synthetic_root})
+    analyzer = _SemanticEvidenceAnalyzer(
+        findings=[],
+        ir=synthetic_ir,
+        source_content=source_content,
+        analysis_file_hash=analysis_file_hash,
+        analysis_metadata=analysis_metadata,
+    )
+    if not analyzer.prepare():
+        if analyzer.work_exhausted or not analyzer.authoritative:
+            raise _HttpAuthorityBudgetExhausted
+        raise _HttpAuthoritySourceRejected
+    return analyzer
+
+
+def _http_bounded_producer_facts(
+    records: tuple[_HttpWebpackFactory, ...],
+    *,
+    ir: IntermediateRepresentation,
+    source_content: str,
+    analysis_file_hash: str | None,
+    analysis_metadata: dict[str, Any] | None,
+    source_file_sha256: str,
+    authority_binding_key: bytes,
+    relation_work_limit: int,
+) -> tuple[tuple[HttpRestProducerFactV1, ...], int]:
+    facts: list[HttpRestProducerFactV1] = []
+    relation_work = 0
+    seen_keys: set[HttpAuthorityJoinKeyV1] = set()
+    for record in records:
+        if not _http_record_maybe_producer(record):
+            continue
+        if len(source_content) > relation_work_limit - relation_work:
+            raise _HttpAuthorityBudgetExhausted
+        analyzer = _http_factory_subtree_analyzer(
+            record,
+            ir=ir,
+            source_content=source_content,
+            analysis_file_hash=analysis_file_hash,
+            analysis_metadata=analysis_metadata,
+        )
+        context = _http_factory_context(record, analyzer)
+        record_facts = _http_producer_facts(
+            (context,),
+            source_file_sha256=source_file_sha256,
+            authority_binding_key=authority_binding_key,
+            analyzer=analyzer,
+        )
+        relation_work += analyzer.relation_work
+        if relation_work > relation_work_limit:
+            raise _HttpAuthorityBudgetExhausted
+        for fact in record_facts:
+            if fact.key in seen_keys:
+                raise _HttpAuthorityConflict
+            seen_keys.add(fact.key)
+            facts.append(fact)
+            if len(facts) > MAX_HTTP_AUTHORITY_OUTPUT_UNITS:
+                raise _HttpAuthorityOutputCap
+    facts.sort(
+        key=lambda fact: (
+            fact.key.realm_sha256,
+            fact.key.module_sha256,
+            fact.key.export_sha256,
+        )
+    )
+    return tuple(facts), relation_work
+
+
+def authenticated_http_cross_asset_authority(
+    findings: list[Finding],
+    *,
+    ir: IntermediateRepresentation | None,
+    source_content: str,
+    analysis_file_hash: str | None,
+    analysis_metadata: dict[str, Any] | None,
+    analysis_context: AnalysisContext | None = None,
+    authority_binding_key: bytes,
+) -> HttpAssetAuthorityEnvelopeV1:
+    """Materialize raw-free facts using a shallow inventory and bounded factory indexes."""
+
+    derive_http_unknown_realm_sha256(authority_binding_key)
+    source_file_sha256 = hashlib.sha256(source_content.encode("utf-8")).hexdigest()
+    if ir is None or not isinstance(ir.raw_ast, dict):
+        return _http_authority_envelope(
+            source_file_sha256=source_file_sha256,
+            status=HttpAuthorityStatus.INCOMPLETE,
+            relation_work=0,
+            incomplete_reasons=(HttpAuthorityIncompleteReason.SOURCE_AUTHORITY_REJECTED,),
+        )
+    root = ir.raw_ast
+    if ir.partial or any(
+        marker in root and root.get(marker) is not False
+        for marker in ("partial", "regex_fallback")
+    ):
+        return _http_authority_envelope(
+            source_file_sha256=source_file_sha256,
+            status=HttpAuthorityStatus.INCOMPLETE,
+            relation_work=0,
+            incomplete_reasons=(HttpAuthorityIncompleteReason.PARTIAL_AUTHORITY,),
+        )
+    if root.get(AST_SOURCE_SHA256_METADATA_KEY) != source_file_sha256:
+        return _http_authority_envelope(
+            source_file_sha256=source_file_sha256,
+            status=HttpAuthorityStatus.INCOMPLETE,
+            relation_work=0,
+            incomplete_reasons=(HttpAuthorityIncompleteReason.SOURCE_AUTHORITY_REJECTED,),
+        )
+    shallow_analyzer = _SemanticEvidenceAnalyzer(
+        findings=[],
+        ir=ir,
+        source_content=source_content,
+        analysis_file_hash=analysis_file_hash,
+        analysis_metadata=analysis_metadata,
+    )
+    if not shallow_analyzer._validate_authority():
+        reason = (
+            HttpAuthorityIncompleteReason.RELATION_WORK_CAP
+            if shallow_analyzer.work_exhausted
+            else HttpAuthorityIncompleteReason.SOURCE_AUTHORITY_REJECTED
+        )
+        return _http_authority_envelope(
+            source_file_sha256=source_file_sha256,
+            status=HttpAuthorityStatus.INCOMPLETE,
+            relation_work=shallow_analyzer.relation_work,
+            incomplete_reasons=(reason,),
+        )
+    try:
+        inventory = _http_shallow_inventory(
+            shallow_analyzer,
+            source_file_sha256=source_file_sha256,
+            authority_binding_key=authority_binding_key,
+        )
+        producer_facts, producer_work = _http_bounded_producer_facts(
+            inventory.records,
+            ir=ir,
+            source_content=source_content,
+            analysis_file_hash=analysis_file_hash,
+            analysis_metadata=analysis_metadata,
+            source_file_sha256=source_file_sha256,
+            authority_binding_key=authority_binding_key,
+            relation_work_limit=(
+                MAX_SEMANTIC_RELATION_WORK - shallow_analyzer.relation_work
+            ),
+        )
+        relation_work = shallow_analyzer.relation_work + producer_work
+        if relation_work > MAX_SEMANTIC_RELATION_WORK:
+            raise _HttpAuthorityBudgetExhausted
+        consumer_claims: tuple[HttpRestConsumerClaimV1, ...] = ()
+        potential_secret_findings = any(
+            type(finding) is Finding
+            and finding.category is Category.SECRET
+            and finding.value_type == "potential_secret"
+            and "entropy" in set(finding.tags or ())
+            for finding in findings
+        )
+        if potential_secret_findings and inventory.records:
+            if len(source_content) > MAX_SEMANTIC_RELATION_WORK - relation_work:
+                raise _HttpAuthorityBudgetExhausted
+            public_authority = _public_static_authority(
+                ir=ir,
+                source_content=source_content,
+                analysis_file_hash=analysis_file_hash,
+                analysis_metadata=analysis_metadata,
+                analysis_context=analysis_context,
+            )
+            if public_authority is None:
+                raise _HttpAuthoritySourceRejected
+            _, public_analysis = public_authority
+            consumer_analyzer = _SemanticEvidenceAnalyzer(
+                findings=findings,
+                ir=ir,
+                source_content=source_content,
+                analysis_file_hash=analysis_file_hash,
+                analysis_metadata=analysis_metadata,
+                static_atob_values=_exact_static_atob_values(public_analysis),
+                public_static_analysis=public_analysis,
+            )
+            if not consumer_analyzer.prepare():
+                if consumer_analyzer.work_exhausted or not consumer_analyzer.authoritative:
+                    raise _HttpAuthorityBudgetExhausted
+                raise _HttpAuthoritySourceRejected
+            authenticated_literals, protected_ranges = _http_authenticated_literal_findings(
+                findings,
+                consumer_analyzer,
+            )
+            target_literals = _http_target_like_literal_authorities(
+                authenticated_literals,
+                consumer_analyzer,
+            )
+            contexts: tuple[_HttpFactoryContext, ...] = ()
+            if target_literals:
+                candidate_factory_ids = _http_candidate_factory_ids(
+                    inventory.records,
+                    consumer_analyzer,
+                )
+                selected_factory_ids = _http_consumer_owning_factory_ids(
+                    inventory.records,
+                    candidate_factory_ids,
+                    target_literals,
+                    consumer_analyzer,
+                )
+                contexts = tuple(
+                    _http_factory_context(record, consumer_analyzer)
+                    for record in inventory.records
+                    if id(record.factory) in selected_factory_ids
+                )
+            consumer_claims = _http_consumer_claims(
+                contexts,
+                source_file_sha256=source_file_sha256,
+                authenticated_literals=target_literals,
+                protected_ranges=protected_ranges,
+                authority_binding_key=authority_binding_key,
+                analyzer=consumer_analyzer,
+            )
+            relation_work += consumer_analyzer.relation_work
+            if relation_work > MAX_SEMANTIC_RELATION_WORK:
+                raise _HttpAuthorityBudgetExhausted
+        _http_output_units(
+            inventory.module_observations,
+            producer_facts,
+            consumer_claims,
+            inventory.realm_conflicts,
+        )
+        complete = _http_authority_envelope(
+            source_file_sha256=source_file_sha256,
+            status=HttpAuthorityStatus.COMPLETE,
+            relation_work=relation_work,
+            module_observations=inventory.module_observations,
+            producer_facts=producer_facts,
+            consumer_claims=consumer_claims,
+            realm_conflicts=inventory.realm_conflicts,
+        )
+        encoded = encode_http_asset_authority_envelope(complete)
+        if len(encoded) > MAX_HTTP_AUTHORITY_ENVELOPE_BYTES:
+            raise _HttpAuthorityOutputCap
+        return complete
+    except _HttpAuthorityBudgetExhausted:
+        reason = HttpAuthorityIncompleteReason.RELATION_WORK_CAP
+    except _HttpAuthorityOutputCap:
+        reason = HttpAuthorityIncompleteReason.OUTPUT_CAP
+    except _HttpAuthoritySourceRejected:
+        reason = HttpAuthorityIncompleteReason.SOURCE_AUTHORITY_REJECTED
+    except _HttpAuthorityConflict:
+        reason = (
+            HttpAuthorityIncompleteReason.RELATION_WORK_CAP
+            if shallow_analyzer.work_exhausted
+            else HttpAuthorityIncompleteReason.CONFLICT
+        )
+    return _http_authority_envelope(
+        source_file_sha256=source_file_sha256,
+        status=HttpAuthorityStatus.INCOMPLETE,
+        relation_work=min(shallow_analyzer.relation_work, MAX_SEMANTIC_RELATION_WORK),
+        incomplete_reasons=(reason,),
+    )

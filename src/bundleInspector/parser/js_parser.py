@@ -9,7 +9,8 @@ from __future__ import annotations
 import bisect
 import json
 import re
-from collections.abc import Iterator
+import warnings
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,9 @@ from bundleInspector.parser.lexical_context import (
     line_comment_end,
 )
 from bundleInspector.parser.tree_sitter_backend import LanguageHint
+
+_ESPRIMA_NESTED_SET_WARNING = r"^Possible nested set at position [0-9]+$"
+_ESPRIMA_SCANNER_MODULE = r"^esprima\.scanner$"
 
 
 @dataclass
@@ -256,7 +260,7 @@ class JSParser:
 
             # Try as script first
             try:
-                ast = esprima.parseScript(source, options)
+                ast = self._call_esprima(esprima.parseScript, source, options)
                 ast_dict = self._esprima_to_dict(ast)
                 return ParseResult(
                     success=True,
@@ -268,7 +272,7 @@ class JSParser:
             except esprima.Error:
                 # Try as module
                 try:
-                    ast = esprima.parseModule(source, options)
+                    ast = self._call_esprima(esprima.parseModule, source, options)
                     ast_dict = self._esprima_to_dict(ast)
                     return ParseResult(
                         success=True,
@@ -315,7 +319,7 @@ class JSParser:
         }
         for parser_fn in (esprima.parseScript, esprima.parseModule):
             try:
-                ast = parser_fn(source, options)
+                ast = self._call_esprima(parser_fn, source, options)
                 ast_dict = self._esprima_to_dict(ast)
                 syntax_lowered = parser_used == "esprima-normalized"
                 if syntax_lowered:
@@ -342,6 +346,22 @@ class JSParser:
                 # abort the parse stage and the whole scan.
                 continue
         return None
+
+    @staticmethod
+    def _call_esprima(
+        parser_fn: Callable[[str, dict[str, Any]], Any],
+        source: str,
+        options: dict[str, Any],
+    ) -> Any:
+        """Invoke Esprima while hiding only its known Python-regex compatibility warning."""
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=_ESPRIMA_NESTED_SET_WARNING,
+                category=FutureWarning,
+                module=_ESPRIMA_SCANNER_MODULE,
+            )
+            return parser_fn(source, options)
 
     def _normalize_modern_syntax_for_esprima(self, source: str) -> str:
         """Best-effort syntax normalization for parser-unsupported operators."""
@@ -557,7 +577,8 @@ class JSParser:
                 line_offset += len(_term_re.findall(chunk))
                 continue
             try:
-                chunk_ast = esprima.parseScript(
+                chunk_ast = self._call_esprima(
+                    esprima.parseScript,
                     chunk,
                     {"tolerant": True, "loc": True, "range": True}
                 )

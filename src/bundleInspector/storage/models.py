@@ -7,7 +7,9 @@ All core data structures used throughout the application.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
+import json
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
@@ -17,6 +19,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     computed_field,
     field_serializer,
     field_validator,
@@ -784,6 +787,11 @@ class Report(BaseModel):
             repr=False,
         )
     )
+    # A publication attempt/result is process-local authority. It is deliberately excluded from
+    # every report serialization so a Tier-C failure view can never masquerade as report data or
+    # acquire canonical/MCP/source authority by round-tripping through Report.
+    _publication_attempt_v1: object | None = PrivateAttr(default=None)
+    _publication_result_v1: object | None = PrivateAttr(default=None)
 
     def compute_summary(self) -> ReportSummary:
         """Compute summary statistics."""
@@ -804,6 +812,124 @@ class Report(BaseModel):
             total_clusters=len(self.clusters),
         )
         return self.summary
+
+
+# A closed, raw-free marker copied into reports reconstructed from a terminal analysis snapshot.
+# It binds the report to the authenticated checkpoint input without granting publication authority.
+TERMINAL_ANALYSIS_REVISION_CONFIG_KEY = "terminal_analysis_revision"
+
+
+class TerminalAnalysisPublicationSnapshotV1(BaseModel):
+    """Authenticated report inputs captured after correlation and classification.
+
+    The snapshot deliberately references assets by content hash. Raw JavaScript bodies remain in
+    ArtifactStore and must be supplied explicitly when reconstructing a report.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    analysis_revision: str = ""
+    report_id: str
+    job_id: str
+    report_created_at: datetime
+    report_completed_at: datetime
+    duration_seconds: float = Field(ge=0.0, allow_inf_nan=False)
+    seed_urls: list[str] = Field(default_factory=list)
+    report_config: dict[str, Any] = Field(default_factory=dict)
+    asset_hashes: list[str] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
+    correlations: list[Correlation] = Field(default_factory=list)
+    clusters: list[Cluster] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+
+    def _expected_analysis_revision(self) -> str:
+        projection = self.model_dump(
+            mode="json",
+            exclude={"analysis_revision"},
+            exclude_computed_fields=True,
+        )
+        canonical = json.dumps(
+            projection,
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    @model_validator(mode="after")
+    def _analysis_revision_matches_projection(self) -> TerminalAnalysisPublicationSnapshotV1:
+        expected = self._expected_analysis_revision()
+        if not self.analysis_revision:
+            self.analysis_revision = expected
+            return self
+        if (
+            len(self.analysis_revision) != 64
+            or self.analysis_revision != self.analysis_revision.lower()
+            or any(character not in "0123456789abcdef" for character in self.analysis_revision)
+        ):
+            raise ValueError("analysis_revision must be lowercase 64-hex")
+        if self.analysis_revision != expected:
+            raise ValueError("analysis_revision does not match terminal analysis inputs")
+        return self
+
+    @classmethod
+    def from_finalized_report(cls, report: Report) -> TerminalAnalysisPublicationSnapshotV1:
+        """Capture finalized semantic fields without embedding raw asset bodies."""
+
+        report_config = copy.deepcopy(report.config)
+        report_config.pop(TERMINAL_ANALYSIS_REVISION_CONFIG_KEY, None)
+        if report.completed_at is None:
+            raise ValueError("terminal analysis snapshot requires a completion timestamp")
+        return cls(
+            report_id=report.id,
+            job_id=report.job_id,
+            report_created_at=report.created_at,
+            report_completed_at=report.completed_at,
+            duration_seconds=report.duration_seconds,
+            seed_urls=list(report.seed_urls),
+            report_config=report_config,
+            asset_hashes=[asset.content_hash for asset in report.assets if asset.content_hash],
+            findings=[finding.model_copy(deep=True) for finding in report.findings],
+            correlations=[correlation.model_copy(deep=True) for correlation in report.correlations],
+            clusters=[cluster.model_copy(deep=True) for cluster in report.clusters],
+            errors=list(report.errors),
+            warnings=list(report.warnings),
+            completeness=report.completeness.model_copy(deep=True),
+        )
+
+    def build_report(self, assets: list[JSAsset]) -> Report:
+        """Reattach authenticated assets and reproduce the captured report inputs."""
+
+        asset_hashes = [asset.content_hash for asset in assets if asset.content_hash]
+        if asset_hashes != self.asset_hashes or len(assets) != len(self.asset_hashes):
+            raise ValueError("assets do not match terminal analysis snapshot")
+        report_config = copy.deepcopy(self.report_config)
+        report_config[TERMINAL_ANALYSIS_REVISION_CONFIG_KEY] = {
+            "schema_version": self.schema_version,
+            "analysis_revision": self.analysis_revision,
+        }
+        report = Report(
+            id=self.report_id,
+            job_id=self.job_id,
+            created_at=self.report_created_at,
+            completed_at=self.report_completed_at,
+            duration_seconds=self.duration_seconds,
+            seed_urls=list(self.seed_urls),
+            config=report_config,
+            assets=[asset.model_copy(deep=True) for asset in assets],
+            findings=[finding.model_copy(deep=True) for finding in self.findings],
+            correlations=[correlation.model_copy(deep=True) for correlation in self.correlations],
+            clusters=[cluster.model_copy(deep=True) for cluster in self.clusters],
+            errors=list(self.errors),
+            warnings=list(self.warnings),
+            completeness=self.completeness.model_copy(deep=True),
+        )
+        report.compute_summary()
+        return report
 
 
 # =============================================================================
@@ -1006,16 +1132,27 @@ class PipelineCheckpoint(BaseModel):
     findings: list[Finding] = Field(default_factory=list)
     stage_state: dict[str, Any] = Field(default_factory=dict)
     completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+    terminal_analysis_snapshot: TerminalAnalysisPublicationSnapshotV1 | None = None
 
     @model_validator(mode="after")
     def _body_encoding_matches_schema(self) -> PipelineCheckpoint:
         if self.schema_version == 1:
             if any(reference.body_ref is not None for reference in self.js_refs):
                 raise ValueError("checkpoint schema v1 cannot contain body_ref descriptors")
+            if self.terminal_analysis_snapshot is not None:
+                raise ValueError("terminal analysis snapshot requires checkpoint schema v2")
             return self
         if any(
             reference.inline_content is not None or reference.captured_content is not None
             for reference in self.js_refs
         ):
             raise ValueError("checkpoint schema v2 cannot contain raw JavaScript bodies")
+        snapshot = self.terminal_analysis_snapshot
+        if snapshot is not None:
+            if snapshot.job_id != self.job_id:
+                raise ValueError("terminal analysis snapshot job does not match checkpoint")
+            if snapshot.seed_urls != self.seed_urls:
+                raise ValueError("terminal analysis snapshot seeds do not match checkpoint")
+            if snapshot.asset_hashes != self.asset_hashes:
+                raise ValueError("terminal analysis snapshot assets do not match checkpoint")
         return self

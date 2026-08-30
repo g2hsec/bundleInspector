@@ -9,6 +9,7 @@ from typing import Any
 
 from bundleInspector.core.report_finalizer import normalize_report_completeness
 from bundleInspector.reporter.base import BaseReporter
+from bundleInspector.reporter.publication import SanitizedReportSnapshotV1
 from bundleInspector.storage.models import Report
 
 
@@ -30,10 +31,13 @@ class JSONReporter(BaseReporter):
         self.mask_secrets = mask_secrets
         self.secret_visible_chars = secret_visible_chars
 
-    def generate(self, report: Report) -> str:
+    def generate(self, report: Report | SanitizedReportSnapshotV1) -> str:
         """Generate JSON report."""
-        if self.mask_secrets:
+        if isinstance(report, SanitizedReportSnapshotV1):
+            report = report.report_copy()
+        elif self.mask_secrets:
             from bundleInspector.reporter.redaction import sanitize_report_copy
+
             report = sanitize_report_copy(
                 report,
                 visible_chars=self.secret_visible_chars,

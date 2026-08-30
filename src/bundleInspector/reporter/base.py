@@ -8,6 +8,14 @@ import hashlib
 from abc import ABC, abstractmethod
 from pathlib import Path
 
+from bundleInspector.reporter.publication import (
+    PublicationDegradedViewV1,
+    PublicationFailureViewV1,
+    PublicationResultV1,
+    SanitizedReportSnapshotV1,
+    render_tier_b_artifact,
+    render_tier_c_artifact,
+)
 from bundleInspector.storage.atomic import atomic_publish_text
 from bundleInspector.storage.identifiers import is_portable_component
 from bundleInspector.storage.models import Report
@@ -72,7 +80,7 @@ class BaseReporter(ABC):
     extension: str = ".txt"
 
     @abstractmethod
-    def generate(self, report: Report) -> str:
+    def generate(self, report: Report | SanitizedReportSnapshotV1) -> str:
         """
         Generate report content.
 
@@ -83,6 +91,16 @@ class BaseReporter(ABC):
             Report content as string
         """
         pass
+
+    def generate_publication(self, publication: PublicationResultV1) -> str:
+        """Render only an admitted snapshot or a closed raw-free failure view."""
+        if isinstance(publication, PublicationDegradedViewV1):
+            return render_tier_b_artifact(publication, output_format=self.name)
+        if isinstance(publication, PublicationFailureViewV1):
+            return render_tier_c_artifact(publication, output_format=self.name)
+        if isinstance(publication, SanitizedReportSnapshotV1):
+            return self.generate(publication)
+        raise TypeError("production report rendering requires an admitted publication view")
 
     async def write(
         self,

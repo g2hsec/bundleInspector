@@ -329,9 +329,10 @@ def test_run_scan_emits_normalize_asset_detail_and_heartbeat(monkeypatch):
 
     rendered = output.getvalue()
     assert report.summary.total_findings == 0
-    assert "example.com/static/app.js" in rendered
-    assert "sourcemap check" in rendered
-    assert "elapsed" in rendered
+    assert "example.com/static/app.js" not in rendered
+    assert "normalize" in rendered
+    assert "sourcemap" in rendered
+    assert "heartbeat" in rendered
 
 
 def test_format_cli_finding_line_includes_matched_text_when_value_differs():

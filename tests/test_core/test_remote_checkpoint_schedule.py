@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import math
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -13,6 +14,14 @@ import pytest
 
 import bundleInspector.core.orchestrator as orchestrator_module
 from bundleInspector.config import Config, CrawlerConfig
+from bundleInspector.core.asset_stage_scheduler import (
+    AssetStageCheckpointProjectionV2,
+    AssetStageFailureKindV2,
+    AssetStageTerminalKindV2,
+    AssetStageTerminalOutcomeV2,
+    AssetStageV2,
+    AssetStageWorkItemV2,
+)
 from bundleInspector.core.checkpoint_schedule import DurableCheckpointSchedule
 from bundleInspector.core.orchestrator import Orchestrator
 from bundleInspector.core.progress import PipelineStage
@@ -24,6 +33,7 @@ from bundleInspector.normalizer.beautify import Beautifier
 from bundleInspector.parser.js_parser import ParseResult
 from bundleInspector.storage.finding_store import CheckpointSizeLimitError
 from bundleInspector.storage.models import (
+    AnalysisCompleteness,
     Category,
     CompletenessIssue,
     Confidence,
@@ -130,6 +140,63 @@ def _finding(file_url: str, file_hash: str, extracted_value: str) -> Finding:
             column=0,
         ),
         extracted_value=extracted_value,
+    )
+
+
+def _asset_stage_outcome(
+    item: AssetStageWorkItemV2,
+    *,
+    result: Any = None,
+    terminal_kind: AssetStageTerminalKindV2 = AssetStageTerminalKindV2.COMPLETED,
+) -> AssetStageTerminalOutcomeV2:
+    failure_kind = (
+        AssetStageFailureKindV2.NONE
+        if terminal_kind is AssetStageTerminalKindV2.COMPLETED
+        else AssetStageFailureKindV2.HARD_TIMEOUT
+        if terminal_kind is AssetStageTerminalKindV2.HARD_TIMEOUT
+        else AssetStageFailureKindV2.TASK_EXCEPTION
+    )
+    completed_passes = (
+        item.required_passes
+        if terminal_kind is AssetStageTerminalKindV2.COMPLETED
+        else ()
+    )
+    pending_passes = (
+        ()
+        if terminal_kind is AssetStageTerminalKindV2.COMPLETED
+        else item.required_passes
+    )
+    checkpoint = AssetStageCheckpointProjectionV2(
+        job_id=item.job_id,
+        asset_ref=item.asset_ref,
+        content_ref=item.content_ref,
+        stage=item.stage,
+        attempt=item.attempt,
+        required_passes=item.required_passes,
+        completed_passes=completed_passes,
+        pending_passes=pending_passes,
+        checkpoint_generation=item.checkpoint_generation,
+        input_bytes=item.input_bytes,
+        complexity_estimate=item.complexity_estimate,
+        cost_class=item.cost_class,
+        soft_deadline=item.soft_deadline,
+        hard_deadline=item.hard_deadline,
+        soft_budget_ms=math.ceil(item.soft_deadline * 1000),
+        hard_budget_ms=math.ceil(item.hard_deadline * 1000),
+        profile_revision=item.profile_revision,
+        profile_fingerprint=item.profile_fingerprint,
+        elapsed_ms=10,
+        retry_count=0,
+        soft_deadline_reached=False,
+        terminal_kind=terminal_kind,
+        failure_kind=failure_kind,
+    )
+    return AssetStageTerminalOutcomeV2(
+        item=item,
+        terminal_kind=terminal_kind,
+        failure_kind=failure_kind,
+        checkpoint=checkpoint,
+        result=result,
     )
 
 
@@ -1102,6 +1169,109 @@ def _resume_state(config: Config, state: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def test_asset_stage_refs_are_order_independent_and_distinguish_duplicate_content(
+    tmp_path: Path,
+) -> None:
+    orchestrator = Orchestrator(_config(tmp_path, "stable-asset-stage-ref"))
+    first, duplicate = _assets(2, prefix="stable-ref")
+    duplicate.content = first.content
+    duplicate.compute_hash()
+
+    first_item = orchestrator._build_asset_stage_work_item(
+        first,
+        stage=AssetStageV2.PARSE,
+        required_passes=("parse",),
+    )
+    repeated_item = orchestrator._build_asset_stage_work_item(
+        first,
+        stage=AssetStageV2.PARSE,
+        required_passes=("parse",),
+    )
+    duplicate_item = orchestrator._build_asset_stage_work_item(
+        duplicate,
+        stage=AssetStageV2.PARSE,
+        required_passes=("parse",),
+    )
+
+    assert repeated_item.asset_ref == first_item.asset_ref
+    assert duplicate_item.asset_ref != first_item.asset_ref
+    assert duplicate_item.content_ref == first_item.content_ref
+
+
+@pytest.mark.asyncio
+async def test_nonretryable_timeout_resume_preserves_completed_hashes_and_findings(
+    tmp_path: Path,
+) -> None:
+    seed_url = "https://example.test"
+    config = _config(tmp_path, "remote-timeout-preserves-frontier")
+    config.resume = True
+    initial = Orchestrator(config)
+    initial._seed_urls = [seed_url]
+    assets = _assets(2, prefix="timeout-frontier")
+    completed_finding = _finding(
+        assets[1].url,
+        assets[1].content_hash,
+        "/api/preserved-sibling",
+    )
+    completed_item = initial._build_asset_stage_work_item(
+        assets[1],
+        stage=AssetStageV2.ANALYZE,
+        required_passes=("analyze", "parse"),
+    )
+    timeout_item = initial._build_asset_stage_work_item(
+        assets[0],
+        stage=AssetStageV2.ANALYZE,
+        required_passes=("analyze", "parse"),
+    )
+    completed = _asset_stage_outcome(
+        completed_item,
+        result=(1, True, [], None, "test-parser", [], [], {}, ()),
+    )
+    timeout = _asset_stage_outcome(
+        timeout_item,
+        terminal_kind=AssetStageTerminalKindV2.HARD_TIMEOUT,
+    )
+    issue = CompletenessIssue(
+        code="parallel_worker_timeout",
+        stage=PipelineStage.ANALYZE.value,
+        message="Asset analysis exceeded its isolated hard deadline",
+        retryable=False,
+        affected_count=1,
+    )
+    assert initial._finding_store is not None
+    await initial._finding_store.store_checkpoint(
+        PipelineCheckpoint(
+            schema_version=2,
+            job_id=initial.job_id,
+            seed_urls=[seed_url],
+            stage=PipelineStage.ANALYZE.value,
+            asset_hashes=[asset.content_hash for asset in assets],
+            findings=[completed_finding],
+            stage_state=_resume_state(
+                config,
+                {
+                    "analyze_complete_hashes": [assets[1].content_hash],
+                    "analyze_asset_stage_outcomes_v2": [
+                        timeout.checkpoint.model_dump(mode="json"),
+                        completed.checkpoint.model_dump(mode="json"),
+                    ],
+                },
+            ),
+            completeness=AnalysisCompleteness(issues=[issue]),
+        )
+    )
+
+    resumed = Orchestrator(config)
+    checkpoint = await resumed._load_checkpoint([seed_url])
+
+    assert checkpoint is not None
+    assert checkpoint.stage_state["analyze_complete_hashes"] == [
+        assets[1].content_hash
+    ]
+    assert checkpoint.findings == [completed_finding]
+    assert checkpoint.completeness.issues[0].retryable is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing_part", ["metadata", "source"])
 async def test_remote_missing_restored_artifact_reopens_download_work(
@@ -1554,59 +1724,41 @@ async def test_remote_parallel_fallback_failure_is_not_completed(
     assets = _assets(2, prefix="parallel-failure")
     checkpoint_states: list[dict[str, Any]] = []
 
-    class _FakePool:
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            pass
-
-        def shutdown(self, **_kwargs: Any) -> None:
-            return None
-
-    loop = asyncio.get_running_loop()
-
-    def _run_in_executor(
-        _pool: Any,
-        _function: Any,
-        payload: tuple[Any, ...],
-    ) -> asyncio.Future[Any]:
-        index = payload[0]
-        asset = payload[1]
-        future = loop.create_future()
-        if index == 0:
-            future.set_result(
-                (
-                    index,
-                    True,
-                    [],
-                    None,
-                    "test-parser",
-                    [
-                        _finding(
-                            asset.url,
-                            asset.content_hash,
-                            "/api/parallel-success",
-                        )
-                    ],
-                    [],
-                )
-            )
-        else:
-            future.set_exception(
-                RuntimeError("synthetic worker failure")
-            )
-        return future
-
-    def _fallback_failure(
-        payload: tuple[Any, ...],
-    ) -> tuple[Any, ...]:
-        return (
-            payload[0],
-            False,
-            ["synthetic fallback parse failure"],
-            None,
-            None,
-            [],
-            [],
+    async def _run_synthetic(
+        _task: Any,
+        work: list[tuple[AssetStageWorkItemV2, tuple[Any, ...]]],
+        **kwargs: Any,
+    ) -> tuple[AssetStageTerminalOutcomeV2, ...]:
+        on_terminal = kwargs["on_terminal"]
+        first_item, first_payload = work[0]
+        first_asset = first_payload[1]
+        first = _asset_stage_outcome(
+            first_item,
+            result=(
+                first_payload[0],
+                True,
+                [],
+                None,
+                "test-parser",
+                [
+                    _finding(
+                        first_asset.url,
+                        first_asset.content_hash,
+                        "/api/parallel-success",
+                    )
+                ],
+                [],
+                {},
+                (),
+            ),
         )
+        second = _asset_stage_outcome(
+            work[1][0],
+            terminal_kind=AssetStageTerminalKindV2.TASK_FAILED,
+        )
+        await on_terminal(first)
+        await on_terminal(second)
+        return first, second
 
     async def _capture_checkpoint(
         _stage: Any,
@@ -1618,13 +1770,11 @@ async def test_remote_parallel_fallback_failure_is_not_completed(
         checkpoint_states.append(copy.deepcopy(stage_state or {}))
 
     monkeypatch.setattr(orchestrator_module, "_parallel_workers", lambda: 2)
-    monkeypatch.setattr(orchestrator_module, "ProcessPoolExecutor", _FakePool)
     monkeypatch.setattr(
         orchestrator_module,
-        "analyze_asset_task_with_telemetry",
-        _fallback_failure,
+        "run_isolated_asset_stage_work",
+        _run_synthetic,
     )
-    monkeypatch.setattr(loop, "run_in_executor", _run_in_executor)
     monkeypatch.setattr(
         orchestrator,
         "_store_checkpoint",
@@ -1633,24 +1783,30 @@ async def test_remote_parallel_fallback_failure_is_not_completed(
 
     findings = await orchestrator._stage_analyze(assets)
 
-    assert len(checkpoint_states) == 1
-    assert checkpoint_states[0]["analyze_complete_hashes"] == [
+    assert len(checkpoint_states) == 2
+    assert checkpoint_states[-1]["analyze_complete_hashes"] == [
         assets[0].content_hash
     ]
     assert [finding.extracted_value for finding in findings] == [
         "/api/parallel-success"
     ]
-    assert PipelineStage.NORMALIZE.value in orchestrator._retry_barriers
+    assert PipelineStage.NORMALIZE.value not in orchestrator._retry_barriers
     assert any(
         issue.code == "asset_analysis_failed"
         and issue.stage == PipelineStage.ANALYZE.value
-        and issue.retryable
+        and not issue.retryable
         for issue in orchestrator._completeness_issues
     )
+    final_outcomes = checkpoint_states[-1]["analyze_asset_stage_outcomes_v2"]
+    assert sorted(item["terminal_kind"] for item in final_outcomes) == [
+        "completed",
+        "task_failed",
+    ]
+    assert all(item["retryable"] is False for item in final_outcomes)
 
 
 @pytest.mark.asyncio
-async def test_remote_parallel_analyze_remains_one_atomic_batch_checkpoint(
+async def test_remote_parallel_analyze_checkpoints_incremental_soft_frontier(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1659,41 +1815,44 @@ async def test_remote_parallel_analyze_remains_one_atomic_batch_checkpoint(
     assets = _assets(4, prefix="parallel")
     checkpoint_states: list[dict[str, Any]] = []
 
-    class _FakePool:
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            self.shutdown_calls = 0
-
-        def shutdown(self, **_kwargs: Any) -> None:
-            self.shutdown_calls += 1
-
-    loop = asyncio.get_running_loop()
-
-    def _run_in_executor(
-        _pool: Any,
-        _function: Any,
-        payload: tuple[Any, ...],
-    ) -> asyncio.Future[Any]:
-        index = payload[0]
-        asset = payload[1]
-        future = loop.create_future()
-        future.set_result(
-            (
-                index,
-                True,
-                [],
-                None,
-                "test-parser",
-                [
-                    _finding(
-                        asset.url,
-                        asset.content_hash,
-                        f"/api/parallel-{index:03d}",
-                    )
-                ],
-                [],
+    async def _run_synthetic(
+        _task: Any,
+        work: list[tuple[AssetStageWorkItemV2, tuple[Any, ...]]],
+        **kwargs: Any,
+    ) -> tuple[AssetStageTerminalOutcomeV2, ...]:
+        on_terminal = kwargs["on_terminal"]
+        on_soft_deadline = kwargs["on_soft_deadline"]
+        outcomes: list[AssetStageTerminalOutcomeV2] = []
+        for item, payload in work:
+            index = payload[0]
+            asset = payload[1]
+            outcome = _asset_stage_outcome(
+                item,
+                result=(
+                    index,
+                    True,
+                    [],
+                    None,
+                    "test-parser",
+                    [
+                        _finding(
+                            asset.url,
+                            asset.content_hash,
+                            f"/api/parallel-{index:03d}",
+                        )
+                    ],
+                    [],
+                    {},
+                    (),
+                ),
             )
-        )
-        return future
+            outcomes.append(outcome)
+        await on_terminal(outcomes[0])
+        await on_terminal(outcomes[1])
+        await on_soft_deadline(work[2][0])
+        await on_terminal(outcomes[2])
+        await on_terminal(outcomes[3])
+        return tuple(outcomes)
 
     async def _capture_checkpoint(
         _stage: Any,
@@ -1706,14 +1865,25 @@ async def test_remote_parallel_analyze_remains_one_atomic_batch_checkpoint(
         return True
 
     monkeypatch.setattr(orchestrator_module, "_parallel_workers", lambda: 2)
-    monkeypatch.setattr(orchestrator_module, "ProcessPoolExecutor", _FakePool)
-    monkeypatch.setattr(loop, "run_in_executor", _run_in_executor)
+    monkeypatch.setattr(
+        orchestrator_module,
+        "run_isolated_asset_stage_work",
+        _run_synthetic,
+    )
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _capture_checkpoint)
 
     findings = await orchestrator._stage_analyze(assets)
 
     assert len(findings) == 4
-    assert len(checkpoint_states) == 1
-    assert checkpoint_states[0]["analyze_complete_hashes"] == sorted(
+    assert len(checkpoint_states) == 4
+    assert [
+        len(state["analyze_complete_hashes"])
+        for state in checkpoint_states
+    ] == [1, 2, 2, 4]
+    assert checkpoint_states[-1]["analyze_complete_hashes"] == sorted(
         asset.content_hash for asset in assets
     )
+    soft_frontier = checkpoint_states[2]["analyze_asset_stage_soft_frontier_v2"]
+    assert len(soft_frontier) == 1
+    assert soft_frontier[0]["asset_ref"].startswith("asset-")
+    assert len(checkpoint_states[-1]["analyze_asset_stage_outcomes_v2"]) == 4

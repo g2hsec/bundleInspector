@@ -164,6 +164,7 @@ async def test_static_setup_uses_pinned_transport_without_global_credentials(
     assert "cookies" not in captured
     headers = captured["headers"]
     assert isinstance(headers, dict)
+    assert headers["Accept-Encoding"] == "identity"
     assert "Authorization" not in headers
 
 

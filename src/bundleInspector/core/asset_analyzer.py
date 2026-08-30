@@ -57,6 +57,7 @@ _MAX_VIRTUAL_SOURCE_BYTES = 20 * 1024 * 1024
 _ASSET_ENRICHMENT_SUMMARY = (
     "asset analysis incomplete (component=asset_enrichment; reason=failed)"
 )
+_LOWER_HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 def _asset_enrichment_event() -> dict[str, Any]:
@@ -83,6 +84,62 @@ def _append_unique_analysis_event(
 ) -> None:
     if event not in events:
         events.append(event)
+
+
+def _is_lower_hex_sha256(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == 64
+        and not (set(value) - _LOWER_HEX_DIGITS)
+    )
+
+
+def _append_http_authority_record(
+    sink: list[dict[str, str]],
+    *,
+    findings: list[Finding],
+    ir: IntermediateRepresentation,
+    source_content: str,
+    context: AnalysisContext,
+    authority_binding_key: bytes,
+) -> None:
+    from bundleInspector.core.http_cross_asset_authority import (
+        encode_http_asset_authority_envelope,
+        http_asset_authority_envelope_mac,
+    )
+    from bundleInspector.rules.semantic_evidence import (
+        authenticated_http_cross_asset_authority,
+    )
+
+    envelope = authenticated_http_cross_asset_authority(
+        findings,
+        ir=ir,
+        source_content=source_content,
+        analysis_file_hash=context.file_hash,
+        analysis_metadata=context.metadata,
+        analysis_context=context,
+        authority_binding_key=authority_binding_key,
+    )
+    canonical_envelope_json = encode_http_asset_authority_envelope(envelope).decode(
+        "utf-8"
+    )
+    expected_envelope_mac_sha256 = http_asset_authority_envelope_mac(
+        envelope,
+        authority_binding_key=authority_binding_key,
+    )
+    if not (
+        type(canonical_envelope_json) is str
+        and _is_lower_hex_sha256(expected_envelope_mac_sha256)
+        and _is_lower_hex_sha256(envelope.source_file_sha256)
+    ):
+        raise ValueError("http_authority_worker_record_invalid")
+    sink.append(
+        {
+            "canonical_envelope_json": canonical_envelope_json,
+            "expected_envelope_mac_sha256": expected_envelope_mac_sha256,
+            "source_file_sha256": envelope.source_file_sha256,
+        }
+    )
 
 
 def _virtual_source_hash(source_path: str, content: str) -> str:
@@ -493,6 +550,8 @@ class AssetAnalyzer:
         canary_report_revision: str | None = None,
         canary_telemetry_sink: dict[str, object] | None = None,
         semantic_sarg_sink: list[SargMaterialization] | None = None,
+        http_authority_binding_key: bytes | None = None,
+        http_authority_sink: list[dict[str, str]] | None = None,
     ) -> list[Finding]:
         """Full per-asset analysis (parse -> IR -> rules -> annotate -> map) with no I/O.
 
@@ -543,6 +602,15 @@ class AssetAnalyzer:
             canary_report_revision=canary_report_revision,
         )
         findings = self.rule_engine.analyze(ir, context)
+        if http_authority_binding_key is not None and http_authority_sink is not None:
+            _append_http_authority_record(
+                http_authority_sink,
+                findings=findings,
+                ir=ir,
+                source_content=content,
+                context=context,
+                authority_binding_key=http_authority_binding_key,
+            )
         if (
             semantic_sarg_sink is not None
             and context.semantic_sarg_materialization is not None
@@ -655,9 +723,12 @@ class AssetAnalyzer:
         ir: IntermediateRepresentation,
         findings: list[Finding],
     ) -> None:
-        if not findings:
-            return
         """Attach IR and runtime context metadata used by correlators/reporters."""
+        if not findings:
+            # The first bounded projection is also an IR-completeness authority. Run it even
+            # without findings so a traversal cap cannot be misreported as a clean analysis.
+            build_commonjs_require_bindings(ir)
+            return
         # Initialize every projection before building it, but never publish these defaults as if
         # enrichment completed. A RecursionError is re-raised to the shared analysis boundary,
         # which preserves findings and emits the explicit `asset_enrichment` incomplete event.

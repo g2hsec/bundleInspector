@@ -9,7 +9,7 @@ import os
 import re
 import unicodedata
 from bisect import bisect_right
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import Field as DataclassField
 from dataclasses import dataclass
@@ -44,6 +44,13 @@ from bundleInspector.parser.js_string_codec import (
     JSStringCodecLimitError,
     iter_js_literal_decodes,
     slice_decoded_source_spans,
+)
+from bundleInspector.reporter.redaction_spill import (
+    DEFAULT_REDACTION_RESOURCE_ENVELOPE,
+    AuthenticatedRedactionSpill,
+    RedactionResourceEnvelopeV2,
+    RedactionResourceExhausted,
+    SpillChunk,
 )
 from bundleInspector.storage.models import (
     AnalysisCompleteness,
@@ -898,12 +905,28 @@ class _SecretReplacementIndex:
     def contains(self, value: str) -> bool:
         state = 0
         for character in value:
-            while state and character not in self._transitions[state]:
-                state = self._failures[state]
-            state = self._transitions[state].get(character, 0)
-            if self._best_outputs[state] is not None:
+            state, pattern_index = self.step(state, character)
+            if pattern_index is not None:
                 return True
         return False
+
+    def step(self, state: int, character: str) -> tuple[int, int | None]:
+        """Advance one matcher state; used by the one-pass scalable dispatcher."""
+        while state and character not in self._transitions[state]:
+            state = self._failures[state]
+        state = self._transitions[state].get(character, 0)
+        return state, self._best_outputs[state]
+
+    def mask_for_match(self, pattern_index: int) -> str:
+        return self._masks[pattern_index]
+
+    def pattern_for_match(self, pattern_index: int) -> str:
+        return self._patterns[pattern_index]
+
+    def collides_with(self, value: str) -> bool:
+        return self.contains(value) or any(
+            value in raw or value in masked for raw, masked in self._pairs
+        )
 
     def replace(self, value: str, *, max_output_length: int | None = None) -> str:
         intervals = self._merged_match_intervals(value)
@@ -930,17 +953,257 @@ class _SecretReplacementIndex:
         return self._fallback_mask if self.contains(result) else result
 
 
-_SecretReplacements: TypeAlias = tuple[tuple[str, str], ...] | _SecretReplacementIndex
+@dataclass(frozen=True, slots=True)
+class _SecretShard:
+    ordinal: int
+    first_character: str
+    dispatch_prefix: str
+    chunk: SpillChunk
+
+
+@dataclass(frozen=True, slots=True)
+class _ShardedMatch:
+    pattern: str
+    mask: str
+
+
+class _ShardedSecretReplacementIndex:
+    """Spill-backed matcher that streams each relevant shard once per scalar."""
+
+    __slots__ = (
+        "_by_first_character",
+        "_cache",
+        "_cache_bytes",
+        "_closed",
+        "_exact_masks",
+        "_fallback_mask",
+        "_max_cache_bytes",
+        "_owns_workspace",
+        "_pattern_bytes",
+        "_protected_masks",
+        "_shards",
+        "_workspace",
+    )
+
+    def __init__(
+        self,
+        workspace: AuthenticatedRedactionSpill,
+        shards: tuple[_SecretShard, ...],
+        *,
+        exact_masks: Mapping[str, str] | None = None,
+        pattern_bytes: int = 0,
+        protected_masks: Iterable[str] = (),
+        owns_workspace: bool = False,
+    ) -> None:
+        self._workspace = workspace
+        self._shards = shards
+        by_first: dict[str, list[int]] = {}
+        for shard in shards:
+            by_first.setdefault(shard.first_character, []).append(shard.ordinal)
+        self._by_first_character = MappingProxyType(
+            {character: tuple(ordinals) for character, ordinals in by_first.items()}
+        )
+        self._cache: OrderedDict[int, _SecretReplacementIndex] = OrderedDict()
+        self._cache_bytes = 0
+        self._max_cache_bytes = workspace.envelope.max_resident_bytes
+        self._exact_masks = MappingProxyType(dict(exact_masks or {}))
+        self._protected_masks = frozenset(mask for mask in protected_masks if mask)
+        self._pattern_bytes = pattern_bytes
+        self._owns_workspace = owns_workspace
+        self._closed = False
+        self._fallback_mask = REDACTED if not self.contains(REDACTED) else ""
+
+    @property
+    def pairs(self) -> tuple[tuple[str, str], ...]:
+        pairs: list[tuple[str, str]] = []
+        for shard in self._shards:
+            pairs.extend(self._workspace.iter_chunk(shard.chunk))
+        return tuple(sorted(pairs, key=lambda item: (-len(item[0]), item[0])))
+
+    def __iter__(self) -> Iterator[tuple[str, str]]:
+        return iter(self.pairs)
+
+    @property
+    def pattern_bytes(self) -> int:
+        return self._pattern_bytes
+
+    @property
+    def protected_masks(self) -> frozenset[str]:
+        return self._protected_masks
+
+    @property
+    def shard_count(self) -> int:
+        return len(self._shards)
+
+    @property
+    def peak_spill_bytes(self) -> int:
+        return self._workspace.peak_stored_bytes
+
+    @property
+    def peak_spill_files(self) -> int:
+        return self._workspace.peak_owned_files
+
+    def mask_for_exact(self, raw: str, default: str = REDACTED) -> str:
+        return self._exact_masks.get(raw, default)
+
+    def _load(self, ordinal: int) -> _SecretReplacementIndex:
+        if self._closed:
+            raise RedactionResourceExhausted("integrity")
+        cached = self._cache.pop(ordinal, None)
+        if cached is not None:
+            self._cache[ordinal] = cached
+            return cached
+        shard = self._shards[ordinal]
+        replacements = tuple(self._workspace.iter_chunk(shard.chunk))
+        index = _SecretReplacementIndex(replacements)
+        shard_bytes = shard.chunk.logical_bytes
+        while self._cache and shard_bytes > self._max_cache_bytes - self._cache_bytes:
+            evicted_ordinal, _evicted = self._cache.popitem(last=False)
+            self._cache_bytes -= self._shards[evicted_ordinal].chunk.logical_bytes
+        self._cache[ordinal] = index
+        self._cache_bytes += shard_bytes
+        return index
+
+    def _relevant_ordinals(self, value: str) -> tuple[int, ...]:
+        characters = set(value)
+        return tuple(
+            ordinal
+            for character in sorted(characters)
+            for ordinal in self._by_first_character.get(character, ())
+            if self._shards[ordinal].dispatch_prefix in value
+        )
+
+    def _match_events(self, value: str) -> list[tuple[int, int, _ShardedMatch]] | None:
+        best_by_end: dict[
+            int,
+            tuple[tuple[int, str], int, int, _ShardedMatch],
+        ] = {}
+        for ordinal in self._relevant_ordinals(value):
+            index = self._load(ordinal)
+            state = 0
+            for end, character in enumerate(value):
+                state, pattern_index = index.step(state, character)
+                if pattern_index is None:
+                    continue
+                pattern = index.pattern_for_match(pattern_index)
+                match = _ShardedMatch(pattern, index.mask_for_match(pattern_index))
+                ranked = (
+                    (-len(pattern), pattern),
+                    end - len(pattern) + 1,
+                    end + 1,
+                    match,
+                )
+                previous = best_by_end.get(end)
+                if previous is None or ranked[0] < previous[0]:
+                    best_by_end[end] = ranked
+                    if len(best_by_end) > _SECRET_MATCH_EVENT_LIMIT:
+                        return None
+        return [
+            (ranked[1], ranked[2], ranked[3])
+            for _end, ranked in sorted(best_by_end.items())
+        ]
+
+    def _merged_match_intervals(
+        self,
+        value: str,
+    ) -> list[tuple[int, int, _ShardedMatch]] | None:
+        intervals = self._match_events(value)
+        if intervals is None or not intervals:
+            return intervals
+        intervals.sort(key=lambda item: (item[0], item[1], -len(item[2].pattern), item[2].pattern))
+        merged: list[tuple[int, int, _ShardedMatch]] = []
+        current_start, current_end, selected = intervals[0]
+        selected_rank = (current_start, -len(selected.pattern), selected.pattern)
+        for start, end, match in intervals[1:]:
+            if start < current_end:
+                current_end = max(current_end, end)
+                rank = (start, -len(match.pattern), match.pattern)
+                if rank < selected_rank:
+                    selected = match
+                    selected_rank = rank
+                continue
+            merged.append((current_start, current_end, selected))
+            current_start, current_end, selected = start, end, match
+            selected_rank = (start, -len(match.pattern), match.pattern)
+        merged.append((current_start, current_end, selected))
+        return merged
+
+    def contains(self, value: str) -> bool:
+        for ordinal in self._relevant_ordinals(value):
+            if self._load(ordinal).contains(value):
+                return True
+        return False
+
+    def mask_for_match(self, match: _ShardedMatch) -> str:
+        return match.mask
+
+    def replace(self, value: str, *, max_output_length: int | None = None) -> str:
+        intervals = self._merged_match_intervals(value)
+        if intervals is None:
+            return self._fallback_mask
+        if not intervals:
+            return value
+        parts: list[str] = []
+        cursor = 0
+        rendered_length = 0
+        for start, end, match in intervals:
+            addition = start - cursor + len(match.mask)
+            if max_output_length is not None and addition > max_output_length - rendered_length:
+                return self._fallback_mask
+            parts.extend((value[cursor:start], match.mask))
+            rendered_length += addition
+            cursor = end
+        suffix_length = len(value) - cursor
+        if max_output_length is not None and suffix_length > max_output_length - rendered_length:
+            return self._fallback_mask
+        parts.append(value[cursor:])
+        result = "".join(parts)
+        return self._fallback_mask if self.contains(result) else result
+
+    def collides_with(self, value: str) -> bool:
+        if self.contains(value):
+            return True
+        for shard in self._shards:
+            if any(value in raw or value in masked for raw, masked in self._workspace.iter_chunk(shard.chunk)):
+                return True
+        return False
+
+    def release_shards(self) -> None:
+        self._cache.clear()
+        self._cache_bytes = 0
+        self._workspace.release(shard.chunk for shard in self._shards)
+        self._shards = ()
+        self._by_first_character = MappingProxyType({})
+        self._closed = True
+
+    def close(self) -> None:
+        if self._closed and not self._owns_workspace:
+            return
+        self._cache.clear()
+        self._cache_bytes = 0
+        self._closed = True
+        if self._owns_workspace:
+            self._workspace.cleanup()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+_SecretIndex: TypeAlias = _SecretReplacementIndex | _ShardedSecretReplacementIndex
+_SecretReplacements: TypeAlias = tuple[tuple[str, str], ...] | _SecretIndex
 
 
 def _is_exact_replacement_index(
     value: object,
-) -> TypeGuard[_SecretReplacementIndex]:
-    return type(value) is _SecretReplacementIndex
+) -> TypeGuard[_SecretIndex]:
+    return type(value) in {_SecretReplacementIndex, _ShardedSecretReplacementIndex}
 
 
 def _replacement_pairs(
-    replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
+    replacements: Iterable[tuple[str, str]] | _SecretIndex,
 ) -> tuple[tuple[str, str], ...]:
     if _is_exact_replacement_index(replacements):
         return replacements.pairs
@@ -948,7 +1211,7 @@ def _replacement_pairs(
 
 
 def _replacement_protected_masks(
-    replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
+    replacements: Iterable[tuple[str, str]] | _SecretIndex,
 ) -> frozenset[str]:
     if _is_exact_replacement_index(replacements):
         return replacements.protected_masks
@@ -957,7 +1220,7 @@ def _replacement_protected_masks(
 
 def _replace_known_secrets(
     value: str,
-    replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
+    replacements: Iterable[tuple[str, str]] | _SecretIndex,
     *,
     max_output_length: int | None = None,
 ) -> str:
@@ -1011,8 +1274,8 @@ def _js_literal_mask(masked: str, literal: JSLiteralDecode) -> str:
 
 
 def _js_secret_replacement_index(
-    replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
-) -> _SecretReplacementIndex | None:
+    replacements: Iterable[tuple[str, str]] | _SecretIndex,
+) -> _SecretIndex | None:
     if _is_exact_replacement_index(replacements):
         return replacements if replacements.pairs else None
     pairs = tuple((raw, masked) for raw, masked in replacements if raw)
@@ -1021,7 +1284,7 @@ def _js_secret_replacement_index(
 
 def _redact_js_literal_secrets(
     value: str,
-    replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
+    replacements: Iterable[tuple[str, str]] | _SecretIndex,
     *,
     max_output_length: int | None,
 ) -> str:
@@ -1077,7 +1340,7 @@ def _redact_js_literal_secrets(
                     projected[0].source_start,
                     projected[-1].source_end,
                     _js_literal_mask(
-                        replacement_index._masks[pattern_index],
+                        replacement_index.mask_for_match(pattern_index),
                         literal,
                     ),
                 )
@@ -1555,6 +1818,291 @@ def build_semantic_secret_index(
         exact_masks=exact_masks,
         pattern_bytes=pattern_bytes,
     )
+
+
+def _write_secret_shards(
+    workspace: AuthenticatedRedactionSpill,
+    pairs: Iterable[tuple[str, str]],
+) -> tuple[tuple[_SecretShard, ...], int, int]:
+    """Pack a raw-ordered stream into independently bounded first-character shards."""
+    shard_limit = workspace.envelope.max_resident_bytes
+    shards: list[_SecretShard] = []
+    buffered: list[tuple[str, str]] = []
+    buffered_bytes = 0
+    first_character = ""
+    total_count = 0
+    total_bytes = 0
+
+    def flush() -> None:
+        nonlocal buffered, buffered_bytes, first_character
+        if not buffered:
+            return
+        ordered = tuple(sorted(buffered, key=lambda item: (-len(item[0]), item[0])))
+        dispatch_prefix = ordered[0][0]
+        for raw, _masked in ordered[1:]:
+            shared = 0
+            maximum = min(len(dispatch_prefix), len(raw))
+            while shared < maximum and dispatch_prefix[shared] == raw[shared]:
+                shared += 1
+            dispatch_prefix = dispatch_prefix[:shared]
+            if len(dispatch_prefix) == 1:
+                break
+        chunk = workspace.write_chunk(ordered, logical_bytes=buffered_bytes)
+        shards.append(
+            _SecretShard(
+                ordinal=len(shards),
+                first_character=first_character,
+                dispatch_prefix=dispatch_prefix,
+                chunk=chunk,
+            )
+        )
+        buffered = []
+        buffered_bytes = 0
+        first_character = ""
+
+    iterator = iter(pairs)
+    try:
+        for raw, masked in iterator:
+            try:
+                raw_bytes = len(raw.encode("utf-8"))
+                masked_bytes = len(masked.encode("utf-8"))
+            except UnicodeEncodeError as exc:
+                raise SecretPatternBudgetExceeded("utf8") from exc
+            logical_bytes = raw_bytes + masked_bytes
+            if not raw or raw_bytes > workspace.envelope.max_single_pattern_bytes:
+                raise RedactionResourceExhausted("pattern")
+            candidate_first = raw[0]
+            if buffered and (
+                candidate_first != first_character
+                or len(buffered) >= _SECRET_PATTERN_LIMIT
+                or logical_bytes > shard_limit - buffered_bytes
+            ):
+                flush()
+            if logical_bytes > shard_limit:
+                raise RedactionResourceExhausted("pattern")
+            if not buffered:
+                first_character = candidate_first
+            buffered.append((raw, masked))
+            buffered_bytes += logical_bytes
+            total_count += 1
+            total_bytes += logical_bytes
+            if total_count > workspace.envelope.max_index_entries:
+                raise RedactionResourceExhausted("entries")
+    finally:
+        close = getattr(iterator, "close", None)
+        if callable(close):
+            close()
+    flush()
+    return tuple(shards), total_count, total_bytes
+
+
+def build_scalable_semantic_secret_index(
+    entries: Iterable[tuple[str, str]],
+    *,
+    rejected_values: Iterable[str] = (),
+    trusted_exact_masks: Mapping[str, str] | None = None,
+    envelope: RedactionResourceEnvelopeV2 | None = None,
+) -> _ShardedSecretReplacementIndex | tuple[()]:
+    """Build an externally sorted, spill-backed semantic index under a closed envelope."""
+    selected_envelope = envelope or DEFAULT_REDACTION_RESOURCE_ENVELOPE
+    workspace = AuthenticatedRedactionSpill(selected_envelope)
+    active_limit = selected_envelope.max_resident_bytes
+    active: list[tuple[str, str]] = []
+    active_bytes = 0
+    candidate_chunks: list[SpillChunk] = []
+    exact_masks: dict[str, str] = {}
+    generated_records = 0
+
+    def flush_candidates() -> None:
+        nonlocal active, active_bytes
+        if not active:
+            return
+        active.sort(key=lambda item: (item[0], item[1]))
+        candidate_chunks.append(workspace.write_chunk(tuple(active), logical_bytes=active_bytes))
+        active = []
+        active_bytes = 0
+
+    def add_record(pattern: str, masked: str) -> None:
+        nonlocal active_bytes, generated_records
+        try:
+            raw_bytes = len(pattern.encode("utf-8"))
+            masked_bytes = len(masked.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise SecretPatternBudgetExceeded("utf8") from exc
+        if (
+            not pattern
+            or raw_bytes > selected_envelope.max_single_pattern_bytes
+            or masked_bytes > selected_envelope.max_single_pattern_bytes
+        ):
+            raise RedactionResourceExhausted("pattern")
+        logical_bytes = raw_bytes + masked_bytes
+        if logical_bytes > active_limit:
+            raise RedactionResourceExhausted("pattern")
+        if active and logical_bytes > active_limit - active_bytes:
+            flush_candidates()
+        active.append((pattern, masked))
+        active_bytes += logical_bytes
+        generated_records += 1
+        generated_limit = (
+            selected_envelope.max_index_entries
+            * selected_envelope.max_variant_expansion_per_subject
+        )
+        if generated_records > generated_limit:
+            raise RedactionResourceExhausted("entries")
+
+    def add_subject(raw: str, masked: str, *, retain_exact: bool) -> None:
+        selected = masked or REDACTED
+        try:
+            raw_size = len(raw.encode("utf-8"))
+            selected.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise SecretPatternBudgetExceeded("utf8") from exc
+        if raw_size > selected_envelope.max_single_pattern_bytes:
+            raise RedactionResourceExhausted("pattern")
+        if len(raw) > _SECRET_SCALAR_LIMIT or len(selected) > _SECRET_SCALAR_LIMIT:
+            raise SecretPatternBudgetExceeded("scalar")
+        if retain_exact:
+            previous = exact_masks.get(raw)
+            if previous is None or selected < previous:
+                exact_masks[raw] = selected
+            if len(exact_masks) > selected_envelope.max_index_entries:
+                raise RedactionResourceExhausted("entries")
+        variants = semantic_secret_variants(raw)
+        if len(variants) > selected_envelope.max_variant_expansion_per_subject:
+            raise RedactionResourceExhausted("variant")
+        for variant in variants:
+            add_record(variant, selected)
+
+    canonical_chunks: list[SpillChunk] = []
+    subject_index: _ShardedSecretReplacementIndex | None = None
+    try:
+        for raw, masked in entries:
+            add_subject(raw, masked, retain_exact=True)
+        for rejected in rejected_values:
+            add_subject(rejected, REDACTED, retain_exact=False)
+        flush_candidates()
+        if not candidate_chunks:
+            workspace.cleanup()
+            return ()
+
+        canonical_buffer: list[tuple[str, str]] = []
+        canonical_bytes = 0
+        unique_count = 0
+
+        def flush_canonical() -> None:
+            nonlocal canonical_buffer, canonical_bytes
+            if not canonical_buffer:
+                return
+            canonical_chunks.append(
+                workspace.write_chunk(tuple(canonical_buffer), logical_bytes=canonical_bytes)
+            )
+            canonical_buffer = []
+            canonical_bytes = 0
+
+        def retain_candidate(raw: str, masked: str) -> None:
+            nonlocal canonical_bytes, unique_count
+            pair_bytes = len(raw.encode("utf-8")) + len(masked.encode("utf-8"))
+            if canonical_buffer and pair_bytes > active_limit - canonical_bytes:
+                flush_canonical()
+            canonical_buffer.append((raw, masked))
+            canonical_bytes += pair_bytes
+            unique_count += 1
+            if unique_count > selected_envelope.max_index_entries:
+                raise RedactionResourceExhausted("entries")
+
+        pending_raw: str | None = None
+        pending_mask = ""
+        merged_candidates = workspace.merge_sorted(
+            candidate_chunks,
+            key=lambda record: (record[0], record[1]),
+            release_consumed=True,
+        )
+        try:
+            for raw, masked in merged_candidates:
+                if pending_raw is None:
+                    pending_raw, pending_mask = raw, masked
+                    continue
+                if raw == pending_raw:
+                    if masked < pending_mask:
+                        pending_mask = masked
+                    continue
+                retain_candidate(pending_raw, pending_mask)
+                pending_raw, pending_mask = raw, masked
+        finally:
+            merged_candidates.close()
+        if pending_raw is not None:
+            retain_candidate(pending_raw, pending_mask)
+        flush_canonical()
+        workspace.release(candidate_chunks)
+        candidate_chunks = []
+
+        def canonical_pairs(*, subject_only: bool) -> Iterator[tuple[str, str]]:
+            for chunk in canonical_chunks:
+                for raw, masked in workspace.iter_chunk(chunk):
+                    yield raw, "" if subject_only else masked
+
+        subject_shards, _subject_count, _subject_bytes = _write_secret_shards(
+            workspace,
+            canonical_pairs(subject_only=True),
+        )
+        subject_index = _ShardedSecretReplacementIndex(
+            workspace,
+            subject_shards,
+            owns_workspace=False,
+        )
+        safe_masks: dict[str, str] = {}
+        protected_masks: set[str] = set()
+
+        def safe_mask(masked: str) -> str:
+            selected = safe_masks.get(masked)
+            if selected is None:
+                if subject_index is None:
+                    raise RedactionResourceExhausted("integrity")
+                selected = subject_index._fallback_mask if subject_index.contains(masked) else masked
+                safe_masks[masked] = selected
+            if selected:
+                protected_masks.add(selected)
+            return selected
+
+        for selected_mask in dict.fromkeys((*exact_masks.values(), REDACTED)):
+            safe_mask(selected_mask)
+        subject_index.release_shards()
+        subject_index = None
+
+        final_source_chunks = canonical_chunks
+        canonical_chunks = []
+
+        def closed_pairs() -> Iterator[tuple[str, str]]:
+            for chunk in final_source_chunks:
+                try:
+                    for raw, masked in workspace.iter_chunk(chunk):
+                        yield raw, safe_mask(masked)
+                finally:
+                    workspace.release((chunk,))
+
+        final_shards, _final_count, pattern_bytes = _write_secret_shards(
+            workspace,
+            closed_pairs(),
+        )
+        closed_exact = {raw: safe_mask(masked) for raw, masked in exact_masks.items()}
+        for raw, masked in (trusted_exact_masks or {}).items():
+            closed_exact[raw] = masked
+            if masked:
+                protected_masks.add(masked)
+
+        return _ShardedSecretReplacementIndex(
+            workspace,
+            final_shards,
+            exact_masks=closed_exact,
+            pattern_bytes=pattern_bytes,
+            protected_masks=protected_masks,
+            owns_workspace=True,
+        )
+    except Exception:
+        if subject_index is not None:
+            subject_index.release_shards()
+        workspace.cleanup()
+        raise
 
 
 def _idna_decoded_host_contains_secret(
@@ -2742,7 +3290,8 @@ def _secret_replacements(
     visible_chars: int,
     *,
     honor_existing_mask: bool,
-) -> _SecretReplacementIndex | tuple[()]:
+    envelope: RedactionResourceEnvelopeV2 | None = None,
+) -> _SecretIndex | tuple[()]:
     if type(visible_chars) is not int:
         raise TypeError("visible_chars must be an integer")
     if visible_chars < 0 or visible_chars > _MAX_CANONICAL_VISIBLE_CHARS:
@@ -2831,6 +3380,7 @@ def _secret_replacements(
                 continue
             entries.append((raw_field, selected))
 
+    scalable = False
     try:
         replacements = build_semantic_secret_index(
             entries,
@@ -2838,17 +3388,31 @@ def _secret_replacements(
             retain_exact_masks=True,
         )
     except SecretPatternBudgetExceeded as exc:
-        if exc.kind != "bytes":
+        if exc.kind not in {"bytes", "count", "scalar"}:
             raise
-        # The complete pattern set can fit even when hundreds of distinct, otherwise-valid display
-        # masks cannot. Retrying with one fixed marker preserves every matching subject and every
-        # rejected unsafe value; only presentation detail is reduced. A malicious oversized mask
-        # remains in ``rejected_values`` and therefore still fails the same byte admission.
-        replacements = build_semantic_secret_index(
-            ((raw, REDACTED) for raw, _masked in entries),
-            rejected_values=rejected_values,
-            retain_exact_masks=True,
-        )
+        replacements = ()
+        if exc.kind == "bytes":
+            try:
+                # Keep the legacy fixed-marker recovery for jobs whose subjects still fit the old
+                # whole-index boundary.  This preserves byte-for-byte below-limit behavior.
+                replacements = build_semantic_secret_index(
+                    ((raw, REDACTED) for raw, _masked in entries),
+                    rejected_values=rejected_values,
+                    retain_exact_masks=True,
+                )
+            except SecretPatternBudgetExceeded as retry_exc:
+                if retry_exc.kind not in {"bytes", "count", "scalar"}:
+                    raise
+        if not replacements:
+            replacements = build_scalable_semantic_secret_index(
+                ((raw, REDACTED) for raw, _masked in entries),
+                rejected_values=rejected_values,
+                trusted_exact_masks=trusted_exact_masks,
+                envelope=envelope,
+            )
+            scalable = True
+    if scalable:
+        return replacements
     if not trusted_exact_masks:
         return replacements
     pairs = replacements.pairs if _is_exact_replacement_index(replacements) else ()
@@ -3946,7 +4510,7 @@ def _declared_structural_values(
 
 def _structural_uri_policy(
     value: BaseModel,
-    replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
+    replacements: Iterable[tuple[str, str]] | _SecretIndex,
     traversal_budget: _TraversalBudget,
 ) -> _StructuralUriPolicy | None:
     if not _is_exact_replacement_index(replacements):
@@ -3988,9 +4552,7 @@ def _structural_uri_policy(
         while codepoint <= 0xFFFFD:
             sentinel = chr(codepoint)
             codepoint += 1
-            if replacements.contains(sentinel) or any(
-                sentinel in raw or sentinel in masked for raw, masked in replacements.pairs
-            ):
+            if replacements.collides_with(sentinel):
                 continue
             break
         else:
@@ -4847,6 +5409,7 @@ def sanitize_report_copy(
     public: bool = False,
     include_raw_assets: bool = False,
     honor_existing_mask: bool = True,
+    resource_envelope: RedactionResourceEnvelopeV2 | None = None,
 ) -> Report:
     source_report = _sanitizer_core_model_snapshot(report, Report)
     normalize_report_completeness(source_report)
@@ -4857,6 +5420,7 @@ def sanitize_report_copy(
         source_report.findings,
         visible_chars,
         honor_existing_mask=honor_existing_mask,
+        envelope=resource_envelope,
     )
     for source_finding in source_report.findings:
         _normalize_explicit_masks(source_finding, replacements, visible_chars)
@@ -4940,6 +5504,10 @@ def sanitize_checkpoint_copy(
     for source_finding in source_checkpoint.findings:
         _normalize_explicit_masks(source_finding, replacements, visible_chars)
     data = _redact_model_data(source_checkpoint, replacements)
+    # The encrypted recovery snapshot is not public checkpoint authority.  Stripping the entire
+    # typed child is both fail-closed and avoids independently re-sanitizing its duplicated semantic
+    # graph through a presentation-only compatibility helper.
+    data["terminal_analysis_snapshot"] = None
     sanitized = PipelineCheckpoint.model_validate(data)
     for original, finding in zip(
         source_checkpoint.findings,

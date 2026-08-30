@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from bundleInspector.storage.models import JSReference
 
@@ -15,7 +15,17 @@ if TYPE_CHECKING:
     from bundleInspector.collector.scope import ScopePolicy
 
 
-class CollectorTerminalFailure(TypedDict):
+DiscoveryAuthority = Literal["observed", "derived", "speculative"]
+_DISCOVERY_AUTHORITIES = frozenset({"observed", "derived", "speculative"})
+
+
+class _CollectorFailureAuthority(TypedDict, total=False):
+    """Additive provenance for deciding whether a failed request reduced coverage."""
+
+    authority: DiscoveryAuthority
+
+
+class CollectorTerminalFailure(_CollectorFailureAuthority):
     """One terminal request loss that reduced collector coverage."""
 
     url: str
@@ -104,15 +114,24 @@ class BaseCollector(ABC):
         return fails
 
     def _record_retryable_failure(
-        self, url: str, reason: str, status: int | None = None
+        self,
+        url: str,
+        reason: str,
+        status: int | None = None,
+        *,
+        authority: DiscoveryAuthority = "observed",
     ) -> None:
         """Record a swallowed transient failure so the phase is not frozen as complete."""
+        if authority not in _DISCOVERY_AUTHORITIES:
+            raise ValueError("invalid discovery authority")
         record = {
             "url": url,
             "reason": reason[:160],
             "status": status,
             "phase": getattr(self, "name", ""),
         }
+        if authority != "observed":
+            record["authority"] = authority
         if record not in self.retryable_failures:
             self.retryable_failures.append(record)
 
@@ -131,8 +150,12 @@ class BaseCollector(ABC):
         reason: str,
         code: str,
         status: int | None = None,
+        *,
+        authority: DiscoveryAuthority = "observed",
     ) -> None:
         """Record terminal coverage loss with a stable machine-readable reason."""
+        if authority not in _DISCOVERY_AUTHORITIES:
+            raise ValueError("invalid discovery authority")
         record: CollectorTerminalFailure = {
             "url": url,
             "reason": reason[:160],
@@ -140,6 +163,8 @@ class BaseCollector(ABC):
             "code": code,
             "phase": getattr(self, "name", ""),
         }
+        if authority != "observed":
+            record["authority"] = authority
         if record not in self.terminal_failures:
             self.terminal_failures.append(record)
 

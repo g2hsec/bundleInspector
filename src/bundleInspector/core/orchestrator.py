@@ -30,11 +30,24 @@ from bundleInspector.collector.scope import ScopePolicy
 from bundleInspector.collector.static import MultiPageStaticCollector, StaticCollector
 from bundleInspector.config import Config
 from bundleInspector.core.asset_analysis import analyze_asset_task_with_telemetry, init_worker
+from bundleInspector.core.asset_analysis_coverage import capture_rule_engine_pass_inventory
 from bundleInspector.core.asset_analyzer import (
     AssetAnalyzer,
+    _append_http_authority_record,
     _asset_enrichment_event,
     _ir_incomplete_event,
     _virtual_event_summary,
+)
+from bundleInspector.core.asset_stage_scheduler import (
+    MAX_COMPLEXITY_ESTIMATE,
+    AssetStageCheckpointProjectionV2,
+    AssetStageFailureKindV2,
+    AssetStageTerminalKindV2,
+    AssetStageTerminalOutcomeV2,
+    AssetStageV2,
+    AssetStageWorkItemV2,
+    build_asset_stage_work_item_v2,
+    run_isolated_asset_stage_work,
 )
 from bundleInspector.core.checkpoint_schedule import (
     AdaptiveResumeCanaryPlanResultV1,
@@ -60,6 +73,13 @@ from bundleInspector.core.correlation_quality import (
     mark_correlation_quality,
 )
 from bundleInspector.core.dedup import DedupCache
+from bundleInspector.core.http_cross_asset_resolution import (
+    MAX_HTTP_RESOLUTION_ENVELOPE_BYTES,
+    HttpBoundAssetAuthorityInputV1,
+    HttpCrossAssetResolutionRequestV1,
+    HttpCrossAssetSuppressionLedgerV1,
+    resolve_authenticated_http_cross_asset,
+)
 from bundleInspector.core.progress import PipelineStage, ProgressTracker, StageProgress
 from bundleInspector.core.rate_limiter import AdaptiveRateLimiter
 from bundleInspector.core.report_finalizer import (
@@ -108,6 +128,16 @@ from bundleInspector.normalizer.line_mapping import LineMapper
 from bundleInspector.normalizer.sourcemap import SourceMapInfo, SourceMapResolver
 from bundleInspector.parser.ir_builder import IRBuilder
 from bundleInspector.parser.js_parser import JSParser, ParseResult
+from bundleInspector.reporter.publication import (
+    PublicationDegradedViewV1,
+    PublicationFailureCode,
+    PublicationFailureViewV1,
+    PublicationPhase,
+    SanitizedReportSnapshotV1,
+    begin_publication_attempt,
+    fail_publication_attempt,
+    publication_result_for,
+)
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.artifact_store import ArtifactStore
@@ -131,6 +161,7 @@ from bundleInspector.storage.models import (
     LoadMethod,
     PipelineCheckpoint,
     Report,
+    TerminalAnalysisPublicationSnapshotV1,
 )
 
 logger = structlog.get_logger()
@@ -228,11 +259,50 @@ _AssetAnalysisResult = tuple[
     list[dict[str, Any]],
     dict[str, object],
     tuple[SargMaterialization, ...],
+    dict[str, str] | None,
 ]
 
 _ParseWorkerPayload = tuple[int, bytes, Any, Config]
 _ParseWorkerResult = tuple[int, ParseResult]
 _PARSE_WORKER: JSParser | None = None
+
+_PARSE_STAGE_OUTCOMES_KEY = "parse_asset_stage_outcomes_v2"
+_PARSE_STAGE_SOFT_FRONTIER_KEY = "parse_asset_stage_soft_frontier_v2"
+_ANALYZE_STAGE_OUTCOMES_KEY = "analyze_asset_stage_outcomes_v2"
+_ANALYZE_STAGE_SOFT_FRONTIER_KEY = "analyze_asset_stage_soft_frontier_v2"
+_HTTP_AUTHORITY_RECORDS_KEY = "http_asset_authorities_v1"
+_HTTP_AUTHORITY_INPUT_STATE_KEY = "http_authority_input_state_v1"
+_HTTP_AUTHORITY_RESOLUTION_KEY = "http_authority_resolution_v1"
+
+
+def _opaque_asset_stage_ref(job_id: str, asset_id: str, content_hash: str) -> str:
+    """Bind scheduler state to an asset without serializing its URL or source."""
+    digest = hashlib.sha256(
+        f"asset-stage-v2\x00{job_id}\x00{asset_id}\x00{content_hash}".encode()
+    ).hexdigest()
+    return f"asset-{digest[:32]}"
+
+
+def _asset_stage_complexity_estimate(content: bytes) -> int:
+    """Return a cheap, bounded structural-work proxy without decoding source text."""
+    structural_tokens = sum(
+        content.count(token)
+        for token in (b"{", b"}", b"(", b")", b"[", b"]", b";", b"=>")
+    )
+    return min(MAX_COMPLEXITY_ESTIMATE, structural_tokens)
+
+
+def _coerce_asset_analysis_result(value: Any) -> _AssetAnalysisResult:
+    """Accept the telemetry tuple and its legacy seven-field test/plugin boundary."""
+    if not isinstance(value, tuple):
+        raise TypeError("asset analysis worker returned a non-tuple result")
+    if len(value) == 10:
+        return value
+    if len(value) == 9:
+        return (*value, None)
+    if len(value) == 7:
+        return (*value, {}, (), None)
+    raise ValueError("asset analysis worker returned an unexpected result shape")
 
 
 def _init_parse_worker(config: Config) -> None:
@@ -700,6 +770,14 @@ class Orchestrator:
         # and is never copied into checkpoints, reports, findings, or public telemetry.
         self._semantic_sarg_materializations: dict[str, SargMaterialization] = {}
         self._semantic_sarg_conflicts: set[str] = set()
+        # Authenticated HTTP phase-two input is checkpoint-owned and raw-free. The derived key is
+        # process-local; only canonical envelopes plus their trusted expected MACs are persisted.
+        self._http_authority_binding_key: bytes | None = None
+        self._http_authority_wiring_active = False
+        self._http_authority_records: dict[str, HttpBoundAssetAuthorityInputV1] = {}
+        self._http_authority_record_conflict = False
+        self._http_authority_output_capped = False
+        self._http_suppression_ledger: HttpCrossAssetSuppressionLedgerV1 | None = None
         self._checkpoint_lock = asyncio.Lock()
 
     def _init_storage(self) -> None:
@@ -1028,6 +1106,11 @@ class Orchestrator:
                 or parse_reexecuted
                 or self._resume_missing_asset_hashes
                 or self._resume_missing_ast_hashes
+                or (
+                    checkpoint is not None
+                    and self._stage_at_least(checkpoint.stage, PipelineStage.ANALYZE)
+                    and not self._checkpoint_http_resolution_is_terminal(checkpoint)
+                )
             )
             if (
                 checkpoint
@@ -1078,9 +1161,20 @@ class Orchestrator:
             # Stage 7: Classify
             await self._stage_classify(findings, graph)
 
+            terminal_analysis_snapshot = await self._capture_terminal_analysis_snapshot(
+                seed_urls,
+                assets,
+                findings,
+                graph,
+            )
+
             # Stage 8: Report
             report = await self._stage_report(
-                seed_urls, assets, findings, graph
+                seed_urls,
+                assets,
+                findings,
+                graph,
+                terminal_analysis_snapshot=terminal_analysis_snapshot,
             )
 
             self.progress.complete()
@@ -1225,6 +1319,7 @@ class Orchestrator:
                         "stage": effective_stage,
                         "stage_state": resumed_state,
                         "findings": resumed_findings,
+                        "terminal_analysis_snapshot": None,
                     },
                     deep=True,
                 )
@@ -1240,6 +1335,7 @@ class Orchestrator:
         assets: list[JSAsset] | None = None,
         findings: list[Finding] | None = None,
         stage_state: dict[str, Any] | None = None,
+        terminal_analysis_snapshot: TerminalAnalysisPublicationSnapshotV1 | None = None,
     ) -> None:
         """Atomically merge and persist checkpoint state from concurrent callbacks."""
         if not self._finding_store:
@@ -1252,6 +1348,7 @@ class Orchestrator:
                 assets=assets,
                 findings=findings,
                 stage_state=stage_state,
+                terminal_analysis_snapshot=terminal_analysis_snapshot,
             )
 
     async def _store_checkpoint_unlocked(
@@ -1262,6 +1359,7 @@ class Orchestrator:
         assets: list[JSAsset] | None = None,
         findings: list[Finding] | None = None,
         stage_state: dict[str, Any] | None = None,
+        terminal_analysis_snapshot: TerminalAnalysisPublicationSnapshotV1 | None = None,
     ) -> None:
         """Persist a stage checkpoint for later resume."""
         if not self._finding_store:
@@ -1328,6 +1426,7 @@ class Orchestrator:
                 self._resume_signature,
             ),
             completeness=self._build_completeness(),
+            terminal_analysis_snapshot=terminal_analysis_snapshot,
         )
 
         await self._finding_store.store_checkpoint(checkpoint)
@@ -2590,23 +2689,38 @@ class Orchestrator:
                 return None
         raw_url = raw.get("url", "")
         raw_reason = raw.get("reason", "")
+        raw_authority = raw.get("authority", "observed")
         if (
             not isinstance(raw_url, str)
             or len(raw_url) > _MAX_COLLECTOR_IDENTITY_CHARS
             or not isinstance(raw_reason, str)
             or len(raw_reason) > _MAX_COLLECTOR_RAW_CODE_CHARS
+            or not isinstance(raw_authority, str)
+            or raw_authority not in {"observed", "derived", "speculative"}
         ):
             return None
+        authority_fields = (
+            {"authority": raw_authority}
+            if raw_authority != "observed"
+            else {}
+        )
+        authority_fingerprint = (
+            (raw_authority,)
+            if raw_authority != "observed"
+            else ()
+        )
         if name == "retryable_failures":
             return {
                 "phase": phase,
                 "status": bounded_status,
+                **authority_fields,
                 "_fingerprint": self._collector_telemetry_fingerprint(
                     name,
                     raw_phase,
                     raw_url,
                     raw_reason,
                     str(bounded_status),
+                    *authority_fingerprint,
                 ),
             }
 
@@ -2623,6 +2737,7 @@ class Orchestrator:
                 "code": code,
                 "phase": phase,
                 "status": bounded_status,
+                **authority_fields,
                 "_fingerprint": self._collector_telemetry_fingerprint(
                     name,
                     raw_phase,
@@ -2630,6 +2745,7 @@ class Orchestrator:
                     raw_reason,
                     str(bounded_status),
                     raw_code,
+                    *authority_fingerprint,
                 ),
             }
         if name != "cap_events":
@@ -2674,6 +2790,7 @@ class Orchestrator:
             return (
                 record.get("phase"),
                 record.get("status"),
+                record.get("authority", "observed"),
                 record.get("_fingerprint"),
             )
         if name == "terminal_failures":
@@ -2681,6 +2798,7 @@ class Orchestrator:
                 record.get("code"),
                 record.get("phase"),
                 record.get("status"),
+                record.get("authority", "observed"),
                 record.get("_fingerprint"),
             )
         return (
@@ -4522,6 +4640,39 @@ class Orchestrator:
                 nested=nested,
                 phase_name=phase_name,
             )
+            speculative_retryable = [
+                failure
+                for failure in retryable
+                if failure.get("authority") == "speculative"
+            ]
+            speculative_terminal = [
+                failure
+                for failure in terminal
+                if failure.get("authority") == "speculative"
+            ]
+            retryable = [
+                failure
+                for failure in retryable
+                if failure.get("authority") != "speculative"
+            ]
+            terminal = [
+                failure
+                for failure in terminal
+                if failure.get("authority") != "speculative"
+            ]
+            speculative_diagnostic_codes = {
+                str(failure.get("code") or "crawl_terminal_failure")
+                for failure in speculative_terminal
+            }
+            if speculative_retryable:
+                speculative_diagnostic_codes.add("crawl_transient_failure")
+            for diagnostic_code in sorted(speculative_diagnostic_codes):
+                warning = (
+                    f"crawl phase '{phase_name}' speculative probe telemetry: "
+                    f"{diagnostic_code} (non-authoritative)"
+                )
+                if warning not in self._crawl_warnings:
+                    self._crawl_warnings.append(warning)
             cap_events, cap_unknown = self._bounded_collector_records(
                 "cap_events",
                 collector=collector,
@@ -6413,6 +6564,84 @@ class Orchestrator:
                 await asyncio.gather(task, return_exceptions=True)
             raise
 
+    def _asset_stage_checkpoint_generation(self) -> int:
+        """Return a bounded generation token for work dispatched from the current frontier."""
+        snapshot = self._checkpoint_snapshot
+        if snapshot is None:
+            return 0
+        return max(0, int(snapshot.created_at.timestamp() * 1_000_000))
+
+    def _build_asset_stage_work_item(
+        self,
+        asset: JSAsset,
+        *,
+        stage: AssetStageV2,
+        required_passes: tuple[str, ...],
+    ) -> AssetStageWorkItemV2:
+        content_hash = asset.content_hash or hashlib.sha256(asset.content).hexdigest()
+        return build_asset_stage_work_item_v2(
+            job_id=self.job_id,
+            asset_ref=_opaque_asset_stage_ref(self.job_id, asset.id, content_hash),
+            content_ref=f"content-{content_hash}",
+            stage=stage,
+            attempt=1,
+            input_bytes=len(asset.content),
+            complexity_estimate=_asset_stage_complexity_estimate(asset.content),
+            required_passes=required_passes,
+            checkpoint_generation=self._asset_stage_checkpoint_generation(),
+            caller_hard_max_seconds=self.config.parser.analysis_worker_timeout,
+        )
+
+    def _restored_asset_stage_outcomes(
+        self,
+        key: str,
+        *,
+        stage: AssetStageV2,
+        items_by_ref: Mapping[str, AssetStageWorkItemV2],
+    ) -> dict[str, AssetStageCheckpointProjectionV2]:
+        """Rehydrate only closed, current-job scheduler projections for known assets."""
+        if self._checkpoint_snapshot is None:
+            return {}
+        raw_records = self._checkpoint_snapshot.stage_state.get(key, [])
+        if not isinstance(raw_records, list):
+            return {}
+        restored: dict[str, AssetStageCheckpointProjectionV2] = {}
+        for raw_record in raw_records:
+            try:
+                record = AssetStageCheckpointProjectionV2.model_validate(raw_record)
+            except (TypeError, ValueError):
+                continue
+            item = items_by_ref.get(record.asset_ref)
+            if (
+                item is not None
+                and record.job_id == self.job_id
+                and record.stage is stage
+                and record.content_ref == item.content_ref
+                and record.required_passes == item.required_passes
+                and record.profile_revision == item.profile_revision
+                and record.profile_fingerprint == item.profile_fingerprint
+            ):
+                restored[record.asset_ref] = record
+        return restored
+
+    @staticmethod
+    def _asset_stage_state_records(
+        records: Mapping[str, AssetStageCheckpointProjectionV2],
+    ) -> list[dict[str, Any]]:
+        return [
+            records[asset_ref].model_dump(mode="json")
+            for asset_ref in sorted(records)
+        ]
+
+    @staticmethod
+    def _asset_stage_soft_records(
+        records: Mapping[str, AssetStageWorkItemV2],
+    ) -> list[dict[str, Any]]:
+        return [
+            records[asset_ref].model_dump(mode="json")
+            for asset_ref in sorted(records)
+        ]
+
     async def _stage_parse(
         self,
         assets: list[JSAsset],
@@ -6443,6 +6672,17 @@ class Orchestrator:
         pending_attempts = len(assets) - restored_count
         completed_attempts = 0
 
+        if "parse" not in vars(self.parser):
+            await self._stage_parse_isolated(
+                assets,
+                processed=processed,
+                restored_hashes=restored_hashes,
+                asset_hashes=asset_hashes,
+                schedule=schedule,
+                checkpoint_enabled=checkpoint_enabled,
+            )
+            return
+
         parse_payloads: list[_ParseWorkerPayload] = [
             (
                 index,
@@ -6458,28 +6698,17 @@ class Orchestrator:
             )
         ]
         # Instance-level parser overrides are an explicit dependency injection hook used by
-        # callers/tests. Production parsers keep ``parse`` on the class and always take the
-        # killable process path below.
-        if "parse" in vars(self.parser):
-            parse_outcomes: list[_ParseWorkerResult | BaseException] = [
-                (
-                    index,
-                    self.parser.parse(
-                        decode_js_bytes(content),
-                        language_hint=language_hint,
-                    ),
-                )
-                for index, content, language_hint, _config in parse_payloads
-            ]
-        else:
-            parse_outcomes = await _run_bounded_process_batches(
-                _parse_asset_task,
-                parse_payloads,
-                workers=_parallel_workers(),
-                timeout=self.config.parser.analysis_worker_timeout,
-                initializer=_init_parse_worker,
-                initargs=(self.config,),
+        # callers/tests. Production parsers take the isolated typed scheduler path above.
+        parse_outcomes: list[_ParseWorkerResult | BaseException] = [
+            (
+                index,
+                self.parser.parse(
+                    decode_js_bytes(content),
+                    language_hint=language_hint,
+                ),
             )
+            for index, content, language_hint, _config in parse_payloads
+        ]
         outcome_by_index = {
             payload[0]: outcome
             for payload, outcome in zip(parse_payloads, parse_outcomes, strict=True)
@@ -6599,6 +6828,241 @@ class Orchestrator:
         self.progress.complete_stage()
         success_count = sum(1 for a in assets if a.parse_success)
         logger.info("parse_complete", success=success_count, total=len(assets))
+
+    async def _stage_parse_isolated(
+        self,
+        assets: list[JSAsset],
+        *,
+        processed: set[str],
+        restored_hashes: set[str],
+        asset_hashes: set[str],
+        schedule: DurableCheckpointSchedule,
+        checkpoint_enabled: bool,
+    ) -> None:
+        """Run production parsing with one disposable supervisor per asset."""
+        item_by_index = {
+            index: self._build_asset_stage_work_item(
+                asset,
+                stage=AssetStageV2.PARSE,
+                required_passes=("parse",),
+            )
+            for index, asset in enumerate(assets)
+        }
+        index_by_ref = {
+            item.asset_ref: index for index, item in item_by_index.items()
+        }
+        restored_outcomes = self._restored_asset_stage_outcomes(
+            _PARSE_STAGE_OUTCOMES_KEY,
+            stage=AssetStageV2.PARSE,
+            items_by_ref={item.asset_ref: item for item in item_by_index.values()},
+        )
+        outcome_records = {
+            asset_ref: record
+            for asset_ref, record in restored_outcomes.items()
+            if (
+                record.terminal_kind is not AssetStageTerminalKindV2.COMPLETED
+                or assets[index_by_ref[asset_ref]].content_hash in restored_hashes
+            )
+        }
+        previous_failure_refs = {
+            asset_ref
+            for asset_ref, record in outcome_records.items()
+            if record.terminal_kind is not AssetStageTerminalKindV2.COMPLETED
+        }
+        soft_records: dict[str, AssetStageWorkItemV2] = {}
+        work: list[tuple[AssetStageWorkItemV2, _ParseWorkerPayload]] = []
+
+        for index, asset in enumerate(assets):
+            item = item_by_index[index]
+            if asset.content_hash in restored_hashes:
+                self.progress.update(1)
+                continue
+            if item.asset_ref in previous_failure_refs:
+                asset.parse_success = False
+                asset.parser_used = None
+                asset.ast_hash = None
+                previous_error = "isolated parse previously reached a non-retryable terminal outcome"
+                if previous_error not in asset.parse_errors:
+                    asset.parse_errors.append(previous_error)
+                self.progress.update(1)
+                continue
+            if (
+                asset.content_hash in self._resume_missing_ast_hashes
+                and not self._asset_parse_source_available(asset)
+            ):
+                error = "resume AST and JavaScript source artifacts are unavailable"
+                asset.parse_success = False
+                asset.ast_hash = None
+                if error not in asset.parse_errors:
+                    asset.parse_errors.append(error)
+                self._retry_barriers.add(PipelineStage.NORMALIZE.value)
+                self._add_completeness_issue(
+                    code="resume_parse_source_missing",
+                    stage=PipelineStage.PARSE.value,
+                    message="A resumed asset had neither a usable AST nor source content",
+                    retryable=True,
+                    affected_count=1,
+                )
+                self.progress.update(1)
+                continue
+            work.append(
+                (
+                    item,
+                    (index, asset.content, asset.language_hint, self.config),
+                )
+            )
+
+        terminal_count = len(assets) - len(work)
+        schedule.observed_count = terminal_count
+        schedule.durable_count = min(schedule.durable_count, terminal_count)
+        callback_lock = asyncio.Lock()
+
+        def stage_state() -> dict[str, Any]:
+            return {
+                "parse_complete_hashes": sorted(processed),
+                _PARSE_STAGE_OUTCOMES_KEY: self._asset_stage_state_records(
+                    outcome_records
+                ),
+                _PARSE_STAGE_SOFT_FRONTIER_KEY: self._asset_stage_soft_records(
+                    soft_records
+                ),
+            }
+
+        async def store_frontier(stage: PipelineStage) -> None:
+            if not checkpoint_enabled:
+                return
+            await self._store_checkpoint(
+                stage,
+                self._seed_urls,
+                assets=assets,
+                stage_state=stage_state(),
+            )
+            if schedule.has_unpublished_progress:
+                schedule.acknowledge()
+
+        async def on_soft_deadline(item: AssetStageWorkItemV2) -> None:
+            async with callback_lock:
+                soft_records[item.asset_ref] = item
+                await store_frontier(PipelineStage.NORMALIZE)
+
+        async def on_terminal(outcome: AssetStageTerminalOutcomeV2) -> None:
+            nonlocal terminal_count
+            async with callback_lock:
+                index = index_by_ref[outcome.item.asset_ref]
+                asset = assets[index]
+                projection = outcome.checkpoint
+                terminal_kind = outcome.terminal_kind
+                failure_kind = outcome.failure_kind
+                result: ParseResult | None = None
+                if terminal_kind is AssetStageTerminalKindV2.COMPLETED:
+                    try:
+                        result_index, candidate = outcome.result
+                        if result_index != index or not isinstance(candidate, ParseResult):
+                            raise ValueError("parse worker result binding mismatch")
+                        result = candidate
+                    except (TypeError, ValueError):
+                        terminal_kind = AssetStageTerminalKindV2.TASK_FAILED
+                        failure_kind = AssetStageFailureKindV2.TASK_EXCEPTION
+                if result is not None and (not result.success or not result.ast):
+                    terminal_kind = AssetStageTerminalKindV2.TASK_FAILED
+                    failure_kind = AssetStageFailureKindV2.TASK_EXCEPTION
+
+                if terminal_kind is not outcome.terminal_kind:
+                    projection = projection.model_copy(
+                        update={
+                            "completed_passes": (),
+                            "pending_passes": projection.required_passes,
+                            "terminal_kind": terminal_kind,
+                            "failure_kind": failure_kind,
+                        }
+                    )
+                outcome_records[outcome.item.asset_ref] = projection
+
+                if result is not None:
+                    if await self._store_parse_result(
+                        asset,
+                        result,
+                        retry_failed_parse=False,
+                    ):
+                        processed.add(asset.content_hash)
+                else:
+                    timed_out = terminal_kind is AssetStageTerminalKindV2.HARD_TIMEOUT
+                    error = (
+                        f"parse timed out after {outcome.item.hard_deadline:.3f}s"
+                        if timed_out
+                        else "parse worker reached a non-retryable terminal failure"
+                    )
+                    asset.parse_success = False
+                    asset.parser_used = None
+                    asset.ast_hash = None
+                    if error not in asset.parse_errors:
+                        asset.parse_errors.append(error)
+                    logger.warning(
+                        "asset_parse_worker_failed",
+                        asset_ref=outcome.item.asset_ref,
+                        timeout=timed_out,
+                        failure_kind=failure_kind.value,
+                    )
+                    self._add_completeness_issue(
+                        code=("parse_worker_timeout" if timed_out else "parse_worker_failed"),
+                        stage=PipelineStage.PARSE.value,
+                        message=(
+                            "A JavaScript asset was not fully parsed before its isolated hard deadline"
+                            if timed_out
+                            else "A JavaScript asset was not fully parsed because its isolated worker failed"
+                        ),
+                        retryable=False,
+                        affected_count=1,
+                        details={
+                            "hard_deadline_seconds": outcome.item.hard_deadline,
+                            "profile_revision": outcome.item.profile_revision,
+                            "failure_kind": failure_kind.value,
+                        },
+                    )
+
+                terminal_count += 1
+                publication_due = schedule.observe() if checkpoint_enabled else False
+                is_terminal_attempt = terminal_count == len(assets)
+                if is_terminal_attempt and asset_hashes.issubset(processed):
+                    self._retry_barriers.discard(PipelineStage.NORMALIZE.value)
+                    self._resolve_restored_retryable_stage(PipelineStage.PARSE.value)
+                if (
+                    is_terminal_attempt
+                    or publication_due
+                    or terminal_kind is not AssetStageTerminalKindV2.COMPLETED
+                ):
+                    await store_frontier(
+                        PipelineStage.PARSE
+                        if is_terminal_attempt
+                        else PipelineStage.NORMALIZE
+                    )
+                self.progress.update(1)
+
+        await run_isolated_asset_stage_work(
+            _parse_asset_task,
+            work,
+            max_concurrency=_parallel_workers(),
+            supervisor_startup_timeout=self.config.parser.analysis_worker_timeout,
+            initializer=_init_parse_worker,
+            initargs=(self.config,),
+            on_soft_deadline=on_soft_deadline,
+            on_terminal=on_terminal,
+        )
+
+        self._parse_stage_state = stage_state()
+        if checkpoint_enabled and not work:
+            if asset_hashes.issubset(processed):
+                self._retry_barriers.discard(PipelineStage.NORMALIZE.value)
+                self._resolve_restored_retryable_stage(PipelineStage.PARSE.value)
+            await self._store_checkpoint(
+                PipelineStage.PARSE,
+                self._seed_urls,
+                assets=assets,
+                stage_state=self._parse_stage_state,
+            )
+        self.progress.complete_stage()
+        success_count = sum(1 for asset in assets if asset.parse_success)
+        logger.info("parse_complete", success=success_count, total=len(assets), isolated=True)
 
     @staticmethod
     def _asset_parse_source_available(asset: JSAsset) -> bool:
@@ -6728,6 +7192,8 @@ class Orchestrator:
         self,
         asset: JSAsset,
         result: ParseResult,
+        *,
+        retry_failed_parse: bool = True,
     ) -> bool:
         """Record a parse result and return whether AST plus metadata are durable."""
         asset.parse_success = result.success
@@ -6766,7 +7232,8 @@ class Orchestrator:
 
         # A failed parse must never be checkpointed as completed. Resume from the normalized
         # source and retry it rather than reusing a false-complete empty analysis.
-        self._retry_barriers.add(PipelineStage.NORMALIZE.value)
+        if retry_failed_parse:
+            self._retry_barriers.add(PipelineStage.NORMALIZE.value)
         asset.ast_hash = None
         return False
 
@@ -6784,6 +7251,459 @@ class Orchestrator:
             )
             return
         self._semantic_sarg_materializations[source_hash] = materialization
+
+    def _http_authority_is_enabled(self) -> bool:
+        return self._storage_owned is True and isinstance(self._finding_store, FindingStore)
+
+    def _checkpoint_http_resolution_is_terminal(
+        self,
+        checkpoint: PipelineCheckpoint,
+    ) -> bool:
+        if not self._http_authority_is_enabled():
+            return True
+        marker = (checkpoint.stage_state or {}).get(_HTTP_AUTHORITY_RESOLUTION_KEY)
+        return (
+            type(marker) is dict
+            and marker.get("state") in {"complete", "incomplete"}
+            and type(marker.get("ledger")) is dict
+        )
+
+    def _prepare_http_authority_analysis(self, processed: set[str]) -> bytes | None:
+        self._http_authority_wiring_active = False
+        self._http_authority_binding_key = None
+        self._http_authority_records.clear()
+        self._http_authority_record_conflict = False
+        self._http_authority_output_capped = False
+        self._http_suppression_ledger = None
+        if not self._http_authority_is_enabled():
+            return None
+        self._http_authority_wiring_active = True
+        assert self._finding_store is not None
+        binding_key = self._finding_store.http_authority_binding_key(create=True)
+        self._http_authority_binding_key = binding_key
+        checkpoint = self._checkpoint_snapshot
+        raw_records = (
+            (checkpoint.stage_state or {}).get(_HTTP_AUTHORITY_RECORDS_KEY, [])
+            if checkpoint is not None
+            else []
+        )
+        if type(raw_records) is not list:
+            self._http_authority_record_conflict = True
+            return binding_key
+        encoded_bytes = 0
+        try:
+            for raw_record in raw_records:
+                record = HttpBoundAssetAuthorityInputV1.from_checkpoint_payload(raw_record)
+                if record.analysis_file_hash not in processed:
+                    continue
+                if record.analysis_file_hash in self._http_authority_records:
+                    raise ValueError("duplicate_http_authority_checkpoint_record")
+                encoded_bytes += len(record.encoded_envelope)
+                if encoded_bytes > MAX_HTTP_RESOLUTION_ENVELOPE_BYTES:
+                    self._http_authority_output_capped = True
+                    self._http_authority_records.clear()
+                    return binding_key
+                self._http_authority_records[record.analysis_file_hash] = record
+        except (TypeError, UnicodeError, ValueError):
+            self._http_authority_record_conflict = True
+            self._http_authority_records.clear()
+        return binding_key
+
+    def _retain_http_authority_record(
+        self,
+        analysis_file_hash: str,
+        worker_record: object,
+    ) -> None:
+        if self._http_authority_binding_key is None:
+            return
+        try:
+            if type(worker_record) is not dict:
+                raise TypeError("http_authority_worker_record_must_be_object")
+            record = HttpBoundAssetAuthorityInputV1.from_checkpoint_payload(
+                {"analysis_file_hash": analysis_file_hash, **worker_record}
+            )
+            if analysis_file_hash in self._http_authority_records:
+                raise ValueError("duplicate_http_authority_worker_record")
+            encoded_bytes = sum(
+                len(item.encoded_envelope) for item in self._http_authority_records.values()
+            ) + len(record.encoded_envelope)
+            if encoded_bytes > MAX_HTTP_RESOLUTION_ENVELOPE_BYTES:
+                self._http_authority_output_capped = True
+                self._http_authority_records.clear()
+                return
+            self._http_authority_records[analysis_file_hash] = record
+        except (TypeError, UnicodeError, ValueError):
+            self._http_authority_record_conflict = True
+            self._http_authority_records.clear()
+
+    def _http_authority_stage_state(self) -> dict[str, object]:
+        if not self._http_authority_wiring_active:
+            return {}
+        return {
+            _HTTP_AUTHORITY_RECORDS_KEY: [
+                self._http_authority_records[analysis_hash].checkpoint_payload()
+                for analysis_hash in sorted(self._http_authority_records)
+            ],
+            _HTTP_AUTHORITY_INPUT_STATE_KEY: {
+                "conflict": self._http_authority_record_conflict,
+                "output_capped": self._http_authority_output_capped,
+                "record_count": len(self._http_authority_records),
+            },
+            _HTTP_AUTHORITY_RESOLUTION_KEY: {"state": "pending"},
+        }
+
+    async def _finalize_http_authority_analysis(
+        self,
+        assets: list[JSAsset],
+        findings: list[Finding],
+        stage_state: dict[str, Any],
+    ) -> list[Finding]:
+        if not self._http_authority_wiring_active:
+            self._analyze_stage_state = dict(stage_state)
+            if self._finding_store is not None:
+                await self._store_checkpoint(
+                    PipelineStage.ANALYZE,
+                    self._seed_urls,
+                    assets=assets,
+                    findings=findings,
+                    stage_state=stage_state,
+                )
+            return list(findings)
+        authority_state = self._http_authority_stage_state()
+        if self._http_authority_binding_key is None:
+            authority_state[_HTTP_AUTHORITY_RESOLUTION_KEY] = {"state": "not_enabled"}
+            resolved_findings = list(findings)
+        else:
+            request = HttpCrossAssetResolutionRequestV1(
+                findings=tuple(findings),
+                expected_analysis_file_hashes=tuple(
+                    sorted(asset.content_hash for asset in assets if asset.content_hash)
+                ),
+                authorities=tuple(
+                    self._http_authority_records[analysis_hash]
+                    for analysis_hash in sorted(self._http_authority_records)
+                ),
+                authority_binding_key=self._http_authority_binding_key,
+            )
+            resolution = resolve_authenticated_http_cross_asset(request)
+            self._http_suppression_ledger = resolution.ledger
+            resolved_findings = list(resolution.findings)
+            authority_state[_HTTP_AUTHORITY_RESOLUTION_KEY] = {
+                "ledger": resolution.ledger.checkpoint_payload(),
+                "state": resolution.ledger.status.value,
+            }
+        final_state = {**stage_state, **authority_state}
+        self._analyze_stage_state = final_state
+        if self._finding_store is not None:
+            await self._store_checkpoint(
+                PipelineStage.ANALYZE,
+                self._seed_urls,
+                assets=assets,
+                findings=resolved_findings,
+                stage_state=final_state,
+            )
+        return resolved_findings
+
+    async def _stage_analyze_isolated(
+        self,
+        assets: list[JSAsset],
+        *,
+        findings: list[Finding],
+        processed: set[str],
+        unavailable_resume_hashes: set[str],
+        workers: int,
+        required_passes: tuple[str, ...],
+    ) -> list[Finding]:
+        """Run production analysis with isolated cancellation and durable sibling folds."""
+        asset_hashes = {asset.content_hash for asset in assets if asset.content_hash}
+        processed.intersection_update(asset_hashes)
+        item_by_index = {
+            index: self._build_asset_stage_work_item(
+                asset,
+                stage=AssetStageV2.ANALYZE,
+                required_passes=required_passes,
+            )
+            for index, asset in enumerate(assets)
+        }
+        index_by_ref = {
+            item.asset_ref: index for index, item in item_by_index.items()
+        }
+        restored_outcomes = self._restored_asset_stage_outcomes(
+            _ANALYZE_STAGE_OUTCOMES_KEY,
+            stage=AssetStageV2.ANALYZE,
+            items_by_ref={item.asset_ref: item for item in item_by_index.values()},
+        )
+        outcome_records = {
+            asset_ref: record
+            for asset_ref, record in restored_outcomes.items()
+            if (
+                record.terminal_kind is not AssetStageTerminalKindV2.COMPLETED
+                or assets[index_by_ref[asset_ref]].content_hash in processed
+            )
+        }
+        previous_failure_refs = {
+            asset_ref
+            for asset_ref, record in outcome_records.items()
+            if record.terminal_kind is not AssetStageTerminalKindV2.COMPLETED
+        }
+        soft_records: dict[str, AssetStageWorkItemV2] = {}
+        findings_by_index: dict[int, list[Finding]] = {}
+        work: list[tuple[AssetStageWorkItemV2, tuple[Any, ...]]] = []
+
+        for index, asset in enumerate(assets):
+            item = item_by_index[index]
+            if (
+                asset.content_hash in processed
+                or asset.content_hash in unavailable_resume_hashes
+                or item.asset_ref in previous_failure_refs
+            ):
+                if item.asset_ref in previous_failure_refs:
+                    asset.parse_success = False
+                    previous_error = (
+                        "isolated analysis previously reached a non-retryable terminal outcome"
+                    )
+                    if previous_error not in asset.parse_errors:
+                        asset.parse_errors.append(previous_error)
+                self.progress.update(1)
+                continue
+            worker_payload: tuple[Any, ...] = (
+                index,
+                asset,
+                self._line_mappers.get(asset.content_hash),
+                self._sourcemaps.get(asset.content_hash),
+                self.config,
+            )
+            if self._http_authority_binding_key is not None:
+                worker_payload = (
+                    *worker_payload,
+                    None,
+                    None,
+                    None,
+                    self._http_authority_binding_key,
+                )
+            work.append((item, worker_payload))
+
+        checkpoint_enabled = self._finding_store is not None
+        terminal_count = len(assets) - len(work)
+        schedule = DurableCheckpointSchedule(
+            observed_count=terminal_count,
+            durable_count=sum(
+                1 for asset in assets if asset.content_hash in processed
+            ),
+        )
+        callback_lock = asyncio.Lock()
+
+        def current_findings() -> list[Finding]:
+            return [
+                *findings,
+                *(
+                    finding
+                    for index in sorted(findings_by_index)
+                    for finding in findings_by_index[index]
+                ),
+            ]
+
+        def stage_state() -> dict[str, Any]:
+            return {
+                "analyze_complete_hashes": sorted(processed),
+                _ANALYZE_STAGE_OUTCOMES_KEY: self._asset_stage_state_records(
+                    outcome_records
+                ),
+                _ANALYZE_STAGE_SOFT_FRONTIER_KEY: self._asset_stage_soft_records(
+                    soft_records
+                ),
+                **self._http_authority_stage_state(),
+            }
+
+        async def store_frontier(stage: PipelineStage) -> None:
+            if not checkpoint_enabled:
+                return
+            await self._store_checkpoint(
+                stage,
+                self._seed_urls,
+                assets=assets,
+                findings=current_findings(),
+                stage_state=stage_state(),
+            )
+            if schedule.has_unpublished_progress:
+                schedule.acknowledge()
+
+        async def on_soft_deadline(item: AssetStageWorkItemV2) -> None:
+            async with callback_lock:
+                soft_records[item.asset_ref] = item
+                await store_frontier(PipelineStage.PARSE)
+
+        async def on_terminal(outcome: AssetStageTerminalOutcomeV2) -> None:
+            nonlocal terminal_count
+            async with callback_lock:
+                index = index_by_ref[outcome.item.asset_ref]
+                asset = assets[index]
+                projection = outcome.checkpoint
+                terminal_kind = outcome.terminal_kind
+                failure_kind = outcome.failure_kind
+                result: _AssetAnalysisResult | None = None
+                if terminal_kind is AssetStageTerminalKindV2.COMPLETED:
+                    try:
+                        candidate = _coerce_asset_analysis_result(outcome.result)
+                        if candidate[0] != index:
+                            raise ValueError("analysis worker result binding mismatch")
+                        result = candidate
+                    except (TypeError, ValueError):
+                        terminal_kind = AssetStageTerminalKindV2.TASK_FAILED
+                        failure_kind = AssetStageFailureKindV2.TASK_EXCEPTION
+                if result is not None and not result[1]:
+                    terminal_kind = AssetStageTerminalKindV2.TASK_FAILED
+                    failure_kind = AssetStageFailureKindV2.TASK_EXCEPTION
+
+                if terminal_kind is not outcome.terminal_kind:
+                    projection = projection.model_copy(
+                        update={
+                            "completed_passes": (),
+                            "pending_passes": projection.required_passes,
+                            "terminal_kind": terminal_kind,
+                            "failure_kind": failure_kind,
+                        }
+                    )
+                outcome_records[outcome.item.asset_ref] = projection
+
+                if result is None:
+                    timed_out = terminal_kind is AssetStageTerminalKindV2.HARD_TIMEOUT
+                    asset.parse_success = False
+                    asset.parser_used = None
+                    failure_summary = (
+                        "analysis timed out"
+                        if timed_out
+                        else "isolated analysis worker failed"
+                    )
+                    if failure_summary not in asset.parse_errors:
+                        asset.parse_errors.append(failure_summary)
+                    logger.warning(
+                        "analysis_worker_failed",
+                        asset_ref=outcome.item.asset_ref,
+                        timeout=timed_out,
+                        failure_kind=failure_kind.value,
+                    )
+                    if timed_out:
+                        self._add_completeness_issue(
+                            code=(
+                                "parallel_worker_timeout"
+                                if workers > 1
+                                else "asset_analysis_timeout"
+                            ),
+                            stage=PipelineStage.ANALYZE.value,
+                            message="Asset analysis exceeded its isolated hard deadline",
+                            retryable=False,
+                            affected_count=1,
+                            details={
+                                "hard_deadline_seconds": outcome.item.hard_deadline,
+                                "profile_revision": outcome.item.profile_revision,
+                                "failure_kind": failure_kind.value,
+                            },
+                        )
+                    self._add_completeness_issue(
+                        code="asset_analysis_failed",
+                        stage=PipelineStage.ANALYZE.value,
+                        message="A JavaScript asset failed during isolated analysis",
+                        retryable=False,
+                        affected_count=1,
+                        details={"failure_kind": failure_kind.value},
+                    )
+                else:
+                    (
+                        _result_index,
+                        parse_success,
+                        parse_errors,
+                        ast_hash,
+                        parser_used,
+                        worker_findings,
+                        incomplete_events,
+                        canary_telemetry,
+                        semantic_sarg_materializations,
+                        http_authority_record,
+                    ) = result
+                    asset.parse_success = parse_success
+                    asset.parser_used = parser_used
+                    asset.parse_errors = parse_errors
+                    if ast_hash:
+                        asset.ast_hash = ast_hash
+                    findings_by_index[index] = list(worker_findings)
+                    self._promote_analysis_events(incomplete_events)
+                    if canary_telemetry:
+                        logger.info(
+                            "secret_suppression_canary_evaluated",
+                            **canary_telemetry,
+                        )
+                    for materialization in semantic_sarg_materializations:
+                        self._retain_semantic_sarg(materialization)
+                    if http_authority_record is not None:
+                        self._retain_http_authority_record(
+                            asset.content_hash,
+                            http_authority_record,
+                        )
+                    if parse_success:
+                        processed.add(asset.content_hash)
+                    else:
+                        self._add_completeness_issue(
+                            code="asset_analysis_failed",
+                            stage=PipelineStage.ANALYZE.value,
+                            message="A JavaScript asset failed during isolated analysis",
+                            retryable=False,
+                            affected_count=1,
+                            details={"failure_kind": failure_kind.value},
+                        )
+
+                if not asset.parse_success or asset.parse_errors:
+                    self._add_completeness_issue(
+                        code="asset_analysis_incomplete",
+                        stage=PipelineStage.ANALYZE.value,
+                        message="A JavaScript asset was not fully analyzed",
+                        affected_count=1,
+                    )
+
+                terminal_count += 1
+                publication_due = schedule.observe() if checkpoint_enabled else False
+                is_terminal_attempt = terminal_count == len(assets)
+                if is_terminal_attempt and asset_hashes.issubset(processed):
+                    self._retry_barriers.discard(PipelineStage.NORMALIZE.value)
+                    self._resolve_restored_retryable_stage(PipelineStage.ANALYZE.value)
+                if not is_terminal_attempt and (
+                    publication_due
+                    or terminal_kind is not AssetStageTerminalKindV2.COMPLETED
+                ):
+                    # ANALYZE is promoted only after authenticated cross-asset resolution. A crash
+                    # after the final worker therefore resumes from this PARSE frontier instead of
+                    # bypassing phase two with unresolved findings.
+                    await store_frontier(PipelineStage.PARSE)
+                self.progress.update(1)
+
+        await run_isolated_asset_stage_work(
+            analyze_asset_task_with_telemetry,
+            work,
+            max_concurrency=workers,
+            supervisor_startup_timeout=self.config.parser.analysis_worker_timeout,
+            initializer=init_worker,
+            initargs=(self.config,),
+            on_soft_deadline=on_soft_deadline,
+            on_terminal=on_terminal,
+        )
+
+        final_findings = current_findings()
+        self._analyze_stage_state = stage_state()
+        final_findings = await self._finalize_http_authority_analysis(
+            assets,
+            final_findings,
+            self._analyze_stage_state,
+        )
+        self._parse_results.clear()
+        self.progress.complete_stage()
+        self._findings = final_findings
+        logger.info(
+            "analyze_complete",
+            findings=len(final_findings),
+            parallel=workers,
+            isolated=True,
+        )
+        return final_findings
 
     async def _stage_analyze(
         self,
@@ -6829,142 +7749,35 @@ class Orchestrator:
             )
             for method in methods
         )
+        if injected_serial_collaborator:
+            self._http_authority_wiring_active = False
+            self._http_authority_binding_key = None
+            self._http_authority_records.clear()
+            self._http_suppression_ledger = None
+        else:
+            self._prepare_http_authority_analysis(processed)
         if len(to_analyze) >= 1 and not injected_serial_collaborator:
-            # The production serial path uses the same process boundary as parallel mode. The
-            # worker parses and analyzes its asset, keeping the large AST inside the killable
-            # process. Results are consumed in asset order for deterministic output.
-            skipped = len(assets) - len(to_analyze)
-            if skipped:
-                self.progress.update(skipped)
-            payloads = []
-            for idx, asset in enumerate(to_analyze):
-                base_payload = (
-                    idx,
-                    asset,
-                    self._line_mappers.get(asset.content_hash),
-                    self._sourcemaps.get(asset.content_hash),
-                    self.config,
-                )
-                payloads.append(base_payload)
-            results = await _run_bounded_process_batches(
-                analyze_asset_task_with_telemetry,
-                payloads,
-                workers=workers,
-                timeout=self.config.parser.analysis_worker_timeout,
-                initializer=init_worker,
-                initargs=(self.config,),
-            )
-            recovered: list[_AssetAnalysisResult] = []
-            for payload, res in zip(payloads, results, strict=True):
-                if isinstance(res, BaseException):
-                    url = payload[1].url[:120]
-                    timed_out = isinstance(res, TimeoutError)
-                    logger.warning(
-                        "analysis_worker_failed",
-                        url=url,
-                        timeout=timed_out,
-                        exception_type=type(res).__name__,
-                    )
-                    if timed_out:
-                        self._add_completeness_issue(
-                            code=(
-                                "parallel_worker_timeout"
-                                if workers > 1
-                                else "asset_analysis_timeout"
-                            ),
-                            stage=PipelineStage.ANALYZE.value,
-                            message="Asset analysis exceeded its configured worker timeout",
-                            retryable=True,
-                            affected_count=1,
-                            details={
-                                "timeout_seconds": self.config.parser.analysis_worker_timeout,
-                            },
-                        )
-                    res = (
-                        payload[0],
-                        False,
-                        [
-                            (
-                                "analysis timed out"
-                                if timed_out
-                                else f"analysis worker failed: {type(res).__name__}"
+            required_passes = tuple(
+                sorted(
+                    {
+                        "analyze",
+                        *(
+                            descriptor.pass_id
+                            for descriptor in capture_rule_engine_pass_inventory(
+                                self.rule_engine
                             )
-                        ],
-                        None,
-                        None,
-                        [],
-                        [],
-                        {},
-                        (),
-                    )
-                recovered.append(res)
-            for (
-                idx,
-                parse_success,
-                parse_errors,
-                ast_hash,
-                parser_used,
-                worker_findings,
-                incomplete_events,
-                canary_telemetry,
-                semantic_sarg_materializations,
-            ) in sorted(
-                recovered, key=lambda item: item[0]
-            ):
-                asset = to_analyze[idx]
-                asset.parse_success = parse_success
-                asset.parser_used = parser_used
-                asset.parse_errors = parse_errors
-                if not parse_success or parse_errors:
-                    self._add_completeness_issue(
-                        code="asset_analysis_incomplete",
-                        stage=PipelineStage.ANALYZE.value,
-                        message="A JavaScript asset was not fully analyzed",
-                        affected_count=1,
-                    )
-                if not parse_success:
-                    self._retry_barriers.add(
-                        PipelineStage.NORMALIZE.value
-                    )
-                    self._add_completeness_issue(
-                        code="asset_analysis_failed",
-                        stage=PipelineStage.ANALYZE.value,
-                        message="A JavaScript asset failed during isolated analysis",
-                        retryable=True,
-                        affected_count=1,
-                    )
-                if ast_hash:
-                    asset.ast_hash = ast_hash
-                findings.extend(worker_findings)
-                self._promote_analysis_events(incomplete_events)
-                if canary_telemetry:
-                    logger.info(
-                        "secret_suppression_canary_evaluated",
-                        **canary_telemetry,
-                    )
-                for materialization in semantic_sarg_materializations:
-                    self._retain_semantic_sarg(materialization)
-                if parse_success:
-                    processed.add(asset.content_hash)
-                self.progress.update(1)
-            if self._finding_store is not None:
-                await self._store_checkpoint(
-                    PipelineStage.ANALYZE,
-                    self._seed_urls,
-                    assets=assets,
-                    findings=findings,
-                    stage_state={
-                        "analyze_complete_hashes": sorted(processed),
-                    },
+                        ),
+                    }
                 )
-            self._analyze_stage_state = {
-                "analyze_complete_hashes": sorted(processed),
-            }
-            self._parse_results.clear()
-            self.progress.complete_stage()
-            self._findings = findings
-            logger.info("analyze_complete", findings=len(findings), parallel=workers)
-            return findings
+            )
+            return await self._stage_analyze_isolated(
+                assets,
+                findings=findings,
+                processed=processed,
+                unavailable_resume_hashes=unavailable_resume_hashes,
+                workers=workers,
+                required_passes=required_passes,
+            )
 
         asset_hashes = {
             asset.content_hash
@@ -6998,20 +7811,15 @@ class Orchestrator:
                 publication_due = schedule.observe()
             else:
                 publication_due = False
-            if checkpoint_enabled and (
-                publication_due or is_terminal_attempt
-            ):
+            if checkpoint_enabled and publication_due and not is_terminal_attempt:
                 await self._store_checkpoint(
-                    (
-                        PipelineStage.ANALYZE
-                        if is_terminal_attempt
-                        else PipelineStage.PARSE
-                    ),
+                    PipelineStage.PARSE,
                     self._seed_urls,
                     assets=assets,
                     findings=findings,
                     stage_state={
                         "analyze_complete_hashes": sorted(processed),
+                        **self._http_authority_stage_state(),
                     },
                 )
                 schedule.acknowledge()
@@ -7043,6 +7851,7 @@ class Orchestrator:
 
             asset_findings: list[Finding] = []
             ir = None
+            context: AnalysisContext | None = None
             analysis_succeeded = True
             try:
                 # Build IR + run rules. A failure here (e.g. a RecursionError from a deep
@@ -7079,6 +7888,37 @@ class Orchestrator:
                     retryable=True,
                     affected_count=1,
                 )
+            if (
+                analysis_succeeded
+                and ir is not None
+                and context is not None
+                and self._http_authority_binding_key is not None
+            ):
+                authority_records: list[dict[str, str]] = []
+                try:
+                    _append_http_authority_record(
+                        authority_records,
+                        findings=asset_findings,
+                        ir=ir,
+                        source_content=content,
+                        context=context,
+                        authority_binding_key=self._http_authority_binding_key,
+                    )
+                    if len(authority_records) != 1:
+                        raise ValueError("http_authority_record_count_invalid")
+                    self._retain_http_authority_record(
+                        asset.content_hash,
+                        authority_records[0],
+                    )
+                except Exception:
+                    # HTTP authority may reduce only proven false positives. Its failure cannot
+                    # discard or downgrade the detector findings already secured for this asset.
+                    self._http_authority_record_conflict = True
+                    self._http_authority_records.clear()
+                    logger.warning(
+                        "http_authority_materialization_failed",
+                        asset_hash_prefix=asset.content_hash[:12],
+                    )
             # Secure findings BEFORE enrichment (matches the parallel/local paths): an
             # annotate/line-map failure must degrade metadata, never discard the findings
             # already produced for this asset.
@@ -7145,6 +7985,7 @@ class Orchestrator:
 
         self._analyze_stage_state = {
             "analyze_complete_hashes": sorted(processed),
+            **self._http_authority_stage_state(),
         }
         if checkpoint_enabled and pending_attempts == 0:
             if asset_hashes.issubset(processed):
@@ -7154,13 +7995,11 @@ class Orchestrator:
                 self._resolve_restored_retryable_stage(
                     PipelineStage.ANALYZE.value
                 )
-            await self._store_checkpoint(
-                PipelineStage.ANALYZE,
-                self._seed_urls,
-                assets=assets,
-                findings=findings,
-                stage_state=self._analyze_stage_state,
-            )
+        findings = await self._finalize_http_authority_analysis(
+            assets,
+            findings,
+            self._analyze_stage_state,
+        )
         self.progress.complete_stage()
         self._findings = findings
         logger.info("analyze_complete", findings=len(findings))
@@ -7304,18 +8143,17 @@ class Orchestrator:
         self.progress.complete_stage()
         logger.info("classify_complete")
 
-    async def _stage_report(
+    def _build_terminal_analysis_snapshot(
         self,
         seed_urls: list[str],
         assets: list[JSAsset],
         findings: list[Finding],
         graph: CorrelationGraph,
-    ) -> Report:
-        """Generate report."""
-        self.progress.start_stage(PipelineStage.REPORT, 1)
+    ) -> TerminalAnalysisPublicationSnapshotV1:
+        """Freeze the exact finalized report inputs without checkpointing source bodies."""
+
         completeness = self._build_completeness()
         issue_warnings = [issue.message for issue in completeness.issues]
-
         report = Report(
             job_id=self.job_id,
             seed_urls=seed_urls,
@@ -7329,12 +8167,9 @@ class Orchestrator:
             clusters=graph.clusters,
             completed_at=datetime.now(timezone.utc),
             duration_seconds=self.progress.duration,
-            # DQ-C06: transient crawl-phase failures that were not frozen as complete -- surface the
-            # lost coverage rather than reporting a silent, apparently-finished 0-result.
             warnings=list(dict.fromkeys([*self._crawl_warnings, *issue_warnings])),
             completeness=completeness,
         )
-
         mark_runtime_observation(
             report,
             state=self._runtime_observation_state,
@@ -7350,6 +8185,47 @@ class Orchestrator:
             ),
         )
         mark_correlation_quality(report, graph)
+        finalize_report(report)
+        report.compute_summary()
+        return TerminalAnalysisPublicationSnapshotV1.from_finalized_report(report)
+
+    async def _capture_terminal_analysis_snapshot(
+        self,
+        seed_urls: list[str],
+        assets: list[JSAsset],
+        findings: list[Finding],
+        graph: CorrelationGraph,
+    ) -> TerminalAnalysisPublicationSnapshotV1:
+        """Persist the terminal analysis boundary before publication begins."""
+
+        snapshot = self._build_terminal_analysis_snapshot(seed_urls, assets, findings, graph)
+        await self._store_checkpoint(
+            PipelineStage.CLASSIFY,
+            seed_urls,
+            assets=assets,
+            findings=snapshot.findings,
+            terminal_analysis_snapshot=snapshot,
+        )
+        return snapshot
+
+    async def _stage_report(
+        self,
+        seed_urls: list[str],
+        assets: list[JSAsset],
+        findings: list[Finding],
+        graph: CorrelationGraph,
+        *,
+        terminal_analysis_snapshot: TerminalAnalysisPublicationSnapshotV1 | None = None,
+    ) -> Report:
+        """Generate report."""
+        self.progress.start_stage(PipelineStage.REPORT, 1)
+        snapshot = terminal_analysis_snapshot or self._build_terminal_analysis_snapshot(
+            seed_urls,
+            assets,
+            findings,
+            graph,
+        )
+        report = snapshot.build_report(assets)
 
         finalize_report(report)
         report.compute_summary()
@@ -7359,7 +8235,14 @@ class Orchestrator:
                 reason="mcp_publication_unavailable",
             )
             await self._persist_report(report)
-        elif self._storage_owned is not True or not await self._persist_report(report):
+        elif self._storage_owned is not True:
+            fail_publication_attempt(
+                report,
+                phase=PublicationPhase.COMMITTING,
+                error_code=PublicationFailureCode.REPORT_PERSISTENCE_UNAVAILABLE,
+            )
+            mark_report_presentation_only(report, reason="persistence_failed")
+        elif not await self._persist_report(report):
             mark_report_presentation_only(report, reason="persistence_failed")
         report.compute_summary()
 
@@ -7455,8 +8338,14 @@ class Orchestrator:
 
     async def _persist_report(self, report: Report) -> bool:
         """Persist findings and return whether the authoritative report commit succeeded."""
+        begin_publication_attempt(report)
         finding_store = self._finding_store
         if not finding_store:
+            fail_publication_attempt(
+                report,
+                phase=PublicationPhase.COMMITTING,
+                error_code=PublicationFailureCode.REPORT_PERSISTENCE_UNAVAILABLE,
+            )
             return False
 
         async def _store_finding(
@@ -7466,11 +8355,11 @@ class Orchestrator:
                 await finding_store.store_finding(finding)
             except (AtomicCommitError, UnsafePathError) as exc:
                 return exc
-            except Exception as e:
+            except Exception:
                 logger.warning(
                     "finding_store_error",
                     finding_id=finding.id,
-                    error=str(e),
+                    error_code="finding_persistence_failed",
                 )
             return None
 
@@ -7486,13 +8375,48 @@ class Orchestrator:
             )
             for error in errors:
                 if error is not None:
-                    raise error
+                    failure = fail_publication_attempt(
+                        report,
+                        phase=PublicationPhase.COMMITTING,
+                        exc=error,
+                    )
+                    logger.warning(
+                        "report_store_error",
+                        report_id=report.id,
+                        error_code=failure.manifest.error_code.value,
+                    )
+                    return False
         try:
             await finding_store.store_report(report)
-        except (AtomicCommitError, UnsafePathError):
-            raise
         except Exception as e:
-            logger.warning("report_store_error", report_id=report.id, error=str(e))
+            result = publication_result_for(report)
+            if not isinstance(
+                result,
+                (PublicationDegradedViewV1, PublicationFailureViewV1),
+            ):
+                result = fail_publication_attempt(
+                    report,
+                    phase=PublicationPhase.COMMITTING,
+                    exc=e,
+                )
+            logger.warning(
+                "report_store_error",
+                report_id=report.id,
+                error_code=result.manifest.error_code.value,
+            )
+            return False
+        result = publication_result_for(report)
+        if not isinstance(result, SanitizedReportSnapshotV1):
+            failure = fail_publication_attempt(
+                report,
+                phase=PublicationPhase.COMMITTING,
+                error_code=PublicationFailureCode.REPORT_PERSISTENCE_FAILED,
+            )
+            logger.warning(
+                "report_store_error",
+                report_id=report.id,
+                error_code=failure.manifest.error_code.value,
+            )
             return False
         return True
 

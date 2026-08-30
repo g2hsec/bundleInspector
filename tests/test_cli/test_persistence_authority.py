@@ -55,7 +55,7 @@ def _write_config(tmp_path: Path, *, cache_dir: Path, output_path: Path) -> Path
     return config_path
 
 
-def test_local_cli_report_write_failure_keeps_presentation_without_join_refs(
+def test_local_cli_report_write_failure_emits_non_authoritative_tier_c(
     monkeypatch,
     tmp_path,
 ) -> None:
@@ -84,13 +84,19 @@ def test_local_cli_report_write_failure_keeps_presentation_without_join_refs(
         ],
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     html = output_path.read_text(encoding="utf-8")
-    embedded = _island(html, _REPORT_MARKER) + _island(html, _MODEL_MARKER)
-    assert REPORT_PERSISTENCE_FAILED_CODE in embedded
-    assert "dashboard-analysis-" not in embedded
-    assert "dashboard-finding-" not in embedded
+    assert "Analysis complete; report publication failed" in result.output
+    assert "Complete" not in result.output
+    assert "bundleinspector_publication_failure" in html
+    assert '"tier": "C"' in html
+    assert '"canonical_report": false' in html
+    assert '"dashboard": false' in html
+    assert '"mcp": false' in html
+    assert _REPORT_MARKER not in html
+    assert _MODEL_MARKER not in html
     assert private_error not in html
+    assert private_error not in result.output
     reports_path = cache_dir / "report-write-failure" / "reports"
     assert not list(reports_path.glob("*.json"))
 
@@ -119,9 +125,14 @@ def test_local_cli_ownerless_storage_remains_private_and_nonretryable(tmp_path) 
 
     assert result.exit_code == 0, result.output
     html = output_path.read_text(encoding="utf-8")
+    report_payload = json.loads(_island(html, _REPORT_MARKER))
+    issue_codes = {
+        item["code"]
+        for item in report_payload["completeness"]["issues"]
+    }
     embedded = _island(html, _REPORT_MARKER) + _island(html, _MODEL_MARKER)
-    assert REPORT_MCP_PUBLICATION_UNAVAILABLE_CODE in embedded
-    assert REPORT_PERSISTENCE_FAILED_CODE not in embedded
+    assert REPORT_MCP_PUBLICATION_UNAVAILABLE_CODE in issue_codes
+    assert REPORT_PERSISTENCE_FAILED_CODE not in issue_codes
     assert "dashboard-analysis-" not in embedded
     assert "dashboard-finding-" not in embedded
     assert not (cache_dir / job_id / ".owner").exists()
@@ -204,7 +215,7 @@ def test_local_report_write_failure_is_not_hidden_by_cli_event_loop(
     )
 
 
-def test_remote_cli_report_write_failure_keeps_html_without_join_refs(
+def test_remote_cli_report_write_failure_emits_non_authoritative_tier_c(
     monkeypatch,
     tmp_path,
 ) -> None:
@@ -242,13 +253,19 @@ def test_remote_cli_report_write_failure_keeps_html_without_join_refs(
         ],
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     html = output_path.read_text(encoding="utf-8")
-    embedded = _island(html, _REPORT_MARKER) + _island(html, _MODEL_MARKER)
-    assert REPORT_PERSISTENCE_FAILED_CODE in embedded
-    assert "dashboard-analysis-" not in embedded
-    assert "dashboard-finding-" not in embedded
+    assert "Analysis complete; report publication failed" in result.output
+    assert "Complete" not in result.output
+    assert "bundleinspector_publication_failure" in html
+    assert '"tier": "C"' in html
+    assert '"canonical_report": false' in html
+    assert '"dashboard": false' in html
+    assert '"mcp": false' in html
+    assert _REPORT_MARKER not in html
+    assert _MODEL_MARKER not in html
     assert private_error not in html
+    assert private_error not in result.output
     reports_path = cache_dir / "remote-report-write-failure" / "reports"
     assert not list(reports_path.glob("*.json"))
 
@@ -382,7 +399,7 @@ async def test_remote_resume_repair_write_failure_deprovisions_in_memory_report(
 
 
 @pytest.mark.asyncio
-async def test_remote_report_unsafe_write_still_fails_hard(monkeypatch, tmp_path) -> None:
+async def test_remote_report_unsafe_write_deprovisions_report(monkeypatch, tmp_path) -> None:
     config = Config(cache_dir=tmp_path / "cache", job_id="remote-unsafe-write")
     orchestrator = Orchestrator(config)
 
@@ -391,13 +408,19 @@ async def test_remote_report_unsafe_write_still_fails_hard(monkeypatch, tmp_path
 
     monkeypatch.setattr(FindingStore, "store_report", fail_report_write)
 
-    with pytest.raises(UnsafePathError, match="unsafe report path"):
-        await orchestrator._stage_report(
-            ["https://example.com"],
-            [],
-            [],
-            CorrelationGraph(),
-        )
+    report = await orchestrator._stage_report(
+        ["https://example.com"],
+        [],
+        [],
+        CorrelationGraph(),
+    )
+
+    assert not is_canonical_report(report)
+    assert dashboard_analysis_ref(report) is None
+    assert [item.code for item in report.completeness.issues][-1] == (
+        REPORT_PERSISTENCE_FAILED_CODE
+    )
+    assert "unsafe report path" not in report.model_dump_json()
 
 
 @pytest.mark.asyncio

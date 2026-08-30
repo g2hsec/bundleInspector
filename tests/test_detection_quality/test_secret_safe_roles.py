@@ -685,3 +685,56 @@ def test_m01_credential_slot_wins_over_enum_table_shape() -> None:
     source = f'const Status={{apiKey:"{_OPAQUE_TOKEN}", READY:"review_ready"}};'
 
     assert _OPAQUE_TOKEN in _secret_values(source)
+
+
+def test_exact_ten_enum_status_occurrences_suppress_and_paired_controls_survive() -> None:
+    tokens = tuple(
+        f"{chr(ord('a') + index)}{_OPAQUE_TOKEN[1:]}"
+        for index in range(10)
+    )
+    safe_sources = (
+        _document_filter_with_target_values(tokens[:4]),
+        f'if (action === "{tokens[4]}") close();',
+        f'if (status === "{tokens[5]}") close();',
+        f'switch(result){{case "{tokens[6]}": close();break;}}',
+        f'const Status={{READY:"{tokens[7]}"}};',
+        f'const NotificationAction={{OPEN:"{tokens[8]}"}};',
+        f'const value=Status["{tokens[9]}"];',
+    )
+
+    safe_emissions: list[Finding] = []
+    suppression_count = 0
+    serialized_counters: list[str] = []
+    for source in safe_sources:
+        findings, context = _scan(source)
+        safe_emissions.extend(
+            finding for finding in findings if finding.extracted_value in tokens
+        )
+        counters = context.metadata["secret_suppression_counts"]
+        suppression_count += counters["safe_enum_or_status_value"]
+        serialized_counters.append(json.dumps(counters, sort_keys=True))
+
+    control_source = ";".join(
+        f'const credentials{index}={{apiKey:"{token}"}}'
+        for index, token in enumerate(tokens)
+    )
+    control_findings, control_context = _scan(control_source)
+    paired_controls = [
+        finding for finding in control_findings if finding.extracted_value in tokens
+    ]
+
+    assert safe_emissions == []
+    assert suppression_count == 10
+    assert len(paired_controls) == 10
+    assert {finding.extracted_value for finding in paired_controls} == set(tokens)
+    assert all(finding.value_type != "potential_secret" for finding in paired_controls)
+    assert control_context.metadata["secret_suppression_counts"][
+        "safe_enum_or_status_value"
+    ] == 0
+    assert all(
+        token not in serialized
+        for token in tokens
+        for serialized in serialized_counters
+    )
+    assert all("safe-role.js" not in serialized for serialized in serialized_counters)
+    assert all("safe-role-hash" not in serialized for serialized in serialized_counters)

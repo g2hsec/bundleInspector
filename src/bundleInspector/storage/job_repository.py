@@ -16,9 +16,12 @@ from bundleInspector.storage.atomic import (
     load_or_create_key,
 )
 from bundleInspector.storage.finding_store import (
+    CheckpointSealedGeneration,
+    FindingStore,
     ReportCommitHead,
     list_visible_report_ids,
     read_authenticated_report_head,
+    read_authenticated_report_package_snapshot,
     read_authenticated_report_snapshot,
     read_visible_report_snapshot,
 )
@@ -27,7 +30,8 @@ from bundleInspector.storage.identifiers import (
     is_reparse_path,
     validate_portable_component,
 )
-from bundleInspector.storage.models import Report
+from bundleInspector.storage.models import PipelineCheckpoint, Report
+from bundleInspector.storage.report_package import AuthenticatedReportPackageV2
 from bundleInspector.storage.source_redaction_authority import (
     decode_report_with_source_redaction_authority,
 )
@@ -50,6 +54,14 @@ class JobAccessError(PermissionError):
 @dataclass(frozen=True, slots=True)
 class ReportStorageGeneration:
     """Opaque authenticated identity of one exact stored report file generation."""
+
+    token: str
+    size_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointStorageGeneration:
+    """Opaque principal-bound identity of one exact sealed checkpoint generation."""
 
     token: str
     size_bytes: int
@@ -281,6 +293,68 @@ class JobRepository:
             latest=report_id is None,
         )
 
+    async def get_report_package_snapshot(
+        self,
+        job_id: str,
+        principal_id: str,
+        report_id: str | None = None,
+    ) -> tuple[AuthenticatedReportPackageV2, ReportStorageGeneration] | None:
+        """Return a bounded authenticated V2 package capability, or ``None`` for V1."""
+        if report_id is not None:
+            validate_portable_component(report_id, label="report_id")
+        job_path, reports_path = self._authorized_reports_path(job_id, principal_id)
+        if reports_path is None:
+            return None
+        snapshot = await asyncio.to_thread(
+            read_authenticated_report_package_snapshot,
+            job_path,
+            report_id,
+            expected_job_id=job_id,
+        )
+        if snapshot is None:
+            return None
+        return snapshot.package, self._report_generation(
+            job_id=job_id,
+            principal_id=principal_id,
+            head=snapshot.head,
+            latest=report_id is None,
+        )
+
+    async def get_checkpoint_snapshot(
+        self,
+        job_id: str,
+        principal_id: str,
+    ) -> tuple[PipelineCheckpoint, CheckpointStorageGeneration] | None:
+        """Read one bounded, authenticated checkpoint for an existing owned job."""
+        job_path = self.assert_access(job_id, principal_id)
+        snapshot = await FindingStore(job_path).get_checkpoint_snapshot()
+        if snapshot is None:
+            return None
+        checkpoint, sealed_generation = snapshot
+        if checkpoint.job_id != job_id:
+            raise ValueError("stored checkpoint identity does not match its repository path")
+        return checkpoint, self._checkpoint_generation(
+            job_id=job_id,
+            principal_id=principal_id,
+            sealed_generation=sealed_generation,
+        )
+
+    async def checkpoint_generation_matches(
+        self,
+        job_id: str,
+        principal_id: str,
+        expected: CheckpointStorageGeneration,
+    ) -> bool:
+        """Recheck that an owned job still has one exact authenticated checkpoint generation."""
+        current = await self.get_checkpoint_snapshot(job_id, principal_id)
+        if current is None:
+            return False
+        generation = current[1]
+        return generation.size_bytes == expected.size_bytes and hmac.compare_digest(
+            generation.token,
+            expected.token,
+        )
+
     async def list_report_ids(self, job_id: str, principal_id: str) -> list[str]:
         """List safe report IDs without following report-directory or file links."""
         path = self.assert_access(job_id, principal_id)
@@ -397,6 +471,36 @@ class JobRepository:
         add("content-sha256", head.content_sha256)
         add("head-authentication", head.authentication)
         return ReportStorageGeneration(token=digest.hexdigest(), size_bytes=head.size_bytes)
+
+    def _checkpoint_generation(
+        self,
+        *,
+        job_id: str,
+        principal_id: str,
+        sealed_generation: CheckpointSealedGeneration,
+    ) -> CheckpointStorageGeneration:
+        digest = hmac.new(
+            self.public_signing_key,
+            b"bundle-inspector-checkpoint-storage-generation-v1\0",
+            hashlib.sha256,
+        )
+
+        def add(label: str, value: str | int) -> None:
+            encoded_label = label.encode("ascii")
+            encoded_value = str(value).encode("utf-8")
+            digest.update(len(encoded_label).to_bytes(2, "big"))
+            digest.update(encoded_label)
+            digest.update(len(encoded_value).to_bytes(8, "big"))
+            digest.update(encoded_value)
+
+        add("principal", principal_id)
+        add("job", job_id)
+        add("sealed-size", sealed_generation.size_bytes)
+        add("sealed-content-sha256", sealed_generation.content_sha256)
+        return CheckpointStorageGeneration(
+            token=digest.hexdigest(),
+            size_bytes=sealed_generation.size_bytes,
+        )
 
     def _assert_plain_child(
         self,

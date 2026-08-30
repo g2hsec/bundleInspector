@@ -11,6 +11,7 @@ import json
 import logging
 import sys
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal, cast
@@ -47,7 +48,23 @@ from bundleInspector.core.download_surface import (
     risk_label,
 )
 from bundleInspector.core.orchestrator import BundleInspector
-from bundleInspector.core.progress import PipelineStage, StageProgress
+from bundleInspector.core.progress import (
+    MAX_PROGRESS_COUNTER,
+    AnalysisState,
+    CollectionState,
+    JobOutcome,
+    JobTerminalStateV1,
+    PipelineStage,
+    ProgressErrorCode,
+    RequestedOutputState,
+    StageProgress,
+    StageTerminalEventV1,
+    StageTerminalState,
+)
+from bundleInspector.core.progress import (
+    PublicationState as ProgressPublicationState,
+)
+from bundleInspector.core.publication_resume import resume_publication_only
 from bundleInspector.core.report_finalizer import (
     correlation_graph_completeness_issue,
     finalize_report,
@@ -76,10 +93,27 @@ from bundleInspector.core.triage import (
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.reporter.dashboard_reporter import DashboardReporter
 from bundleInspector.reporter.json_reporter import JSONReporter
+from bundleInspector.reporter.publication import (
+    PublicationDegradedViewV1,
+    PublicationFailureCode,
+    PublicationFailureViewV1,
+    PublicationPhase,
+    PublicationResultV1,
+    SanitizedReportSnapshotV1,
+    begin_publication_attempt,
+    fail_publication_attempt,
+    publication_result_for,
+    raw_free_publication_failure,
+    sanitize_report_snapshot,
+)
+from bundleInspector.reporter.publication import (
+    PublicationState as ReportPublicationState,
+)
 from bundleInspector.reporter.sarif_reporter import SARIFReporter
 from bundleInspector.storage.atomic import AtomicCommitError, UnsafePathError, atomic_publish_text
 from bundleInspector.storage.job_repository import JobAccessError, JobRepository
 from bundleInspector.storage.models import (
+    CompletenessStatus,
     Finding,
     JSAsset,
     PipelineCheckpoint,
@@ -91,6 +125,220 @@ logger = structlog.get_logger()
 
 # Severity ordering (ascending) for the --fail-on CI gate.
 _SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestedOutputResult:
+    """Internal requested-output result without exception or user-input fields."""
+
+    publication: PublicationResultV1
+    state: RequestedOutputState
+    error_code: ProgressErrorCode | None = None
+    output_committed: bool = False
+    failure_artifact_committed: bool = False
+
+
+class _PipelineCancelled(asyncio.CancelledError):
+    """Cancellation carrying only closed terminal axes, never exception text."""
+
+    def __init__(self, state: JobTerminalStateV1) -> None:
+        super().__init__()
+        self.state = state
+
+
+_COLLECTION_ISSUE_STAGES = frozenset({"collect", "crawl", "download", "discovery"})
+
+
+def _bounded_progress_counter(value: object) -> int:
+    if type(value) is not int:
+        return 0
+    return min(MAX_PROGRESS_COUNTER, max(0, value))
+
+
+def _raw_free_stage_detail(detail: object) -> str:
+    """Map legacy free-form detail to a small allowlist without echoing its content."""
+    if type(detail) is not str:
+        return "working"
+    candidate = detail[:256].casefold()
+    if "elapsed" in candidate or "heartbeat" in candidate:
+        return "heartbeat"
+    if "sourcemap" in candidate:
+        return "sourcemap"
+    if "beautif" in candidate or "normaliz" in candidate:
+        return "normalize"
+    if "checkpoint" in candidate or "persist" in candidate:
+        return "checkpoint"
+    return "working"
+
+
+def _stage_terminal_event(
+    stage: PipelineStage,
+    progress: StageProgress,
+) -> StageTerminalEventV1:
+    """Project legacy stage counters into the closed raw-free telemetry shape."""
+    completed = _bounded_progress_counter(progress.completed)
+    failed = min(
+        _bounded_progress_counter(progress.failed),
+        MAX_PROGRESS_COUNTER - completed,
+    )
+    total = _bounded_progress_counter(progress.total)
+    if total:
+        total = max(total, completed + failed)
+    partial = failed > 0
+    all_failed = partial and completed == 0 and total > 0 and failed >= total
+    collection_stage = stage in {PipelineStage.CRAWL, PipelineStage.DOWNLOAD}
+    return StageTerminalEventV1(
+        stage=stage,
+        total_units=total,
+        completed_units=completed,
+        failed_units=failed,
+        state=(
+            StageTerminalState.FAILED
+            if all_failed
+            else StageTerminalState.PARTIAL if partial else StageTerminalState.COMPLETE
+        ),
+        # Legacy counters have no typed retry policy. Do not invent retry authority.
+        retryable=False,
+        error_code=(
+            ProgressErrorCode.COLLECTION_FAILED
+            if all_failed and collection_stage
+            else ProgressErrorCode.ANALYSIS_FAILED
+            if all_failed
+            else ProgressErrorCode.COLLECTION_PARTIAL
+            if partial and collection_stage
+            else ProgressErrorCode.ANALYSIS_PARTIAL
+            if partial
+            else None
+        ),
+    )
+
+
+def _analysis_axis_state(
+    report: Report | None,
+    publication: PublicationResultV1,
+) -> AnalysisState:
+    value = (
+        report.completeness.status.value
+        if report is not None
+        else publication.manifest.analysis_state
+    )
+    return {
+        CompletenessStatus.COMPLETE.value: AnalysisState.COMPLETE,
+        CompletenessStatus.PARTIAL.value: AnalysisState.PARTIAL,
+        CompletenessStatus.FAILED.value: AnalysisState.FAILED,
+        CompletenessStatus.CANCELLED.value: AnalysisState.CANCELLED,
+    }.get(value, AnalysisState.NOT_STARTED)
+
+
+def _collection_axis_state(report: Report | None) -> CollectionState:
+    if report is None:
+        return CollectionState.NOT_STARTED
+    collection_incomplete = any(
+        issue.stage.lower() in _COLLECTION_ISSUE_STAGES
+        for issue in report.completeness.issues
+    )
+    if not collection_incomplete:
+        return CollectionState.COMPLETE
+    if report.completeness.status is CompletenessStatus.CANCELLED:
+        return CollectionState.CANCELLED
+    if report.completeness.status is CompletenessStatus.FAILED:
+        return CollectionState.FAILED
+    return CollectionState.PARTIAL
+
+
+def _publication_axis_state(publication: PublicationResultV1) -> ProgressPublicationState:
+    return ProgressPublicationState(publication.manifest.publication_state.value)
+
+
+def _terminal_state(
+    report: Report | None,
+    publication: PublicationResultV1,
+    requested_output: RequestedOutputState,
+    *,
+    collection: CollectionState | None = None,
+) -> JobTerminalStateV1:
+    return JobTerminalStateV1(
+        collection=collection or _collection_axis_state(report),
+        analysis=_analysis_axis_state(report, publication),
+        publication=_publication_axis_state(publication),
+        requested_output=requested_output,
+    )
+
+
+def _print_terminal_state(state: JobTerminalStateV1) -> None:
+    payload = state.to_payload()
+    console.print(
+        "[dim]Status: "
+        f"collection={payload['collection']} "
+        f"analysis={payload['analysis']} "
+        f"publication={payload['publication']} "
+        f"output={payload['requested_output']} "
+        f"outcome={payload['outcome']}[/dim]"
+    )
+
+
+def _finalize_requested_output(
+    report: Report | None,
+    result: _RequestedOutputResult,
+    *,
+    output_path: Path,
+    quiet: bool,
+    collection: CollectionState | None = None,
+    show_summary: bool = False,
+    show_chains: bool = False,
+    first_party_only: bool = False,
+) -> JobTerminalStateV1:
+    """Print one honest terminal result after every requested output operation settles."""
+    state = _terminal_state(
+        report,
+        result.publication,
+        result.state,
+        collection=collection,
+    )
+    if state.outcome in {JobOutcome.SUCCESS, JobOutcome.SUCCESS_PARTIAL}:
+        if not quiet:
+            if state.outcome is JobOutcome.SUCCESS:
+                console.print("[green]Complete[/green]")
+            else:
+                console.print("[yellow]Analysis partial; requested output complete[/yellow]")
+            if show_summary and report is not None:
+                _print_summary(
+                    report,
+                    show_chains=show_chains,
+                    first_party_only=first_party_only,
+                )
+            console.print(f"\n[green]Report saved to: {output_path}[/green]")
+            _print_terminal_state(state)
+        return state
+
+    if state.publication is not ProgressPublicationState.COMPLETE:
+        console.print("[red]Analysis complete; report publication failed[/red]")
+        code = result.publication.manifest.error_code
+        recovery_code = code.value if code is not None else ProgressErrorCode.PUBLICATION_FAILED.value
+    else:
+        console.print("[red]Analysis complete; requested output failed[/red]")
+        recovery_code = (
+            result.error_code or ProgressErrorCode.OUTPUT_COMMIT_FAILED
+        ).value
+        if result.publication.manifest.canonical:
+            console.print("[yellow]Canonical publication remains available[/yellow]")
+    if result.failure_artifact_committed:
+        console.print("[yellow]A raw-free failure artifact was committed[/yellow]")
+    console.print(f"[yellow]Recovery code: {recovery_code}[/yellow]")
+    _print_terminal_state(state)
+    sys.exit(1)
+
+
+def _exit_cancelled(label: str, state: JobTerminalStateV1) -> None:
+    console.print(f"\n[yellow]{label} cancelled[/yellow]")
+    _print_terminal_state(state)
+    sys.exit(1)
+
+
+def _exit_operational_failure(label: str, state: JobTerminalStateV1) -> None:
+    console.print(f"\n[red]Error: {label} failed[/red]")
+    _print_terminal_state(state)
+    sys.exit(1)
 
 
 def _apply_fail_on_gate(report: Report, fail_on: str | None) -> None:
@@ -418,6 +666,176 @@ def _normalize_locale_option(
         raise click.BadParameter(str(exc)) from exc
 
 
+@main.command("publish")
+@click.option("--job-id", required=True, help="Existing owned job id")
+@click.option(
+    "--from-checkpoint",
+    "checkpoint_selector",
+    type=click.Choice(["latest-terminal-analysis"]),
+    default="latest-terminal-analysis",
+    show_default=True,
+    help="Authenticated checkpoint selector",
+)
+@click.option(
+    "--format",
+    "output_format",
+    type=click.Choice(["json", "html", "sarif"]),
+    default="html",
+    show_default=True,
+)
+@click.option(
+    "--output",
+    "output_file",
+    type=click.Path(path_type=Path),
+    required=True,
+    help="New requested output path",
+)
+@click.option(
+    "--cache-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=lambda: Path.home() / ".bundleInspector" / "cache",
+    show_default="~/.bundleInspector/cache",
+    help="Existing BundleInspector cache root",
+)
+@click.option(
+    "--locale",
+    callback=_normalize_locale_option,
+    default="en",
+    show_default=True,
+    help="Dashboard locale: en, ko, auto, or a matching language tag",
+)
+@click.option("--attempt-id", help="Portable publication attempt id")
+@click.option(
+    "--resume-attempt",
+    is_flag=True,
+    help="Authenticate and reuse --attempt-id without advancing report HEAD again",
+)
+@click.option(
+    "--allow-partial-analysis",
+    is_flag=True,
+    help="Explicitly permit an incomplete/legacy analysis snapshot and mark it partial",
+)
+def publish(
+    job_id: str,
+    checkpoint_selector: str,
+    output_format: str,
+    output_file: Path,
+    cache_dir: Path,
+    locale: str,
+    attempt_id: str | None,
+    resume_attempt: bool,
+    allow_partial_analysis: bool,
+) -> None:
+    """Publish an existing authenticated analysis checkpoint without revisiting the target."""
+    if checkpoint_selector != "latest-terminal-analysis":
+        raise click.UsageError("unsupported checkpoint selector")
+    if resume_attempt and attempt_id is None:
+        raise click.UsageError("--resume-attempt requires --attempt-id")
+
+    config = Config.model_validate(
+        {
+            "cache_dir": cache_dir,
+            "job_id": job_id,
+            "output": {
+                "format": output_format,
+                "output_file": output_file,
+                "locale": locale,
+            },
+        }
+    )
+    reporter = _build_reporter(config)
+
+    publication: PublicationResultV1 | None = None
+    try:
+        result = asyncio.run(
+            resume_publication_only(
+                cache_dir=cache_dir,
+                job_id=job_id,
+                principal_id="local",
+                requested_format=cast(Literal["html", "json", "sarif"], output_format),
+                allow_partial_analysis=allow_partial_analysis,
+                attempt_id=attempt_id,
+                resume_attempt=resume_attempt,
+            )
+        )
+        publication = result.publication
+        if result.report is None:
+            requested_output = _commit_publication_output(
+                publication,
+                reporter=reporter,
+                output_path=output_file,
+            )
+        else:
+            requested_output = _publish_requested_report(
+                result.report,
+                reporter=reporter,
+                config=config,
+                output_path=output_file,
+            )
+            publication = requested_output.publication
+        try:
+            result.record_output(
+                publication=requested_output.publication,
+                succeeded=requested_output.output_committed,
+                failure_artifact=requested_output.failure_artifact_committed,
+            )
+        except Exception:
+            requested_output = _RequestedOutputResult(
+                publication=requested_output.publication,
+                state=RequestedOutputState.FAILED,
+                error_code=ProgressErrorCode.OUTPUT_COMMIT_FAILED,
+                output_committed=requested_output.output_committed,
+                failure_artifact_committed=requested_output.failure_artifact_committed,
+            )
+        _finalize_requested_output(
+            result.report,
+            requested_output,
+            output_path=output_file,
+            quiet=False,
+            collection=CollectionState.NOT_STARTED,
+        )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        analysis = (
+            _analysis_axis_state(None, publication)
+            if publication is not None
+            else AnalysisState.NOT_STARTED
+        )
+        publication_state = (
+            _publication_axis_state(publication)
+            if publication is not None
+            and publication.manifest.publication_state is ReportPublicationState.COMPLETE
+            else ProgressPublicationState.CANCELLED
+        )
+        _exit_cancelled(
+            "Publication",
+            JobTerminalStateV1(
+                collection=CollectionState.NOT_STARTED,
+                analysis=analysis,
+                publication=publication_state,
+                requested_output=RequestedOutputState.CANCELLED,
+            ),
+        )
+    except Exception:
+        # Never echo exception text: persistence/path failures may contain sensitive input.
+        fallback = raw_free_publication_failure(
+            attempt_id="unavailable",
+            error_code=PublicationFailureCode.REPORT_PERSISTENCE_FAILED,
+            retryable=True,
+        )
+        requested_output = _commit_publication_output(
+            fallback,
+            reporter=reporter,
+            output_path=output_file,
+        )
+        _finalize_requested_output(
+            None,
+            requested_output,
+            output_path=output_file,
+            quiet=False,
+            collection=CollectionState.NOT_STARTED,
+        )
+
+
 @main.command()
 @click.pass_context
 @click.argument("urls", nargs=-1, required=True)
@@ -676,6 +1094,8 @@ def scan(
         _display_auth_info(config, console)
 
     # Run scan
+    report: Report | None = None
+    requested_output: _RequestedOutputResult | None = None
     try:
         report = asyncio.run(_run_scan(list(urls), config, quiet, verbose=verbose, debug=debug))
 
@@ -686,33 +1106,82 @@ def scan(
             default_basename="bundleInspector_report",
         )
 
-        finalize_report_for_output(report)
-        content = reporter.generate(_apply_output_filters(report, config))
-        atomic_publish_text(output_path, content)
+        requested_output = _publish_requested_report(
+            report,
+            reporter=reporter,
+            config=config,
+            output_path=output_path,
+        )
+        if _terminal_state(report, requested_output.publication, requested_output.state).outcome not in {
+            JobOutcome.SUCCESS,
+            JobOutcome.SUCCESS_PARTIAL,
+        }:
+            _finalize_requested_output(
+                report,
+                requested_output,
+                output_path=output_path,
+                quiet=quiet,
+            )
 
-        if not quiet:
-            _print_summary(report, show_chains=chains, first_party_only=first_party_only)
-            console.print(f"\n[green]Report saved to: {output_path}[/green]")
+        try:
+            if wordlist:
+                _generate_wordlist(report, wordlist, output_path, quiet)
+            if api_map:
+                _generate_api_map(report, output_path, quiet)
+        except Exception:
+            requested_output = _RequestedOutputResult(
+                publication=requested_output.publication,
+                state=RequestedOutputState.FAILED,
+                error_code=ProgressErrorCode.OUTPUT_COMMIT_FAILED,
+                output_committed=requested_output.output_committed,
+                failure_artifact_committed=requested_output.failure_artifact_committed,
+            )
 
-        # Generate wordlist
-        if wordlist:
-            _generate_wordlist(report, wordlist, output_path, quiet)
-
-        # Generate API map
-        if api_map:
-            _generate_api_map(report, output_path, quiet)
+        _finalize_requested_output(
+            report,
+            requested_output,
+            output_path=output_path,
+            quiet=quiet,
+            show_summary=True,
+            show_chains=chains,
+            first_party_only=first_party_only,
+        )
 
         # CI gate: exit non-zero if findings meet the severity threshold.
         _apply_fail_on_gate(report, fail_on)
 
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Scan cancelled[/yellow]")
-        sys.exit(1)
-    except Exception as e:
-        console.print(f"\n[red]Error: {e}[/red]")
-        if verbose:
-            raise
-        sys.exit(1)
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        if isinstance(exc, _PipelineCancelled):
+            cancelled = exc.state
+        elif report is not None and requested_output is not None:
+            cancelled = _terminal_state(
+                report,
+                requested_output.publication,
+                RequestedOutputState.CANCELLED,
+            )
+        else:
+            cancelled = JobTerminalStateV1(
+                collection=CollectionState.CANCELLED,
+                analysis=AnalysisState.NOT_STARTED,
+                publication=ProgressPublicationState.NOT_STARTED,
+                requested_output=RequestedOutputState.CANCELLED,
+            )
+        _exit_cancelled("Scan", cancelled)
+    except Exception:
+        if report is not None and requested_output is not None:
+            failed = _terminal_state(
+                report,
+                requested_output.publication,
+                RequestedOutputState.FAILED,
+            )
+        else:
+            failed = JobTerminalStateV1(
+                collection=CollectionState.FAILED,
+                analysis=AnalysisState.NOT_STARTED,
+                publication=ProgressPublicationState.NOT_STARTED,
+                requested_output=RequestedOutputState.NOT_REQUESTED,
+            )
+        _exit_operational_failure("scan", failed)
 
 
 async def _run_scan(
@@ -726,7 +1195,17 @@ async def _run_scan(
     """Run the scan with progress display."""
     if quiet:
         finder = BundleInspector(config)
-        return await finder.scan(urls)
+        try:
+            return await finder.scan(urls)
+        except asyncio.CancelledError:
+            raise _PipelineCancelled(
+                JobTerminalStateV1(
+                    collection=CollectionState.CANCELLED,
+                    analysis=AnalysisState.NOT_STARTED,
+                    publication=ProgressPublicationState.NOT_STARTED,
+                    requested_output=RequestedOutputState.CANCELLED,
+                )
+            ) from None
 
     with Progress(
         SpinnerColumn(),
@@ -768,6 +1247,7 @@ async def _run_scan(
         stage_runtime_detail: dict[PipelineStage, str] = {}
         stage_counts: dict[PipelineStage, tuple[int, int]] = {}
         last_debug_detail: dict[PipelineStage, str] = {}
+        active_stage = PipelineStage.INIT
 
         def _emit(message: str) -> None:
             progress.console.print(message)
@@ -785,6 +1265,8 @@ async def _run_scan(
             return count_detail
 
         def on_stage_start(stage: PipelineStage) -> None:
+            nonlocal active_stage
+            active_stage = stage
             label = _stage_label(stage)
             stage_started_at[stage] = perf_counter()
             stage_runtime_detail[stage] = "starting"
@@ -797,23 +1279,35 @@ async def _run_scan(
             label = _stage_label(stage)
             duration = perf_counter() - stage_started_at.get(stage, perf_counter())
             completed = stage_progress.completed + stage_progress.failed
+            terminal_event = _stage_terminal_event(stage, stage_progress)
+            logger.info(
+                "pipeline_stage_terminal",
+                schema_version=1,
+                **terminal_event.to_payload(),
+            )
             stage_counts[stage] = (completed, stage_progress.total)
             stage_runtime_detail.pop(stage, None)
             last_debug_detail.pop(stage, None)
+            terminal_label = terminal_event.state.value
             detail = (
-                f"{completed}/{stage_progress.total} complete"
+                f"{completed}/{stage_progress.total} {terminal_label}"
                 if stage_progress.total
-                else "complete"
+                else terminal_label
             )
             progress.update(task, stage_label=label, detail=detail)
+            terminal_color = (
+                "yellow"
+                if terminal_event.state is StageTerminalState.PARTIAL
+                else "green"
+            )
             if debug:
                 _emit(
-                    f"[green]✓ {label}[/green] "
+                    f"[{terminal_color}]✓ {label}[/{terminal_color}] "
                     f"{completed}/{stage_progress.total or completed} "
                     f"(failed={stage_progress.failed}, {duration:.2f}s)"
                 )
             elif verbose:
-                _emit(f"[green]✓ {label}[/green] {detail}")
+                _emit(f"[{terminal_color}]✓ {label}[/{terminal_color}] {detail}")
 
         def on_progress(stage: PipelineStage, completed: int, total: int) -> None:
             stage_counts[stage] = (completed, total)
@@ -833,15 +1327,16 @@ async def _run_scan(
             )
 
         def on_stage_detail(stage: PipelineStage, detail: str) -> None:
-            stage_runtime_detail[stage] = detail
+            safe_detail = _raw_free_stage_detail(detail)
+            stage_runtime_detail[stage] = safe_detail
             progress.update(
                 task,
                 stage_label=_stage_label(stage),
-                detail=_compose_detail(stage, default=detail),
+                detail=_compose_detail(stage, default=safe_detail),
             )
-            if debug and last_debug_detail.get(stage) != detail:
-                last_debug_detail[stage] = detail
-                _emit(f"[dim]{_stage_label(stage)}[/dim] {detail}")
+            if debug and last_debug_detail.get(stage) != safe_detail:
+                last_debug_detail[stage] = safe_detail
+                _emit(f"[dim]{_stage_label(stage)}[/dim] {safe_detail}")
 
         def on_resume(report: Report) -> None:
             progress.update(
@@ -863,14 +1358,177 @@ async def _run_scan(
             on_stage_detail=on_stage_detail,
             on_resume=on_resume,
         )
-        report = await finder.scan(urls)
+        try:
+            report = await finder.scan(urls)
+        except asyncio.CancelledError:
+            collection_active = active_stage in {
+                PipelineStage.INIT,
+                PipelineStage.CRAWL,
+                PipelineStage.DOWNLOAD,
+            }
+            raise _PipelineCancelled(
+                JobTerminalStateV1(
+                    collection=(
+                        CollectionState.CANCELLED
+                        if collection_active
+                        else CollectionState.COMPLETE
+                    ),
+                    analysis=(
+                        AnalysisState.NOT_STARTED
+                        if collection_active
+                        else AnalysisState.CANCELLED
+                    ),
+                    publication=(
+                        ProgressPublicationState.CANCELLED
+                        if active_stage is PipelineStage.REPORT
+                        else ProgressPublicationState.NOT_STARTED
+                    ),
+                    requested_output=RequestedOutputState.CANCELLED,
+                )
+            ) from None
         progress.update(
             task,
             completed=100,
-            stage_label="Complete",
-            detail=f"{report.summary.total_findings} findings",
+            stage_label="Publishing",
+            detail="awaiting requested output commit",
         )
         return report
+
+
+def _prepare_publication_for_output(
+    report: Report,
+    config: Config,
+) -> PublicationResultV1:
+    """Return only a typed admitted view for the production renderer path."""
+    current = publication_result_for(report)
+    if isinstance(current, (PublicationDegradedViewV1, PublicationFailureViewV1)):
+        return current
+
+    visible_chars = config.rules.secret_visible_chars
+    include_raw_assets = config.output.include_raw_content
+    if (
+        isinstance(current, SanitizedReportSnapshotV1)
+        and current.matches_profile(
+            visible_chars=visible_chars,
+            include_raw_assets=include_raw_assets,
+        )
+    ):
+        admitted_report = current.report_copy()
+        finalize_report_for_output(admitted_report)
+        admitted_report = _apply_output_filters(admitted_report, config)
+        return current.project(admitted_report)
+
+    # Compatibility admission for pre-WP-LSR-01 reports and non-default output profiles. This
+    # adapter is intentionally outside every renderer and still produces a nominal snapshot.
+    candidate = report.model_copy(deep=True)
+    candidate._publication_attempt_v1 = None
+    candidate._publication_result_v1 = None
+    finalize_report_for_output(candidate)
+    candidate = _apply_output_filters(candidate, config)
+    try:
+        return sanitize_report_snapshot(
+            candidate,
+            visible_chars=visible_chars,
+            include_raw_assets=include_raw_assets,
+        )
+    except Exception as exc:
+        return fail_publication_attempt(
+            report,
+            phase=PublicationPhase.SANITIZING,
+            exc=exc,
+        )
+
+
+def _publish_requested_report(
+    report: Report,
+    *,
+    reporter: BaseReporter,
+    config: Config,
+    output_path: Path,
+) -> _RequestedOutputResult:
+    """Prepare publication once, then commit a typed requested-output result."""
+    publication = _prepare_publication_for_output(report, config)
+    return _commit_publication_output(
+        publication,
+        reporter=reporter,
+        output_path=output_path,
+    )
+
+
+def _commit_publication_output(
+    publication: PublicationResultV1,
+    *,
+    reporter: BaseReporter,
+    output_path: Path,
+) -> _RequestedOutputResult:
+    """Render and atomically commit without changing canonical publication authority."""
+    failure_artifact = isinstance(
+        publication,
+        (PublicationDegradedViewV1, PublicationFailureViewV1),
+    )
+
+    try:
+        content = reporter.generate_publication(publication)
+    except Exception:
+        if failure_artifact:
+            return _RequestedOutputResult(
+                publication=publication,
+                state=RequestedOutputState.FAILED,
+                error_code=ProgressErrorCode.OUTPUT_RENDER_FAILED,
+            )
+        fallback = raw_free_publication_failure(
+            attempt_id=publication.manifest.attempt_id,
+            error_code=PublicationFailureCode.OUTPUT_RENDER_FAILED,
+            retryable=True,
+            analysis_state=publication.manifest.analysis_state,
+            phase=PublicationPhase.RENDERING,
+            asset_count=publication.manifest.asset_count,
+            finding_count=publication.manifest.finding_count,
+        )
+        try:
+            content = reporter.generate_publication(fallback)
+        except Exception:
+            return _RequestedOutputResult(
+                publication=publication,
+                state=RequestedOutputState.FAILED,
+                error_code=ProgressErrorCode.OUTPUT_RENDER_FAILED,
+            )
+        try:
+            atomic_publish_text(output_path, content)
+        except Exception:
+            return _RequestedOutputResult(
+                publication=publication,
+                state=RequestedOutputState.FAILED,
+                error_code=ProgressErrorCode.OUTPUT_COMMIT_FAILED,
+            )
+        return _RequestedOutputResult(
+            publication=publication,
+            state=RequestedOutputState.FAILURE_ARTIFACT,
+            error_code=ProgressErrorCode.OUTPUT_RENDER_FAILED,
+            output_committed=True,
+            failure_artifact_committed=True,
+        )
+
+    try:
+        atomic_publish_text(output_path, content)
+    except Exception:
+        return _RequestedOutputResult(
+            publication=publication,
+            state=RequestedOutputState.FAILED,
+            error_code=ProgressErrorCode.OUTPUT_COMMIT_FAILED,
+            failure_artifact_committed=False,
+        )
+
+    return _RequestedOutputResult(
+        publication=publication,
+        state=(
+            RequestedOutputState.FAILURE_ARTIFACT
+            if failure_artifact
+            else RequestedOutputState.COMPLETE
+        ),
+        output_committed=True,
+        failure_artifact_committed=failure_artifact,
+    )
 
 
 def _build_config(
@@ -1515,6 +2173,8 @@ def analyze(
             },
         )
 
+    report: Report | None = None
+    requested_output: _RequestedOutputResult | None = None
     try:
         report = asyncio.run(_run_local_analysis(
             paths=list(paths),
@@ -1533,33 +2193,82 @@ def analyze(
             default_basename="bundleInspector_local_report",
         )
 
-        finalize_report_for_output(report)
-        content = reporter.generate(_apply_output_filters(report, config))
-        atomic_publish_text(output_path, content)
+        requested_output = _publish_requested_report(
+            report,
+            reporter=reporter,
+            config=config,
+            output_path=output_path,
+        )
+        if _terminal_state(report, requested_output.publication, requested_output.state).outcome not in {
+            JobOutcome.SUCCESS,
+            JobOutcome.SUCCESS_PARTIAL,
+        }:
+            _finalize_requested_output(
+                report,
+                requested_output,
+                output_path=output_path,
+                quiet=quiet,
+            )
 
-        if not quiet:
-            _print_summary(report, show_chains=chains, first_party_only=first_party_only)
-            console.print(f"\n[green]Report saved to: {output_path}[/green]")
+        try:
+            if wordlist:
+                _generate_wordlist(report, wordlist, output_path, quiet)
+            if api_map:
+                _generate_api_map(report, output_path, quiet)
+        except Exception:
+            requested_output = _RequestedOutputResult(
+                publication=requested_output.publication,
+                state=RequestedOutputState.FAILED,
+                error_code=ProgressErrorCode.OUTPUT_COMMIT_FAILED,
+                output_committed=requested_output.output_committed,
+                failure_artifact_committed=requested_output.failure_artifact_committed,
+            )
 
-        # Generate wordlist
-        if wordlist:
-            _generate_wordlist(report, wordlist, output_path, quiet)
-
-        # Generate API map
-        if api_map:
-            _generate_api_map(report, output_path, quiet)
+        _finalize_requested_output(
+            report,
+            requested_output,
+            output_path=output_path,
+            quiet=quiet,
+            show_summary=True,
+            show_chains=chains,
+            first_party_only=first_party_only,
+        )
 
         # CI gate: exit non-zero if findings meet the severity threshold.
         _apply_fail_on_gate(report, fail_on)
 
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Analysis cancelled[/yellow]")
-        sys.exit(1)
-    except Exception as e:
-        console.print(f"\n[red]Error: {e}[/red]")
-        if verbose:
-            raise
-        sys.exit(1)
+    except (KeyboardInterrupt, asyncio.CancelledError) as exc:
+        if isinstance(exc, _PipelineCancelled):
+            cancelled = exc.state
+        elif report is not None and requested_output is not None:
+            cancelled = _terminal_state(
+                report,
+                requested_output.publication,
+                RequestedOutputState.CANCELLED,
+            )
+        else:
+            cancelled = JobTerminalStateV1(
+                collection=CollectionState.CANCELLED,
+                analysis=AnalysisState.CANCELLED,
+                publication=ProgressPublicationState.NOT_STARTED,
+                requested_output=RequestedOutputState.CANCELLED,
+            )
+        _exit_cancelled("Analysis", cancelled)
+    except Exception:
+        if report is not None and requested_output is not None:
+            failed = _terminal_state(
+                report,
+                requested_output.publication,
+                RequestedOutputState.FAILED,
+            )
+        else:
+            failed = JobTerminalStateV1(
+                collection=CollectionState.FAILED,
+                analysis=AnalysisState.FAILED,
+                publication=ProgressPublicationState.NOT_STARTED,
+                requested_output=RequestedOutputState.NOT_REQUESTED,
+            )
+        _exit_operational_failure("analysis", failed)
 
 
 def _prepare_local_job_storage(
@@ -1814,7 +2523,13 @@ async def _run_local_analysis(
         return True
 
     async def _store_report(report: Report) -> bool:
+        begin_publication_attempt(report)
         if not finding_store:
+            fail_publication_attempt(
+                report,
+                phase=PublicationPhase.COMMITTING,
+                error_code=PublicationFailureCode.REPORT_PERSISTENCE_UNAVAILABLE,
+            )
             return False
 
         async def _store_finding(finding: Finding) -> AtomicCommitError | UnsafePathError | None:
@@ -1822,11 +2537,11 @@ async def _run_local_analysis(
                 await finding_store.store_finding(finding)
             except (AtomicCommitError, UnsafePathError) as exc:
                 return exc
-            except Exception as e:
+            except Exception:
                 logger.warning(
                     "local_finding_store_error",
                     finding_id=finding.id,
-                    error=str(e),
+                    error_code="finding_persistence_failed",
                 )
             return None
 
@@ -1840,13 +2555,48 @@ async def _run_local_analysis(
             )
             for error in errors:
                 if error is not None:
-                    raise error
+                    failure = fail_publication_attempt(
+                        report,
+                        phase=PublicationPhase.COMMITTING,
+                        exc=error,
+                    )
+                    logger.warning(
+                        "local_report_store_error",
+                        report_id=report.id,
+                        error_code=failure.manifest.error_code.value,
+                    )
+                    return False
         try:
             await finding_store.store_report(report)
-        except (AtomicCommitError, UnsafePathError):
-            raise
         except Exception as e:
-            logger.warning("local_report_store_error", report_id=report.id, error=str(e))
+            result = publication_result_for(report)
+            if not isinstance(
+                result,
+                (PublicationDegradedViewV1, PublicationFailureViewV1),
+            ):
+                result = fail_publication_attempt(
+                    report,
+                    phase=PublicationPhase.COMMITTING,
+                    exc=e,
+                )
+            logger.warning(
+                "local_report_store_error",
+                report_id=report.id,
+                error_code=result.manifest.error_code.value,
+            )
+            return False
+        result = publication_result_for(report)
+        if not isinstance(result, SanitizedReportSnapshotV1):
+            failure = fail_publication_attempt(
+                report,
+                phase=PublicationPhase.COMMITTING,
+                error_code=PublicationFailureCode.REPORT_PERSISTENCE_FAILED,
+            )
+            logger.warning(
+                "local_report_store_error",
+                report_id=report.id,
+                error_code=failure.manifest.error_code.value,
+            )
             return False
         return True
 
@@ -2242,7 +2992,11 @@ async def _run_local_analysis(
             detail="discovered assets",
         )
 
+    active_local_stage = "collect"
+
     def _announce_stage(label: str, detail: str = "") -> None:
+        nonlocal active_local_stage
+        active_local_stage = label.casefold()
         if verbose or debug:
             suffix = f" {detail}" if detail else ""
             console.print(f"[cyan]→ {label}[/cyan]{suffix}")
@@ -2574,15 +3328,15 @@ async def _run_local_analysis(
                             retryable=False,
                         )
                     analyzed = True
-                except Exception as e:
+                except Exception:
                     if verbose and not quiet:
-                        console.print(f"[yellow]Analysis error: {e}[/yellow]")
+                        console.print("[yellow]Analysis error: asset analysis failed[/yellow]")
                     else:
-                        logger.warning("analysis_error", error=str(e))
+                        logger.warning("analysis_error", error_code="analysis_failed")
                     _add_issue(
                         "analysis_exception",
                         "analyze",
-                        f"Analysis failed for {ir.file_url}: {e}",
+                        "A JavaScript asset could not be analyzed",
                         retryable=True,
                     )
                 if analyzed:
@@ -2709,14 +3463,34 @@ async def _run_local_analysis(
                 reason="mcp_publication_unavailable",
             )
             await _store_report(report)
-        elif storage_owned is not True or not await _store_report(report):
+        elif storage_owned is not True:
+            fail_publication_attempt(
+                report,
+                phase=PublicationPhase.COMMITTING,
+                error_code=PublicationFailureCode.REPORT_PERSISTENCE_UNAVAILABLE,
+            )
+            mark_report_presentation_only(report, reason="persistence_failed")
+        elif not await _store_report(report):
             mark_report_presentation_only(report, reason="persistence_failed")
         report.compute_summary()
 
         _complete_stage("Report", f"({report.summary.total_findings} findings)")
-        _update(100, "Complete", f"{report.summary.total_findings} findings")
+        _update(100, "Publishing", "awaiting requested output commit")
         return report
 
+    except asyncio.CancelledError:
+        raise _PipelineCancelled(
+            JobTerminalStateV1(
+                collection=CollectionState.COMPLETE,
+                analysis=AnalysisState.CANCELLED,
+                publication=(
+                    ProgressPublicationState.CANCELLED
+                    if active_local_stage == "report"
+                    else ProgressPublicationState.NOT_STARTED
+                ),
+                requested_output=RequestedOutputState.CANCELLED,
+            )
+        ) from None
     finally:
         if progress_bar is not None:
             progress_bar.stop()

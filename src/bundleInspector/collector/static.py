@@ -547,6 +547,7 @@ class StaticCollector(BaseCollector):
         headers = {
             "User-Agent": self.config.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Encoding": "identity",
             "Accept-Language": "en-US,en;q=0.5",
         }
 

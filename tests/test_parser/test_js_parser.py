@@ -1,8 +1,13 @@
 """Tests for JS parser."""
 
 import json
+import re
+import warnings
 from pathlib import Path
 
+import pytest
+
+import bundleInspector.parser.js_parser as js_parser_module
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import JSParser, parse_js
 
@@ -264,6 +269,73 @@ class TestJSParser:
         result = parse_js(source)
 
         assert result.success
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["script", "module", "normalized_helper", "partial_chunk"],
+)
+def test_known_esprima_nested_set_warning_is_suppressed_on_every_call_path(path):
+    parser = JSParser()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        if path == "script":
+            result = parser._parse_esprima("const synthetic = /[[]/;")
+        elif path == "module":
+            result = parser._parse_esprima("export const synthetic = /[[]/;")
+        elif path == "normalized_helper":
+            result = parser._try_parse_esprima_source(
+                "const synthetic = /[[]/;",
+                parser_used="esprima",
+            )
+        else:
+            result = parser._partial_parse_esprima(
+                "const broken = @@@;\n\nconst synthetic = /[[]/;",
+                "forced syntax failure",
+            )
+
+    assert result is not None
+    assert result.success is True
+    assert result.ast is not None
+    assert result.parser_used == "esprima"
+    assert result.partial is (path == "partial_chunk")
+
+
+def test_other_esprima_future_warning_remains_observable():
+    parser = JSParser()
+
+    with pytest.warns(FutureWarning, match=r"^Possible set intersection at position 2$"):
+        result = parser._parse_esprima("const synthetic = /[a&&b]/;")
+
+    assert result.success is True
+    assert result.ast is not None
+
+
+@pytest.mark.parametrize(
+    ("category", "message"),
+    [
+        (FutureWarning, "Possible nested set at position 1"),
+        (DeprecationWarning, "synthetic parser deprecation"),
+    ],
+)
+def test_non_esprima_or_different_category_warning_remains_observable(
+    monkeypatch,
+    category,
+    message,
+):
+    original = js_parser_module.esprima.parseScript
+
+    def emitting_parser(source, options):
+        warnings.warn(message, category, stacklevel=1)
+        return original(source, options)
+
+    monkeypatch.setattr(js_parser_module.esprima, "parseScript", emitting_parser)
+
+    with pytest.warns(category, match=rf"^{re.escape(message)}$"):
+        result = JSParser()._parse_esprima("const synthetic = true;")
+
+    assert result.success is True
+    assert result.ast is not None
 
 
 def test_lexical_fallback_excludes_comment_and_regex_literals_and_preserves_source_order():

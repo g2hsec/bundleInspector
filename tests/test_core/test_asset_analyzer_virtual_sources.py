@@ -14,12 +14,16 @@ from bundleInspector.core import asset_analysis
 from bundleInspector.core import asset_analyzer as asset_analyzer_module
 from bundleInspector.core.asset_analyzer import AssetAnalyzer
 from bundleInspector.core.dedup import DedupCache
+from bundleInspector.core.http_cross_asset_authority import (
+    decode_http_asset_authority_envelope,
+    encode_http_asset_authority_envelope,
+)
 from bundleInspector.core.orchestrator import Orchestrator
 from bundleInspector.correlator.graph import CorrelationGraph
 from bundleInspector.normalizer.line_mapping import LineMapper
 from bundleInspector.normalizer.sourcemap import SourceMapInfo
 from bundleInspector.parser.ir_builder import IRBuilder, build_ir
-from bundleInspector.parser.js_parser import JSParser, parse_js
+from bundleInspector.parser.js_parser import JSParser, ParseResult, parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import (
@@ -108,6 +112,28 @@ async def _persist_ok(*_args: Any, **_kwargs: Any) -> bool:
     return True
 
 
+def _relax_isolated_test_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    orchestrator: Orchestrator,
+) -> None:
+    original = orchestrator._build_asset_stage_work_item
+
+    def _build(*args: Any, **kwargs: Any):
+        item = original(*args, **kwargs)
+        return item.model_copy(update={"soft_deadline": 5.0, "hard_deadline": 5.0})
+
+    monkeypatch.setattr(orchestrator, "_build_asset_stage_work_item", _build)
+
+
+def _analyze_with_tiny_export_cap(payload):
+    original = export_scopes._MAX_EXPORT_AST_NODES
+    export_scopes._MAX_EXPORT_AST_NODES = 2
+    try:
+        return asset_analysis.analyze_asset_task_with_telemetry(payload)
+    finally:
+        export_scopes._MAX_EXPORT_AST_NODES = original
+
+
 class _ExplodingLineMapper(LineMapper):
     """Picklable mapper used to exercise the real ProcessPool enrichment failure path."""
 
@@ -189,7 +215,18 @@ def test_partial_tsx_sources_content_survives_parallel_worker_contract() -> None
             config,
         )
     )
-    index, parse_success, parse_errors, _, parser_used, findings, events = result
+    (
+        index,
+        parse_success,
+        parse_errors,
+        _,
+        parser_used,
+        findings,
+        events,
+        _,
+        _,
+        authority_record,
+    ) = result
 
     assert index == 0
     assert parse_success is True
@@ -200,6 +237,79 @@ def test_partial_tsx_sources_content_survives_parallel_worker_contract() -> None
     assert parser_event["backend"] == "tree-sitter-tsx"
     assert "syntax_error_nodes" in parser_event["capability_gaps"]
     assert any(f.extracted_value == "/api/generated" for f in findings)
+    assert authority_record is None
+
+
+def test_parallel_worker_materializes_authenticated_http_authority_opt_in() -> None:
+    source = 'fetch("/api/authority-worker");'
+    authority_binding_key = b"k" * 32
+    config = Config()
+    asset_analysis.init_worker(config)
+
+    result = asset_analysis.analyze_asset_task_with_telemetry(
+        (
+            0,
+            _asset(source),
+            None,
+            None,
+            config,
+            None,
+            None,
+            None,
+            authority_binding_key,
+        )
+    )
+    authority_record = result[-1]
+
+    assert authority_record is not None
+    assert set(authority_record) == {
+        "canonical_envelope_json",
+        "expected_envelope_mac_sha256",
+        "source_file_sha256",
+    }
+    canonical_envelope = authority_record["canonical_envelope_json"]
+    source_file_sha256 = hashlib.sha256(source.encode()).hexdigest()
+    assert "/api/authority-worker" not in canonical_envelope
+    assert authority_record["source_file_sha256"] == source_file_sha256
+    assert len(authority_record["expected_envelope_mac_sha256"]) == 64
+
+    envelope = decode_http_asset_authority_envelope(
+        canonical_envelope.encode("utf-8"),
+        expected_source_file_sha256=source_file_sha256,
+        authority_binding_key=authority_binding_key,
+        expected_envelope_mac_sha256=authority_record[
+            "expected_envelope_mac_sha256"
+        ],
+    )
+    assert encode_http_asset_authority_envelope(envelope).decode("utf-8") == canonical_envelope
+
+
+def test_standalone_parse_failure_does_not_materialize_http_authority(monkeypatch) -> None:
+    analyzer = _analyzer()
+    monkeypatch.setattr(
+        analyzer.parser,
+        "parse",
+        lambda *_args, **_kwargs: ParseResult(
+            success=False,
+            ast=None,
+            errors=["synthetic_parse_failure"],
+            partial=False,
+            parser_used="synthetic",
+            completeness="failed",
+        ),
+    )
+    authority_records: list[dict[str, str]] = []
+
+    findings = analyzer.analyze_asset_standalone(
+        _asset("synthetic invalid source"),
+        None,
+        None,
+        http_authority_binding_key=b"k" * 32,
+        http_authority_sink=authority_records,
+    )
+
+    assert findings == []
+    assert authority_records == []
 
 
 def test_prebuilt_ir_records_virtual_source_incompleteness_in_context() -> None:
@@ -509,6 +619,10 @@ async def test_enrichment_failure_report_is_serial_parallel_invariant(
             parser=ParserConfig(beautify=False, resolve_sourcemaps=False),
         )
         orchestrator = Orchestrator(config)
+        # This regression exercises enrichment parity, not the separately covered HTTP authority
+        # pass. Keep its historical isolated deadline focused on the analysis under test.
+        monkeypatch.setattr(orchestrator, "_http_authority_is_enabled", lambda: False)
+        _relax_isolated_test_deadline(monkeypatch, orchestrator)
         orchestrator._seed_urls = ["https://example.test"]
         monkeypatch.setattr(orchestrator, "_persist_ast", _noop)
         monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
@@ -568,7 +682,14 @@ async def test_zero_finding_serial_analysis_still_projects_final_ir_partial(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import bundleInspector.core.orchestrator as orchestrator_module
+
     monkeypatch.setattr(export_scopes, "_MAX_EXPORT_AST_NODES", 2)
+    monkeypatch.setattr(
+        orchestrator_module,
+        "analyze_asset_task_with_telemetry",
+        _analyze_with_tiny_export_cap,
+    )
     monkeypatch.delenv("BUNDLEINSPECTOR_PARALLEL", raising=False)
     source = 'const api = require("./api");'
     standalone_asset = _asset(source)
@@ -587,6 +708,9 @@ async def test_zero_finding_serial_analysis_still_projects_final_ir_partial(
         parser=ParserConfig(beautify=False, resolve_sourcemaps=False),
     )
     orchestrator = Orchestrator(config)
+    # The standalone/serial invariant here targets final-IR completeness with zero findings.
+    monkeypatch.setattr(orchestrator, "_http_authority_is_enabled", lambda: False)
+    _relax_isolated_test_deadline(monkeypatch, orchestrator)
     monkeypatch.setattr(orchestrator, "_persist_ast", _noop)
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
     serial_asset = _asset(source)

@@ -10,8 +10,11 @@ import hashlib
 import hmac
 import json
 import os
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+import shutil
+import stat
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -41,6 +44,7 @@ from bundleInspector.storage.atomic import (
 )
 from bundleInspector.storage.identifiers import (
     is_portable_component,
+    is_reparse_path,
     validate_portable_component,
 )
 from bundleInspector.storage.models import (
@@ -52,6 +56,25 @@ from bundleInspector.storage.models import (
     SourceRedactionAuthority,
     SourceRedactionAuthorityV2,
 )
+from bundleInspector.storage.report_package import (
+    MAX_REPORT_MANIFEST_BYTES,
+    MAX_REPORT_PACKAGE_BYTES,
+    MAX_REPORT_PACKAGE_CHUNKS,
+    MAX_REPORT_PACKAGE_INDEX_BYTES,
+    REPORT_PACKAGE_INDEX_NAME,
+    REPORT_PACKAGE_MANIFEST_NAME,
+    AuthenticatedReportPackageV2,
+    PreparedReportPackageV2,
+    ReportPackageIntegrityError,
+    ReportPackageLimitError,
+    list_report_package_directories,
+    open_authenticated_report_package_v2,
+    prepare_report_package_v2,
+    report_chunk_path,
+    report_package_chunks_path,
+    report_package_root,
+    report_package_stage_root,
+)
 from bundleInspector.storage.source_redaction_authority import (
     decode_report_with_source_redaction_authority,
     prepare_sanitized_source_redaction_authority,
@@ -62,6 +85,9 @@ logger = structlog.get_logger()
 
 _CHECKPOINT_MAGIC = b"BICP1"
 _CHECKPOINT_KEY_BYTES = 32
+_HTTP_AUTHORITY_BINDING_KEY_DOMAIN = (
+    b"bundleInspector/http-cross-asset-authority-v1/binding-key\x00"
+)
 _CHECKPOINT_ENVELOPE_OVERHEAD = len(_CHECKPOINT_MAGIC) + 12 + 16
 # Checkpoints contain bounded crawl frontiers, metadata, findings and occasionally authenticated
 # browser-captured script bodies. 64 MiB covers normal configured state while preventing an
@@ -69,6 +95,9 @@ _CHECKPOINT_ENVELOPE_OVERHEAD = len(_CHECKPOINT_MAGIC) + 12 + 16
 _MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024
 
 MAX_STORED_REPORT_BYTES = 64 * 1024 * 1024
+# Independently patchable in focused tests. The production default preserves every previously
+# accepted V1 report byte-for-byte and selects V2 only beyond the historical V1 ceiling.
+REPORT_PACKAGE_MIGRATION_THRESHOLD_BYTES = MAX_STORED_REPORT_BYTES
 MAX_REPORT_HEAD_BYTES = 4 * 1024
 REPORT_HEAD_KEY_NAME = ".report-head-key"
 REPORT_TRANSACTION_NAME = ".report-transaction-v1"
@@ -89,6 +118,10 @@ _REPORT_HEAD_SCHEMA = "bundleinspector.report-head/v1"
 _LATEST_REPORT_HEAD_SCHEMA = "bundleinspector.latest-report-head/v1"
 _REPORT_HEAD_MAC_DOMAIN = b"bundleinspector.report-head.v1\0"
 _LATEST_REPORT_HEAD_MAC_DOMAIN = b"bundleinspector.latest-report-head.v1\0"
+_REPORT_HEAD_V2_SCHEMA = "bundleinspector.report-head/v2"
+_LATEST_REPORT_HEAD_V2_SCHEMA = "bundleinspector.latest-report-head/v2"
+_REPORT_HEAD_V2_MAC_DOMAIN = b"bundleinspector.report-head.v2\0"
+_LATEST_REPORT_HEAD_V2_MAC_DOMAIN = b"bundleinspector.latest-report-head.v2\0"
 _MAX_REPORT_SEQUENCE = (1 << 63) - 1
 _HEX_DIGITS = frozenset("0123456789abcdef")
 _ATOMIC_TEMP_TOKEN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
@@ -119,10 +152,26 @@ class ReportCommitHead:
 
 
 @dataclass(frozen=True, slots=True)
+class ReportCommitHeadV2(ReportCommitHead):
+    """Authenticated identity of one immutable chunked report package."""
+
+    manifest_size_bytes: int
+    manifest_sha256: str
+    chunk_count: int
+    total_chunk_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
 class AuthenticatedReportSnapshot:
     head: ReportCommitHead
     payload: bytes
     report_head_key: bytes = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthenticatedReportPackageSnapshot:
+    head: ReportCommitHeadV2
+    package: AuthenticatedReportPackageV2
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,7 +278,43 @@ def _encode_head(
     return _canonical_record(record)
 
 
+def _head_v2_record(
+    head: ReportCommitHeadV2,
+    *,
+    schema: str,
+) -> dict[str, object]:
+    record = _head_record(head, schema=schema)
+    record.update(
+        {
+            "manifest_size_bytes": head.manifest_size_bytes,
+            "manifest_sha256": head.manifest_sha256,
+            "chunk_count": head.chunk_count,
+            "total_chunk_bytes": head.total_chunk_bytes,
+        }
+    )
+    return record
+
+
+def _encode_head_v2(
+    head: ReportCommitHeadV2,
+    *,
+    key: bytes,
+    schema: str,
+    domain: bytes,
+) -> bytes:
+    record = _head_v2_record(head, schema=schema)
+    record["authentication"] = _authentication(key, domain=domain, record=record)
+    return _canonical_record(record)
+
+
 def encode_report_commit_head(head: ReportCommitHead, *, key: bytes) -> bytes:
+    if isinstance(head, ReportCommitHeadV2):
+        return _encode_head_v2(
+            head,
+            key=key,
+            schema=_REPORT_HEAD_V2_SCHEMA,
+            domain=_REPORT_HEAD_V2_MAC_DOMAIN,
+        )
     return _encode_head(
         head,
         key=key,
@@ -239,6 +324,13 @@ def encode_report_commit_head(head: ReportCommitHead, *, key: bytes) -> bytes:
 
 
 def encode_latest_report_head(head: ReportCommitHead, *, key: bytes) -> bytes:
+    if isinstance(head, ReportCommitHeadV2):
+        return _encode_head_v2(
+            head,
+            key=key,
+            schema=_LATEST_REPORT_HEAD_V2_SCHEMA,
+            domain=_LATEST_REPORT_HEAD_V2_MAC_DOMAIN,
+        )
     return _encode_head(
         head,
         key=key,
@@ -294,7 +386,7 @@ def decode_report_head(
     if len(payload) > MAX_REPORT_HEAD_BYTES:
         raise ReportHeadIntegrityError("report HEAD exceeds its byte limit")
     record = _closed_json_object(payload)
-    expected_fields = {
+    v1_fields = {
         "schema_version",
         "job_id",
         "report_id",
@@ -304,10 +396,27 @@ def decode_report_head(
         "content_sha256",
         "authentication",
     }
+    v2_fields = v1_fields | {
+        "manifest_size_bytes",
+        "manifest_sha256",
+        "chunk_count",
+        "total_chunk_bytes",
+    }
+    v1_schema = _LATEST_REPORT_HEAD_SCHEMA if latest else _REPORT_HEAD_SCHEMA
+    v2_schema = _LATEST_REPORT_HEAD_V2_SCHEMA if latest else _REPORT_HEAD_V2_SCHEMA
+    schema = record.get("schema_version")
+    if schema == v1_schema:
+        expected_fields = v1_fields
+        domain = _LATEST_REPORT_HEAD_MAC_DOMAIN if latest else _REPORT_HEAD_MAC_DOMAIN
+        is_v2 = False
+    elif schema == v2_schema:
+        expected_fields = v2_fields
+        domain = _LATEST_REPORT_HEAD_V2_MAC_DOMAIN if latest else _REPORT_HEAD_V2_MAC_DOMAIN
+        is_v2 = True
+    else:
+        raise ReportHeadIntegrityError("report HEAD schema is unsupported")
     if set(record) != expected_fields:
         raise ReportHeadIntegrityError("report HEAD fields are malformed")
-    expected_schema = _LATEST_REPORT_HEAD_SCHEMA if latest else _REPORT_HEAD_SCHEMA
-    domain = _LATEST_REPORT_HEAD_MAC_DOMAIN if latest else _REPORT_HEAD_MAC_DOMAIN
     job_id = record["job_id"]
     report_id = record["report_id"]
     sequence = record["sequence"]
@@ -316,8 +425,7 @@ def decode_report_head(
     content_sha256 = record["content_sha256"]
     authentication = record["authentication"]
     if (
-        record["schema_version"] != expected_schema
-        or not isinstance(job_id, str)
+        not isinstance(job_id, str)
         or not isinstance(report_id, str)
         or (expected_job_id is not None and job_id != expected_job_id)
         or (expected_report_id is not None and report_id != expected_report_id)
@@ -328,7 +436,7 @@ def decode_report_head(
         or not 1 <= sequence <= _MAX_REPORT_SEQUENCE
         or isinstance(size_bytes, bool)
         or not isinstance(size_bytes, int)
-        or not 0 <= size_bytes <= MAX_STORED_REPORT_BYTES
+        or not 0 <= size_bytes <= (MAX_REPORT_PACKAGE_BYTES if is_v2 else MAX_STORED_REPORT_BYTES)
         or not isinstance(commit_nonce, str)
         or not _is_lower_hex(commit_nonce, length=64)
         or not isinstance(content_sha256, str)
@@ -342,6 +450,38 @@ def decode_report_head(
     expected = _authentication(key, domain=domain, record=unsigned)
     if not hmac.compare_digest(expected, authentication):
         raise ReportHeadIntegrityError("report HEAD authentication failed")
+    if is_v2:
+        manifest_size_bytes = record["manifest_size_bytes"]
+        manifest_sha256 = record["manifest_sha256"]
+        chunk_count = record["chunk_count"]
+        total_chunk_bytes = record["total_chunk_bytes"]
+        if (
+            isinstance(manifest_size_bytes, bool)
+            or not isinstance(manifest_size_bytes, int)
+            or not 0 < manifest_size_bytes <= MAX_REPORT_MANIFEST_BYTES
+            or not isinstance(manifest_sha256, str)
+            or not _is_lower_hex(manifest_sha256, length=64)
+            or isinstance(chunk_count, bool)
+            or not isinstance(chunk_count, int)
+            or not 0 < chunk_count <= MAX_REPORT_PACKAGE_CHUNKS
+            or isinstance(total_chunk_bytes, bool)
+            or not isinstance(total_chunk_bytes, int)
+            or not 0 < total_chunk_bytes <= MAX_REPORT_PACKAGE_BYTES
+        ):
+            raise ReportHeadIntegrityError("report HEAD package values are malformed")
+        return ReportCommitHeadV2(
+            job_id=job_id,
+            report_id=report_id,
+            sequence=sequence,
+            commit_nonce=commit_nonce,
+            size_bytes=size_bytes,
+            content_sha256=content_sha256,
+            authentication=authentication,
+            manifest_size_bytes=manifest_size_bytes,
+            manifest_sha256=manifest_sha256,
+            chunk_count=chunk_count,
+            total_chunk_bytes=total_chunk_bytes,
+        )
     return ReportCommitHead(
         job_id=job_id,
         report_id=report_id,
@@ -670,6 +810,8 @@ def _validate_pending_manifest_locked(
 
 
 def _report_stage_path(job_path: Path, head: ReportCommitHead) -> Path:
+    if isinstance(head, ReportCommitHeadV2):
+        raise ReportHeadIntegrityError("chunked report HEAD has no V1 payload stage")
     if not _is_lower_hex(head.commit_nonce, length=64):
         raise ReportHeadIntegrityError("report stage nonce is malformed")
     return (
@@ -678,7 +820,7 @@ def _report_stage_path(job_path: Path, head: ReportCommitHead) -> Path:
 
 
 def _payload_matches_head(payload: bytes, head: ReportCommitHead) -> bool:
-    return len(payload) == head.size_bytes and hmac.compare_digest(
+    return not isinstance(head, ReportCommitHeadV2) and len(payload) == head.size_bytes and hmac.compare_digest(
         hashlib.sha256(payload).hexdigest(),
         head.content_sha256,
     )
@@ -861,7 +1003,9 @@ def _read_latest_head_locked(
 
 
 def _same_commit(left: ReportCommitHead, right: ReportCommitHead) -> bool:
-    return (
+    if type(left) is not type(right):
+        return False
+    common_matches = (
         left.job_id,
         left.report_id,
         left.sequence,
@@ -876,6 +1020,21 @@ def _same_commit(left: ReportCommitHead, right: ReportCommitHead) -> bool:
         right.size_bytes,
         right.content_sha256,
     )
+    if not common_matches:
+        return False
+    if isinstance(left, ReportCommitHeadV2) and isinstance(right, ReportCommitHeadV2):
+        return (
+            left.manifest_size_bytes,
+            left.manifest_sha256,
+            left.chunk_count,
+            left.total_chunk_bytes,
+        ) == (
+            right.manifest_size_bytes,
+            right.manifest_sha256,
+            right.chunk_count,
+            right.total_chunk_bytes,
+        )
+    return True
 
 
 def _resolve_report_head_locked(
@@ -969,12 +1128,59 @@ def read_authenticated_report_head(
         )
 
 
+def _open_report_package_v2(
+    job_path: Path,
+    head: ReportCommitHeadV2,
+    *,
+    read_bytes: Callable[..., bytes] = atomic_read_bytes_bounded,
+) -> AuthenticatedReportPackageV2:
+    try:
+        return open_authenticated_report_package_v2(
+            job_path,
+            expected_job_id=head.job_id,
+            expected_report_id=head.report_id,
+            generation_sequence=head.sequence,
+            commit_nonce=head.commit_nonce,
+            manifest_byte_length=head.manifest_size_bytes,
+            manifest_sha256=head.manifest_sha256,
+            logical_byte_length=head.size_bytes,
+            logical_sha256=head.content_sha256,
+            chunk_count=head.chunk_count,
+            total_chunk_bytes=head.total_chunk_bytes,
+            read_bytes=read_bytes,
+        )
+    except (ReportPackageIntegrityError, ReportPackageLimitError) as exc:
+        raise ReportHeadIntegrityError("authenticated report package is invalid") from exc
+
+
+def read_authenticated_report_package_snapshot(
+    job_path: Path,
+    report_id: str | None,
+    *,
+    expected_job_id: str | None = None,
+) -> AuthenticatedReportPackageSnapshot | None:
+    """Open one authenticated V2 package without materializing its logical report."""
+    head = read_authenticated_report_head(
+        job_path,
+        report_id,
+        expected_job_id=expected_job_id,
+    )
+    if head is None or not isinstance(head, ReportCommitHeadV2):
+        return None
+    return AuthenticatedReportPackageSnapshot(
+        head=head,
+        package=_open_report_package_v2(job_path, head),
+    )
+
+
 def read_authenticated_report_snapshot(
     job_path: Path,
     report_id: str | None,
     *,
     expected_job_id: str | None = None,
 ) -> AuthenticatedReportSnapshot | None:
+    package_head: ReportCommitHeadV2 | None = None
+    package_key: bytes | None = None
     with atomic_file_transaction(
         report_transaction_path(job_path),
         read_only_fallback=True,
@@ -996,16 +1202,29 @@ def read_authenticated_report_snapshot(
         )
         if head is None:
             return None
-        payload = (
-            _read_active_payload_locked(transaction, job_path, head)
-            if state.phase == "active" and state.head is not None and _same_commit(head, state.head)
-            else _read_committed_payload_locked(transaction, job_path, head)
-        )
-        return AuthenticatedReportSnapshot(
-            head=head,
-            payload=payload,
-            report_head_key=state.key,
-        )
+        if isinstance(head, ReportCommitHeadV2):
+            package_head = head
+            package_key = state.key
+        else:
+            payload = (
+                _read_active_payload_locked(transaction, job_path, head)
+                if state.phase == "active"
+                and state.head is not None
+                and _same_commit(head, state.head)
+                else _read_committed_payload_locked(transaction, job_path, head)
+            )
+            return AuthenticatedReportSnapshot(
+                head=head,
+                payload=payload,
+                report_head_key=state.key,
+            )
+    assert package_head is not None and package_key is not None
+    package = _open_report_package_v2(job_path, package_head)
+    return AuthenticatedReportSnapshot(
+        head=package_head,
+        payload=package.reconstruct_payload(),
+        report_head_key=package_key,
+    )
 
 
 def _read_visible_legacy_report_locked(
@@ -1071,6 +1290,8 @@ def read_visible_report_snapshot(
     expected_job_id: str | None = None,
 ) -> VisibleReportSnapshot | None:
     """Read authenticated or verified-legacy visibility in one transaction."""
+    package_head: ReportCommitHeadV2 | None = None
+    package_key: bytes | None = None
     with atomic_file_transaction(
         report_transaction_path(job_path),
         read_only_fallback=True,
@@ -1117,17 +1338,31 @@ def read_visible_report_snapshot(
         )
         if head is None:
             return None
-        payload = (
-            _read_active_payload_locked(transaction, job_path, head)
-            if state.phase == "active" and state.head is not None and _same_commit(head, state.head)
-            else _read_committed_payload_locked(transaction, job_path, head)
-        )
-        return VisibleReportSnapshot(
-            report_id=head.report_id,
-            payload=payload,
-            head=head,
-            report_head_key=state.key,
-        )
+        if isinstance(head, ReportCommitHeadV2):
+            package_head = head
+            package_key = state.key
+        else:
+            payload = (
+                _read_active_payload_locked(transaction, job_path, head)
+                if state.phase == "active"
+                and state.head is not None
+                and _same_commit(head, state.head)
+                else _read_committed_payload_locked(transaction, job_path, head)
+            )
+            return VisibleReportSnapshot(
+                report_id=head.report_id,
+                payload=payload,
+                head=head,
+                report_head_key=state.key,
+            )
+    assert package_head is not None and package_key is not None
+    package = _open_report_package_v2(job_path, package_head)
+    return VisibleReportSnapshot(
+        report_id=package_head.report_id,
+        payload=package.reconstruct_payload(),
+        head=package_head,
+        report_head_key=package_key,
+    )
 
 
 def list_visible_report_ids(
@@ -1328,6 +1563,57 @@ def _preflight_regular_paths(paths: tuple[Path, ...]) -> None:
         safe_regular_file_stat(path)
 
 
+@dataclass(slots=True)
+class _ReportPackageStageLifecycle:
+    job_path: Path
+    commit_nonce: str
+    stage_root: Path | None
+    published: bool = False
+
+
+def _remove_validated_report_package_stage(
+    lifecycle: _ReportPackageStageLifecycle,
+) -> None:
+    stage_root = lifecycle.stage_root
+    if stage_root is None:
+        return
+    expected_root = report_package_stage_root(
+        lifecycle.job_path,
+        lifecycle.commit_nonce,
+    )
+    try:
+        reports_root = expected_root.parent.resolve(strict=True)
+        stage_parent = stage_root.parent.resolve(strict=True)
+        metadata = os.lstat(stage_root)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise ReportPackageIntegrityError(
+            "report package stage cleanup target is unavailable"
+        ) from exc
+    if (
+        stage_root.name != expected_root.name
+        or stage_parent != reports_root
+        or not stat.S_ISDIR(metadata.st_mode)
+        or is_reparse_path(stage_root)
+    ):
+        raise ReportPackageIntegrityError("report package stage cleanup target is unsafe")
+    shutil.rmtree(stage_root)
+
+
+@contextmanager
+def _clean_report_package_stage_on_failure(
+    lifecycle: _ReportPackageStageLifecycle,
+) -> Iterator[_ReportPackageStageLifecycle]:
+    succeeded = False
+    try:
+        yield lifecycle
+        succeeded = True
+    finally:
+        if not succeeded and not lifecycle.published:
+            _remove_validated_report_package_stage(lifecycle)
+
+
 def _preflight_replace_target(path: Path) -> None:
     try:
         safe_regular_file_stat(path)
@@ -1364,6 +1650,8 @@ def _validate_historical_payloads_locked(
     total_bytes = 0
     ordered = sorted(inventory.exact.items())
     for _report_id, head in ordered:
+        if isinstance(head, ReportCommitHeadV2):
+            continue
         if head.size_bytes > MAX_STORED_REPORT_BYTES - total_bytes:
             raise ReportHeadIntegrityError(
                 "historical exact payload aggregate exceeds its byte limit"
@@ -1372,6 +1660,14 @@ def _validate_historical_payloads_locked(
 
     repairs: list[tuple[Path, bytes]] = []
     for report_id, head in ordered:
+        if isinstance(head, ReportCommitHeadV2):
+            package = _open_report_package_v2(
+                job_path,
+                head,
+                read_bytes=transaction.read_bytes,
+            )
+            package.validate_pages()
+            continue
         stable_path = job_path / "reports" / f"{report_id}.json"
         try:
             stable = transaction.read_bytes(
@@ -1408,23 +1704,29 @@ def _repair_active_projections_locked(
     state: _ReportHeadKeyState,
     *,
     inventory: _ReportHeadInventory,
-    payload: bytes,
+    payload: bytes | None,
 ) -> None:
     if state.phase != "active" or state.head is None:
         raise ReportHeadIntegrityError("report state is not active")
     head = state.head
-    stable_path = job_path / "reports" / f"{head.report_id}.json"
-    try:
-        stable = transaction.read_bytes(stable_path, max_bytes=MAX_STORED_REPORT_BYTES)
-    except (FileNotFoundError, AtomicReadLimitError):
-        stable = None
-    if stable is None or not _payload_matches_head(stable, head):
-        _write_verified_locked(
-            transaction,
-            stable_path,
-            payload,
-            max_bytes=MAX_STORED_REPORT_BYTES,
-        )
+    if isinstance(head, ReportCommitHeadV2):
+        if payload is not None:
+            raise ReportHeadIntegrityError("chunked report has a V1 stable projection")
+    else:
+        if payload is None:
+            raise ReportHeadIntegrityError("V1 report payload is unavailable for repair")
+        stable_path = job_path / "reports" / f"{head.report_id}.json"
+        try:
+            stable = transaction.read_bytes(stable_path, max_bytes=MAX_STORED_REPORT_BYTES)
+        except (FileNotFoundError, AtomicReadLimitError):
+            stable = None
+        if stable is None or not _payload_matches_head(stable, head):
+            _write_verified_locked(
+                transaction,
+                stable_path,
+                payload,
+                max_bytes=MAX_STORED_REPORT_BYTES,
+            )
 
     exact = inventory.exact.get(head.report_id)
     if exact is None or exact.sequence < head.sequence:
@@ -1453,6 +1755,14 @@ class CheckpointSizeLimitError(ValueError):
         )
         self.envelope_bytes = envelope_bytes
         self.max_bytes = max_bytes
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointSealedGeneration:
+    """Stable identity facts for the exact sealed checkpoint payload read."""
+
+    size_bytes: int
+    content_sha256: str
 
 
 class FindingStore:
@@ -1509,23 +1819,56 @@ class FindingStore:
             raise ValueError("stored finding identity does not match its path")
         return finding
 
-    async def store_report(self, report: Report) -> Path:
+    async def store_report(
+        self,
+        report: Report,
+        *,
+        precommit_check: Callable[[], Awaitable[None]] | None = None,
+    ) -> Path:
         """
         Store a report.
 
         Returns:
             Path to stored report
         """
-        report_id = report.id
-        validate_portable_component(report_id, label="report id")
-        report_snapshot = snapshot_report_for_storage(report)
-        if report_snapshot.id != report_id:
-            raise ValueError("report identity changed while taking its storage snapshot")
-        file_path = self._reports_path / f"{report_id}.json"
-        sanitized, prepared_authority = await asyncio.to_thread(
-            prepare_sanitized_source_redaction_authority,
-            report_snapshot,
+        from bundleInspector.reporter.publication import (
+            PublicationPhase,
+            begin_publication_attempt,
+            complete_sanitized_publication,
+            degrade_publication_attempt,
+            fail_publication_attempt,
+            mark_publication_phase,
         )
+
+        begin_publication_attempt(report)
+        mark_publication_phase(report, PublicationPhase.SANITIZING)
+        try:
+            report_id = report.id
+            validate_portable_component(report_id, label="report id")
+            report_snapshot = snapshot_report_for_storage(report)
+            if report_snapshot.id != report_id:
+                raise ValueError("report identity changed while taking its storage snapshot")
+            file_path = self._reports_path / f"{report_id}.json"
+            sanitized, prepared_authority = await asyncio.to_thread(
+                prepare_sanitized_source_redaction_authority,
+                report_snapshot,
+            )
+        except Exception as exc:
+            from bundleInspector.reporter.redaction_spill import RedactionResourceExhausted
+
+            if isinstance(exc, RedactionResourceExhausted):
+                degrade_publication_attempt(
+                    report,
+                    phase=PublicationPhase.SANITIZING,
+                    exc=exc,
+                )
+            else:
+                fail_publication_attempt(
+                    report,
+                    phase=PublicationPhase.SANITIZING,
+                    exc=exc,
+                )
+            raise
 
         def prepare_payload(authority_key: bytes) -> bytes:
             authority = sign_prepared_source_redaction_authority(
@@ -1541,26 +1884,34 @@ class FindingStore:
             self._inject_trusted_report_join_context(sanitized, payload)
             self._inject_trusted_source_redaction_authority(sanitized, payload)
             encoded_payload = json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8")
-            if len(encoded_payload) > MAX_STORED_REPORT_BYTES:
-                raise ReportSizeLimitError(
-                    size_bytes=len(encoded_payload),
-                    max_bytes=MAX_STORED_REPORT_BYTES,
-                )
             return encoded_payload
 
-        proposed_key = os.urandom(_REPORT_HEAD_KEY_BYTES)
-        proposed_payload = await asyncio.to_thread(prepare_payload, proposed_key)
-        await asyncio.to_thread(
-            self._commit_report,
-            file_path,
-            sanitized.job_id,
-            sanitized.id,
-            proposed_key,
-            proposed_payload,
-            prepare_payload,
-        )
+        mark_publication_phase(report, PublicationPhase.COMMITTING)
+        try:
+            if precommit_check is not None:
+                await precommit_check()
+            proposed_key = os.urandom(_REPORT_HEAD_KEY_BYTES)
+            proposed_payload = await asyncio.to_thread(prepare_payload, proposed_key)
+            committed_path = await asyncio.to_thread(
+                self._commit_report,
+                file_path,
+                sanitized.job_id,
+                sanitized.id,
+                proposed_key,
+                proposed_payload,
+                prepare_payload,
+            )
+        except Exception as exc:
+            fail_publication_attempt(
+                report,
+                phase=PublicationPhase.COMMITTING,
+                exc=exc,
+            )
+            raise
 
-        return file_path
+        complete_sanitized_publication(report, sanitized)
+
+        return committed_path
 
     async def get_report(self, report_id: str) -> Report | None:
         """Get a report by ID."""
@@ -1619,12 +1970,59 @@ class FindingStore:
         proposed_key: bytes,
         proposed_payload: bytes,
         prepare_payload: Callable[[bytes], bytes],
-    ) -> None:
+    ) -> Path:
+        if not 0 < REPORT_PACKAGE_MIGRATION_THRESHOLD_BYTES <= MAX_STORED_REPORT_BYTES:
+            raise ValueError("report package migration threshold is invalid")
+        use_package = len(proposed_payload) > REPORT_PACKAGE_MIGRATION_THRESHOLD_BYTES
+        commit_nonce = os.urandom(32).hex()
+        package_root: Path | None = None
+        package_stage_root_path: Path | None = None
+        if use_package:
+            package_root = report_package_root(self.base_path, commit_nonce)
+            try:
+                os.lstat(package_root)
+            except FileNotFoundError:
+                pass
+            else:
+                raise ReportPackageIntegrityError("report package generation already exists")
+            candidate_stage_root = report_package_stage_root(self.base_path, commit_nonce)
+            candidate_stage_root.mkdir(exist_ok=False)
+            initial_stage = _ReportPackageStageLifecycle(
+                job_path=self.base_path,
+                commit_nonce=commit_nonce,
+                stage_root=candidate_stage_root,
+            )
+            try:
+                candidate_chunks = report_package_chunks_path(candidate_stage_root)
+                candidate_chunks.mkdir(exist_ok=False)
+                package_stage_root_path = candidate_stage_root.resolve(strict=True)
+            finally:
+                if package_stage_root_path is None:
+                    _remove_validated_report_package_stage(initial_stage)
+
+        package_directories: tuple[Path, ...] = ()
+        if self._report_head_key_path.exists():
+            package_directories = list_report_package_directories(self._reports_path)
+        if package_stage_root_path is not None:
+            package_directories = (
+                *package_directories,
+                package_stage_root_path,
+                report_package_chunks_path(package_stage_root_path).resolve(strict=True),
+            )
         transaction_path = report_transaction_path(self.base_path)
-        with atomic_file_transaction(
-            transaction_path,
-            include_parent_directory=True,
-        ) as transaction:
+        package_stage_lifecycle = _ReportPackageStageLifecycle(
+            job_path=self.base_path,
+            commit_nonce=commit_nonce,
+            stage_root=package_stage_root_path,
+        )
+        with (
+            _clean_report_package_stage_on_failure(package_stage_lifecycle),
+            atomic_file_transaction(
+                transaction_path,
+                include_parent_directory=True,
+                additional_directories=package_directories,
+            ) as transaction,
+        ):
             state = _read_writer_state_locked(
                 transaction,
                 self.base_path,
@@ -1634,13 +2032,16 @@ class FindingStore:
             payload = (
                 proposed_payload if hmac.compare_digest(key, proposed_key) else prepare_payload(key)
             )
-            if len(payload) > MAX_STORED_REPORT_BYTES:
+            if (len(payload) > REPORT_PACKAGE_MIGRATION_THRESHOLD_BYTES) != use_package:
+                raise ReportHeadIntegrityError("report package selection changed during commit")
+            if not use_package and len(payload) > MAX_STORED_REPORT_BYTES:
                 raise ReportSizeLimitError(
                     size_bytes=len(payload),
                     max_bytes=MAX_STORED_REPORT_BYTES,
                 )
 
             manifest: _LegacyManifest | None = None
+            prepared_package: PreparedReportPackageV2 | None = None
             prior_head: ReportCommitHead | None = None
             inventory: _ReportHeadInventory | None = None
             active_payload: bytes | None = None
@@ -1666,13 +2067,17 @@ class FindingStore:
                     if state.head is None:
                         raise ReportHeadIntegrityError("pending report state has no candidate HEAD")
                     prior_head = state.head
-                    _read_optional_stage_payload_locked(
-                        transaction,
-                        self.base_path,
-                        prior_head,
-                    )
+                    if not isinstance(prior_head, ReportCommitHeadV2):
+                        _read_optional_stage_payload_locked(
+                            transaction,
+                            self.base_path,
+                            prior_head,
+                        )
                     previous_sequence = 0
-                    referenced_stages = frozenset({_report_stage_path(self.base_path, prior_head)})
+                    if not isinstance(prior_head, ReportCommitHeadV2):
+                        referenced_stages = frozenset(
+                            {_report_stage_path(self.base_path, prior_head)}
+                        )
                 elif state.phase == "active":
                     if state.head is None:
                         raise ReportHeadIntegrityError("active report state has no canonical HEAD")
@@ -1685,18 +2090,27 @@ class FindingStore:
                         inventory=inventory,
                     )
                     prior_head = state.head
-                    _read_optional_stage_payload_locked(
-                        transaction,
-                        self.base_path,
-                        prior_head,
-                    )
-                    active_payload = _read_active_payload_locked(
-                        transaction,
-                        self.base_path,
-                        prior_head,
-                    )
+                    if isinstance(prior_head, ReportCommitHeadV2):
+                        _open_report_package_v2(
+                            self.base_path,
+                            prior_head,
+                            read_bytes=transaction.read_bytes,
+                        ).validate_pages()
+                    else:
+                        _read_optional_stage_payload_locked(
+                            transaction,
+                            self.base_path,
+                            prior_head,
+                        )
+                        active_payload = _read_active_payload_locked(
+                            transaction,
+                            self.base_path,
+                            prior_head,
+                        )
+                        referenced_stages = frozenset(
+                            {_report_stage_path(self.base_path, prior_head)}
+                        )
                     previous_sequence = prior_head.sequence
-                    referenced_stages = frozenset({_report_stage_path(self.base_path, prior_head)})
                 else:
                     prior_head = _resolve_report_head_locked(
                         transaction,
@@ -1719,23 +2133,60 @@ class FindingStore:
                     referenced_stages = frozenset(
                         _report_stage_path(self.base_path, exact_head)
                         for exact_head in inventory.exact.values()
+                        if not isinstance(exact_head, ReportCommitHeadV2)
                     )
 
             if previous_sequence >= _MAX_REPORT_SEQUENCE:
                 raise OverflowError("report commit sequence is exhausted")
-            head = _authenticated_commit_head(
-                ReportCommitHead(
+            sequence = previous_sequence + 1
+            if use_package:
+                prepared_package = prepare_report_package_v2(
+                    payload,
                     job_id=job_id,
                     report_id=report_id,
-                    sequence=previous_sequence + 1,
-                    commit_nonce=os.urandom(32).hex(),
+                    generation_sequence=sequence,
+                    commit_nonce=commit_nonce,
+                )
+                from bundleInspector.reporter.dashboard_package import (
+                    render_dashboard_package_shell_v2,
+                )
+
+                index_html = render_dashboard_package_shell_v2(
+                    prepared_package.manifest
+                ).encode("utf-8")
+                if len(index_html) > MAX_REPORT_PACKAGE_INDEX_BYTES:
+                    raise ReportPackageLimitError(
+                        "report package HTML shell exceeds its byte limit"
+                    )
+                prepared_package = replace(prepared_package, index_html=index_html)
+                package_manifest = prepared_package.manifest
+                candidate_head: ReportCommitHead = ReportCommitHeadV2(
+                    job_id=job_id,
+                    report_id=report_id,
+                    sequence=sequence,
+                    commit_nonce=commit_nonce,
+                    size_bytes=package_manifest.logical_byte_length,
+                    content_sha256=package_manifest.logical_sha256,
+                    authentication="",
+                    manifest_size_bytes=len(prepared_package.manifest_payload),
+                    manifest_sha256=hashlib.sha256(
+                        prepared_package.manifest_payload
+                    ).hexdigest(),
+                    chunk_count=len(prepared_package.chunks),
+                    total_chunk_bytes=package_manifest.total_chunk_bytes,
+                )
+            else:
+                candidate_head = ReportCommitHead(
+                    job_id=job_id,
+                    report_id=report_id,
+                    sequence=sequence,
+                    commit_nonce=commit_nonce,
                     size_bytes=len(payload),
                     content_sha256=hashlib.sha256(payload).hexdigest(),
                     authentication="",
-                ),
-                key,
-            )
-            stage_path = _report_stage_path(self.base_path, head)
+                )
+            head = _authenticated_commit_head(candidate_head, key)
+            stage_path = None if use_package else _report_stage_path(self.base_path, head)
             exact_temps = inventory.exact_temps if inventory is not None else ()
             cleanup_candidates = (
                 *_collect_state_atomic_temps(self.base_path),
@@ -1747,14 +2198,19 @@ class FindingStore:
             )
             _preflight_regular_paths(cleanup_candidates)
 
-            preflight_targets = {
+            preflight_targets: set[Path] = {
                 report_head_key_path(self.base_path),
-                file_path,
                 report_commit_head_path(self.base_path, report_id),
                 latest_report_head_path(self.base_path),
-                stage_path,
             }
-            if state is not None and state.phase == "active" and state.head is not None:
+            if stage_path is not None:
+                preflight_targets.update({file_path, stage_path})
+            if (
+                state is not None
+                and state.phase == "active"
+                and state.head is not None
+                and not isinstance(state.head, ReportCommitHeadV2)
+            ):
                 preflight_targets.update(
                     {
                         self.base_path / "reports" / f"{state.head.report_id}.json",
@@ -1778,7 +2234,10 @@ class FindingStore:
                 state is not None
                 and state.phase == "active"
                 and inventory is not None
-                and active_payload is not None
+                and (
+                    active_payload is not None
+                    or isinstance(state.head, ReportCommitHeadV2)
+                )
             ):
                 _repair_active_projections_locked(
                     transaction,
@@ -1806,12 +2265,48 @@ class FindingStore:
                     max_bytes=MAX_REPORT_KEY_STATE_BYTES,
                 )
 
-            _write_verified_locked(
-                transaction,
-                stage_path,
-                payload,
-                max_bytes=MAX_STORED_REPORT_BYTES,
-            )
+            if prepared_package is None:
+                assert stage_path is not None
+                _write_verified_locked(
+                    transaction,
+                    stage_path,
+                    payload,
+                    max_bytes=MAX_STORED_REPORT_BYTES,
+                )
+            else:
+                assert package_root is not None
+                assert package_stage_root_path is not None
+                for chunk in prepared_package.chunks:
+                    _write_verified_locked(
+                        transaction,
+                        report_chunk_path(package_stage_root_path, chunk.descriptor),
+                        chunk.payload,
+                        max_bytes=chunk.descriptor.byte_length,
+                    )
+                if prepared_package.index_html is None:
+                    raise ReportPackageIntegrityError("report package HTML shell is missing")
+                _write_verified_locked(
+                    transaction,
+                    package_stage_root_path / REPORT_PACKAGE_INDEX_NAME,
+                    prepared_package.index_html,
+                    max_bytes=MAX_REPORT_PACKAGE_INDEX_BYTES,
+                )
+                _write_verified_locked(
+                    transaction,
+                    package_stage_root_path / REPORT_PACKAGE_MANIFEST_NAME,
+                    prepared_package.manifest_payload,
+                    max_bytes=MAX_REPORT_MANIFEST_BYTES,
+                )
+                try:
+                    os.lstat(package_root)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ReportPackageIntegrityError(
+                        "report package generation already exists"
+                    )
+                os.replace(package_stage_root_path, package_root)
+                package_stage_lifecycle.published = True
 
             active = _ReportHeadKeyState(key=key, phase="active", head=head)
             try:
@@ -1824,15 +2319,16 @@ class FindingStore:
             except AtomicCommitError:
                 raise
             except Exception:
-                if state is not None and state.phase == "active":
+                if state is not None and state.phase == "active" and stage_path is not None:
                     _unlink_verified_locked(transaction, stage_path)
                 raise
-            _write_verified_locked(
-                transaction,
-                file_path,
-                payload,
-                max_bytes=MAX_STORED_REPORT_BYTES,
-            )
+            if prepared_package is None:
+                _write_verified_locked(
+                    transaction,
+                    file_path,
+                    payload,
+                    max_bytes=MAX_STORED_REPORT_BYTES,
+                )
             _write_verified_locked(
                 transaction,
                 report_commit_head_path(self.base_path, report_id),
@@ -1851,10 +2347,14 @@ class FindingStore:
                     key=lambda path: path.name,
                 ):
                     _unlink_verified_locked(transaction, prior_stage)
-            _unlink_verified_locked(
-                transaction,
-                stage_path,
-            )
+            if stage_path is not None:
+                _unlink_verified_locked(
+                    transaction,
+                    stage_path,
+                )
+        if package_root is not None:
+            return package_root / REPORT_PACKAGE_MANIFEST_NAME
+        return file_path
 
     async def store_checkpoint(self, checkpoint: PipelineCheckpoint) -> Path:
         """Store a pipeline checkpoint for stage resume.
@@ -1877,6 +2377,15 @@ class FindingStore:
 
     async def get_checkpoint(self) -> PipelineCheckpoint | None:
         """Load an authenticated bounded checkpoint, rejecting legacy plaintext."""
+        snapshot = await self.get_checkpoint_snapshot()
+        if snapshot is None:
+            return None
+        return snapshot[0]
+
+    async def get_checkpoint_snapshot(
+        self,
+    ) -> tuple[PipelineCheckpoint, CheckpointSealedGeneration] | None:
+        """Load one authenticated checkpoint and identify its exact sealed generation."""
         try:
             payload = await asyncio.to_thread(
                 atomic_read_bytes_bounded,
@@ -1908,7 +2417,12 @@ class FindingStore:
             )
             return None
         decoded = await asyncio.to_thread(self._open_checkpoint_with_cipher, payload, cipher)
-        return PipelineCheckpoint.model_validate_json(decoded)
+        checkpoint = PipelineCheckpoint.model_validate_json(decoded)
+        generation = CheckpointSealedGeneration(
+            size_bytes=len(payload),
+            content_sha256=hashlib.sha256(payload).hexdigest(),
+        )
+        return checkpoint, generation
 
     @staticmethod
     def _validate_checkpoint_key(key: bytes) -> bytes:
@@ -1937,6 +2451,19 @@ class FindingStore:
             )
         except ValueError as exc:
             raise ValueError("invalid checkpoint encryption key") from exc
+
+    def http_authority_binding_key(self, *, create: bool = False) -> bytes:
+        """Derive the job-stable HTTP authority key without exposing the checkpoint key."""
+        checkpoint_key = (
+            self._load_or_create_checkpoint_key()
+            if create
+            else self._load_existing_checkpoint_key()
+        )
+        return hmac.new(
+            checkpoint_key,
+            _HTTP_AUTHORITY_BINDING_KEY_DOMAIN,
+            hashlib.sha256,
+        ).digest()
 
     def _checkpoint_cipher(self) -> AESGCM:
         return AESGCM(self._load_or_create_checkpoint_key())

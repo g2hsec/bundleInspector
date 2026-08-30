@@ -13,9 +13,10 @@ import ipaddress
 import logging
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from dataclasses import dataclass, field
 from heapq import heappush, heapreplace
 from inspect import isawaitable
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlunsplit
 
 from bs4 import BeautifulSoup
@@ -311,8 +312,8 @@ def _reference_resume_identity(ref: JSReference) -> str:
         ref.method.value,
     )
     digest = hashlib.sha256()
-    for field in fields:
-        encoded = field.encode("utf-8")
+    for field_value in fields:
+        encoded = field_value.encode("utf-8")
         digest.update(len(encoded).to_bytes(8, "big"))
         digest.update(encoded)
     return f"v2:{digest.hexdigest()}"
@@ -510,6 +511,195 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
     )
 
 
+_RouteTaskGroupState = Literal["open", "closing", "closed"]
+
+
+def _is_expected_browser_close_exception(exc: BaseException) -> bool:
+    """Recognize Playwright's stable already-closed/settled failure shapes."""
+    if isinstance(exc, asyncio.CancelledError):
+        return True
+    if type(exc).__name__.lower() == "targetclosederror":
+        return True
+    message = str(exc).lower()
+    return any(
+        marker in message
+        for marker in (
+            "target page, context or browser has been closed",
+            "target closed",
+            "page has been closed",
+            "page closed",
+            "context has been closed",
+            "context closed",
+            "browser has been closed",
+            "route is already handled",
+            "route already handled",
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RouteTaskGroupSnapshot:
+    """Raw-free route ownership state suitable for lifecycle assertions."""
+
+    state: _RouteTaskGroupState
+    admitted: int
+    late_admitted: int
+    late_rejected: int
+    completed: int
+    cancelled: int
+    expected_close_exceptions: int
+    unexpected_exceptions: int
+    pending: int
+
+
+class _RouteTaskGroup:
+    """Own every asynchronous route callback for one browser context."""
+
+    def __init__(self) -> None:
+        self._state: _RouteTaskGroupState = "open"
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._admitted = 0
+        self._late_admitted = 0
+        self._late_rejected = 0
+        self._completed = 0
+        self._cancelled = 0
+        self._expected_close_exceptions = 0
+        self._unexpected_exceptions = 0
+
+    @property
+    def snapshot(self) -> _RouteTaskGroupSnapshot:
+        return _RouteTaskGroupSnapshot(
+            state=self._state,
+            admitted=self._admitted,
+            late_admitted=self._late_admitted,
+            late_rejected=self._late_rejected,
+            completed=self._completed,
+            cancelled=self._cancelled,
+            expected_close_exceptions=self._expected_close_exceptions,
+            unexpected_exceptions=self._unexpected_exceptions,
+            pending=len(self._tasks),
+        )
+
+    def admit(self, task: asyncio.Task[Any]) -> bool:
+        """Register before the callback's first await; False means settle-only work."""
+        if self._state == "closed":
+            self._late_rejected += 1
+            return False
+        if task not in self._tasks:
+            self._tasks.add(task)
+            task.add_done_callback(self._consume_terminal_exception)
+            if self._state == "open":
+                self._admitted += 1
+            else:
+                self._late_admitted += 1
+        return self._state == "open"
+
+    def complete(
+        self,
+        task: asyncio.Task[Any],
+        *,
+        cancelled: bool = False,
+        exception: BaseException | None = None,
+    ) -> None:
+        if task not in self._tasks:
+            return
+        self._tasks.discard(task)
+        if cancelled:
+            self._cancelled += 1
+        else:
+            self._completed += 1
+        if exception is not None:
+            if _is_expected_browser_close_exception(exception):
+                self._expected_close_exceptions += 1
+            else:
+                self._unexpected_exceptions += 1
+
+    def note_expected_close_exception(self) -> None:
+        self._expected_close_exceptions += 1
+
+    def note_unexpected_exception(self) -> None:
+        self._unexpected_exceptions += 1
+
+    def seal(self) -> None:
+        if self._state == "open":
+            self._state = "closing"
+
+    def pending_tasks(self) -> tuple[asyncio.Task[Any], ...]:
+        return tuple(self._tasks)
+
+    def cancel_remaining(self) -> tuple[asyncio.Task[Any], ...]:
+        pending = self.pending_tasks()
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        return pending
+
+    async def drain_until(self, deadline: float) -> bool:
+        """Drain current and close-race admissions against one monotonic deadline."""
+        loop = asyncio.get_running_loop()
+        empty_turns = 0
+        while loop.time() < deadline:
+            pending = self.pending_tasks()
+            if not pending:
+                empty_turns += 1
+                if empty_turns >= 2:
+                    return True
+                await asyncio.sleep(0)
+                continue
+            empty_turns = 0
+            _done, still_pending = await asyncio.wait(
+                pending,
+                timeout=max(0.0, deadline - loop.time()),
+            )
+            if still_pending:
+                return False
+        return not self._tasks
+
+    def mark_closed(self) -> None:
+        self._state = "closed"
+
+    def _consume_terminal_exception(self, task: asyncio.Task[Any]) -> None:
+        """Consume terminal exceptions even when Playwright does not await its callback."""
+        if task in self._tasks:
+            if task.cancelled():
+                self.complete(task, cancelled=True)
+            else:
+                self.complete(task, exception=task.exception())
+        try:
+            if not task.cancelled():
+                task.exception()
+        except asyncio.CancelledError:
+            return
+
+
+class _HeadlessCleanupFailure(TypedDict):
+    """Allowlisted cleanup failure without URL, request, or exception material."""
+
+    code: Literal["headless_context_cleanup_deadline"]
+    reason: Literal["headless context cleanup deadline exceeded"]
+    retryable: Literal[True]
+    phase: str
+    route_group_state: _RouteTaskGroupState
+    admitted_tasks: int
+    completed_tasks: int
+    cancelled_tasks: int
+    pending_tasks: int
+
+
+@dataclass(slots=True)
+class _ContextLease:
+    """Retain every handle needed to close one context exactly once."""
+
+    context: BrowserContext
+    route_group: _RouteTaskGroup = field(default_factory=_RouteTaskGroup)
+    route_handler: Callable[[Route, Request], Awaitable[None]] | None = None
+    pages: list[Page] = field(default_factory=list)
+    page_listeners: list[tuple[Page, str, Callable[..., Any]]] = field(
+        default_factory=list
+    )
+    close_task: asyncio.Task[None] | None = None
+
+
 class HeadlessCollector(BaseCollector):
     """
     Collect JS references using headless browser.
@@ -592,6 +782,20 @@ class HeadlessCollector(BaseCollector):
         self._current_page_url: str = ""
         self._active_context: BrowserContext | None = None
         self._active_page: Page | None = None
+        self._context_leases: dict[int, _ContextLease] = {}
+        self._closed_context_ids: set[int] = set()
+        self._last_route_task_group_snapshot = _RouteTaskGroupSnapshot(
+            state="closed",
+            admitted=0,
+            late_admitted=0,
+            late_rejected=0,
+            completed=0,
+            cancelled=0,
+            expected_close_exceptions=0,
+            unexpected_exceptions=0,
+            pending=0,
+        )
+        self._cleanup_failures: list[_HeadlessCleanupFailure] = []
         self._resume_loaded: bool = False
         self._collection_finished: bool = False
         self._progress_tasks: set[asyncio.Task[None]] = set()
@@ -633,6 +837,304 @@ class HeadlessCollector(BaseCollector):
         self.on_state_change_attempt: (
             Callable[[dict[str, Any]], Awaitable[bool] | bool] | None
         ) = None
+
+    @property
+    def route_task_group_snapshot(self) -> _RouteTaskGroupSnapshot:
+        """Expose only counters/state, never route, request, or URL material."""
+        if self._context_leases:
+            lease = next(reversed(self._context_leases.values()))
+            return lease.route_group.snapshot
+        return self._last_route_task_group_snapshot
+
+    @property
+    def active_context_lease_count(self) -> int:
+        return len(self._context_leases)
+
+    @property
+    def cleanup_failures(self) -> tuple[_HeadlessCleanupFailure, ...]:
+        return tuple(failure.copy() for failure in self._cleanup_failures)
+
+    def _ensure_context_lease(self, context: BrowserContext) -> _ContextLease:
+        context_id = id(context)
+        lease = self._context_leases.get(context_id)
+        if lease is not None:
+            return lease
+        self._closed_context_ids.discard(context_id)
+        lease = _ContextLease(context=context)
+        self._context_leases[context_id] = lease
+        self._last_route_task_group_snapshot = lease.route_group.snapshot
+        return lease
+
+    def _track_context_page(self, context: BrowserContext, page: Page) -> None:
+        """Retain an explicitly owned page until its context close completes."""
+        lease = self._ensure_context_lease(context)
+        if all(candidate is not page for candidate in lease.pages):
+            lease.pages.append(page)
+
+    def _listen_on_context_page(
+        self,
+        context: BrowserContext,
+        page: Page,
+        event: str,
+        handler: Callable[..., Any],
+    ) -> None:
+        """Attach a listener while retaining the exact callback needed by page.off."""
+        on = getattr(page, "on", None)
+        if not callable(on):
+            return
+        on(event, handler)
+        lease = self._ensure_context_lease(context)
+        lease.page_listeners.append((page, event, handler))
+
+    @staticmethod
+    async def _await_cleanup_result(
+        result: Any,
+        *,
+        deadline: float,
+        max_wait: float | None = None,
+    ) -> None:
+        if not isawaitable(result):
+            return
+        loop = asyncio.get_running_loop()
+        remaining = max(0.0, deadline - loop.time())
+        if max_wait is not None:
+            remaining = min(remaining, max(0.0, max_wait))
+        if remaining <= 0:
+            close = getattr(result, "close", None)
+            if callable(close):
+                close()
+            raise asyncio.TimeoutError
+        await asyncio.wait_for(result, timeout=remaining)
+
+    def _record_cleanup_deadline_failure(self, group: _RouteTaskGroup) -> None:
+        snapshot = group.snapshot
+        failure: _HeadlessCleanupFailure = {
+            "code": "headless_context_cleanup_deadline",
+            "reason": "headless context cleanup deadline exceeded",
+            "retryable": True,
+            "phase": self.name,
+            "route_group_state": snapshot.state,
+            "admitted_tasks": snapshot.admitted + snapshot.late_admitted,
+            "completed_tasks": snapshot.completed,
+            "cancelled_tasks": snapshot.cancelled,
+            "pending_tasks": snapshot.pending,
+        }
+        if failure not in self._cleanup_failures:
+            self._cleanup_failures.append(failure)
+        self._record_retryable_failure("", failure["reason"])
+
+    @staticmethod
+    def _remember_cleanup_exception(
+        group: _RouteTaskGroup,
+        current: BaseException | None,
+        exc: BaseException,
+    ) -> BaseException | None:
+        if _is_expected_browser_close_exception(exc):
+            group.note_expected_close_exception()
+            return current
+        group.note_unexpected_exception()
+        return current if current is not None else exc
+
+    async def _close_context_lease(self, lease: _ContextLease) -> None:
+        """Close one context in a fixed order against one monotonic deadline."""
+        group = lease.route_group
+        group.seal()
+        loop = asyncio.get_running_loop()
+        cleanup_timeout = self._response_body_drain_timeout()
+        deadline = loop.time() + cleanup_timeout
+        step_wait = max(0.001, cleanup_timeout / 8.0)
+        deadline_failed = False
+        first_unexpected: BaseException | None = None
+
+        for page, event, handler in list(lease.page_listeners):
+            off = getattr(page, "off", None)
+            if not callable(off):
+                continue
+            try:
+                await self._await_cleanup_result(
+                    off(event, handler),
+                    deadline=deadline,
+                    max_wait=step_wait,
+                )
+            except asyncio.TimeoutError:
+                deadline_failed = deadline_failed or loop.time() >= deadline
+            except BaseException as exc:
+                first_unexpected = self._remember_cleanup_exception(
+                    group,
+                    first_unexpected,
+                    exc,
+                )
+
+        unroute_all = getattr(lease.context, "unroute_all", None)
+        exact_unroute_needed = not callable(unroute_all)
+        if callable(unroute_all):
+            try:
+                result = unroute_all(behavior="wait")
+            except TypeError:
+                exact_unroute_needed = True
+            except BaseException as exc:
+                first_unexpected = self._remember_cleanup_exception(
+                    group,
+                    first_unexpected,
+                    exc,
+                )
+            else:
+                try:
+                    await self._await_cleanup_result(
+                        result,
+                        deadline=deadline,
+                        max_wait=max(step_wait, cleanup_timeout / 4.0),
+                    )
+                except asyncio.TimeoutError:
+                    exact_unroute_needed = True
+                    deadline_failed = deadline_failed or loop.time() >= deadline
+                except BaseException as exc:
+                    first_unexpected = self._remember_cleanup_exception(
+                        group,
+                        first_unexpected,
+                        exc,
+                    )
+
+        unroute = getattr(lease.context, "unroute", None)
+        if exact_unroute_needed and callable(unroute) and lease.route_handler is not None:
+            try:
+                await self._await_cleanup_result(
+                    unroute("**/*", lease.route_handler),
+                    deadline=deadline,
+                    max_wait=step_wait,
+                )
+            except asyncio.TimeoutError:
+                deadline_failed = deadline_failed or loop.time() >= deadline
+            except BaseException as exc:
+                first_unexpected = self._remember_cleanup_exception(
+                    group,
+                    first_unexpected,
+                    exc,
+                )
+
+        route_drain_deadline = min(
+            deadline,
+            loop.time() + max(step_wait, cleanup_timeout * 0.4),
+        )
+        drained = await group.drain_until(route_drain_deadline)
+        if not drained:
+            pending = group.cancel_remaining()
+            if pending:
+                try:
+                    await self._await_cleanup_result(
+                        asyncio.gather(*pending, return_exceptions=True),
+                        deadline=deadline,
+                        max_wait=max(step_wait, cleanup_timeout * 0.15),
+                    )
+                except asyncio.TimeoutError:
+                    deadline_failed = True
+
+        for page in list(lease.pages):
+            close_page = getattr(page, "close", None)
+            if not callable(close_page):
+                continue
+            try:
+                await self._await_cleanup_result(
+                    close_page(),
+                    deadline=deadline,
+                    max_wait=step_wait,
+                )
+            except asyncio.TimeoutError:
+                deadline_failed = deadline_failed or loop.time() >= deadline
+            except BaseException as exc:
+                first_unexpected = self._remember_cleanup_exception(
+                    group,
+                    first_unexpected,
+                    exc,
+                )
+
+        close_context = getattr(lease.context, "close", None)
+        if callable(close_context):
+            try:
+                await self._await_cleanup_result(
+                    close_context(),
+                    deadline=deadline,
+                )
+            except asyncio.TimeoutError:
+                deadline_failed = True
+            except BaseException as exc:
+                first_unexpected = self._remember_cleanup_exception(
+                    group,
+                    first_unexpected,
+                    exc,
+                )
+
+        remaining = group.cancel_remaining()
+        if remaining:
+            try:
+                await self._await_cleanup_result(
+                    asyncio.gather(*remaining, return_exceptions=True),
+                    deadline=deadline,
+                )
+            except asyncio.TimeoutError:
+                deadline_failed = True
+
+        group.mark_closed()
+        self._last_route_task_group_snapshot = group.snapshot
+        if group.snapshot.unexpected_exceptions:
+            self._record_retryable_failure(
+                "",
+                "headless route or context cleanup failed",
+            )
+        if deadline_failed or group.snapshot.pending or loop.time() > deadline:
+            self._record_cleanup_deadline_failure(group)
+
+        lease.page_listeners.clear()
+        lease.pages.clear()
+        lease.route_handler = None
+        if first_unexpected is not None:
+            raise first_unexpected
+
+    async def _close_context(self, context: BrowserContext) -> None:
+        """Idempotently retain and shield finite cleanup before surfacing cancellation."""
+        context_id = id(context)
+        if context_id in self._closed_context_ids:
+            return
+        lease = self._ensure_context_lease(context)
+        if lease.close_task is None:
+            close_task = asyncio.create_task(
+                self._close_context_lease(lease),
+                name="bundleinspector-headless-context-close",
+            )
+            lease.close_task = close_task
+
+            def _close_done(task: asyncio.Task[None]) -> None:
+                try:
+                    if not task.cancelled():
+                        task.exception()
+                except asyncio.CancelledError:
+                    pass
+                self._last_route_task_group_snapshot = lease.route_group.snapshot
+                if self._context_leases.get(context_id) is lease:
+                    self._context_leases.pop(context_id, None)
+                self._closed_context_ids.add(context_id)
+
+            close_task.add_done_callback(_close_done)
+
+        close_task = lease.close_task
+        cancellation_seen = False
+        while not close_task.done():
+            try:
+                await asyncio.shield(close_task)
+            except asyncio.CancelledError:
+                cancellation_seen = True
+            except BaseException:
+                break
+
+        close_failure: BaseException | None = None
+        if close_task.cancelled():
+            cancellation_seen = True
+        else:
+            close_failure = close_task.exception()
+        if cancellation_seen:
+            raise asyncio.CancelledError
+        if close_failure is not None:
+            raise close_failure
 
     async def _seal_reference_body(self, ref: JSReference) -> JSReference:
         """Persist a browser body before registering or publishing its cursor."""
@@ -685,28 +1187,49 @@ class HeadlessCollector(BaseCollector):
 
     async def teardown(self) -> None:
         """Close browser."""
+        cleanup_failure: BaseException | None = None
         try:
-            if self._browser:
-                await asyncio.wait_for(
-                    self._browser.close(),
-                    timeout=self._response_body_drain_timeout(),
-                )
+            for lease in list(self._context_leases.values()):
+                try:
+                    await self._close_context(lease.context)
+                except BaseException as exc:
+                    if cleanup_failure is None:
+                        cleanup_failure = exc
+            try:
+                if self._browser:
+                    await asyncio.wait_for(
+                        self._browser.close(),
+                        timeout=self._response_body_drain_timeout(),
+                    )
+            except BaseException as exc:
+                if cleanup_failure is None:
+                    cleanup_failure = exc
         finally:
             try:
-                await self._close_socks_proxy()
+                try:
+                    await self._close_socks_proxy()
+                except BaseException as exc:
+                    if cleanup_failure is None:
+                        cleanup_failure = exc
             finally:
                 # Always stop the Playwright driver even if browser.close() raised
                 # (e.g. the browser already crashed) -- otherwise the driver
                 # subprocess leaks.
                 try:
                     if self._playwright:
-                        await asyncio.wait_for(
-                            self._playwright.stop(),
-                            timeout=self._response_body_drain_timeout(),
-                        )
+                        try:
+                            await asyncio.wait_for(
+                                self._playwright.stop(),
+                                timeout=self._response_body_drain_timeout(),
+                            )
+                        except BaseException as exc:
+                            if cleanup_failure is None:
+                                cleanup_failure = exc
                 finally:
                     self._browser = None
                     self._playwright = None
+        if cleanup_failure is not None:
+            raise cleanup_failure
 
     async def collect(
         self,
@@ -737,12 +1260,26 @@ class HeadlessCollector(BaseCollector):
 
         try:
             page = await context.new_page()
+            self._track_context_page(context, page)
             self._active_page = page
 
             # Set up response handler
-            page.on("response", lambda res: self._on_response(res, url, scope))
+            def response_handler(res: Response) -> None:
+                self._on_response(res, url, scope)
+
+            self._listen_on_context_page(
+                context,
+                page,
+                "response",
+                response_handler,
+            )
             # enh7: capture runtime WebSocket endpoints (pure observation, no state change).
-            page.on("websocket", self._on_websocket)
+            self._listen_on_context_page(
+                context,
+                page,
+                "websocket",
+                self._on_websocket,
+            )
 
             seen_urls: set[str] = set()
             async for ref in self._drain_discovered_refs(scope, seen_urls):
@@ -881,15 +1418,13 @@ class HeadlessCollector(BaseCollector):
             finally:
                 self._collection_finished = True
                 self.reset_resume_state()
-                self._active_page = None
-                self._active_context = None
                 try:
-                    await asyncio.wait_for(
-                        context.close(),
-                        timeout=self._response_body_drain_timeout(),
-                    )
+                    await self._close_context(context)
                 except BaseException as exc:
                     cleanup_failure = exc
+                finally:
+                    self._active_page = None
+                    self._active_context = None
             if active_failure is None:
                 if body_failure is not None:
                     raise body_failure
@@ -1653,12 +2188,12 @@ class HeadlessCollector(BaseCollector):
                     continue
                 self._record_websocket_fact(websocket_url, "request_sent")
 
-        for field, attribute in (
+        for field_name, attribute in (
             ("state_change_attempt_count", "_state_change_attempt_count"),
             ("state_change_attempts_dropped", "_state_change_attempts_dropped"),
             ("blocked_state_change_count", "_blocked_state_change_count"),
         ):
-            raw_count = payload.get(field, 0)
+            raw_count = payload.get(field_name, 0)
             if (
                 isinstance(raw_count, bool)
                 or not isinstance(raw_count, int)
@@ -1876,6 +2411,7 @@ class HeadlessCollector(BaseCollector):
             except Exception:
                 logger.debug("Failed to close SOCKS proxy after context failure", exc_info=True)
             raise
+        lease = self._ensure_context_lease(context)
 
         configured_auth_headers = self.auth.get_auth_headers()
         auth_by_lower: dict[str, tuple[str, str]] = {}
@@ -1911,7 +2447,7 @@ class HeadlessCollector(BaseCollector):
                 # Playwright settles the route. There is no live route left to abort.
                 return
 
-        async def _route_handler(route: Route, request: Request) -> None:
+        async def _route_handler_impl(route: Route, request: Request) -> None:
             request_url = str(getattr(request, "url", "") or "")
             request_headers = {
                 name: value
@@ -1997,6 +2533,35 @@ class HeadlessCollector(BaseCollector):
                 if not continue_attempted:
                     await _abort_route(route)
 
+        async def _route_handler(route: Route, request: Request) -> None:
+            task = asyncio.current_task()
+            if task is None:
+                await _abort_route(route)
+                return
+            normal_admission = lease.route_group.admit(task)
+            cancelled = False
+            failure: BaseException | None = None
+            try:
+                if not normal_admission:
+                    await _abort_route(route)
+                    return
+                await _route_handler_impl(route, request)
+            except asyncio.CancelledError as exc:
+                cancelled = True
+                failure = exc
+                if lease.route_group.snapshot.state == "open":
+                    raise
+            except BaseException as exc:
+                failure = exc
+                if not _is_expected_browser_close_exception(exc):
+                    raise
+            finally:
+                lease.route_group.complete(
+                    task,
+                    cancelled=cancelled,
+                    exception=failure,
+                )
+
         try:
             if self.auth.cookies:
                 cookie_url = self._origin_url(target_origin)
@@ -2010,10 +2575,11 @@ class HeadlessCollector(BaseCollector):
                     for name, value in self.auth.cookies.items()
                 ]
                 await context.add_cookies(cookies)
+            lease.route_handler = _route_handler
             await context.route("**/*", _route_handler)
         except BaseException:
             try:
-                await context.close()
+                await self._close_context(context)
             finally:
                 await self._close_socks_proxy()
             raise
@@ -3282,6 +3848,7 @@ class HeadlessMultiPageCollector(BaseCollector):
         context = await self._collector._create_context(url, scope)
         try:
             page = await context.new_page()
+            self._collector._track_context_page(context, page)
             self._collector._terminal_navigation_block = None
             try:
                 navigation_response = await page.goto(
@@ -3360,7 +3927,7 @@ class HeadlessMultiPageCollector(BaseCollector):
             )
             return self._filter_page_links(links, url, scope)
         finally:
-            await context.close()
+            await self._collector._close_context(context)
 
     def _extract_links_from_html(
         self,

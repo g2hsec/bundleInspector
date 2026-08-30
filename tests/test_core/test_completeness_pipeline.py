@@ -553,41 +553,61 @@ async def test_correlation_cap_promotes_to_report_sarif_and_public_details(
 
 
 @pytest.mark.asyncio
-async def test_parallel_worker_timeout_terminates_pool_without_unbounded_recovery(
+async def test_parallel_worker_timeout_isolated_siblings_continue_without_retry(
     tmp_path,
     monkeypatch,
 ) -> None:
     import bundleInspector.core.orchestrator as orchestrator_module
 
     config = _config(tmp_path, "parallel-timeout")
-    config.parser.analysis_worker_timeout = 0.1
+    config.parser.analysis_worker_timeout = 2.0
     orchestrator = Orchestrator(config)
     orchestrator._seed_urls = ["https://example.com/app.js"]
     monkeypatch.setenv("BUNDLEINSPECTOR_PARALLEL", "2")
     monkeypatch.setattr(
         orchestrator_module,
         "analyze_asset_task_with_telemetry",
-        _slow_only_in_child,
+        _hang_first_analysis_only_in_child,
     )
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
     before_children = {child.pid for child in multiprocessing.active_children()}
-    asset = JSAsset(url="https://example.com/app.js", content=b"const value = 1;")
-    asset.compute_hash()
+    assets = [
+        JSAsset(
+            url=f"https://example.com/asset-{index}.js",
+            content=(b"x" * (512 * 1024)) + str(index).encode(),
+        )
+        for index in range(3)
+    ]
+    for asset in assets:
+        asset.compute_hash()
 
     started = time.perf_counter()
-    findings = await orchestrator._stage_analyze([asset])
+    findings = await orchestrator._stage_analyze(assets)
     elapsed = time.perf_counter() - started
     await asyncio.sleep(0.1)
 
     assert findings == []
     assert elapsed < 3
     assert any(
-        issue.code == "parallel_worker_timeout" and issue.retryable
+        issue.code == "parallel_worker_timeout" and not issue.retryable
         for issue in orchestrator._build_completeness().issues
     )
-    assert asset.content_hash not in orchestrator._analyze_stage_state[
-        "analyze_complete_hashes"
-    ]
+    assert orchestrator._analyze_stage_state["analyze_complete_hashes"] == sorted(
+        asset.content_hash for asset in assets[1:]
+    )
+    outcomes = orchestrator._analyze_stage_state["analyze_asset_stage_outcomes_v2"]
+    assert [item["terminal_kind"] for item in outcomes].count("hard_timeout") == 1
+    assert [item["terminal_kind"] for item in outcomes].count("completed") == 2
+    assert all(item["retryable"] is False for item in outcomes)
+    expected_rule_passes = {
+        rule.id for rule in orchestrator.rule_engine.rules if rule.enabled
+    }
+    assert expected_rule_passes
+    assert all(
+        {"analyze", *expected_rule_passes}.issubset(item["required_passes"])
+        for item in outcomes
+    )
+    assert orchestrator._analyze_stage_state["analyze_asset_stage_soft_frontier_v2"]
     assert {
         child.pid for child in multiprocessing.active_children()
         if child.pid not in before_children
@@ -595,7 +615,7 @@ async def test_parallel_worker_timeout_terminates_pool_without_unbounded_recover
 
 
 @pytest.mark.asyncio
-async def test_serial_analysis_timeout_is_retryable_and_later_asset_continues(
+async def test_serial_analysis_timeout_is_nonretryable_and_later_asset_continues(
     tmp_path,
     monkeypatch,
 ) -> None:
@@ -613,8 +633,8 @@ async def test_serial_analysis_timeout_is_retryable_and_later_asset_continues(
     )
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
     assets = [
-        JSAsset(url="https://example.com/hang.js", content=b"const hang = 1;"),
-        JSAsset(url="https://example.com/ok.js", content=b"const ok = 1;"),
+        JSAsset(url="https://example.com/hang.js", content=b"h" * (512 * 1024)),
+        JSAsset(url="https://example.com/ok.js", content=b"o" * (512 * 1024)),
     ]
     for asset in assets:
         asset.compute_hash()
@@ -634,7 +654,7 @@ async def test_serial_analysis_timeout_is_retryable_and_later_asset_continues(
         issue for issue in orchestrator._build_completeness().issues
         if issue.code == "asset_analysis_timeout"
     )
-    assert timeout_issue.retryable is True
+    assert timeout_issue.retryable is False
     assert {
         child.pid for child in multiprocessing.active_children()
         if child.pid not in before_children
@@ -642,7 +662,7 @@ async def test_serial_analysis_timeout_is_retryable_and_later_asset_continues(
 
 
 @pytest.mark.asyncio
-async def test_parse_timeout_is_retryable_and_later_asset_is_checkpointable(
+async def test_parse_timeout_is_nonretryable_and_later_asset_is_checkpointable(
     tmp_path,
     monkeypatch,
 ) -> None:
@@ -662,8 +682,8 @@ async def test_parse_timeout_is_retryable_and_later_asset_is_checkpointable(
     monkeypatch.setattr(orchestrator, "_persist_asset_metadata", _noop)
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
     assets = [
-        JSAsset(url="https://example.com/hang.js", content=b"const hang = 1;"),
-        JSAsset(url="https://example.com/ok.js", content=b"const ok = 1;"),
+        JSAsset(url="https://example.com/hang.js", content=b"h" * (512 * 1024)),
+        JSAsset(url="https://example.com/ok.js", content=b"o" * (512 * 1024)),
     ]
     for asset in assets:
         asset.compute_hash()
@@ -684,7 +704,10 @@ async def test_parse_timeout_is_retryable_and_later_asset_is_checkpointable(
         issue for issue in orchestrator._build_completeness().issues
         if issue.code == "parse_worker_timeout"
     )
-    assert timeout_issue.retryable is True
+    assert timeout_issue.retryable is False
+    outcomes = orchestrator._parse_stage_state["parse_asset_stage_outcomes_v2"]
+    assert [item["terminal_kind"] for item in outcomes].count("hard_timeout") == 1
+    assert [item["terminal_kind"] for item in outcomes].count("completed") == 1
     assert {
         child.pid for child in multiprocessing.active_children()
         if child.pid not in before_children

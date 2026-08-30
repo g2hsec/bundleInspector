@@ -541,15 +541,49 @@ class _PartialHeadlessCollector(_EmptyCollector):
             yield None
 
 
+class _SpeculativeManifestCollector(_EmptyCollector):
+    async def collect(self, url: str, _scope: ScopePolicy):
+        self.terminal_failures = [
+            {
+                "url": f"{url}/static/js/",
+                "reason": "redirect limit exceeded",
+                "status": None,
+                "code": "manifest_redirect_limit_exceeded",
+                "phase": "manifest",
+                "authority": "speculative",
+            },
+            {
+                "url": f"{url}/assets/",
+                "reason": "redirect limit exceeded",
+                "status": None,
+                "code": "manifest_redirect_limit_exceeded",
+                "phase": "manifest",
+                "authority": "speculative",
+            },
+        ]
+        self.retryable_failures = [
+            {
+                "url": f"{url}/manifest.json",
+                "reason": "HTTP 503",
+                "status": 503,
+                "phase": "manifest",
+                "authority": "speculative",
+            }
+        ]
+        if False:
+            yield None
+
+
 def _patch_crawl_collectors(
     monkeypatch: pytest.MonkeyPatch,
     *,
     static: type[_EmptyCollector],
     headless: type[_EmptyCollector] = _EmptyCollector,
+    manifest: type[_EmptyCollector] = _EmptyCollector,
 ) -> None:
     monkeypatch.setattr(orchestrator_module, "StaticCollector", static)
     monkeypatch.setattr(orchestrator_module, "HeadlessCollector", headless)
-    monkeypatch.setattr(orchestrator_module, "ManifestCollector", _EmptyCollector)
+    monkeypatch.setattr(orchestrator_module, "ManifestCollector", manifest)
     monkeypatch.setattr(
         orchestrator_module,
         "is_url_safe",
@@ -590,6 +624,86 @@ async def test_orchestrator_distinguishes_empty_terminal_and_capped_collection(
             assert issue.details["discovered"] == 21
             assert issue.details["retained"] == 20
             assert issue.details["dropped"] == 1
+
+
+@pytest.mark.asyncio
+async def test_speculative_manifest_failures_do_not_mark_completeness_partial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_crawl_collectors(
+        monkeypatch,
+        static=_EmptyCollector,
+        manifest=_SpeculativeManifestCollector,
+    )
+    orchestrator = Orchestrator(
+        Config(crawler=CrawlerConfig(max_depth=0, use_headless=False))
+    )
+
+    await orchestrator._crawl_url("https://example.com")
+
+    completeness = orchestrator._build_completeness()
+    assert completeness.status == CompletenessStatus.COMPLETE
+    assert completeness.issues == []
+    diagnostics = [
+        warning
+        for warning in orchestrator._crawl_warnings
+        if "speculative probe telemetry" in warning
+    ]
+    assert diagnostics == [
+        "crawl phase 'manifest' speculative probe telemetry: "
+        "crawl_transient_failure (non-authoritative)",
+        "crawl phase 'manifest' speculative probe telemetry: "
+        "manifest_redirect_limit_exceeded (non-authoritative)",
+    ]
+    assert all("https://" not in diagnostic for diagnostic in diagnostics)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authority", ["observed", "derived"])
+async def test_authoritative_manifest_redirect_loss_remains_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    authority: str,
+) -> None:
+    class _AuthoritativeManifestCollector(_EmptyCollector):
+        async def collect(self, url: str, _scope: ScopePolicy):
+            self.terminal_failures = [
+                {
+                    "url": f"{url}/manifest.json",
+                    "reason": "redirect limit exceeded",
+                    "status": None,
+                    "code": "manifest_redirect_limit_exceeded",
+                    "phase": "manifest",
+                    "authority": authority,
+                }
+            ]
+            if False:
+                yield None
+
+    _patch_crawl_collectors(
+        monkeypatch,
+        static=_EmptyCollector,
+        manifest=_AuthoritativeManifestCollector,
+    )
+    orchestrator = Orchestrator(
+        Config(crawler=CrawlerConfig(max_depth=0, use_headless=False))
+    )
+
+    await orchestrator._crawl_url("https://example.com")
+
+    completeness = orchestrator._build_completeness()
+    assert completeness.status == CompletenessStatus.PARTIAL
+    issue = next(
+        item
+        for item in completeness.issues
+        if item.code == "manifest_redirect_limit_exceeded"
+    )
+    assert issue.retryable is False
+    assert issue.affected_count == 1
+    assert issue.details == {
+        "phase": "manifest",
+        "failure_count": 1,
+        "status_codes": [],
+    }
 
 
 @pytest.mark.asyncio

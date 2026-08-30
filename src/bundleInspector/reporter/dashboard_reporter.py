@@ -30,6 +30,7 @@ from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.reporter.dashboard_assets import load_dashboard_assets
 from bundleInspector.reporter.dashboard_i18n import normalize_locale
 from bundleInspector.reporter.dashboard_viewmodel import build_view_model
+from bundleInspector.reporter.publication import SanitizedReportSnapshotV1
 from bundleInspector.reporter.redaction import sanitize_report_copy
 from bundleInspector.storage.models import Category, Report
 
@@ -272,18 +273,26 @@ class DashboardReporter(BaseReporter):
         self.locale = normalize_locale(locale)
         self.ownership_migration_canary = ownership_migration_canary
 
-    def generate(self, report: Report) -> str:
-        # Render from a copy in both modes so masking + compute_summary never mutate the caller's
-        # report (input-immutability contract), mirroring the previous reporters.
-        secret_group_refs = _report_local_secret_group_refs(report)
-        if self.mask_secrets:
-            report = sanitize_report_copy(
-                report,
-                visible_chars=self.secret_visible_chars,
-                honor_existing_mask=False,
-            )
+    def generate(self, report: Report | SanitizedReportSnapshotV1) -> str:
+        # The production path receives nominal proof of sanitization and never re-enters the raw
+        # sanitizer. Raw Report support remains only as a compatibility adapter for direct callers.
+        if isinstance(report, SanitizedReportSnapshotV1):
+            admitted = report
+            report = admitted.report_copy()
+            secret_group_refs = admitted.secret_group_refs_for(report)
         else:
-            report = report.model_copy(deep=True)
+            # Render from a copy in both modes so masking + compute_summary never mutate the
+            # caller's report (input-immutability contract), mirroring the previous reporters.
+            secret_group_refs = _report_local_secret_group_refs(report)
+            if self.mask_secrets:
+                report = sanitize_report_copy(
+                    report,
+                    visible_chars=self.secret_visible_chars,
+                    honor_existing_mask=False,
+                )
+            else:
+                report = report.model_copy(deep=True)
+        if not self.mask_secrets:
             for finding in report.findings:
                 if (
                     replayable_http_request_contract(finding) is None

@@ -143,6 +143,79 @@ async def test_collect_preserves_refs_across_manifest_sources_and_chunk_dirs():
 
 
 @pytest.mark.asyncio
+async def test_chunk_directory_probe_requires_an_observed_manifest(monkeypatch) -> None:
+    collector = ManifestCollector(CrawlerConfig(max_retries=0))
+    collector.MANIFEST_PATHS = ["/missing-manifest.json"]
+    collector.CHUNK_DIRS = ["/static/js/"]
+    collector._client = object()
+    calls: list[str] = []
+
+    async def request(url: str, _scope: ScopePolicy) -> httpx.Response:
+        calls.append(url)
+        return httpx.Response(404, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(collector, "_request", request)
+
+    refs = [
+        ref
+        async for ref in collector.collect(
+            "https://example.com/app",
+            _build_scope(),
+        )
+    ]
+
+    assert refs == []
+    assert calls == ["https://example.com/missing-manifest.json"]
+    assert collector.retryable_failures == []
+    assert collector.terminal_failures == []
+
+
+@pytest.mark.asyncio
+async def test_speculative_directory_redirect_limit_is_non_authoritative(
+    monkeypatch,
+) -> None:
+    collector = ManifestCollector(CrawlerConfig(max_retries=0, max_redirects=1))
+    collector.MANIFEST_PATHS = ["/manifest.json"]
+    collector.CHUNK_DIRS = ["/static/js/"]
+    collector._client = object()
+    calls: list[str] = []
+
+    async def request(url: str, _scope: ScopePolicy) -> httpx.Response:
+        calls.append(url)
+        request = httpx.Request("GET", url)
+        if url.endswith("/manifest.json"):
+            return httpx.Response(200, json={}, request=request)
+        raise httpx.TooManyRedirects("redirect limit exceeded", request=request)
+
+    monkeypatch.setattr(collector, "_request", request)
+
+    refs = [
+        ref
+        async for ref in collector.collect(
+            "https://example.com/app",
+            _build_scope(),
+        )
+    ]
+
+    assert refs == []
+    assert calls == [
+        "https://example.com/manifest.json",
+        "https://example.com/static/js/",
+    ]
+    assert collector.retryable_failures == []
+    assert collector.terminal_failures == [
+        {
+            "url": "https://example.com/static/js/",
+            "reason": "redirect limit exceeded",
+            "status": None,
+            "code": "manifest_redirect_limit_exceeded",
+            "phase": "manifest",
+            "authority": "speculative",
+        }
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("reverse_order", [False, True])
 async def test_collect_preserves_shared_chunk_from_each_manifest(
     reverse_order: bool,
@@ -216,6 +289,7 @@ async def test_manifest_setup_uses_pinned_transport_without_global_credentials(
     assert "cookies" not in captured
     headers = captured["headers"]
     assert isinstance(headers, dict)
+    assert headers["Accept-Encoding"] == "identity"
     assert "Authorization" not in headers
 
 

@@ -20,6 +20,7 @@ from bundleInspector.core.triage import (
     finding_effective_severity,
 )
 from bundleInspector.reporter.base import BaseReporter
+from bundleInspector.reporter.publication import SanitizedReportSnapshotV1
 from bundleInspector.reporter.redaction import sanitize_report_copy
 from bundleInspector.storage.models import (
     Category,
@@ -53,10 +54,12 @@ class SARIFReporter(BaseReporter):
         self.mask_secrets = mask_secrets
         self.secret_visible_chars = secret_visible_chars
 
-    def generate(self, report: Report) -> str:
+    def generate(self, report: Report | SanitizedReportSnapshotV1) -> str:
         """Generate SARIF report."""
         # DQ-O15: mask on a deep copy so masking never mutates the caller's shared Report in place.
-        if self.mask_secrets:
+        if isinstance(report, SanitizedReportSnapshotV1):
+            report = report.report_copy()
+        elif self.mask_secrets:
             report = sanitize_report_copy(
                 report,
                 visible_chars=self.secret_visible_chars,
