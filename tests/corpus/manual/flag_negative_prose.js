@@ -248,3 +248,6 @@ const message246="Run experiment 246 and toggle it";
 const message247="Run experiment 247 and toggle it";
 const message248="Run experiment 248 and toggle it";
 const message249="Run experiment 249 and toggle it";
+import {SplitFactory} from "@splitsoftware/splitio";
+const splitClient=SplitFactory().client();
+splitClient.getTreatment("U3BsaXQ5eFZhcmlhbnQ3S2V5MzFQ");

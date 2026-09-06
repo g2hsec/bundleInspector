@@ -55,7 +55,7 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
         "python -m ruff check --no-cache src tests scripts",
         "python -m mypy --no-incremental src/bundleInspector",
         "python scripts/run_detection_metrics.py --corpus tests/corpus\n          --fail-on-regression",
-        "--cov-fail-under=80",
+        "--fail-under=80",
         "python -m build",
         "Verify distribution metadata and exact contents",
         "python scripts/update_distribution_manifest.py --check",
@@ -128,6 +128,156 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
     assert not present, f"quality workflow retained forbidden release paths: {present}"
     assert "continue-on-error:" not in content
     assert "|| true" not in content
+
+
+def test_branch_coverage_shards_are_complete_private_and_fail_closed() -> None:
+    content = WORKFLOW.read_text(encoding="utf-8")
+    workflow = yaml.safe_load(content)
+    jobs = workflow["jobs"]
+
+    assert workflow["permissions"] == {"contents": "read"}
+    plan_job = jobs["branch-coverage-plan"]
+    assert plan_job["runs-on"] == "ubuntu-latest"
+    assert plan_job["timeout-minutes"] == 10
+    assert "if" not in plan_job
+    plan_step = next(
+        step
+        for step in plan_job["steps"]
+        if step.get("name") == "Collect and plan every branch-coverage test"
+    )
+    assert "--collect-only" in plan_step["run"]
+    assert "-p scripts.branch_coverage" in plan_step["run"]
+    assert "--branch-coverage-shard-count=12" in plan_step["run"]
+    plan_upload = next(
+        step
+        for step in plan_job["steps"]
+        if step.get("name") == "Upload authenticated branch-coverage plan"
+    )
+    assert plan_upload["uses"] == (
+        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
+    )
+    assert plan_upload["with"] == {
+        "name": "branch-coverage-plan",
+        "path": "${{ runner.temp }}/branch-coverage-plan",
+        "if-no-files-found": "error",
+        "retention-days": 1,
+    }
+
+    shard_job = jobs["branch-coverage"]
+    assert shard_job["needs"] == "branch-coverage-plan"
+    assert shard_job["runs-on"] == "ubuntu-latest"
+    assert shard_job["timeout-minutes"] == 25
+    assert shard_job["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"shard": list(range(12))},
+    }
+    assert "if" not in shard_job
+    shard_download = next(
+        step
+        for step in shard_job["steps"]
+        if step.get("name") == "Download authenticated branch-coverage plan"
+    )
+    assert shard_download["uses"] == (
+        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
+    )
+    assert shard_download["with"] == {
+        "name": "branch-coverage-plan",
+        "path": "${{ runner.temp }}/branch-coverage-plan",
+    }
+    shard_run = next(
+        step
+        for step in shard_job["steps"]
+        if step.get("name") == "Run exact branch-coverage shard"
+    )
+    assert shard_run["env"] == {
+        "COVERAGE_FILE": (
+            "${{ runner.temp }}/branch-coverage-result/.coverage.${{ matrix.shard }}"
+        )
+    }
+    assert "--branch-coverage-plan-dir=" in shard_run["run"]
+    assert "--branch-coverage-manifest=" in shard_run["run"]
+    assert "--branch-coverage-ledger=" in shard_run["run"]
+    assert "--branch-coverage-shard-count=12" in shard_run["run"]
+    assert "--branch-coverage-shard-index=${{ matrix.shard }}" in shard_run["run"]
+    assert "--cov=bundleInspector" in shard_run["run"]
+    assert "--cov-branch" in shard_run["run"]
+    assert "--cov-report=" in shard_run["run"]
+    assert "scripts/branch_coverage.py finalize-shard" in shard_run["run"]
+    assert '--coverage-file "${COVERAGE_FILE}"' in shard_run["run"]
+    assert "--shard-index ${{ matrix.shard }}" in shard_run["run"]
+    assert "fail-under" not in shard_run["run"]
+    assert "omit" not in shard_run["run"]
+    shard_upload = next(
+        step
+        for step in shard_job["steps"]
+        if step.get("name") == "Upload exact branch-coverage shard"
+    )
+    assert shard_upload["uses"] == plan_upload["uses"]
+    assert shard_upload["with"] == {
+        "name": "branch-coverage-shard-${{ matrix.shard }}",
+        "path": (
+            "${{ runner.temp }}/branch-coverage-result/.coverage.${{ matrix.shard }}\n"
+            "${{ runner.temp }}/branch-coverage-result/receipt-${{ matrix.shard }}.json\n"
+        ),
+        "include-hidden-files": True,
+        "if-no-files-found": "error",
+        "retention-days": 1,
+    }
+
+    report_job = jobs["branch-coverage-report"]
+    assert report_job["needs"] == ["branch-coverage-plan", "branch-coverage"]
+    assert report_job["runs-on"] == "ubuntu-latest"
+    assert report_job["timeout-minutes"] == 10
+    assert "if" not in report_job
+    shard_results_download = next(
+        step
+        for step in report_job["steps"]
+        if step.get("name") == "Download every branch-coverage shard"
+    )
+    assert shard_results_download["uses"] == shard_download["uses"]
+    assert shard_results_download["with"] == {
+        "pattern": "branch-coverage-shard-*",
+        "path": "${{ runner.temp }}/branch-coverage-results",
+        "merge-multiple": True,
+    }
+    combine = next(
+        step
+        for step in report_job["steps"]
+        if step.get("name")
+        == "Validate, combine, and enforce aggregate branch coverage"
+    )
+    assert combine["env"] == {
+        "COVERAGE_FILE": "${{ runner.temp }}/branch-coverage-combined/.coverage"
+    }
+    assert combine["run"].index("validate-results") < combine["run"].index(
+        "coverage combine"
+    )
+    assert combine["run"].index("coverage combine") < combine["run"].index(
+        "coverage report"
+    )
+    assert "--shard-count 12" in combine["run"]
+    assert "coverage combine --keep" in combine["run"]
+    assert "coverage report --show-missing --fail-under=80" in combine["run"]
+    assert content.count("--fail-under=80") == 1
+    assert "--cov-fail-under" not in content
+    assert "--cov-omit" not in content
+    assert not any(
+        step.get("name") == "Branch coverage" for step in jobs["quality"]["steps"]
+    )
+
+    reviewed_actions = {
+        "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
+        "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
+        "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
+        "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
+    }
+    used_actions = {
+        step["uses"]
+        for job in jobs.values()
+        for step in job.get("steps", ())
+        if "uses" in step
+    }
+    assert used_actions == reviewed_actions
 
 
 def test_quality_workflow_preserves_governance_runs_and_browser_dependencies() -> None:

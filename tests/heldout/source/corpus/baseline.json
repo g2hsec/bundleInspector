@@ -1,7 +1,7 @@
 {
   "canonicalizer_version": 2,
   "case_count": 13,
-  "corpus_fingerprint": "bc4eb8112715b8d8ce3f56795826b0ea6d3f0fe14ea60ffc4dcf5583d27f2f9f",
+  "corpus_fingerprint": "b754e00592c80f78e298e0a3de9efd9832d1c7634a150c80ece9ce29b252538d",
   "gate_profile_fingerprint": "5d09d19f42d9c4417e7ac424cd7e5d69c55bec8b9efd6216258eb05f576644ff",
   "graph_observations": {
     "governance-surface-a": {
@@ -10,7 +10,7 @@
       "edge_types": {
         "same_file": 50
       },
-      "semantic_sha256": "58307ae7a2978063b10ca32f1b38b4bf467860ef30270dcc7d04a478c3d33662"
+      "semantic_sha256": "ceb95fb505947694e7dd35a6bfb2777aeba718daaeae838c8ca510e5a36352f1"
     }
   },
   "invariants": {
@@ -21,7 +21,7 @@
     "invariance_failure_count": 0,
     "parser_failure_count": 0
   },
-  "label_count": 2744,
+  "label_count": 2772,
   "metrics": {
     "config": {
       "f1": 1.0,
@@ -235,17 +235,17 @@
     },
     "contract/method": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9832134489943798,
+      "f1_wilson_lower": 0.9836423311284778,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 0,
       "positive_case_count": 4,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9832134489943798,
+      "precision_wilson_lower": 0.9836423311284778,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9832134489943798,
+      "recall_wilson_lower": 0.9836423311284778,
       "tn": 0,
-      "tp": 225
+      "tp": 231
     },
     "contract/query_params": {
       "f1": 1.0,
@@ -291,45 +291,45 @@
     },
     "endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9910422401060334,
+      "f1_wilson_lower": 0.9914982152573595,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 3,
-      "positive_case_count": 6,
+      "negative_case_count": 8,
+      "positive_case_count": 7,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9910422401060334,
+      "precision_wilson_lower": 0.9914982152573595,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9910422401060334,
-      "tn": 900,
-      "tp": 425
+      "recall_wilson_lower": 0.9914982152573595,
+      "tn": 920,
+      "tp": 448
     },
     "endpoint/api_endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9701846062916736,
-      "fn": 0,
-      "fp": 0,
-      "negative_case_count": 1,
-      "positive_case_count": 3,
-      "precision": 1.0,
-      "precision_wilson_lower": 0.9701846062916736,
-      "recall": 1.0,
-      "recall_wilson_lower": 0.9701846062916736,
-      "tn": 500,
-      "tp": 125
-    },
-    "endpoint/client_route": {
-      "f1": 1.0,
-      "f1_wilson_lower": 0.9750297556319234,
+      "f1_wilson_lower": 0.9715112929340054,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 3,
-      "positive_case_count": 3,
+      "positive_case_count": 4,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9750297556319234,
+      "precision_wilson_lower": 0.9715112929340054,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9750297556319234,
-      "tn": 600,
-      "tp": 150
+      "recall_wilson_lower": 0.9715112929340054,
+      "tn": 505,
+      "tp": 131
+    },
+    "endpoint/client_route": {
+      "f1": 1.0,
+      "f1_wilson_lower": 0.9775144812786577,
+      "fn": 0,
+      "fp": 0,
+      "negative_case_count": 6,
+      "positive_case_count": 4,
+      "precision": 1.0,
+      "precision_wilson_lower": 0.9775144812786577,
+      "recall": 1.0,
+      "recall_wilson_lower": 0.9775144812786577,
+      "tn": 615,
+      "tp": 167
     },
     "endpoint/webpack_named_chunk": {
       "f1": 1.0,
@@ -347,45 +347,45 @@
     },
     "flag": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9286524008666414,
+      "f1_wilson_lower": 0.932418011423458,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 2,
-      "positive_case_count": 2,
+      "negative_case_count": 4,
+      "positive_case_count": 3,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9286524008666414,
+      "precision_wilson_lower": 0.932418011423458,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9286524008666414,
-      "tn": 500,
-      "tp": 50
+      "recall_wilson_lower": 0.932418011423458,
+      "tn": 506,
+      "tp": 53
     },
     "location": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9986020085662646,
+      "f1_wilson_lower": 0.9986161101497757,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 0,
       "positive_case_count": 13,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9986020085662646,
+      "precision_wilson_lower": 0.9986161101497757,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9986020085662646,
+      "recall_wilson_lower": 0.9986161101497757,
       "tn": 0,
-      "tp": 2744
+      "tp": 2772
     },
     "secret": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9862727315785058,
+      "f1_wilson_lower": 0.9863216106452903,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 3,
-      "positive_case_count": 2,
+      "negative_case_count": 6,
+      "positive_case_count": 3,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9862727315785058,
+      "precision_wilson_lower": 0.9863216106452903,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9862727315785058,
-      "tn": 625,
-      "tp": 276
+      "recall_wilson_lower": 0.9863216106452903,
+      "tn": 634,
+      "tp": 277
     },
     "secret/aws_access_key": {
       "f1": 1.0,
@@ -403,58 +403,58 @@
     },
     "secret/potential_secret": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9704142355178014,
+      "f1_wilson_lower": 0.9706403547062368,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 3,
-      "positive_case_count": 2,
+      "negative_case_count": 6,
+      "positive_case_count": 3,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9704142355178014,
+      "precision_wilson_lower": 0.9706403547062368,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9704142355178014,
-      "tn": 625,
-      "tp": 126
+      "recall_wilson_lower": 0.9706403547062368,
+      "tn": 634,
+      "tp": 127
     },
     "sink": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9970378346600767,
+      "f1_wilson_lower": 0.9970401170384983,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 2,
       "positive_case_count": 12,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9970378346600767,
+      "precision_wilson_lower": 0.9970401170384983,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9970378346600767,
+      "recall_wilson_lower": 0.9970401170384983,
       "tn": 600,
-      "tp": 1293
+      "tp": 1294
     },
     "sink/dom_html_sink": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9963198828823736,
+      "f1_wilson_lower": 0.9963234050599121,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 2,
       "positive_case_count": 12,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9963198828823736,
+      "precision_wilson_lower": 0.9963234050599121,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9963198828823736,
+      "recall_wilson_lower": 0.9963234050599121,
       "tn": 600,
-      "tp": 1040
+      "tp": 1041
     },
     "sink/taint_flow@confirmed": {
       "f1": 1.0,
       "f1_wilson_lower": 0.9706403547062368,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 5,
+      "negative_case_count": 6,
       "positive_case_count": 3,
       "precision": 1.0,
       "precision_wilson_lower": 0.9706403547062368,
       "recall": 1.0,
       "recall_wilson_lower": 0.9706403547062368,
-      "tn": 510,
+      "tn": 511,
       "tp": 127
     },
     "sink/taint_flow@probable": {
@@ -462,13 +462,13 @@
       "f1_wilson_lower": 0.9704142355178014,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 5,
+      "negative_case_count": 6,
       "positive_case_count": 2,
       "precision": 1.0,
       "precision_wilson_lower": 0.9704142355178014,
       "recall": 1.0,
       "recall_wilson_lower": 0.9704142355178014,
-      "tn": 510,
+      "tn": 511,
       "tp": 126
     },
     "upload": {
@@ -486,7 +486,7 @@
       "tp": 50
     }
   },
-  "prediction_count": 2744,
+  "prediction_count": 2772,
   "profile": "bundleinspector-detection-release-v1",
   "required_gate_keys": [
     "config",

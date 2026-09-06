@@ -36,6 +36,10 @@ from bundleInspector.storage.models import Finding, JSAsset
 
 if TYPE_CHECKING:
     from bundleInspector.core.dedup import DedupCache
+    from bundleInspector.core.secret_suppression_canary import (
+        SecretSuppressionCanaryRequestV1,
+    )
+    from bundleInspector.core.semantic_sarg import SargMaterialization
     from bundleInspector.normalizer.line_mapping import LineMapper
     from bundleInspector.normalizer.sourcemap import SourceMapInfo
     from bundleInspector.parser.ir_builder import IRBuilder
@@ -174,8 +178,12 @@ class AssetAnalyzer:
                     finding.evidence.line,
                     finding.evidence.column,
                 )
-                finding.evidence.original_line = gen_line
-                finding.evidence.original_column = gen_col
+                if (gen_line, gen_col) != (
+                    finding.evidence.line,
+                    finding.evidence.column,
+                ):
+                    finding.evidence.original_line = gen_line
+                    finding.evidence.original_column = gen_col
 
             if not sourcemap or finding.evidence.line <= 0:
                 continue
@@ -208,6 +216,7 @@ class AssetAnalyzer:
         is_first_party: bool,
         *,
         incomplete_events: list[dict[str, Any]] | None = None,
+        semantic_sarg_sink: list[SargMaterialization] | None = None,
     ) -> list[Finding]:
         """Parse + analyze a single original (pre-minification) source as its own virtual asset."""
         file_hash = _virtual_source_hash(source_path, content)
@@ -271,6 +280,11 @@ class AssetAnalyzer:
             is_first_party=is_first_party,
         )
         findings = self.rule_engine.analyze(ir, context)
+        if (
+            semantic_sarg_sink is not None
+            and context.semantic_sarg_materialization is not None
+        ):
+            semantic_sarg_sink.append(context.semantic_sarg_materialization)
         events = context.metadata.get("analysis_incomplete", [])
         if isinstance(events, list):
             for event in events:
@@ -307,6 +321,7 @@ class AssetAnalyzer:
         parent_findings: list[Finding] | None = None,
         *,
         incomplete_events: list[dict[str, Any]] | None = None,
+        semantic_sarg_sink: list[SargMaterialization] | None = None,
     ) -> list[Finding]:
         """DQ-P08: analyze each `sourcesContent` entry of a sourcemap as its OWN virtual source, so
         endpoints/secrets/sinks present only in the pre-minification original (tree-shaken/DCE'd
@@ -414,11 +429,16 @@ class AssetAnalyzer:
             analyzed_count += 1
             analyzed_bytes += content_bytes
             try:
+                analysis_kwargs: dict[str, Any] = {}
+                if incomplete_events is not None:
+                    analysis_kwargs["incomplete_events"] = incomplete_events
+                if semantic_sarg_sink is not None:
+                    analysis_kwargs["semantic_sarg_sink"] = semantic_sarg_sink
                 found = self._analyze_one_virtual_source(
                     source_path,
                     content,
                     is_first_party,
-                    incomplete_events=incomplete_events,
+                    **analysis_kwargs,
                 )
             except Exception as e:
                 logger.warning(
@@ -467,6 +487,12 @@ class AssetAnalyzer:
         line_mapper: LineMapper | None,
         sourcemap: SourceMapInfo | None,
         incomplete_events: list[dict[str, Any]] | None = None,
+        *,
+        secret_suppression_canary: SecretSuppressionCanaryRequestV1 | None = None,
+        canary_report_id: str | None = None,
+        canary_report_revision: str | None = None,
+        canary_telemetry_sink: dict[str, object] | None = None,
+        semantic_sarg_sink: list[SargMaterialization] | None = None,
     ) -> list[Finding]:
         """Full per-asset analysis (parse -> IR -> rules -> annotate -> map) with no I/O.
 
@@ -483,10 +509,14 @@ class AssetAnalyzer:
         virtual_events = incomplete_events if incomplete_events is not None else []
         initial_event_count = len(virtual_events)
         if not (result.success and result.ast):
+            virtual_kwargs: dict[str, Any] = {}
+            if semantic_sarg_sink is not None:
+                virtual_kwargs["semantic_sarg_sink"] = semantic_sarg_sink
             findings = self._analyze_virtual_sources(
                 sourcemap,
                 asset.is_first_party,
                 incomplete_events=virtual_events,
+                **virtual_kwargs,
             )
             for event in virtual_events[initial_event_count:]:
                 summary = _virtual_event_summary(event)
@@ -508,8 +538,21 @@ class AssetAnalyzer:
             file_hash=asset.content_hash,
             source_content=content,
             is_first_party=asset.is_first_party,
+            secret_suppression_canary=secret_suppression_canary,
+            canary_report_id=canary_report_id,
+            canary_report_revision=canary_report_revision,
         )
         findings = self.rule_engine.analyze(ir, context)
+        if (
+            semantic_sarg_sink is not None
+            and context.semantic_sarg_materialization is not None
+        ):
+            semantic_sarg_sink.append(context.semantic_sarg_materialization)
+        canary_telemetry = context.metadata.get("secret_suppression_canary_v1")
+        if canary_telemetry_sink is not None and isinstance(canary_telemetry, dict):
+            # The canary contract exposes aggregate, raw-free counters only. Keep the ephemeral
+            # request and its proof/key material out of findings, assets, and report payloads.
+            canary_telemetry_sink.update(canary_telemetry)
         events = context.metadata.get("analysis_incomplete", [])
         if incomplete_events is not None and isinstance(events, list):
             incomplete_events.extend(dict(event) for event in events if isinstance(event, dict))
@@ -529,12 +572,16 @@ class AssetAnalyzer:
         # DQ-P08: also analyze the sourcemap's sourcesContent as virtual sources (appended AFTER
         # mapping the real findings, since these are already in original coords). Deduped vs the
         # bundle findings above so shared string literals are not double-reported.
+        virtual_kwargs = {}
+        if semantic_sarg_sink is not None:
+            virtual_kwargs["semantic_sarg_sink"] = semantic_sarg_sink
         findings.extend(
             self._analyze_virtual_sources(
                 sourcemap,
                 asset.is_first_party,
                 findings,
                 incomplete_events=virtual_events,
+                **virtual_kwargs,
             )
         )
         if getattr(ir, "partial", False):
@@ -608,6 +655,8 @@ class AssetAnalyzer:
         ir: IntermediateRepresentation,
         findings: list[Finding],
     ) -> None:
+        if not findings:
+            return
         """Attach IR and runtime context metadata used by correlators/reporters."""
         # Initialize every projection before building it, but never publish these defaults as if
         # enrichment completed. A RecursionError is re-raised to the shared analysis boundary,

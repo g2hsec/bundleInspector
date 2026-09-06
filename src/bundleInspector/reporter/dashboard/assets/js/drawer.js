@@ -10,6 +10,37 @@
   var D = BI.drawer = BI.drawer || {};
 
   var current = null, lastFocus = null, appRoot = null;
+  function msg(key, fallback, params, count) {
+    return BI.i18n ? BI.i18n.message(key, fallback, params, count) : fallback;
+  }
+
+  function enumMsg(namespace, value, fallback) {
+    return BI.i18n ? BI.i18n.enumMessage(namespace, value, fallback) : fallback;
+  }
+
+  function findingTitle(finding) {
+    return finding.title || finding.value_type || msg("drawer.finding", "Finding");
+  }
+
+  function explanationText(fragment, finding, field) {
+    var custom = (finding.tags || []).indexOf("custom_rule") >= 0;
+    var key = fragment.explanation_key
+      || (!custom && finding.value_type ? "finding.explanation." + finding.value_type : "");
+    return key
+      ? msg(key + "." + field, fragment[field], fragment.explanation_params || {})
+      : fragment[field];
+  }
+  function bindAttr(node, name, message) {
+    if (BI.i18n && BI.i18n.bindAttrMessage) { BI.i18n.bindAttrMessage(node, name, message); }
+    else { node.setAttribute(name, String(message)); }
+  }
+  function label(namespace, value) {
+    var raw = String(value == null ? "unknown" : value);
+    var fallback = raw.replace(/_/g, " ").replace(/\b\w/g, function (letter) {
+      return letter.toUpperCase();
+    });
+    return msg(namespace + "." + raw.replace(/-/g, "_"), fallback);
+  }
 
   function focusables(container) {
     var sel = 'a[href], button:not([disabled]), input:not([disabled]), select, textarea, ' +
@@ -42,7 +73,7 @@
   function meta(label, value) {
     var cell = el("div", "bi-dr-meta");
     cell.appendChild(el("div", "k", label));
-    cell.appendChild(el("div", "v", value == null || value === "" ? "-" : String(value)));
+    cell.appendChild(el("div", "v", value == null || value === "" ? "-" : value));
     return cell;
   }
   function badge(text, cls) { return el("span", "bi-badge " + cls, text); }
@@ -69,13 +100,14 @@
     var head = el("div", "bi-dr-head");
     var htitle = el("div", "bi-dr-titlewrap");
     htitle.appendChild(BI.ui.sevLabel(sev));
-    var titleEl = el("h3", "bi-dr-title", finding.title || finding.value_type || "Finding");
+    var titleEl = el("h3", "bi-dr-title",
+      findingTitle(finding));
     titleEl.id = "bi-dr-title";
     htitle.appendChild(titleEl);
     head.appendChild(htitle);
-    var closeBtn = el("button", "bi-btn", "Close");
+    var closeBtn = el("button", "bi-btn", msg("action.close", "Close"));
     closeBtn.type = "button";
-    closeBtn.setAttribute("aria-label", "Close details");
+    bindAttr(closeBtn, "aria-label", msg("aria.close_details", "Close details"));
     closeBtn.addEventListener("click", close);
     head.appendChild(closeBtn);
     panel.appendChild(head);
@@ -84,37 +116,73 @@
 
     // badges
     var badges = el("div", "bi-dr-badges");
-    if (fragment.confirmed) { badges.appendChild(badge("CONFIRMED", "bi-b-confirmed")); }
-    if (fragment.likely_fp) { badges.appendChild(badge("LIKELY FP", "bi-b-fp")); }
-    else if (fragment.noise) { badges.appendChild(badge("DEMOTED", "bi-b-fp")); }
-    if (fragment.third_party) { badges.appendChild(badge("vendor: " + fragment.third_party, "bi-b-vendor")); }
+    if (fragment.confirmed) {
+      badges.appendChild(badge(msg("status.confirmed_signal", "CONFIRMED"), "bi-b-confirmed"));
+    }
+    if (fragment.likely_fp) {
+      badges.appendChild(badge(msg("status.likely_noise", "LIKELY FP"), "bi-b-fp"));
+    } else if (fragment.noise) {
+      badges.appendChild(badge(msg("status.demoted", "DEMOTED"), "bi-b-fp"));
+    }
+    if (fragment.party === "third-party") {
+      badges.appendChild(badge(msg("party.third_party", "THIRD-PARTY"), "bi-b-vendor"));
+    } else if (fragment.party === "unknown") {
+      badges.appendChild(badge(msg("party.unknown", "PARTY UNKNOWN"), "bi-b-vendor"));
+    } else if (fragment.third_party) {
+      badges.appendChild(badge(msg("party.vendor_named", "vendor: {name}", {
+        name: fragment.third_party,
+      }), "bi-b-vendor"));
+    }
     if (fragment.download && fragment.download.primary_risk) {
-      badges.appendChild(badge("DOWNLOAD: " + fragment.download.primary_risk, "bi-b-download"));
+      badges.appendChild(badge(msg("drawer.download_badge", "DOWNLOAD: {risk}", {
+        risk: fragment.download.primary_risk,
+      }), "bi-b-download"));
     }
     if (badges.childNodes.length) { bodyWrap.appendChild(badges); }
 
     // meta grid
     var grid = el("div", "bi-dr-grid");
-    grid.appendChild(meta("Category", finding.category));
-    grid.appendChild(meta("Type", finding.value_type));
-    grid.appendChild(meta("Confidence", finding.confidence));
-    grid.appendChild(meta("Risk tier", riskTier));
-    if (sev !== (finding.severity || "info") || riskTier !== (finding.risk_tier || "-")) {
+    grid.appendChild(meta(msg("field.category", "Category"), label("category", finding.category)));
+    grid.appendChild(meta(msg("field.type", "Type"), finding.value_type));
+    grid.appendChild(meta(msg("field.confidence", "Confidence"),
+      label("confidence", finding.confidence)));
+    grid.appendChild(meta(msg("field.effective_severity", "Effective severity"),
+      label("severity", fragment.effective_severity || sev)));
+    grid.appendChild(meta(msg("field.raw_severity", "Raw severity"),
+      label("severity", fragment.raw_severity || finding.severity || "info")));
+    grid.appendChild(meta(msg("field.effective_risk_tier", "Effective risk tier"),
+      fragment.effective_risk_tier || riskTier));
+    grid.appendChild(meta(msg("field.raw_risk_tier", "Raw risk tier"),
+      fragment.raw_risk_tier || finding.risk_tier || "-"));
+    grid.appendChild(meta(msg("field.ai_finding_reference", "AI finding reference"),
+      fragment.ai_finding_ref || "-"));
+    var party = fragment.party;
+    if (!party && typeof md.is_first_party === "boolean") {
+      party = md.is_first_party ? "first-party" : "third-party";
+    } else if (!party && md.third_party_file) { party = "third-party"; }
+    if (!party) { party = "unknown"; }
+    grid.appendChild(meta(msg("field.party", "Party"), label("party", party)));
+    grid.appendChild(meta(msg("field.review_state", "Review state"), label("status",
+      fragment.review_state || (fragment.confirmed ? "confirmed_signal" : "needs_review"))));
+    if (fragment.review_reason_code || fragment.review_reason) {
+      grid.appendChild(meta(msg("field.review_reason", "Review reason"),
+        fragment.review_reason_code || fragment.review_reason));
+    }
+    if (fragment.group_id) {
       grid.appendChild(meta(
-        "Raw detector priority",
-        (finding.severity || "info") + " / " + (finding.risk_tier || "-")
+        msg("field.occurrence_group", "Occurrence group"),
+        fragment.group_id + " (" + String(fragment.group_occurrence_count || 1) + ")"
       ));
     }
-    grid.appendChild(meta("AI finding reference", fragment.ai_finding_ref || "-"));
-    grid.appendChild(meta("Party", md.third_party_file ? ("vendor (" + md.third_party_file + ")") : "first-party"));
-    grid.appendChild(meta("Location", (ev.file_url || "-") + (ev.line ? ":" + ev.line : "")));
+    grid.appendChild(meta(msg("field.location", "Location"),
+      (ev.file_url || "-") + (ev.line ? ":" + ev.line : "")));
     bodyWrap.appendChild(grid);
 
     // extracted / masked value
     var value = finding.masked_value != null ? finding.masked_value : finding.extracted_value;
     if (value) {
       var vsec = el("div", "bi-dr-sec");
-      vsec.appendChild(el("div", "bi-dr-h", "Value"));
+      vsec.appendChild(el("div", "bi-dr-h", msg("field.value", "Value")));
       vsec.appendChild(el("div", "bi-dr-value", value));
       bodyWrap.appendChild(vsec);
     }
@@ -123,19 +191,24 @@
     if (md.request_contract) {
       var contract = md.request_contract;
       var csec = el("div", "bi-dr-sec");
-      csec.appendChild(el("div", "bi-dr-h", "Request contract"));
+      csec.appendChild(el("div", "bi-dr-h", msg("drawer.request_contract", "Request contract")));
       var cgrid = el("div", "bi-dr-grid");
-      cgrid.appendChild(meta("Method", contract.method || "GET"));
-      cgrid.appendChild(meta("Content-Type", contract.content_type || "-"));
-      if (contract.body && contract.body.kind) { cgrid.appendChild(meta("Body", contract.body.kind)); }
-      if (contract.confidence) { cgrid.appendChild(meta("Confidence", contract.confidence)); }
+      cgrid.appendChild(meta(msg("field.method", "Method"), contract.method || "GET"));
+      cgrid.appendChild(meta(msg("field.content_type", "Content-Type"), contract.content_type || "-"));
+      if (contract.body && contract.body.kind) {
+        cgrid.appendChild(meta(msg("field.body", "Body"), contract.body.kind));
+      }
+      if (contract.confidence) {
+        cgrid.appendChild(meta(msg("field.confidence", "Confidence"),
+          label("confidence", contract.confidence)));
+      }
       csec.appendChild(cgrid);
       bodyWrap.appendChild(csec);
     }
     // replayable PoC (enh3) - curl + fetch with placeholders, never live credentials
     if (fragment.poc) {
       var psec = el("div", "bi-dr-sec");
-      psec.appendChild(el("div", "bi-dr-h", "Replayable PoC"));
+      psec.appendChild(el("div", "bi-dr-h", msg("drawer.replayable_poc", "Replayable PoC")));
       ["curl", "fetch"].forEach(function (k) {
         if (!fragment.poc[k]) { return; }
         psec.appendChild(el("div", "bi-dr-poc-label", k));
@@ -147,7 +220,7 @@
     // IDOR parameters (enh4)
     if (md.idor_params && md.idor_params.length) {
       var isec = el("div", "bi-dr-sec");
-      isec.appendChild(el("div", "bi-dr-h", "IDOR parameters"));
+      isec.appendChild(el("div", "bi-dr-h", msg("drawer.idor_parameters", "IDOR parameters")));
       var iw = el("div", "bi-dr-tags");
       md.idor_params.forEach(function (p) {
         var t = p.type || p.value_type;
@@ -159,7 +232,8 @@
     // HTTP method-flip candidates (enh4)
     if (md.method_flip && md.method_flip.length) {
       var msec = el("div", "bi-dr-sec");
-      msec.appendChild(el("div", "bi-dr-h", "Method-flip candidates"));
+      msec.appendChild(el("div", "bi-dr-h",
+        msg("drawer.method_flip_candidates", "Method-flip candidates")));
       var mw = el("div", "bi-dr-tags");
       md.method_flip.forEach(function (m) { mw.appendChild(BI.ui.tag(m, "bi-vendor")); });
       msec.appendChild(mw);
@@ -169,7 +243,7 @@
     // dangerous value
     if (fragment.danger_value) {
       var dsec = el("div", "bi-dr-sec");
-      dsec.appendChild(el("div", "bi-dr-h", "Dangerous value"));
+      dsec.appendChild(el("div", "bi-dr-h", msg("drawer.dangerous_value", "Dangerous value")));
       dsec.appendChild(el("div", "bi-dr-value bi-danger", fragment.danger_value));
       bodyWrap.appendChild(dsec);
     }
@@ -178,9 +252,10 @@
     if (fragment.download && fragment.download.is_download) {
       var dl = fragment.download;
       var dlsec = el("div", "bi-dr-sec");
-      dlsec.appendChild(el("div", "bi-dr-h", "Download surface"));
+      dlsec.appendChild(el("div", "bi-dr-h", msg("drawer.download_surface", "Download surface")));
       if (dl.primary_risk) {
-        dlsec.appendChild(el("div", "bi-dr-value bi-danger", "risk: " + dl.primary_risk));
+        dlsec.appendChild(el("div", "bi-dr-value bi-danger",
+          msg("drawer.risk_value", "risk: {risk}", { risk: dl.primary_risk })));
       }
       if (dl.note) { dlsec.appendChild(el("p", "bi-dr-p", dl.note)); }
       bodyWrap.appendChild(dlsec);
@@ -189,13 +264,16 @@
     // flow steps
     if (fragment.flow && fragment.flow.length) {
       var fsec = el("div", "bi-dr-sec");
-      fsec.appendChild(el("div", "bi-dr-h", "Data flow (source -> sink)"));
+      fsec.appendChild(el("div", "bi-dr-h",
+        msg("drawer.data_flow", "Data flow (source -> sink)")));
       var flow = el("div", "bi-flow");
       fragment.flow.forEach(function (step, i) {
         if (i) { flow.appendChild(el("span", "bi-flow-arrow", "->")); }
         var pill = el("span", "bi-flow-pill bi-flow-" + step.kind);
         pill.appendChild(el("span", "bi-flow-kind", step.kind));
-        pill.appendChild(el("span", null, step.label + (step.line ? " @L" + step.line : "")));
+        pill.appendChild(el("span", null,
+          step.label_key ? msg(step.label_key, step.label) : step.label));
+        if (step.line) { pill.appendChild(el("span", null, " @L" + step.line)); }
         flow.appendChild(pill);
       });
       fsec.appendChild(flow);
@@ -203,7 +281,9 @@
     }
 
     // why / impact / fix
-    [["Why it matters", fragment.why], ["Impact", fragment.impact], ["Fix", fragment.fix]]
+    [[msg("drawer.why", "Why it matters"), explanationText(fragment, finding, "why")],
+      [msg("drawer.impact", "Impact"), explanationText(fragment, finding, "impact")],
+      [msg("drawer.fix", "Fix"), explanationText(fragment, finding, "fix")]]
       .forEach(function (kv) {
         if (!kv[1]) { return; }
         var s = el("div", "bi-dr-sec");
@@ -215,7 +295,7 @@
     // original source (source-map)
     if (ev.original_file_url) {
       var osec = el("div", "bi-dr-sec");
-      osec.appendChild(el("div", "bi-dr-h", "ORIGINAL SOURCE"));
+      osec.appendChild(el("div", "bi-dr-h", msg("drawer.original_source", "ORIGINAL SOURCE")));
       osec.appendChild(el("div", "bi-dr-value",
         ev.original_file_url + (ev.original_line ? ":" + ev.original_line : "")));
       if (md.original_snippet) {
@@ -229,7 +309,7 @@
     // highlighted snippet (Python-produced, autoescaped + masked)
     if (fragment.snippet_html) {
       var ssec = el("div", "bi-dr-sec");
-      ssec.appendChild(el("div", "bi-dr-h", "Snippet"));
+      ssec.appendChild(el("div", "bi-dr-h", msg("drawer.snippet", "Snippet")));
       var code = el("pre", "bi-code");
       code.innerHTML = fragment.snippet_html;
       ssec.appendChild(code);
@@ -239,7 +319,7 @@
     // tags + raw metadata inspector
     if ((finding.tags && finding.tags.length) || (md && Object.keys(md).length)) {
       var det = el("details", "bi-dr-meta-inspect");
-      det.appendChild(el("summary", null, "Tags & metadata"));
+      det.appendChild(el("summary", null, msg("drawer.tags_metadata", "Tags & metadata")));
       if (finding.tags && finding.tags.length) {
         var tw = el("div", "bi-dr-tags");
         finding.tags.forEach(function (t) { tw.appendChild(BI.ui.tag(t)); });

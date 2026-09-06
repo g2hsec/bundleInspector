@@ -250,3 +250,6 @@ frozenProviderReview.set("row-246",Object.freeze({provider:"review",identifier:"
 frozenProviderReview.set("row-247",Object.freeze({provider:"review",identifier:"AC0123456789abcdef0123456789abcdeZ",approved:false}));
 frozenProviderReview.set("row-248",Object.freeze({provider:"review",identifier:"xNRJS-0123456789abcdef012",approved:false}));
 frozenProviderReview.set("row-249",Object.freeze({provider:"review",identifier:"https://0123456789abcdef0123456789abcdef@evil.o912.ingest.us.sentry.io/1200",approved:false}));
+enum Pages { Admin="/frozen/pages/admin", Settings="/frozen/pages/settings", Audit="/frozen/pages/audit?tab=users", Login="/frozen/pages/login?redirect=https://example.test/after" }
+export enum PATHS { Audit="/frozen/paths/audit", Billing="/frozen/paths/billing", Profile="/frozen/paths/profile#security" }
+enum Status { Admin="/frozen/status/admin", Ready="/frozen/status/ready" }

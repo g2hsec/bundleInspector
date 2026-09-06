@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from bundleInspector.storage.models import (
     Category,
@@ -17,6 +17,12 @@ from bundleInspector.storage.models import (
     IntermediateRepresentation,
     Severity,
 )
+
+if TYPE_CHECKING:
+    from bundleInspector.core.secret_suppression_canary import (
+        SecretSuppressionCanaryRequestV1,
+    )
+    from bundleInspector.core.semantic_sarg import SargMaterialization
 
 
 @dataclass
@@ -28,6 +34,20 @@ class AnalysisContext:
     source_content: str
     is_first_party: bool = True
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Explicit request-local activation boundary. It is never copied into Finding metadata or any
+    # report wire; None is the byte/semantic-identical legacy path.
+    secret_suppression_canary: SecretSuppressionCanaryRequestV1 | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    canary_report_id: str | None = field(default=None, repr=False, compare=False)
+    canary_report_revision: str | None = field(default=None, repr=False, compare=False)
+    semantic_sarg_materialization: SargMaterialization | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def get_snippet(
         self,

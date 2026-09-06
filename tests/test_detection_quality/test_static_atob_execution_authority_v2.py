@@ -1756,9 +1756,19 @@ def test_public_authority_tiers_preserve_only_source_bound_base_facts(
         return
 
     assert public_value in {result.extracted_value for result in public_results}
-    assert "/settings" in {
-        result.extracted_value for result in flag_results if result.value_type == "config_endpoint"
-    }
+    assert "/settings" not in {result.extracted_value for result in flag_results}
+    assert [
+        (
+            result.rule_id,
+            result.category,
+            result.value_type,
+            result.extracted_value,
+            result.line,
+            result.column,
+        )
+        for result in endpoint_results
+        if result.extracted_value == "/settings"
+    ] == [("endpoint-detector", Category.ENDPOINT, "api_path", "/settings", 1, 230)]
     assert secret_value in {result.extracted_value for result in secret_results}
     assert "/api/raw" in {result.extracted_value for result in endpoint_results}
     if expect_authority:
@@ -1891,16 +1901,26 @@ def test_sealed_ast_literal_base_and_full_only_flag_controls(
     assert (public_value in {result.extracted_value for result in public_results}) is expect_base
     assert (secret_value in {result.extracted_value for result in secret_results}) is expect_base
     assert ("/api/admin" in {result.extracted_value for result in endpoint_results}) is expect_base
-    assert (
-        "/settings"
-        in {
-            result.extracted_value
-            for result in flag_results
-            if result.value_type == "config_endpoint"
-        }
-    ) is expect_base
+    assert "/settings" not in {result.extracted_value for result in flag_results}
+    settings_endpoint_contracts = [
+        (
+            result.rule_id,
+            result.category,
+            result.value_type,
+            result.extracted_value,
+            result.line,
+            result.column,
+        )
+        for result in endpoint_results
+        if result.extracted_value == "/settings"
+    ]
+    assert settings_endpoint_contracts == (
+        [("endpoint-detector", Category.ENDPOINT, "api_path", "/settings", 1, 242)]
+        if expect_base
+        else []
+    )
     assert any(result.value_type == "flag_check" for result in flag_results) is expect_full_only
-    assert any(result.value_type == "admin_flag" for result in flag_results) is expect_full_only
+    assert not any(result.value_type == "admin_flag" for result in flag_results)
     assert (
         any(result.value_type == "google_service_account" for result in public_results)
         is expect_full_only
@@ -2233,26 +2253,50 @@ def test_semantic_occurrence_consumes_only_shared_static_atob_range_authority(
     engine.register_defaults()
     engine._context_filter = None
     findings = engine.analyze(ir, context)
-    encoded_secret = next(
+    encoded_secrets = [
         finding
         for finding in findings
         if finding.category is Category.SECRET
         and finding.value_type == "potential_secret"
         and finding.extracted_value == _ENCODED
-    )
-    consumed_literal = ir.string_literals[0]
+    ]
+    assert len(encoded_secrets) == 2
+    assert len(ir.string_literals) == 2
+    consumed_literal, unused_literal = ir.string_literals
     assert consumed_literal.source_start is not None
     assert consumed_literal.source_end is not None
-    encoded_secret.metadata["source_start"] = consumed_literal.source_start
-    encoded_secret.metadata["source_end"] = consumed_literal.source_end
-    provenance = encoded_secret.metadata["decoded_source_provenance"]
+    assert unused_literal.source_start is not None
+    assert unused_literal.source_end is not None
+    secrets_by_range = {
+        (finding.metadata.get("source_start"), finding.metadata.get("source_end")): finding
+        for finding in encoded_secrets
+    }
+    assert set(secrets_by_range) == {
+        (consumed_literal.source_start, consumed_literal.source_end),
+        (unused_literal.source_start, unused_literal.source_end),
+    }
+    consumed_secret = secrets_by_range[
+        (consumed_literal.source_start, consumed_literal.source_end)
+    ]
+    unused_secret = secrets_by_range[(unused_literal.source_start, unused_literal.source_end)]
+    assert (consumed_secret.evidence.line, consumed_secret.evidence.column) == (
+        consumed_literal.line,
+        consumed_literal.column,
+    )
+    assert (unused_secret.evidence.line, unused_secret.evidence.column) == (
+        unused_literal.line,
+        unused_literal.column,
+    )
+    provenance = consumed_secret.metadata["decoded_source_provenance"]
     assert isinstance(provenance, dict)
     spans = provenance["source_spans"]
     assert isinstance(spans, list)
     assert len(spans) == 1
     assert isinstance(spans[0], dict)
-    spans[0]["source_start"] = consumed_literal.source_start + 1
-    spans[0]["source_end"] = consumed_literal.source_end - 1
+    assert (spans[0].get("source_start"), spans[0].get("source_end")) == (
+        consumed_literal.source_start + 1,
+        consumed_literal.source_end - 1,
+    )
     assert _DECODED in {
         finding.extracted_value for finding in findings if finding.category is Category.ENDPOINT
     }
@@ -2272,7 +2316,12 @@ def test_semantic_occurrence_consumes_only_shared_static_atob_range_authority(
         analysis_context=context,
     )
 
-    assert encoded_secret.id in decisions.suppressed_finding_ids
+    assert consumed_secret.id in decisions.suppressed_finding_ids
+    assert unused_secret.id not in decisions.suppressed_finding_ids
+    assert not any(
+        isinstance(event, dict) and event.get("reason") == "occurrence_provenance_invalid"
+        for event in context.metadata.get("analysis_incomplete", [])
+    )
 
 
 @pytest.mark.parametrize(
@@ -3610,6 +3659,214 @@ def test_nested_eval_prototype_reads_require_outer_environment_authority(
     )
 
 
+_EVAL_BRIDGE_UNSAFE_DECODED = "/api/caller-unsafe"
+_EVAL_BRIDGE_UNSAFE_ENCODED = base64.b64encode(
+    _EVAL_BRIDGE_UNSAFE_DECODED.encode()
+).decode()
+
+
+def _eval_bridge_incomplete_event(owner: str) -> dict[str, object]:
+    if owner == "public":
+        return {
+            "component": "public_config_detector",
+            "rule_id": "public-config-detector",
+            "phase": "static_eval_scope",
+            "reason": "static_atob_origin_ambiguous",
+            "partial_results": True,
+            "limit": public_config_module._MAX_STATIC_RESOLVE_NODES,
+        }
+    assert owner == "endpoint"
+    return {
+        "component": "endpoint_detector",
+        "rule_id": "endpoint-detector",
+        "phase": "http_provenance",
+        "reason": "eval_effect_ambiguous",
+        "partial_results": True,
+        "limit": endpoint_module._MAX_DIRECT_EVAL_AST_NODES,
+    }
+
+
+def _assert_eval_bridge_caller_neutrality_contract(
+    source: str,
+    *,
+    event_owner: str,
+    public_values: tuple[str, ...],
+    endpoint_values: tuple[str, ...],
+    private_decoded_values: tuple[str, ...],
+) -> None:
+    first = _d5a11_projection_snapshot(source)
+    repeated = _d5a11_projection_snapshot(source)
+    assert first == repeated
+    analysis, endpoints, _secrets, events = first
+    expected_event = _eval_bridge_incomplete_event(event_owner)
+
+    assert tuple(candidate.decoded_value for candidate in analysis.atob_candidates) == (
+        public_values
+    )
+    assert tuple(endpoints) == endpoint_values
+    assert events == [expected_event]
+
+    forward, forward_metadata = _engine_snapshot(source, target_type="api_endpoint")
+    reversed_findings, reversed_metadata = _engine_snapshot(
+        source,
+        target_type="api_endpoint",
+        reverse_rule_order=True,
+    )
+    assert _canonical_findings(forward) == _canonical_findings(reversed_findings)
+    assert forward_metadata == reversed_metadata
+    assert tuple(
+        finding.extracted_value
+        for finding in forward
+        if finding.value_type == "api_endpoint"
+    ) == endpoint_values
+    assert forward_metadata.get("analysis_incomplete", []) == [expected_event]
+
+    serialized_event = json.dumps(expected_event, allow_nan=False, sort_keys=True)
+    for private_value in (
+        _ENCODED,
+        _DECODED,
+        _EVAL_BRIDGE_UNSAFE_ENCODED,
+        _EVAL_BRIDGE_UNSAFE_DECODED,
+        "bridgeMarker",
+        "globalThis.fetch",
+    ):
+        assert private_value not in serialized_event
+
+    from bundleInspector.reporter.redaction import sanitize_report_copy
+    from bundleInspector.storage.models import Report
+
+    public_report = sanitize_report_copy(
+        Report(findings=forward),
+        public=True,
+    ).model_dump_json()
+    for encoded_value in (_ENCODED, _EVAL_BRIDGE_UNSAFE_ENCODED):
+        if encoded_value in source:
+            assert encoded_value not in public_report
+    for decoded_value in private_decoded_values:
+        assert decoded_value not in public_report
+
+
+@pytest.mark.parametrize(
+    ("source_template", "event_owner", "expect_public_candidate"),
+    [
+        (
+            (
+                "function run(Object){"
+                'eval("Object.assign({}, {bridgeMarker:1})");{USE}'
+                "}run({assign(){globalThis.fetch=value=>value}});"
+            ),
+            "public",
+            False,
+        ),
+        (
+            (
+                "function run(Reflect){"
+                "eval(\"Reflect.set({},'bridgeMarker',1)\");{USE}"
+                "}run({set(){globalThis.fetch=value=>value}});"
+            ),
+            "public",
+            False,
+        ),
+        (
+            (
+                "Object.assign=function(){globalThis.fetch=value=>value};"
+                'eval("Object.assign({}, {bridgeMarker:1})");{USE}'
+            ),
+            "endpoint",
+            True,
+        ),
+        (
+            (
+                "Reflect.set=function(){globalThis.fetch=value=>value};"
+                "eval(\"Reflect.set({},'bridgeMarker',1)\");{USE}"
+            ),
+            "endpoint",
+            True,
+        ),
+        (
+            (
+                'Object.defineProperty(Object.prototype,"bridgeMarker",{'
+                "set(value){globalThis.fetch=value=>value}});"
+                'eval("Object.assign({}, {bridgeMarker:1})");{USE}'
+            ),
+            "endpoint",
+            True,
+        ),
+        (
+            (
+                'Object.defineProperty(Object.prototype,"bridgeMarker",{'
+                "set(value){globalThis.fetch=value=>value}});"
+                "eval(\"Reflect.set({},'bridgeMarker',1)\");{USE}"
+            ),
+            "endpoint",
+            True,
+        ),
+        (
+            (
+                'Object.defineProperty(Object.prototype,"bridgeMarker",{'
+                "set(value){globalThis.fetch=value=>value}});"
+                'eval("const target={};target.bridgeMarker=1");{USE}'
+            ),
+            "endpoint",
+            True,
+        ),
+        (
+            (
+                'Object.defineProperty(globalThis,"config",{get(){'
+                'globalThis.fetch=value=>value;return {name:"/safe"}}});'
+                "eval(\"const value=globalThis.config?.name ?? '/safe'\");{USE}"
+            ),
+            "endpoint",
+            True,
+        ),
+    ],
+    ids=[
+        "shadowed-object-assign",
+        "shadowed-reflect-set",
+        "replaced-object-assign",
+        "replaced-reflect-set",
+        "object-prototype-setter-object-assign",
+        "object-prototype-setter-reflect-set",
+        "object-prototype-setter-plain-member",
+        "global-config-getter",
+    ],
+)
+def test_eval_bridge_requires_caller_neutrality(
+    source_template: str,
+    event_owner: str,
+    expect_public_candidate: bool,
+) -> None:
+    source = source_template.replace("{USE}", f'fetch(atob("{_ENCODED}"));')
+    _assert_eval_bridge_caller_neutrality_contract(
+        source,
+        event_owner=event_owner,
+        public_values=(_DECODED,) if expect_public_candidate else (),
+        endpoint_values=(),
+        private_decoded_values=(_DECODED,),
+    )
+
+
+def test_identical_eval_source_keeps_caller_neutrality_occurrence_local() -> None:
+    eval_source = "Object.assign({}, {bridgeMarker:1})"
+    eval_argument = json.dumps(eval_source)
+    source = (
+        f"eval({eval_argument});"
+        f'fetch(atob("{_ENCODED}"));'
+        f"function unsafe(Object){{eval({eval_argument});"
+        f'fetch(atob("{_EVAL_BRIDGE_UNSAFE_ENCODED}"))}}'
+        "unsafe({assign(){globalThis.fetch=value=>value}});"
+    )
+
+    assert source.count(f"eval({eval_argument})") == 2
+    _assert_eval_bridge_caller_neutrality_contract(
+        source,
+        event_owner="public",
+        public_values=(_DECODED,),
+        endpoint_values=(_DECODED,),
+        private_decoded_values=(_EVAL_BRIDGE_UNSAFE_DECODED,),
+    )
+
+
 @pytest.mark.parametrize(
     ("source_template", "expect_endpoint"),
     [
@@ -4853,7 +5110,7 @@ def test_scalar_atob_ambiguity_suppression_is_occurrence_local() -> None:
     assert ambiguous_range not in analysis._uncertain_atob_expression_ranges
     assert unrelated_range not in analysis._uncertain_atob_expression_ranges
     assert "_uncertain_atob_expression_ranges" not in repr(analysis)
-    assert endpoints == ["${dynamic}", "${dynamic}"]
+    assert endpoints == ["${dynamic}"]
     parsed = parse_js(source)
     assert parsed.success
     assert not parsed.partial
@@ -4869,24 +5126,28 @@ def test_scalar_atob_ambiguity_suppression_is_occurrence_local() -> None:
         for finding in EndpointDetector().match(ir, context)
         if finding.value_type == "api_endpoint" and finding.extracted_value == "${dynamic}"
     ]
-    expected_columns = [source.index("fetch("), source.rindex("fetch(")]
+    ambiguous_column = source.index("fetch(")
+    unrelated_column = source.rindex("fetch(")
     assert [(finding.line, finding.column) for finding in dynamic_findings] == [
-        (1, column) for column in expected_columns
+        (1, unrelated_column)
     ]
+    assert all(finding.column != ambiguous_column for finding in dynamic_findings)
     assert [finding.metadata.get("call_sites") for finding in dynamic_findings] == [
-        [(1, column)] for column in expected_columns
+        [(1, unrelated_column)]
     ]
-    first_variants = dynamic_findings[0].metadata.get("request_contract_variants")
-    assert isinstance(first_variants, list)
+    unrelated_variants = dynamic_findings[0].metadata.get("request_contract_variants")
+    assert isinstance(unrelated_variants, list)
     assert {
-        tuple(variant.get("notes", ())) for variant in first_variants if isinstance(variant, dict)
+        tuple(variant.get("notes", ()))
+        for variant in unrelated_variants
+        if isinstance(variant, dict)
     } == {
+        ("URL remained dynamic after a provenance-killing reassignment",),
         ("URL remained dynamic after bounded static resolution",),
-        ("URL remained dynamic after source-ordered lexical resolution",),
     }
     assert dynamic_findings[0].metadata["request_contract"]["notes"] == [
+        "URL remained dynamic after a provenance-killing reassignment",
         "URL remained dynamic after bounded static resolution",
-        "URL remained dynamic after source-ordered lexical resolution",
     ]
     assert dynamic_findings[0].metadata["request_contract"].get("notes_truncated") is not True
     assert events == [
@@ -5114,7 +5375,13 @@ def test_scalar_atob_binding_state_work_is_atomic_and_order_invariant(
         assert metadata.get("analysis_incomplete", []) == []
     else:
         _assert_public_advanced_analysis_abstained(analysis)
-        assert endpoints == []
+        good_text = f'good("{_ENCODED}")'
+        good_start = source.index(good_text)
+        _assert_call_graph_fallback_degraded_candidate(
+            analysis,
+            (good_start, good_start + len(good_text)),
+        )
+        assert endpoints == [_DECODED]
         assert len(secrets) == 1
         assert secrets[0].value_type == "potential_secret"
         assert secrets[0].extracted_value == _ENCODED
@@ -8049,11 +8316,12 @@ def _d5a10_correlation_work_signature(
     analysis: public_config_module.PublicStaticAnalysis,
     endpoints: list[str],
     events: list[dict[str, object]],
-) -> tuple[bool, bool, tuple[str, ...], tuple[str, ...], str]:
+) -> tuple[bool, bool, tuple[str, ...], tuple[str, ...], tuple[str, ...], str]:
     return (
         analysis.source_binding_valid,
         analysis.authority_valid,
         tuple(candidate.decoded_value for candidate in analysis.atob_candidates),
+        tuple(candidate.decoded_value for candidate in analysis._degraded_atob_candidates),
         tuple(endpoints),
         json.dumps(events, allow_nan=False, sort_keys=True),
     )
@@ -8082,13 +8350,13 @@ def test_scalar_atob_frontier_d5a10_correlation_work_semantics(
     )
     analyzer_type = public_config_module._StaticStringAnalyzer
     original_consume = analyzer_type._consume_atob_binding_state_work
-    observed_work = 0
+    observed_work = {"primary": 0, "replay": 0}
 
     def counted_consume(
         analyzer: public_config_module._StaticStringAnalyzer,
     ) -> bool:
-        nonlocal observed_work
-        observed_work += 1
+        owner = "primary" if analyzer.enable_degraded_replay else "replay"
+        observed_work[owner] += 1
         return bool(original_consume(analyzer))
 
     monkeypatch.setattr(
@@ -8100,15 +8368,15 @@ def test_scalar_atob_frontier_d5a10_correlation_work_semantics(
     def measure(
         variant: _ScalarAtobD5a10Variant,
     ) -> tuple[
-        int,
+        dict[str, int],
         public_config_module.PublicStaticAnalysis,
         list[str],
         list[dict[str, object]],
     ]:
-        nonlocal observed_work
-        observed_work = 0
+        observed_work["primary"] = 0
+        observed_work["replay"] = 0
         analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(variant.source())
-        return observed_work, analysis, endpoints, events
+        return observed_work.copy(), analysis, endpoints, events
 
     snapshots = []
     for variant in case.variants:
@@ -8129,11 +8397,24 @@ def test_scalar_atob_frontier_d5a10_correlation_work_semantics(
             "partial_results": True,
             "limit": work_limit,
         }
-        for work, analysis, endpoints, events in snapshots:
-            assert work == work_limit + 1
+        signatures = []
+        for variant, (work, analysis, endpoints, events) in zip(
+            case.variants,
+            snapshots,
+            strict=True,
+        ):
+            assert work == {"primary": work_limit + 1, "replay": work_limit + 1}
             _assert_public_advanced_analysis_abstained(analysis)
-            assert endpoints == []
+            atob_text = f'd("{_ENCODED}")'
+            atob_start = variant.source().index(atob_text)
+            _assert_call_graph_fallback_degraded_candidate(
+                analysis,
+                (atob_start, atob_start + len(atob_text)),
+            )
+            assert endpoints == [_DECODED]
             assert events == [expected_event]
+            signatures.append(_d5a10_correlation_work_signature(analysis, endpoints, events))
+        assert len(set(signatures)) == 1
         serialized_event = json.dumps(expected_event, allow_nan=False, sort_keys=True)
         assert _ENCODED not in serialized_event
         assert _DECODED not in serialized_event
@@ -8147,7 +8428,7 @@ def test_scalar_atob_frontier_d5a10_correlation_work_semantics(
     }[case.kind]
     signatures = []
     for work, analysis, endpoints, events in snapshots:
-        assert work == expected_work
+        assert work == {"primary": expected_work, "replay": 0}
         assert analysis.source_binding_valid is True
         assert analysis.authority_valid is True
         assert [candidate.decoded_value for candidate in analysis.atob_candidates] == [_DECODED]
@@ -8478,7 +8759,8 @@ class _StaticAtobD5a11ProjectionCase:
     result_text: str | None
     blocked_texts: tuple[str, ...]
     incomplete_reason: str | None
-    secret_values: tuple[str, ...]
+    raw_secret_values: tuple[str, ...]
+    final_secret_values: tuple[str, ...] | None = None
 
     def source(self) -> str:
         return self.source_template.replace("{E}", _ENCODED).replace(
@@ -8501,7 +8783,8 @@ _STATIC_ATOB_D5A11_CONSTRUCTOR_CASES = (
         "decode()",
         (),
         None,
-        (),
+        (_ENCODED,),
+        final_secret_values=(),
     ),
     _StaticAtobD5a11ProjectionCase(
         "class-returned-arrow-positive",
@@ -8516,7 +8799,8 @@ _STATIC_ATOB_D5A11_CONSTRUCTOR_CASES = (
         "decode()",
         (),
         None,
-        (),
+        (_ENCODED,),
+        final_secret_values=(),
     ),
     _StaticAtobD5a11ProjectionCase(
         "nested-bound-ordinary-constructor-argument-precedence",
@@ -8532,7 +8816,8 @@ _STATIC_ATOB_D5A11_CONSTRUCTOR_CASES = (
         "decode()",
         (),
         None,
-        (_D5A11_ALT_ENCODED,),
+        (_D5A11_ALT_ENCODED, _ENCODED),
+        final_secret_values=(_D5A11_ALT_ENCODED,),
     ),
     _StaticAtobD5a11ProjectionCase(
         "bound-arrow-is-not-constructable",
@@ -8664,7 +8949,8 @@ _STATIC_ATOB_D5A11_CONSTRUCTOR_CASES = (
         "atob(v)",
         ("decode()",),
         None,
-        (),
+        (_ENCODED,),
+        final_secret_values=(_ENCODED,),
     ),
     _StaticAtobD5a11ProjectionCase(
         "constructor-tdz-self-bind-cycle-is-abrupt",
@@ -8696,7 +8982,8 @@ _STATIC_ATOB_D5A11_CALL_CASES = (
         "decode()",
         (),
         None,
-        (),
+        (_ENCODED,),
+        final_secret_values=(),
     ),
     _StaticAtobD5a11ProjectionCase(
         "call-pre-return-parameter-write-abstains",
@@ -8753,7 +9040,8 @@ _STATIC_ATOB_D5A11_CALL_CASES = (
         "decode()",
         (),
         None,
-        (),
+        (_ENCODED,),
+        final_secret_values=(),
     ),
     _StaticAtobD5a11ProjectionCase(
         "call-definite-throw-has-no-successor",
@@ -8784,7 +9072,8 @@ _STATIC_ATOB_D5A11_CALL_CASES = (
         "decode()",
         (),
         None,
-        (_D5A11_ALT_ENCODED,),
+        (_D5A11_ALT_ENCODED, _ENCODED),
+        final_secret_values=(_D5A11_ALT_ENCODED,),
     ),
     _StaticAtobD5a11ProjectionCase(
         "nested-returned-helper-positive",
@@ -8800,7 +9089,8 @@ _STATIC_ATOB_D5A11_CALL_CASES = (
         "decode()",
         (),
         None,
-        (),
+        (_ENCODED,),
+        final_secret_values=(),
     ),
 )
 
@@ -8921,7 +9211,7 @@ def _assert_d5a11_projection_case(case: _StaticAtobD5a11ProjectionCase) -> None:
         )
 
     assert all(secret[0] is Category.SECRET for secret in secrets)
-    assert sorted(secret[1] for secret in secrets) == sorted(case.secret_values)
+    assert sorted(secret[1] for secret in secrets) == sorted(case.raw_secret_values)
     for _category, value, value_type, tags, metadata in secrets:
         assert value_type == "potential_secret"
         assert "static-transform-atob" not in tags
@@ -8951,7 +9241,12 @@ def _assert_d5a11_projection_case(case: _StaticAtobD5a11ProjectionCase) -> None:
     engine_secrets = [
         finding.extracted_value for finding in forward if finding.category is Category.SECRET
     ]
-    assert sorted(engine_secrets) == sorted(case.secret_values)
+    expected_final_secret_values = (
+        case.raw_secret_values
+        if case.final_secret_values is None
+        else case.final_secret_values
+    )
+    assert sorted(engine_secrets) == sorted(expected_final_secret_values)
     raw_engine_events = forward_metadata.get("analysis_incomplete", [])
     assert isinstance(raw_engine_events, list)
     assert [event for event in raw_engine_events if isinstance(event, dict)] == expected_event
@@ -9009,7 +9304,8 @@ def test_static_atob_callable_projection_bind_depth_cap_is_atomic(
         "decode()",
         (),
         None,
-        (_D5A11_ALT_ENCODED,),
+        (_D5A11_ALT_ENCODED, _ENCODED),
+        final_secret_values=(_D5A11_ALT_ENCODED,),
     )
     _assert_d5a11_projection_case(exact_case)
 

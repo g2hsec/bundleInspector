@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from click.testing import CliRunner
@@ -39,6 +40,12 @@ _MODEL_MARKER = '<script id="bundleInspector-dashboard-model" type="application/
 
 def _island(html: str, marker: str) -> str:
     return html.split(marker, 1)[1].split("</script>", 1)[0]
+
+
+def _embedded_issues(html: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    report_data = json.loads(_island(html, _REPORT_MARKER))
+    model_data = json.loads(_island(html, _MODEL_MARKER))
+    return report_data["completeness"]["issues"], model_data["coverage"]["issues"]
 
 
 def _write_config(tmp_path: Path, *, cache_dir: Path, output_path: Path) -> Path:
@@ -87,7 +94,8 @@ def test_local_cli_report_write_failure_keeps_presentation_without_join_refs(
     assert result.exit_code == 0, result.output
     html = output_path.read_text(encoding="utf-8")
     embedded = _island(html, _REPORT_MARKER) + _island(html, _MODEL_MARKER)
-    assert REPORT_PERSISTENCE_FAILED_CODE in embedded
+    for issues in _embedded_issues(html):
+        assert any(issue["code"] == REPORT_PERSISTENCE_FAILED_CODE for issue in issues)
     assert "dashboard-analysis-" not in embedded
     assert "dashboard-finding-" not in embedded
     assert private_error not in html
@@ -120,8 +128,15 @@ def test_local_cli_ownerless_storage_remains_private_and_nonretryable(tmp_path) 
     assert result.exit_code == 0, result.output
     html = output_path.read_text(encoding="utf-8")
     embedded = _island(html, _REPORT_MARKER) + _island(html, _MODEL_MARKER)
-    assert REPORT_MCP_PUBLICATION_UNAVAILABLE_CODE in embedded
-    assert REPORT_PERSISTENCE_FAILED_CODE not in embedded
+    for issues in _embedded_issues(html):
+        publication_issues = [
+            issue
+            for issue in issues
+            if issue["code"] == REPORT_MCP_PUBLICATION_UNAVAILABLE_CODE
+        ]
+        assert len(publication_issues) == 1
+        assert publication_issues[0]["retryable"] is False
+        assert all(issue["code"] != REPORT_PERSISTENCE_FAILED_CODE for issue in issues)
     assert "dashboard-analysis-" not in embedded
     assert "dashboard-finding-" not in embedded
     assert not (cache_dir / job_id / ".owner").exists()
@@ -135,16 +150,27 @@ async def test_local_canonical_report_commit_survives_generic_finding_write_fail
     tmp_path,
 ) -> None:
     source = tmp_path / "finding-write-failure.js"
-    source.write_text('fetch("/api/finding-write");', encoding="utf-8")
+    source.write_text(
+        "\n".join(f'fetch("/api/finding-write-{index}");' for index in range(12)),
+        encoding="utf-8",
+    )
     config = Config()
     config.cache_dir = tmp_path / "cache"
     config.job_id = "finding-write-failure"
     calls = 0
+    active = 0
+    peak_active = 0
 
     async def fail_finding_write(self, finding):
-        nonlocal calls
+        nonlocal active, calls, peak_active
         calls += 1
-        raise OSError("PRIVATE_FINDING_WRITE_ERROR_CANARY")
+        active += 1
+        peak_active = max(peak_active, active)
+        try:
+            await asyncio.sleep(0)
+            raise OSError("PRIVATE_FINDING_WRITE_ERROR_CANARY")
+        finally:
+            active -= 1
 
     monkeypatch.setattr(FindingStore, "store_finding", fail_finding_write)
 
@@ -158,6 +184,7 @@ async def test_local_canonical_report_commit_survives_generic_finding_write_fail
     )
 
     assert calls == len(report.findings) > 0
+    assert 1 < peak_active <= 16
     assert is_canonical_report(report)
     assert dashboard_analysis_ref(report) is not None
     assert not {
@@ -245,7 +272,8 @@ def test_remote_cli_report_write_failure_keeps_html_without_join_refs(
     assert result.exit_code == 0, result.output
     html = output_path.read_text(encoding="utf-8")
     embedded = _island(html, _REPORT_MARKER) + _island(html, _MODEL_MARKER)
-    assert REPORT_PERSISTENCE_FAILED_CODE in embedded
+    for issues in _embedded_issues(html):
+        assert any(issue["code"] == REPORT_PERSISTENCE_FAILED_CODE for issue in issues)
     assert "dashboard-analysis-" not in embedded
     assert "dashboard-finding-" not in embedded
     assert private_error not in html

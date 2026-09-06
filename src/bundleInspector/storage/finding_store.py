@@ -126,6 +126,27 @@ class AuthenticatedReportSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class AuthenticatedDecodedReportSnapshot:
+    """One decoded report bound to the exact authenticated commit that supplied its key."""
+
+    head: ReportCommitHead
+    report: Report = field(repr=False)
+    report_head_key: bytes = field(repr=False)
+
+    @property
+    def report_revision(self) -> str:
+        """Stable content revision authenticated by this exact commit HEAD."""
+
+        return self.head.content_sha256
+
+    @property
+    def issuance_revision(self) -> int:
+        """Monotonic identity-authority revision for this exact stored generation."""
+
+        return self.head.sequence
+
+
+@dataclass(frozen=True, slots=True)
 class VisibleReportSnapshot:
     report_id: str
     payload: bytes
@@ -1586,6 +1607,43 @@ class FindingStore:
         ):
             raise ValueError("stored report identity does not match its path")
         return report
+
+    async def get_authenticated_decoded_report_snapshot(
+        self,
+        report_id: str,
+        *,
+        expected_job_id: str,
+    ) -> AuthenticatedDecodedReportSnapshot | None:
+        """Decode one exact authenticated report/key/HEAD generation in a single read."""
+
+        if not is_portable_component(report_id):
+            return None
+        validate_portable_component(expected_job_id, label="expected job id")
+        snapshot = await asyncio.to_thread(
+            read_authenticated_report_snapshot,
+            self.base_path,
+            report_id,
+            expected_job_id=expected_job_id,
+        )
+        if snapshot is None:
+            return None
+        report = decode_report_with_source_redaction_authority(
+            snapshot.payload,
+            report_head_key=snapshot.report_head_key,
+            authenticated=True,
+        )
+        if (
+            report.id != report_id
+            or report.id != snapshot.head.report_id
+            or report.job_id != expected_job_id
+            or report.job_id != snapshot.head.job_id
+        ):
+            raise ValueError("stored report identity does not match its authenticated commit")
+        return AuthenticatedDecodedReportSnapshot(
+            head=snapshot.head,
+            report=report,
+            report_head_key=snapshot.report_head_key,
+        )
 
     async def list_reports(self) -> list[str]:
         """List all report IDs."""

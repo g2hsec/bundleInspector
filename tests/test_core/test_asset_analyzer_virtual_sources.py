@@ -189,7 +189,17 @@ def test_partial_tsx_sources_content_survives_parallel_worker_contract() -> None
             config,
         )
     )
-    index, parse_success, parse_errors, _, parser_used, findings, events = result
+    (
+        index,
+        parse_success,
+        parse_errors,
+        _,
+        parser_used,
+        findings,
+        events,
+        canary,
+        semantic_sargs,
+    ) = result
 
     assert index == 0
     assert parse_success is True
@@ -200,6 +210,8 @@ def test_partial_tsx_sources_content_survives_parallel_worker_contract() -> None
     assert parser_event["backend"] == "tree-sitter-tsx"
     assert "syntax_error_nodes" in parser_event["capability_gaps"]
     assert any(f.extracted_value == "/api/generated" for f in findings)
+    assert canary == {}
+    assert semantic_sargs == ()
 
 
 def test_prebuilt_ir_records_virtual_source_incompleteness_in_context() -> None:

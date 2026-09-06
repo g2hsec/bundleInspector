@@ -7,7 +7,11 @@ import pytest
 
 from bundleInspector.reporter.dashboard_viewmodel import build_view_model
 from bundleInspector.reporter.explain import (
+    BUILTIN_EXPLANATION_IDS,
+    BUILTIN_FLOW_SOURCE_KINDS,
     explain_finding,
+    explanation_key,
+    explanation_params,
     flow_steps,
     highlight_snippet,
 )
@@ -31,6 +35,12 @@ def _f(cat, vt, *, meta=None, val="", snippet="", snippet_lines=(0, 0), line=1):
 
 
 class TestExplainFinding:
+    def test_legacy_api_remains_exactly_three_english_string_fields(self):
+        explanation = explain_finding(_f(Category.SINK, "taint_flow"))
+
+        assert set(explanation) == {"why", "impact", "fix"}
+        assert all(isinstance(value, str) and value for value in explanation.values())
+
     def test_taint_flow_explains_the_xss_dataflow(self):
         e = explain_finding(_f(Category.SINK, "taint_flow"))
         assert "sanitized" in e["why"].lower() or "encoded" in e["why"].lower()
@@ -51,6 +61,19 @@ class TestExplainFinding:
         assert "dompurify" not in e["fix"].lower()          # DOM fix is nonsensical for eval
         assert "eval" in e["fix"].lower() or "function" in e["fix"].lower()
 
+    @pytest.mark.parametrize(
+        ("sink", "expected_key"),
+        [
+            ("eval()", "finding.explanation.code_eval_sink"),
+            ("location.href=", "finding.explanation.open_redirect"),
+        ],
+    )
+    def test_taint_sink_override_has_specific_descriptor(self, sink, expected_key):
+        finding = _f(Category.SINK, "taint_flow", meta={"sink": sink})
+
+        assert explanation_key(finding) == expected_key
+        assert explanation_params(finding) == {}
+
     def test_taint_flow_into_html_stays_dom_xss(self):
         e = explain_finding(_f(Category.SINK, "taint_flow",
                                meta={"sink": ".html()", "sink_source": "x", "source_kind": "ajax"}))
@@ -68,6 +91,13 @@ class TestExplainFinding:
         # over-fit fix: client_route (value_type) wins over the endpoint category fallback
         e = explain_finding(_f(Category.ENDPOINT, "client_route"))
         assert "route" in e["why"].lower() and "server" in e["fix"].lower()
+
+    @pytest.mark.parametrize("value_type", ("client_route", "route_path", "chunk_route", "nextjs_page"))
+    def test_route_inventory_uses_client_route_descriptor(self, value_type):
+        assert (
+            explanation_key(_f(Category.ENDPOINT, value_type))
+            == "finding.explanation.client_route"
+        )
 
     @pytest.mark.parametrize(
         "value_type",
@@ -99,6 +129,19 @@ class TestExplainFinding:
         e = explain_finding(_f(Category.SINK, "some_new_sink_kind"))
         assert e["why"] and e["impact"] and e["fix"]
 
+    def test_unknown_value_type_keeps_raw_legacy_path(self):
+        finding = _f(Category.SINK, "custom_sink")
+
+        assert explanation_key(finding) is None
+        assert explanation_params(finding) == {}
+        assert set(explain_finding(finding)) == {"why", "impact", "fix"}
+
+    def test_custom_rule_tag_disables_builtin_taint_descriptor(self):
+        finding = _f(Category.SINK, "taint_flow")
+        finding.tags = ["custom_rule"]
+
+        assert explanation_key(finding) is None
+
     def test_never_raises(self):
         # a finding-like object missing fields must not crash the explainer
         class Bare:
@@ -116,8 +159,20 @@ class TestFlowSteps:
         steps = flow_steps(f)
         assert [s["kind"] for s in steps] == ["source", "value", "sink"]
         assert steps[0]["label"] == "Uploaded file (FileReader)" and steps[0]["line"] == 239
+        assert steps[0]["label_key"] == "flow.source.filereader"
         assert steps[1]["label"] == "e.target.result"
         assert "attr 'src'" in steps[2]["label"] and steps[2]["line"] == 240
+
+    def test_unknown_source_keeps_raw_label_without_descriptor(self):
+        finding = _f(
+            Category.SINK,
+            "taint_flow",
+            meta={"source_kind": "custom_stream", "sink": "innerHTML="},
+        )
+
+        source = flow_steps(finding)[0]
+        assert source["label"] == "custom stream"
+        assert "label_key" not in source
 
     def test_non_taint_has_no_flow(self):
         assert flow_steps(_f(Category.ENDPOINT, "api_path")) == []
@@ -126,6 +181,10 @@ class TestFlowSteps:
         f = _f(Category.SINK, "taint_flow", meta={
             "source_kind": "dom_input", "sink": "innerHTML=", "sink_line": 10})
         assert [s["kind"] for s in flow_steps(f)] == ["source", "sink"]
+
+    def test_builtin_registries_are_non_empty_and_match_descriptor_namespaces(self):
+        assert "taint_flow" in BUILTIN_EXPLANATION_IDS
+        assert "filereader" in BUILTIN_FLOW_SOURCE_KINDS
 
 
 class TestHighlightSnippet:

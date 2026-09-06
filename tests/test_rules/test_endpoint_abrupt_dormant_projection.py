@@ -12,6 +12,7 @@ import pytest
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
+from bundleInspector.rules.detectors import endpoints as endpoints_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 
 _THROW_AFTER_WRITE = (
@@ -157,6 +158,60 @@ def test_abrupt_program_projects_executed_prefix_to_dormant_export() -> None:
     ]
 
     assert _scan(_THROW_AFTER_WRITE) == (("/api/safe", "high", ()),)
+
+
+def test_equivalent_terminal_call_throws_do_not_spend_path_budget() -> None:
+    source = "".join(
+        f'const cleanMape{index:03}=atob("YQ==");' for index in range(40)
+    ) + 'fetch("/api/live");'
+
+    assert _scan(source) == (("/api/live", "high", ()),)
+
+
+def test_equivalent_unbound_member_assignment_throws_do_not_spend_path_budget() -> None:
+    source = "".join(
+        f'target.textContent="safe value {index}";' for index in range(40)
+    )
+
+    assert _scan(source) == ()
+
+
+def test_distinct_terminal_throw_values_still_spend_path_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    detector = EndpointDetector()
+    events: list[dict[str, Any]] = []
+
+    def record_incomplete(**payload: Any) -> None:
+        events.append(payload)
+
+    monkeypatch.setattr(detector, "_record_endpoint_incomplete", record_incomplete)
+    exits = tuple(
+        endpoints_module._FlowStatementExit(
+            endpoints_module._FLOW_THROW,
+            [{}],
+            {
+                "kind": "static_string",
+                "state": {"value": f"value-{index}"},
+                "was_http": False,
+                "declared": False,
+            },
+        )
+        for index in range(33)
+    )
+
+    bounded = detector._flow_bound_statement_exits(
+        exits,
+        {},
+        reconverge_terminal_program_throws=True,
+    )
+
+    assert len(bounded) == 1
+    assert events[0] == {
+        "phase": "http_provenance",
+        "reason": "provenance_budget_exhausted",
+        "limit": 32,
+    }
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ Correlation graph for connecting findings.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import posixpath
 import sys
@@ -46,6 +47,7 @@ _SYMMETRIC_EDGE_TYPES = frozenset({EdgeType.SAME_FILE, EdgeType.CONFIG, EdgeType
 _T = TypeVar("_T")
 _DEFAULT_TRAVERSAL_WORK_LIMIT = 4096
 _AssetKey = tuple[str, str]
+_EdgeMembershipKey = tuple[str, str, EdgeType, str]
 
 
 @dataclass
@@ -155,7 +157,7 @@ class CorrelationGraph:
     def __init__(self) -> None:
         self.edges: list[Edge] = []
         self.clusters: list[Cluster] = []
-        self._edge_keys: set[tuple[str, str, EdgeType, str]] = set()
+        self._edge_keys: set[_EdgeMembershipKey] = set()
 
         # Indexes
         self._by_source: dict[str, list[Edge]] = defaultdict(list)
@@ -326,6 +328,38 @@ class CorrelationGraph:
                 cap_key=f"traversal:{self._traversal_sequence}:work",
             )
 
+    @staticmethod
+    def edge_membership_key(edge: Edge) -> _EdgeMembershipKey:
+        """Return the existing dedup authority key without exposing edge payload fields."""
+        if not isinstance(edge, Edge):
+            raise TypeError("edge_must_be_typed")
+        if edge.edge_type in _SYMMETRIC_EDGE_TYPES:
+            source_id, target_id = sorted([edge.source_id, edge.target_id])
+        else:
+            source_id, target_id = edge.source_id, edge.target_id
+        return source_id, target_id, edge.edge_type, edge.reasoning
+
+    @classmethod
+    def edge_membership_digest(cls, edge: Edge) -> str:
+        """Project the authoritative dedup key to a bounded resume-only digest."""
+        source_id, target_id, edge_type, reasoning = cls.edge_membership_key(edge)
+        payload = json.dumps(
+            (
+                "correlation-edge-membership-v1",
+                source_id,
+                target_id,
+                edge_type.value,
+                reasoning,
+            ),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def emitted_edge_key_set(self) -> tuple[str, ...]:
+        """Return canonical emitted membership digests for resume reconciliation."""
+        return tuple(sorted({self.edge_membership_digest(edge) for edge in self.edges}))
+
     def add_edge(self, edge: Edge, *, pass_name: str | None = None) -> None:
         """Add an edge to the graph, deduplicating identical relations.
 
@@ -337,11 +371,7 @@ class CorrelationGraph:
         self.telemetry["candidate_attempts"] += 1
         self.telemetry["candidates"] += 1
         stats["candidate_attempts"] += 1
-        if edge.edge_type in _SYMMETRIC_EDGE_TYPES:
-            source_id, target_id = sorted([edge.source_id, edge.target_id])
-        else:
-            source_id, target_id = edge.source_id, edge.target_id
-        edge_key = (source_id, target_id, edge.edge_type, edge.reasoning)
+        edge_key = self.edge_membership_key(edge)
         if edge_key in self._edge_keys:
             self.telemetry["duplicate_dropped"] += 1
             self.telemetry["dropped"] += 1
@@ -639,6 +669,8 @@ class Correlator:
         graph: CorrelationGraph,
         partitions: Iterable[tuple[str, Iterable[Edge]]],
         limit: int = 50,
+        *,
+        candidate_observer: Callable[[str, int, Edge], None] | None = None,
     ) -> None:
         """Emit a globally bounded, deterministic round-robin sample of partitioned candidates.
 
@@ -650,25 +682,25 @@ class Correlator:
         pass_name = sys._getframe(1).f_code.co_name
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
             raise ValueError("limit must be a non-negative integer")
-        active: list[tuple[str, Iterator[Edge], Edge]] = []
+        active: list[tuple[str, int, Iterator[Edge], Edge]] = []
         for partition_key, raw_candidates in sorted(partitions, key=lambda item: item[0]):
             candidates = iter(raw_candidates)
             try:
                 edge = next(candidates)
             except StopIteration:
                 continue
-            active.append((partition_key, candidates, edge))
+            active.append((partition_key, 0, candidates, edge))
 
         count = 0
         while active:
             active.sort(
                 key=lambda item: (
-                    tuple(-component for component in self._edge_priority(item[2])),
+                    tuple(-component for component in self._edge_priority(item[3])),
                     item[0],
                 )
             )
-            next_round: list[tuple[str, Iterator[Edge], Edge]] = []
-            for index, (partition_key, candidates, edge) in enumerate(active):
+            next_round: list[tuple[str, int, Iterator[Edge], Edge]] = []
+            for index, (partition_key, candidate_index, candidates, edge) in enumerate(active):
                 if count >= limit:
                     known_frontier = len(active) - index + len(next_round)
                     graph.note_cap(
@@ -677,13 +709,15 @@ class Correlator:
                         cap_key=f"fair-frontier:{count}",
                     )
                     return
+                if candidate_observer is not None:
+                    candidate_observer(partition_key, candidate_index, edge)
                 graph.add_edge(edge, pass_name=pass_name)
                 count += 1
                 try:
                     next_edge = next(candidates)
                 except StopIteration:
                     continue
-                next_round.append((partition_key, candidates, next_edge))
+                next_round.append((partition_key, candidate_index + 1, candidates, next_edge))
             active = next_round
             if count >= limit and active:
                 graph.note_cap(

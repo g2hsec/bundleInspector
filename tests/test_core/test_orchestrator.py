@@ -429,6 +429,40 @@ async def test_apply_artifact_mappings_sets_original_positions():
 
 
 @pytest.mark.asyncio
+async def test_apply_artifact_mappings_does_not_publish_identity_coordinates():
+    """No-op normalization must not fabricate optional original-source coordinates."""
+    orchestrator = Orchestrator(Config())
+    asset = JSAsset(
+        url="https://example.com/app.js",
+        content=b'fetch("/api/users")',
+        content_hash="identity-asset-hash",
+    )
+    orchestrator._line_mappers[asset.content_hash] = LineMapper.identity(
+        asset.content.decode("utf-8")
+    )
+    finding = Finding(
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.INFO,
+        confidence=Confidence.HIGH,
+        title="Endpoint",
+        evidence=Evidence(
+            file_url=asset.url,
+            file_hash=asset.content_hash,
+            line=1,
+            column=0,
+        ),
+        extracted_value="/api/users",
+    )
+
+    orchestrator._apply_artifact_mappings(asset, [finding])
+
+    assert finding.evidence.original_file_url is None
+    assert finding.evidence.original_line is None
+    assert finding.evidence.original_column is None
+
+
+@pytest.mark.asyncio
 async def test_annotate_finding_metadata_includes_dynamic_import_bindings():
     """Dynamic import namespace bindings should be surfaced into finding metadata."""
     orchestrator = Orchestrator(Config())

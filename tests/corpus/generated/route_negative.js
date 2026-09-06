@@ -498,3 +498,9 @@ const navigationLabel496="settings breadcrumb 496";
 const navigationLabel497="settings breadcrumb 497";
 const navigationLabel498="settings breadcrumb 498";
 const navigationLabel499="settings breadcrumb 499";
+var AppNavigation;(function(AppNavigation){AppNavigation["Admin"]="/catalog/dynamic/admin-v1";AppNavigation["Settings"]="/catalog/dynamic/settings";})(AppNavigation||(AppNavigation={}));
+AppNavigation[dynamicRouteMember]="/catalog/dynamic/admin-v2";
+{const Pages={Query:"?tab=users",Fragment:"#security"};}
+{const PATHS={Logo:"/assets/logo.svg?v=1",App:"/assets/app.js#main"};}
+{const AppNavigation={Admin:"/catalog/negative/admin",Ready:"ready"};}
+{const Pages={Only:"/catalog/negative/single"};}

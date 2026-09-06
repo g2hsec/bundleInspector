@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "profile": "fp-i18n-audit-2026-08-12",
+  "source_policy": {
+    "committed_input": "synthetic-only",
+    "local_replay_required": true,
+    "forbidden_fields": [
+      "bundle_source",
+      "cookie",
+      "raw_secret",
+      "request_token",
+      "snippet"
+    ]
+  },
+  "local_replay_contract": {
+    "required_fields": [
+      "cohort_id",
+      "observed_occurrences"
+    ],
+    "require_exact_cohort_ids": true,
+    "require_exact_input_total": 589
+  },
+  "baseline_totals": {
+    "false_positive": 551,
+    "misclassified": 14,
+    "valid_inventory": 15,
+    "review_needed": 9,
+    "all_occurrences": 589
+  },
+  "target_finding_occurrences": {
+    "minimum": 35,
+    "maximum": 38
+  },
+  "public_corpus_baseline": {
+    "schema_version": 1,
+    "profile": "bundleinspector-detection-release-v1",
+    "case_count": 53,
+    "label_count": 2793,
+    "prediction_count": 2793,
+    "metrics": {
+      "secret": {
+        "tp": 301,
+        "tn": 635,
+        "fp": 0,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0
+      },
+      "secret/potential_secret": {
+        "tp": 151,
+        "tn": 635,
+        "fp": 0,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0
+      }
+    }
+  },
+  "cohorts": [
+    {
+      "id": "secret.css_svg_paint",
+      "baseline_occurrences": 328,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 2
+    },
+    {
+      "id": "secret.public_icon_identifier",
+      "baseline_occurrences": 40,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 2
+    },
+    {
+      "id": "secret.telemetry_event_label",
+      "baseline_occurrences": 43,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 2
+    },
+    {
+      "id": "secret.public_ui_state",
+      "baseline_occurrences": 30,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 2
+    },
+    {
+      "id": "secret.network_constant",
+      "baseline_occurrences": 14,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 2
+    },
+    {
+      "id": "secret.json_regex_runtime_constant",
+      "baseline_occurrences": 64,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 2
+    },
+    {
+      "id": "structure.webpack_runtime_marker",
+      "baseline_occurrences": 23,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "telemetry_only",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 4
+    },
+    {
+      "id": "route.root_or_wildcard",
+      "baseline_occurrences": 3,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 4
+    },
+    {
+      "id": "flag.generic_name",
+      "baseline_occurrences": 5,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 3
+    },
+    {
+      "id": "flag.generic_variant_call",
+      "baseline_occurrences": 1,
+      "baseline_disposition": "false_positive",
+      "target_disposition": "suppressed_noise",
+      "target_occurrences": {"minimum": 0, "maximum": 0},
+      "session": 3
+    },
+    {
+      "id": "endpoint.config_path",
+      "baseline_occurrences": 14,
+      "baseline_disposition": "misclassified",
+      "target_disposition": "endpoint_inventory",
+      "target_occurrences": {"minimum": 14, "maximum": 14},
+      "session": 3
+    },
+    {
+      "id": "route.specific_client_route",
+      "baseline_occurrences": 9,
+      "baseline_disposition": "valid_inventory",
+      "target_disposition": "route_inventory",
+      "target_occurrences": {"minimum": 9, "maximum": 9},
+      "session": 4
+    },
+    {
+      "id": "flag.meaningful_variant",
+      "baseline_occurrences": 6,
+      "baseline_disposition": "valid_inventory",
+      "target_disposition": "flag_inventory",
+      "target_occurrences": {"minimum": 6, "maximum": 6},
+      "session": 3
+    },
+    {
+      "id": "endpoint.payment_or_vendor_api",
+      "baseline_occurrences": 6,
+      "baseline_disposition": "review_needed",
+      "target_disposition": "review_needed",
+      "target_occurrences": {"minimum": 6, "maximum": 6},
+      "session": 5
+    },
+    {
+      "id": "flag.is_admin",
+      "baseline_occurrences": 3,
+      "baseline_disposition": "review_needed",
+      "target_disposition": "gate_witness_only",
+      "target_occurrences": {"minimum": 0, "maximum": 3},
+      "session": 3
+    }
+  ]
+}

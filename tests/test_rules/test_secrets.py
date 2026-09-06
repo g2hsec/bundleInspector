@@ -193,6 +193,43 @@ class TestSecretDetector:
         # High entropy string should be flagged
         assert len(findings) >= 1
 
+    def test_nearby_standalone_context_token_retains_entropy_confidence(
+        self, detector, context
+    ):
+        secret = "aX9bY2cZmN4pQ7rT8sV1wU3xT5yS"
+        findings = self._analyze(f'consume(auth, "{secret}");', detector, context)
+
+        finding = next(
+            result
+            for result in findings
+            if result.value_type == "potential_secret" and result.extracted_value == secret
+        )
+        assert finding.confidence == Confidence.HIGH
+        assert "entropy-no-context" not in finding.tags
+
+    def test_entropy_context_does_not_rescan_the_full_source_line(
+        self, detector, context, monkeypatch
+    ):
+        secret = "aX9bY2cZmN4pQ7rT8sV1wU3xT5yS"
+        source = (
+            'const authMode="public";'
+            + "const ordinary=0;" * 80
+            + f'const paletteLabel="{secret}";'
+        )
+
+        def fail_source_line(*_args, **_kwargs):
+            raise AssertionError("generic entropy context performed a source-wide line scan")
+
+        monkeypatch.setattr(detector, "_source_line", fail_source_line)
+        findings = self._analyze(source, detector, context)
+        finding = next(
+            result
+            for result in findings
+            if result.value_type == "potential_secret" and result.extracted_value == secret
+        )
+        assert finding.confidence == Confidence.LOW
+        assert finding.metadata["downgrade_reason"] == "no_secret_context"
+
     @pytest.mark.parametrize(
         "source",
         [

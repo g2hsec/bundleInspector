@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -245,8 +246,8 @@ def _rich_report() -> Report:
     )
 
 
-def _write_dashboard(path: Path, report: Report) -> Path:
-    path.write_text(DashboardReporter().generate(report), encoding="utf-8")
+def _write_dashboard(path: Path, report: Report, *, locale: str = "en") -> Path:
+    path.write_text(DashboardReporter(locale=locale).generate(report), encoding="utf-8")
     return path
 
 
@@ -293,6 +294,12 @@ def test_file_dashboard_live_interactions_accessibility_and_offline_contract(
     first_party = page.get_by_test_id("first-party-toggle")
     expect(first_party).to_have_attribute("aria-pressed", "true")
     expect(page.locator("nav[aria-label] button[aria-current='page']")).to_have_count(1)
+    expect(page.locator(".bi-nav[data-section='overview'] .bi-nav-count")).to_have_text("9")
+    expect(page.locator(".bi-nav[data-section='findings'] .bi-nav-count")).to_have_text("8")
+    expect(page.locator(".bi-meta > div", has_text="Raw detector inventory")).to_contain_text("9")
+    expect(page.locator(".bi-kpi", has_text="Review needed")).to_contain_text("7")
+    expect(page.locator(".bi-kpi", has_text="Confirmed")).to_contain_text("1")
+    expect(page.locator(".bi-kpi", has_text="Demoted, not dropped")).to_contain_text("1")
 
     page.get_by_role("button", name="Findings", exact=True).click()
     expect(page.get_by_test_id("result-count")).to_have_attribute("aria-live", "polite")
@@ -374,6 +381,199 @@ def test_file_dashboard_live_interactions_accessibility_and_offline_contract(
     assert errors == []
     assert requests == [artifact.as_uri()]
     page.close()
+
+
+def test_file_dashboard_locale_switch_preserves_live_state(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    artifact = _write_dashboard(tmp_path / "locale-state-dashboard.html", _rich_report())
+    page = browser.new_page(viewport={"width": 760, "height": 900})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+
+    locale = page.get_by_test_id("locale-selector")
+    expect(locale).to_have_value("en")
+    expect(page.locator("html")).to_have_attribute("lang", "en")
+    page.get_by_role("button", name="Findings", exact=True).click()
+    page.get_by_test_id("global-search").fill("target.example")
+    facet = page.locator(".bi-facet-chip").first
+    facet.click()
+    expect(facet).to_have_attribute("aria-pressed", "true")
+    expect(page.locator(".bi-vt-x")).to_be_visible()
+    page.locator(".bi-vt-x").evaluate("node => { node.scrollLeft = node.scrollWidth; }")
+    assert page.locator(".bi-vt-x").evaluate("node => node.scrollLeft") > 0
+
+    locale.focus()
+    locale.select_option("ko")
+
+    expect(page.locator("html")).to_have_attribute("lang", "ko")
+    assert page.title() == "BundleInspector 대시보드"
+    expect(locale).to_be_focused()
+    expect(page.get_by_test_id("global-search")).to_have_value("target.example")
+    expect(facet).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("nav button[aria-current='page']")).to_have_attribute(
+        "data-section", "findings"
+    )
+    assert page.locator(".bi-vt-x").evaluate("node => node.scrollLeft") > 0
+    expect(page.get_by_role("columnheader", name="심각도")).to_be_visible()
+    expect(page.locator("nav[aria-label='보고서 섹션']")).to_be_visible()
+
+    page.get_by_test_id("global-search").fill("")
+    facet.click()
+    row = page.locator(".bi-vt-row").first
+    row.click()
+    close = page.get_by_role("button", name="세부 정보 닫기")
+    expect(close).to_be_focused()
+    page.evaluate("window.BI.i18n.setLocale('en')")
+    expect(page.get_by_role("dialog")).to_be_visible()
+    close = page.get_by_role("button", name="Close details")
+    expect(close).to_be_focused()
+    expect(locale).to_have_value("en")
+    close.click()
+
+    locale.select_option("ko")
+    page.get_by_role("button", name="상관관계 및 그래프", exact=True).click()
+    expect(page.get_by_test_id("graph-first-party-toggle")).to_have_text("자사 항목만")
+    expect(page.locator("canvas[role='application']")).to_have_attribute(
+        "aria-label", re.compile("대화형 발견 항목 그래프")
+    )
+
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+    page.close()
+
+
+def test_file_dashboard_builtin_explanations_and_search_aliases_are_bilingual(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    report = _rich_report()
+    assert report.completeness is not None
+    report.completeness.issues.append(
+        CompletenessIssue(
+            code="rule_analysis_incomplete",
+            stage="rules",
+            message="Known issue raw fallback must not be displayed.",
+            retryable=True,
+            affected_count=1,
+        )
+    )
+    artifact = _write_dashboard(tmp_path / "builtin-i18n-dashboard.html", report)
+    page = browser.new_page(viewport={"width": 900, "height": 900})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+
+    custom_issue = "One optional runtime path was unavailable."
+    expect(
+        page.get_by_text("Rule analysis did not complete for one or more assets.", exact=True)
+    ).to_have_count(1)
+    expect(page.get_by_text(custom_issue, exact=True)).to_have_count(1)
+
+    page.get_by_role("button", name="Findings", exact=True).click()
+    search = page.get_by_test_id("global-search")
+    rows = page.locator(".bi-vt-row")
+    english_title = "Confirmed source-to-sink data flow"
+    korean_title = "확인된 소스-싱크 데이터 흐름"
+
+    for query in ("taint_flow", english_title, korean_title):
+        search.fill(query)
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text("Confirmed vendor taint")
+        expect(rows.first).to_contain_text(english_title)
+
+    rows.first.click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog.locator(".bi-dr-title")).to_have_text("Confirmed vendor taint")
+
+    def explanation_body(heading: str):
+        heading_node = dialog.locator(".bi-dr-h").filter(
+            has_text=re.compile(rf"^{re.escape(heading)}$")
+        )
+        return heading_node.locator("xpath=..").locator(".bi-dr-p")
+
+    english_bodies = {
+        heading: explanation_body(heading).inner_text()
+        for heading in ("Why it matters", "Impact", "Fix")
+    }
+    expect(dialog.locator(".bi-flow-pill.bi-flow-source")).to_contain_text("URL / location")
+
+    page.evaluate("window.BI.i18n.setLocale('ko')")
+    expect(page.get_by_test_id("locale-selector")).to_have_value("ko")
+    expect(dialog.locator(".bi-dr-title")).to_have_text("Confirmed vendor taint")
+    korean_bodies = {
+        "중요한 이유": "공격자가 영향을 줄 수 있는 값이 인코딩이나 정제 없이 위험한 DOM 싱크에 "
+        "도달한 것으로 확인되었습니다.",
+        "영향": "값에 HTML 또는 JavaScript가 포함되면 피해자의 브라우저에서 실행되어 DOM XSS나 "
+        "저장형 XSS로 이어질 수 있습니다.",
+        "해결 방법": "소스의 신뢰 경계를 확인하고 싱크 문맥에 맞게 값을 인코딩하거나 정제한 뒤 "
+        "사용하세요.",
+    }
+    for (english_heading, english_body), (korean_heading, korean_body) in zip(
+        english_bodies.items(), korean_bodies.items(), strict=True
+    ):
+        localized = explanation_body(korean_heading)
+        expect(localized).to_have_text(korean_body)
+        assert localized.inner_text() != english_body, english_heading
+    expect(dialog.locator(".bi-flow-pill.bi-flow-source")).to_contain_text("URL / 위치")
+
+    page.get_by_role("button", name="세부 정보 닫기").click()
+    for query in ("taint_flow", english_title, korean_title):
+        search.fill(query)
+        expect(rows).to_have_count(1)
+        expect(rows.first).to_contain_text("Confirmed vendor taint")
+        expect(rows.first).to_contain_text(korean_title)
+
+    page.get_by_role("button", name="개요", exact=True).click()
+    expect(
+        page.get_by_text("하나 이상의 자산에서 규칙 분석이 완료되지 않았습니다.", exact=True)
+    ).to_have_count(1)
+    expect(page.get_by_text(custom_issue, exact=True)).to_have_count(1)
+
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+    page.close()
+
+
+def test_file_dashboard_blocked_storage_falls_back_to_english(
+    browser: Browser,
+    tmp_path: Path,
+) -> None:
+    artifact = _write_dashboard(
+        tmp_path / "blocked-storage-dashboard.html",
+        _rich_report(),
+        locale="auto",
+    )
+    context = browser.new_context(locale="fr-FR")
+    page = context.new_page()
+    page.add_init_script(
+        """
+        for (const method of ["getItem", "setItem"]) {
+          Object.defineProperty(Storage.prototype, method, {
+            configurable: true,
+            value() { throw new DOMException("blocked", "SecurityError"); },
+          });
+        }
+        """
+    )
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+
+    locale = page.get_by_test_id("locale-selector")
+    expect(locale).to_have_value("auto")
+    expect(page.locator("html")).to_have_attribute("lang", "en")
+    locale.select_option("ko")
+    expect(page.locator("html")).to_have_attribute("lang", "ko")
+    expect(page.get_by_role("button", name="발견 항목", exact=True)).to_be_visible()
+
+    page.reload(wait_until="load")
+    expect(page.get_by_test_id("locale-selector")).to_have_value("auto")
+    expect(page.locator("html")).to_have_attribute("lang", "en")
+    expect(page.get_by_role("button", name="Findings", exact=True)).to_be_visible()
+
+    assert errors == []
+    assert requests == [artifact.as_uri(), artifact.as_uri()]
+    context.close()
 
 
 def test_file_graph_click_opens_exact_same_url_content_variant(

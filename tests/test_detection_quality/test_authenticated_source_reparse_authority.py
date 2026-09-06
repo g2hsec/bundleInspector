@@ -875,6 +875,48 @@ def test_authenticated_reparse_is_context_memoized_and_raw_free(
     assert source not in cached
 
 
+def test_public_static_analysis_cache_hit_revalidates_without_duplicate_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = f'fetch(atob("{_ENCODED}"));'
+    ir, context = _build(source)
+    original_snapshot = public_config_module._authenticated_reparse_fast_snapshot
+    original_stream = public_config_module._authenticated_reparse_validated_stream_fingerprint
+    snapshot_calls = 0
+    stream_calls = 0
+
+    def counting_snapshot(*args: Any, **kwargs: Any) -> Any:
+        nonlocal snapshot_calls
+        snapshot_calls += 1
+        return original_snapshot(*args, **kwargs)
+
+    def counting_stream(*args: Any, **kwargs: Any) -> Any:
+        nonlocal stream_calls
+        stream_calls += 1
+        return original_stream(*args, **kwargs)
+
+    monkeypatch.setattr(
+        public_config_module,
+        "_authenticated_reparse_fast_snapshot",
+        counting_snapshot,
+    )
+    monkeypatch.setattr(
+        public_config_module,
+        "_authenticated_reparse_validated_stream_fingerprint",
+        counting_stream,
+    )
+
+    first = public_static_analysis(ir, context)
+    first_snapshot_calls = snapshot_calls
+    first_stream_calls = stream_calls
+    second = public_static_analysis(ir, context)
+
+    assert second is first
+    assert first_snapshot_calls > 0
+    assert snapshot_calls == first_snapshot_calls
+    assert stream_calls == first_stream_calls + 1
+
+
 def test_authenticated_reparse_is_bounded_per_ir_across_contexts_and_raw_free(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

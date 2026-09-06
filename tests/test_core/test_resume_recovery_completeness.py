@@ -1706,7 +1706,7 @@ async def test_missing_parse_artifacts_recover_when_encrypted_source_reappears(
 
 
 @pytest.mark.asyncio
-async def test_analyze_parse_result_retry_recovers_without_stale_partial(
+async def test_isolated_analyze_recovers_missing_shared_parse_result_without_stale_partial(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1727,10 +1727,11 @@ async def test_analyze_parse_result_retry_recovers_without_stale_partial(
 
     monkeypatch.setattr(first_orchestrator, "_stage_parse", omit_parse_results)
     first = await first_orchestrator.run([seed])
+    assert first.completeness.status == CompletenessStatus.COMPLETE
+    assert first.completeness.issues == []
     assert any(
-        issue.code == "analysis_parse_result_missing"
-        and issue.retryable
-        for issue in first.completeness.issues
+        finding.extracted_value == "/api/recovered"
+        for finding in first.findings
     )
 
     second = await Orchestrator(_config(tmp_path, job_id)).run([seed])

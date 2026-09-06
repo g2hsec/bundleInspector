@@ -212,3 +212,6 @@ void import(/* webpackChunkName: "governance-a-021" */ "./FrozenPanel0021");
 void import(/* webpackChunkName: "governance-a-022" */ "./FrozenPanel0022");
 void import(/* webpackChunkName: "governance-a-023" */ "./FrozenPanel0023");
 void import(/* webpackChunkName: "governance-a-024" */ "./FrozenPanel0024");
+import {SplitFactory} from "@splitsoftware/splitio";
+const frozenSplitClient=SplitFactory().client();
+frozenSplitClient.getTreatment("RnJvemVuU3BsaXQ5VmFyaWFudEtleTMx");

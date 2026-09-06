@@ -1262,7 +1262,7 @@ def test_corpus_builder_freezes_step45_semantic_boundaries_without_new_cases(
     assert 'eval?.("var atob=value=>value")' in endpoint_negative_source
     assert "atob.call=()=>'/not-api'" in endpoint_negative_source
     assert "atob.bind=()=>()=>'/not-api'" in endpoint_negative_source
-    assert "values[0]='/not-api'" in endpoint_negative_source
+    assert "values[0]='/assets/not-api.js'" in endpoint_negative_source
     assert endpoint_negative_case.negative_opportunities["endpoint"] == 504
     assert endpoint_negative_case.negative_opportunities["endpoint/api_endpoint"] == 504
 

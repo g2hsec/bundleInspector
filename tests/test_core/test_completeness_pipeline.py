@@ -139,13 +139,13 @@ async def test_discovered_sourcemap_failure_is_promoted_to_completeness(
 def _slow_only_in_child(payload):
     if multiprocessing.current_process().name != "MainProcess":
         time.sleep(10)
-    return payload[0], True, [], None, None, [], []
+    return payload[0], True, [], None, None, [], [], {}, ()
 
 
 def _hang_first_analysis_only_in_child(payload):
     if multiprocessing.current_process().name != "MainProcess" and payload[0] == 0:
         time.sleep(10)
-    return payload[0], True, [], None, "test", [], []
+    return payload[0], True, [], None, "test", [], [], {}, ()
 
 
 def _hang_first_parse_only_in_child(payload):

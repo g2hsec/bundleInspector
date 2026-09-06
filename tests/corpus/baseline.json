@@ -1,16 +1,16 @@
 {
   "canonicalizer_version": 2,
   "case_count": 53,
-  "corpus_fingerprint": "92169693a8ecdfaba420f2c5862183df40b68d974c17adac0b6ea10abe350f14",
+  "corpus_fingerprint": "bae85387600aeaac23aab72b511c91221131dbe96cf09768477147940f4ed019",
   "gate_profile_fingerprint": "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a",
   "graph_observations": {
     "modern-tsx-multidetector-positive": {
-      "cluster_count": 0,
-      "edge_count": 3,
+      "cluster_count": 1,
+      "edge_count": 45,
       "edge_types": {
-        "same_file": 3
+        "same_file": 45
       },
-      "semantic_sha256": "86c8073dd1d06d66bdb9f291d8ee85bcf6f09cfa766df85339807600d5b75b25"
+      "semantic_sha256": "fb8c9723a1bb77bbd6fa8490e2836c09027fabedbf3c0afc2674f0879a285957"
     }
   },
   "invariants": {
@@ -21,7 +21,7 @@
     "invariance_failure_count": 0,
     "parser_failure_count": 0
   },
-  "label_count": 2765,
+  "label_count": 2793,
   "metrics": {
     "config": {
       "f1": 1.0,
@@ -235,17 +235,17 @@
     },
     "contract/method": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9851014695686875,
+      "f1_wilson_lower": 0.9854402759980766,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 0,
       "positive_case_count": 7,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9851014695686875,
+      "precision_wilson_lower": 0.9854402759980766,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9851014695686875,
+      "recall_wilson_lower": 0.9854402759980766,
       "tn": 0,
-      "tp": 254
+      "tp": 260
     },
     "contract/query_params": {
       "f1": 1.0,
@@ -291,45 +291,45 @@
     },
     "endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9924357124571619,
+      "f1_wilson_lower": 0.9927634536510613,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 4,
+      "negative_case_count": 6,
       "positive_case_count": 11,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9924357124571619,
+      "precision_wilson_lower": 0.9927634536510613,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9924357124571619,
-      "tn": 1250,
-      "tp": 504
+      "recall_wilson_lower": 0.9927634536510613,
+      "tn": 1259,
+      "tp": 527
     },
     "endpoint/api_endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9753502126471107,
+      "f1_wilson_lower": 0.9762640620723141,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 1,
-      "positive_case_count": 4,
+      "negative_case_count": 2,
+      "positive_case_count": 5,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9753502126471107,
+      "precision_wilson_lower": 0.9762640620723141,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9753502126471107,
-      "tn": 500,
-      "tp": 152
+      "recall_wilson_lower": 0.9762640620723141,
+      "tn": 505,
+      "tp": 158
     },
     "endpoint/client_route": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9750297556319234,
+      "f1_wilson_lower": 0.9775144812786577,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 3,
-      "positive_case_count": 2,
+      "negative_case_count": 4,
+      "positive_case_count": 3,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9750297556319234,
+      "precision_wilson_lower": 0.9775144812786577,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9750297556319234,
-      "tn": 1000,
-      "tp": 150
+      "recall_wilson_lower": 0.9775144812786577,
+      "tn": 1013,
+      "tp": 167
     },
     "endpoint/webpack_named_chunk": {
       "f1": 1.0,
@@ -347,45 +347,45 @@
     },
     "flag": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9299533801014684,
-      "fn": 0,
-      "fp": 0,
-      "negative_case_count": 2,
-      "positive_case_count": 3,
-      "precision": 1.0,
-      "precision_wilson_lower": 0.9299533801014686,
-      "recall": 1.0,
-      "recall_wilson_lower": 0.9299533801014686,
-      "tn": 500,
-      "tp": 51
-    },
-    "location": {
-      "f1": 1.0,
-      "f1_wilson_lower": 0.9986126114919087,
-      "fn": 0,
-      "fp": 0,
-      "negative_case_count": 0,
-      "positive_case_count": 34,
-      "precision": 1.0,
-      "precision_wilson_lower": 0.9986126114919087,
-      "recall": 1.0,
-      "recall_wilson_lower": 0.9986126114919087,
-      "tn": 0,
-      "tp": 2765
-    },
-    "secret": {
-      "f1": 1.0,
-      "f1_wilson_lower": 0.9873570287754537,
+      "f1_wilson_lower": 0.9335864119091037,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 4,
       "positive_case_count": 4,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9873570287754537,
+      "precision_wilson_lower": 0.9335864119091036,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9873570287754537,
-      "tn": 626,
-      "tp": 300
+      "recall_wilson_lower": 0.9335864119091036,
+      "tn": 506,
+      "tp": 54
+    },
+    "location": {
+      "f1": 1.0,
+      "f1_wilson_lower": 0.998626501045106,
+      "fn": 0,
+      "fp": 0,
+      "negative_case_count": 0,
+      "positive_case_count": 35,
+      "precision": 1.0,
+      "precision_wilson_lower": 0.998626501045106,
+      "recall": 1.0,
+      "recall_wilson_lower": 0.998626501045106,
+      "tn": 0,
+      "tp": 2793
+    },
+    "secret": {
+      "f1": 1.0,
+      "f1_wilson_lower": 0.9873985026985662,
+      "fn": 0,
+      "fp": 0,
+      "negative_case_count": 7,
+      "positive_case_count": 5,
+      "precision": 1.0,
+      "precision_wilson_lower": 0.9873985026985662,
+      "recall": 1.0,
+      "recall_wilson_lower": 0.9873985026985662,
+      "tn": 635,
+      "tp": 301
     },
     "secret/aws_access_key": {
       "f1": 1.0,
@@ -403,45 +403,45 @@
     },
     "secret/potential_secret": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9750297556319234,
+      "f1_wilson_lower": 0.9751910189302562,
       "fn": 0,
       "fp": 0,
-      "negative_case_count": 4,
-      "positive_case_count": 2,
+      "negative_case_count": 7,
+      "positive_case_count": 3,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9750297556319234,
+      "precision_wilson_lower": 0.9751910189302562,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9750297556319234,
-      "tn": 626,
-      "tp": 150
+      "recall_wilson_lower": 0.9751910189302562,
+      "tn": 635,
+      "tp": 151
     },
     "sink": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.996835287843582,
+      "f1_wilson_lower": 0.9968378928848681,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 2,
       "positive_case_count": 12,
       "precision": 1.0,
-      "precision_wilson_lower": 0.996835287843582,
+      "precision_wilson_lower": 0.9968378928848681,
       "recall": 1.0,
-      "recall_wilson_lower": 0.996835287843582,
+      "recall_wilson_lower": 0.9968378928848681,
       "tn": 600,
-      "tp": 1210
+      "tp": 1211
     },
     "sink/dom_html_sink": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9957825165032914,
+      "f1_wilson_lower": 0.995787141740997,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 2,
       "positive_case_count": 12,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9957825165032914,
+      "precision_wilson_lower": 0.995787141740997,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9957825165032914,
+      "recall_wilson_lower": 0.995787141740997,
       "tn": 600,
-      "tp": 907
+      "tp": 908
     },
     "sink/taint_flow@confirmed": {
       "f1": 1.0,
@@ -454,7 +454,7 @@
       "precision_wilson_lower": 0.9787578642323219,
       "recall": 1.0,
       "recall_wilson_lower": 0.9787578642323219,
-      "tn": 604,
+      "tn": 605,
       "tp": 177
     },
     "sink/taint_flow@probable": {
@@ -468,7 +468,7 @@
       "precision_wilson_lower": 0.9704142355178014,
       "recall": 1.0,
       "recall_wilson_lower": 0.9704142355178014,
-      "tn": 604,
+      "tn": 605,
       "tp": 126
     },
     "upload": {
@@ -486,7 +486,7 @@
       "tp": 50
     }
   },
-  "prediction_count": 2765,
+  "prediction_count": 2793,
   "profile": "bundleinspector-detection-release-v1",
   "required_gate_keys": [
     "config",

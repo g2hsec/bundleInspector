@@ -86,6 +86,7 @@ function paintFrozen123(){governancePane.innerHTML=window.location.hash;}
 function paintFrozen124(){governancePane.innerHTML=window.location.hash;}
 function paintFrozen125(){governancePane.innerHTML=window.location.hash;}
 function paintFrozen126(){governancePane.innerHTML=window.location.hash;}
+(function(location){governancePane.innerHTML=location.hash;})({hash:"safe"});
 const helpTexta000="review guidance item 000";
 const helpTexta001="review guidance item 001";
 const helpTexta002="review guidance item 002";

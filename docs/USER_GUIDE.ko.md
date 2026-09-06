@@ -233,6 +233,7 @@ bundleInspector [scan | analyze | convert | version]
 | `--no-headless` | 헤드리스 on | 헤드리스 브라우저 수집기 비활성화 |
 | `-o, --output PATH` | `bundleInspector_report.<ext>` | 리포트 경로 |
 | `-f, --format {json,html,sarif}` | `html` | 리포트 형식; `html`은 대시보드를 렌더링 |
+| `--locale {en,ko,auto}` | `en` | 대시보드 locale; `auto`는 브라우저 언어를 해석 |
 | `-w, --wordlist {all,endpoints,paths,params,domains,dirs}` | — | 퍼징 워드리스트 추가 생성 |
 | `--api-map` | off | `api_map.json` + `api_map.txt` 추가 생성 |
 | `--headers-file PATH` | — | `Name: Value` 텍스트 또는 JSON 파일에서 헤더 로드 |
@@ -261,6 +262,7 @@ bundleInspector [scan | analyze | convert | version]
 | `--include-json` | off | `.json` 파일도 분석 |
 | `-o, --output PATH` | `bundleInspector_local_report.<ext>` | 리포트 경로 |
 | `-f, --format {json,html,sarif}` | `html` | 리포트 형식; `html`은 대시보드를 렌더링 |
+| `--locale {en,ko,auto}` | `en` | 대시보드 locale; `auto`는 브라우저 언어를 해석 |
 | `-w, --wordlist {…}` / `--api-map` | — | `scan`과 동일 |
 | `--rules-file PATH` | — | 커스텀 룰 |
 | `--job-id ID` / `--resume` | — | 캐시 / 재개 |
@@ -270,6 +272,8 @@ bundleInspector [scan | analyze | convert | version]
 
 > ⚠️ **`-r`은 명령마다 다릅니다:** `scan`에서는 `--rate-limit`, `analyze`에서는 `--recursive`입니다.
 
+`scan`과 `analyze`의 대시보드 locale 우선순위는 명시적 CLI > `output.locale` > `en`입니다.
+
 ### `convert <report>`
 
 기존 리포트를 형식 간 변환합니다. 입력은 BundleInspector JSON 리포트 또는 (JSON을 내장한) BundleInspector HTML 리포트입니다.
@@ -278,6 +282,7 @@ bundleInspector [scan | analyze | convert | version]
 |---|---|---|
 | `-f, --format {json,html}` | `html` | 대상 형식(여기선 SARIF 없음) |
 | `-o, --output PATH` | `report.<format>` | 출력 경로 |
+| `--locale {en,ko,auto}` | embedded report locale, 없으면 `en` | 대시보드 locale; 우선순위는 명시적 CLI > embedded report locale > `en` |
 
 ### `version`
 
@@ -312,6 +317,7 @@ rules:
   dormant_endpoint_detection_enabled: true
 output:
   format: html
+  locale: en                         # en | ko | auto
 ```
 
 ### 설정 레퍼런스
@@ -391,6 +397,7 @@ transport-controlled header 거부)
 | 필드 | 기본값 | 용도 |
 |---|---|---|
 | `format` | `html` | `json` \| `html` \| `sarif`; HTML 단일 파일 dashboard가 기본 |
+| `locale` | `en` | `en` \| `ko` \| `auto`; `auto`는 `navigator.languages`를 en/ko로 해석하고 그 외에는 en |
 | `output_file` / `output_dir` | `null` | 명시 파일 / 기본 디렉터리 |
 | `min_severity` | `info` | rendered report copy의 최소 심각도 |
 | `min_risk_tier` | `P3` | rendered report copy의 최소 위험 등급 |
@@ -638,6 +645,20 @@ telemetry일 뿐 truncation이나 자동 server fallback이 아닙니다. 매우
 브라우저 용량으로 별도 평가해야 합니다. 자동 UI 회귀 gate는 Chromium이며
 Firefox/WebKit은 지속 검증 대상이 아닙니다.
 
+상단 selector는 영어, 한국어, Auto를 완전히 offline으로 전환합니다. 선택은 report ID별
+localStorage key에 저장되므로 서로 다른 report가 선호 언어를 공유하지 않습니다. `auto`는
+`navigator.languages`를 en/ko로 해석하고 그 외에는 en으로 fallback합니다. Storage가 거부돼도
+dashboard와 현재 page의 선택은 동작하지만, 다음에 열 때는 artifact에 내장된 locale로
+fallback합니다. Application UI, built-in finding/issue 설명, ARIA text는 번역하지만 raw machine
+value, rule ID, evidence, code, URL, JSON, SARIF semantics는 번역하지 않습니다.
+
+finding row 하나는 occurrence 하나이지 취약점 수가 아닙니다. Secret unique-value group은 같은
+report 안의 exact equality에만 report-local opaque ordinal ID를 사용합니다. 이는 raw-value hash가
+아니며 report 사이에서 비교할 수 없고 canonical report를 바꾸지 않습니다. Config 형태 경로는
+이제 Flag가 아니라 Endpoint로 분류됩니다. 저장 report와 static HTML은 migration하지 않고
+`convert`는 다시 render만 하므로 현재 탐지/category semantics가 필요하면 fresh `scan` 또는
+`analyze`를 실행하십시오.
+
 모든 dashboard에는 additive `dashboard_binding`이 있는 canonical sanitized-report JSON island와
 동일한 binding을 가진 derived view-model JSON island가 있습니다. Browser는 render 전에 unkeyed
 SHA-256 material을 재계산하여 binding 누락, mixed pair, report/job/revision/projection/finding-count/
@@ -718,6 +739,10 @@ report page의 shared header는 completeness issue를 최대 100개 반복하지
 유지합니다. Privileged `get_completeness`는 100-item page limit을 permanent loss로 취급하지
 않고 모든 sanitized issue를 exact total과 signed continuation으로 page합니다.
 
+`partial`, `failed`, `cancelled` 실행은 finding 또는 false negative가 없음을 입증하지 못합니다.
+Detector나 classification이 업그레이드된 뒤에는 fresh `scan` 또는 `analyze`만 현재 code와 rule을
+평가하며, 저장 artifact를 다시 열거나 convert하는 것으로는 갱신되지 않습니다.
+
 ---
 
 ## 성능
@@ -789,7 +814,7 @@ lifetime high-water 관측값이므로 뒤 row와 같은 detection 값은 scenar
 - public labeled corpus는 53 case와 2,765 label/prediction에서 31개 release gate를 모두
   통과하며 labeled FP/FN, parser, completeness, invariance, graph, regression failure list가
   비어 있습니다.
-- repository-visible frozen governance artifact도 13 case와 2,744 label/prediction에서 같은
+- repository-visible frozen governance artifact도 13 case와 2,772 label/prediction에서 같은
   31-key profile을 통과합니다.
 - 이 완벽한 in-corpus 관측은 일반적인 100% 정확도 주장이 아닙니다. frozen case는 공개되어
   있고 하나의 vendor-family identity를 공유하며 unseen external independent sample이 아닙니다.

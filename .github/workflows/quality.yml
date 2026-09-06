@@ -295,8 +295,133 @@ jobs:
           python -m pytest -q -p no:cacheprovider --tb=short
           tests/test_reporter/test_dashboard_ui.py
 
+  branch-coverage-plan:
+    name: Plan complete branch-coverage shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install project and coverage dependencies
+        run: |
+          python -m pip install --upgrade "pip==26.1.2"
+          python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"
+          python -m pip check
+      - name: Collect and plan every branch-coverage test
+        run: >-
+          python -m pytest --collect-only -q -p no:cacheprovider
+          -p scripts.branch_coverage
+          --branch-coverage-plan-dir="${RUNNER_TEMP}/branch-coverage-plan"
+          --branch-coverage-shard-count=12
+      - name: Upload authenticated branch-coverage plan
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: branch-coverage-plan
+          path: ${{ runner.temp }}/branch-coverage-plan
+          if-no-files-found: error
+          retention-days: 1
+
+  branch-coverage:
+    name: Branch coverage (shard ${{ matrix.shard }})
+    needs: branch-coverage-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install project and coverage dependencies
+        run: |
+          python -m pip install --upgrade "pip==26.1.2"
+          python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"
+          python -m pip check
+      - name: Download authenticated branch-coverage plan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: branch-coverage-plan
+          path: ${{ runner.temp }}/branch-coverage-plan
+      - name: Run exact branch-coverage shard
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/branch-coverage-result/.coverage.${{ matrix.shard }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/branch-coverage-result"
+          python -m pytest -q -p no:cacheprovider --tb=short \
+            -p scripts.branch_coverage \
+            --branch-coverage-plan-dir="${RUNNER_TEMP}/branch-coverage-plan" \
+            --branch-coverage-manifest="${RUNNER_TEMP}/branch-coverage-plan/shard-${{ matrix.shard }}.json" \
+            --branch-coverage-ledger="${RUNNER_TEMP}/branch-coverage-result/ledger-${{ matrix.shard }}.json" \
+            --branch-coverage-shard-count=12 \
+            --branch-coverage-shard-index=${{ matrix.shard }} \
+            --cov=bundleInspector --cov-branch --cov-report=
+          python scripts/branch_coverage.py finalize-shard \
+            --plan-dir "${RUNNER_TEMP}/branch-coverage-plan" \
+            --manifest "${RUNNER_TEMP}/branch-coverage-plan/shard-${{ matrix.shard }}.json" \
+            --ledger "${RUNNER_TEMP}/branch-coverage-result/ledger-${{ matrix.shard }}.json" \
+            --coverage-file "${COVERAGE_FILE}" \
+            --receipt "${RUNNER_TEMP}/branch-coverage-result/receipt-${{ matrix.shard }}.json" \
+            --shard-count 12 \
+            --shard-index ${{ matrix.shard }}
+      - name: Upload exact branch-coverage shard
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: branch-coverage-shard-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/branch-coverage-result/.coverage.${{ matrix.shard }}
+            ${{ runner.temp }}/branch-coverage-result/receipt-${{ matrix.shard }}.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  branch-coverage-report:
+    name: Combined branch coverage
+    needs: [branch-coverage-plan, branch-coverage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install coverage reporter
+        run: |
+          python -m pip install --upgrade "pip==26.1.2"
+          python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev]"
+          python -m pip check
+      - name: Download authenticated branch-coverage plan
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: branch-coverage-plan
+          path: ${{ runner.temp }}/branch-coverage-plan
+      - name: Download every branch-coverage shard
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: branch-coverage-shard-*
+          path: ${{ runner.temp }}/branch-coverage-results
+          merge-multiple: true
+      - name: Validate, combine, and enforce aggregate branch coverage
+        env:
+          COVERAGE_FILE: ${{ runner.temp }}/branch-coverage-combined/.coverage
+        run: |
+          python scripts/branch_coverage.py validate-results \
+            --plan-dir "${RUNNER_TEMP}/branch-coverage-plan" \
+            --results-dir "${RUNNER_TEMP}/branch-coverage-results" \
+            --shard-count 12
+          mkdir -p "${RUNNER_TEMP}/branch-coverage-combined"
+          python -m coverage combine --keep "${RUNNER_TEMP}/branch-coverage-results"
+          python -m coverage report --show-missing --fail-under=80
+
   quality:
-    name: Static, metrics, coverage, package
+    name: Static, metrics, package
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -318,11 +443,6 @@ jobs:
         run: >-
           python scripts/run_detection_metrics.py --corpus tests/corpus
           --fail-on-regression
-      - name: Branch coverage
-        run: >-
-          python -m pytest -q -p no:cacheprovider --tb=short
-          --cov=bundleInspector --cov-branch --cov-report=term-missing
-          --cov-fail-under=80
       - name: Build wheel and source distribution
         run: python -m build
       - name: Verify distribution metadata and exact contents

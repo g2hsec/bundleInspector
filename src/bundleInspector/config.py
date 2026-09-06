@@ -10,7 +10,7 @@ import math
 import re
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -452,10 +452,31 @@ class RuleConfig(StrictConfigModel):
 # Output Configuration
 # =============================================================================
 
+
+def normalize_output_locale(value: object) -> str:
+    """Normalize supported dashboard locale tags to the stored artifact locale."""
+    if not isinstance(value, str):
+        raise ValueError("output.locale must be a string")
+    normalized = value.strip().lower().replace("_", "-")
+    if normalized == "auto":
+        return normalized
+    primary = normalized.split("-", 1)[0]
+    if primary in {"en", "ko"}:
+        return primary
+    raise ValueError("output.locale must resolve to en, ko, or auto")
+
+
+
 class OutputConfig(StrictConfigModel):
     """Output configuration."""
     # Format. Default is the self-contained enterprise dashboard (rendered by the ``html`` format).
     format: OutputFormat = OutputFormat.HTML
+    locale: Literal["en", "ko", "auto"] = "en"
+
+    @field_validator("locale", mode="before")
+    @classmethod
+    def _validate_locale(cls, value: object) -> str:
+        return normalize_output_locale(value)
 
     # Files
     output_file: Path | None = None

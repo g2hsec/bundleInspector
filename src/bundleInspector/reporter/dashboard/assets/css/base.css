@@ -100,6 +100,11 @@ a { color: var(--accent); }
 .bi-global-search { min-width: 180px; width: min(320px, 28vw); border: 1px solid var(--border-strong);
   background: var(--bg); color: var(--text); border-radius: var(--radius-ctrl); padding: 6px 10px; font: inherit; }
 .bi-global-search:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bi-locale-select {
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+  border-radius: var(--radius-ctrl); padding: 5px 8px; font: inherit; font-size: 12.5px;
+}
+.bi-locale-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .bi-spacer { flex: 1; }
 .bi-btn {
   border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);

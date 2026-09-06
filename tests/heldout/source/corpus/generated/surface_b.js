@@ -111,7 +111,7 @@ const governanceService021="https://review-021.governance.internal/ready";
 const governanceService022="https://review-022.governance.internal/ready";
 const governanceService023="https://review-023.governance.internal/ready";
 const governanceService024="https://review-024.governance.internal/ready";
-import LDClient from "launchdarkly-js-client-sdk";
+import * as LDClient from "launchdarkly-js-client-sdk";
 const governanceFlags=LDClient.initialize("synthetic-governance");
 governanceFlags.variation("frozen-review-000",false);
 governanceFlags.variation("frozen-review-001",false);
@@ -213,6 +213,7 @@ void import(/* webpackChunkName: 'governance-b-021' */ './FrozenPanel1021');
 void import(/* webpackChunkName: 'governance-b-022' */ './FrozenPanel1022');
 void import(/* webpackChunkName: 'governance-b-023' */ './FrozenPanel1023');
 void import(/* webpackChunkName: 'governance-b-024' */ './FrozenPanel1024');
+governanceFlags.variation("RnJvemVuTEQ5VmFyaWFudEtleTI5",false);
 function frozenOauth000(){return Object.seal({clientId:"8500000000100-heldout100client.apps.googleusercontent.com"});}
 function frozenStripe000(){return Object.seal({publishable:"pk_live_090000000000000000000000"});}
 function frozenTwilioKey000(){return Object.seal({sid:"SK08000000000000000000000000000064"});}

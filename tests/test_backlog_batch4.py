@@ -297,6 +297,7 @@ def _dl(url: str):
     f = Finding(
         rule_id="endpoint-detector",
         category=Category.ENDPOINT,
+        value_type="api_path",
         severity=Severity.INFO,
         confidence=Confidence.HIGH,
         title="e",
@@ -449,14 +450,13 @@ def test_dqd05_sdk_import_does_not_flag_generic_methods():
     )
 
 
-def test_dqd05_config_endpoint_requires_absolute_path():
-    # an absolute config path is a config_endpoint; a relative route / require / asset path is not
-    assert any(vt == "config_endpoint" for vt, _, _ in _flag_results('fetch("/api/flags");'))
-    assert all(
-        vt != "config_endpoint"
-        for vt, _, _ in _flag_results('const routes=[{path:"dashboard/settings"}];')
-    )
-    assert all(vt != "config_endpoint" for vt, _, _ in _flag_results('var a=require("./config");'))
+def test_dqd05_flag_detector_does_not_own_config_endpoints():
+    for source in (
+        'fetch("/api/flags");',
+        'const routes=[{path:"dashboard/settings"}];',
+        'var a=require("./config");',
+    ):
+        assert all(vt != "config_endpoint" for vt, _, _ in _flag_results(source))
 
 
 def test_dqd02_var_form_allowlist_and_no_object_fp():
@@ -675,6 +675,7 @@ def test_dqh05_r4_bled_mechanism_not_trusted_on_mutation_endpoint():
         return Finding(
             rule_id="endpoint-detector",
             category=Category.ENDPOINT,
+            value_type="api_path",
             severity=Severity.INFO,
             confidence=Confidence.HIGH,
             title="e",

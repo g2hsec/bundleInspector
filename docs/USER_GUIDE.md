@@ -237,6 +237,7 @@ Crawl and analyze one or more live target URLs (at least one URL required).
 | `--no-headless` | headless on | Disable the headless browser collector |
 | `-o, --output PATH` | `bundleInspector_report.<ext>` | Report output path |
 | `-f, --format {json,html,sarif}` | `html` | Report format; `html` renders the self-contained dashboard |
+| `--locale {en,ko,auto}` | `en` | Dashboard locale; `auto` resolves the browser language |
 | `-w, --wordlist {all,endpoints,paths,params,domains,dirs}` | — | Also emit fuzzing wordlists |
 | `--api-map` | off | Also emit `api_map.json` + `api_map.txt` |
 | `--headers-file PATH` | — | Load headers from a `Name: Value` text or JSON file |
@@ -265,6 +266,7 @@ Analyze local files, directories, or glob patterns (at least one path required).
 | `--include-json` | off | Also analyze `.json` files |
 | `-o, --output PATH` | `bundleInspector_local_report.<ext>` | Report output path |
 | `-f, --format {json,html,sarif}` | `html` | Report format; `html` renders the self-contained dashboard |
+| `--locale {en,ko,auto}` | `en` | Dashboard locale; `auto` resolves the browser language |
 | `-w, --wordlist {…}` / `--api-map` | — | Same as `scan` |
 | `--rules-file PATH` | — | Custom rules |
 | `--job-id ID` / `--resume` | — | Cache / resume |
@@ -274,6 +276,8 @@ Analyze local files, directories, or glob patterns (at least one path required).
 
 > ⚠️ **`-r` differs per command:** in `scan` it is `--rate-limit`; in `analyze` it is `--recursive`.
 
+For `scan` and `analyze`, dashboard-locale precedence is explicit CLI > `output.locale` > `en`.
+
 ### `convert <report>`
 
 Convert an existing report between formats. Input is a BundleInspector JSON report, or a BundleInspector-generated HTML report (which embeds its JSON).
@@ -282,6 +286,7 @@ Convert an existing report between formats. Input is a BundleInspector JSON repo
 |---|---|---|
 | `-f, --format {json,html}` | `html` | Target format (no SARIF here) |
 | `-o, --output PATH` | `report.<format>` | Output path |
+| `--locale {en,ko,auto}` | embedded report locale, else `en` | Dashboard locale; precedence is explicit CLI > embedded report locale > `en` |
 
 ### `version`
 
@@ -316,6 +321,7 @@ rules:
   dormant_endpoint_detection_enabled: true
 output:
   format: html
+  locale: en                         # en | ko | auto
 ```
 
 ### Config reference
@@ -395,6 +401,7 @@ transport-controlled headers are rejected)
 | Field | Default | Purpose |
 |---|---|---|
 | `format` | `html` | `json` \| `html` \| `sarif`; HTML is the self-contained dashboard default |
+| `locale` | `en` | `en` \| `ko` \| `auto`; `auto` resolves `navigator.languages` to en/ko, otherwise en |
 | `output_file` / `output_dir` | `null` | Explicit file / default dir |
 | `min_severity` | `info` | Minimum severity in the rendered report copy |
 | `min_risk_tier` | `P3` | Minimum risk tier in the rendered report copy |
@@ -648,6 +655,20 @@ not truncation or an automatic server fallback; very large real reports should b
 local browser capacity. The enforced UI regression lane is Chromium; Firefox/WebKit are not
 continuously tested.
 
+The top-bar selector switches English, Korean, or Auto entirely offline. Its choice is persisted in
+localStorage under a report-ID-specific key, so reports do not share a preference. `auto` resolves
+`navigator.languages` to en/ko and otherwise falls back to en. If storage is denied, the dashboard
+keeps working and the current-page choice still applies, but the next open falls back to the locale
+embedded in that artifact. Application UI, built-in finding/issue explanations, and ARIA text are
+translated; raw machine values, rule IDs, evidence, code, URLs, JSON, and SARIF semantics are not.
+
+A finding row represents an occurrence, not a vulnerability count. Secret unique-value groups use
+report-local opaque ordinal IDs for exact equality within that report; they are not raw-value hashes,
+cannot be compared across reports, and do not change the canonical report. Config-shaped paths are
+now classified as Endpoint rather than Flag. Saved reports and static HTML are not migrated, and
+`convert` only re-renders them; run a fresh `scan` or `analyze` for the current detection/category
+semantics.
+
 Every dashboard contains two JSON islands: the canonical sanitized report plus additive
 `dashboard_binding`, and the derived view model carrying the identical binding. The browser
 recomputes the unkeyed SHA-256 material before rendering and detects a missing binding, a mixed pair,
@@ -735,6 +756,10 @@ header while retaining the exact issue count. Privileged `get_completeness` page
 issue with an exact total and signed continuation rather than treating the 100-item page limit as
 permanent loss.
 
+A `partial`, `failed`, or `cancelled` run cannot establish the absence of findings or false negatives.
+After detector or classification upgrades, only a fresh `scan` or `analyze` evaluates the current
+code and rules; reopening or converting a saved artifact does not.
+
 ---
 
 ## Performance
@@ -808,7 +833,7 @@ other hardware.
   labels/predictions, with labeled FP/FN, parser, completeness, invariance, graph, and regression
   failure lists empty.
 - The repository-visible frozen governance artifact passes the same 31-key profile over 13 cases
-  and 2,744 labels/predictions.
+  and 2,772 labels/predictions.
 - Those perfect in-corpus observations are not a general 100% accuracy claim. The frozen cases are
   visible, share one vendor-family identity, and are not unseen external independent samples.
 - Exact import-edge precision, original source-map column accuracy, injected-cap attribution, and

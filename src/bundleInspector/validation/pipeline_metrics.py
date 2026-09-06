@@ -64,25 +64,25 @@ PIPELINE_PROFILE = "bundleinspector-operational-pipeline-v1"
 PIPELINE_RESULT_SCHEMA_VERSION = 1
 PIPELINE_CANONICALIZER_VERSION = 2
 
-EXPECTED_CORPUS_FINGERPRINT = "92169693a8ecdfaba420f2c5862183df40b68d974c17adac0b6ea10abe350f14"
+EXPECTED_CORPUS_FINGERPRINT = "bae85387600aeaac23aab72b511c91221131dbe96cf09768477147940f4ed019"
 EXPECTED_CASE_COUNT = 53
-EXPECTED_LABEL_COUNT = 2_765
-EXPECTED_ALL_FINDING_COUNT = 3_148
-EXPECTED_UNADJUDICATED_COUNT = 383
-EXPECTED_SHARD_BYTES = (117_505, 117_481, 117_490, 117_474)
-EXPECTED_SHARD_FINDINGS = (1_228, 780, 537, 603)
-EXPECTED_SHARD_ADJUDICATED = (953, 780, 454, 578)
-EXPECTED_SHARD_UNADJUDICATED = (275, 0, 83, 25)
-EXPECTED_CAP_AFFECTED = (201_850, 57_025, 42_878, 58_150)
-EXPECTED_CAP_PASSES = (7, 8, 6, 6)
-EXPECTED_REMOTE_CAP_AFFECTED = (201_854, 57_029, 42_882, 58_152)
+EXPECTED_LABEL_COUNT = 2_793
+EXPECTED_ALL_FINDING_COUNT = 3_180
+EXPECTED_UNADJUDICATED_COUNT = 387
+EXPECTED_SHARD_BYTES = (118_220, 118_239, 118_232, 118_350)
+EXPECTED_SHARD_FINDINGS = (1_332, 541, 542, 765)
+EXPECTED_SHARD_ADJUDICATED = (1_032, 541, 455, 765)
+EXPECTED_SHARD_UNADJUDICATED = (300, 0, 87, 0)
+EXPECTED_CAP_AFFECTED = (206_775, 26_936, 42_878, 84_831)
+EXPECTED_CAP_PASSES = (8, 7, 6, 6)
+EXPECTED_REMOTE_CAP_AFFECTED = (206_779, 26_938, 42_882, 84_833)
 EXPECTED_REMOTE_RUNTIME_CAP_PASSES = (1, 1, 1, 1)
 EXPECTED_REMOTE_REQUEST_COUNT = 350
 EXPECTED_SUPPORT_MODULE_REQUEST_COUNT = 100
 EXPECTED_STATIC_DISCOVERY_COUNT = 98
 EXPECTED_MANIFEST_DISCOVERY_COUNT = 16
 EXPECTED_MANIFEST_ONLY_DISCOVERY_COUNT = 8
-EXPECTED_DIRECT_SEMANTIC_SHA256 = "e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717"
+EXPECTED_DIRECT_SEMANTIC_SHA256 = "184d97934ec885df73cba74ff66a6fd42b68cca97c88f96737eea1a7aed0fc9b"
 EXPECTED_GATE_PROFILE_FINGERPRINT = (
     "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a"
 )
@@ -98,6 +98,24 @@ EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
             "declaration_name": "AppNavigation",
             "mutation_kind": "computed_member_assignment",
             "line": 502,
+        },
+    ),
+    "flow-probable-positive": (
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 64,
+        },
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 32,
         },
     ),
 }
@@ -117,11 +135,14 @@ MAX_REMOTE_REQUESTS_PER_SHARD = 64
 MAX_FAILURES = 256
 MAX_FAILURE_MESSAGE_CHARS = 192
 MAX_FAILURE_OUTPUT_BYTES = 64 * 1024
-MAX_ELAPSED_SECONDS = 300.0
+MAX_ELAPSED_SECONDS: float | None = None
 MAX_SIGNATURE_IJSON_DEPTH = 32
 MAX_SIGNATURE_IJSON_NODES = 4_096
 MAX_SIGNATURE_IJSON_BYTES = 65_536
 MAX_IJSON_INTEGER = (1 << 53) - 1
+
+_REMOTE_FIXTURE_ASSET_PREFIX = "/fixtures/assets"
+_ANALYSIS_ISSUE_AGGREGATION = "code-stage-message-first-details-v1"
 
 _LANE_DERIVED_METADATA_KEYS = frozenset(
     {
@@ -138,6 +159,7 @@ _LANE_DERIVED_METADATA_KEYS = frozenset(
         "export_scopes",
         "exports",
         "fp_reason",
+        "fp_reason_code",
         "import_bindings",
         "imports",
         "initiator",
@@ -377,6 +399,8 @@ def _profile_payload() -> dict[str, Any]:
         "signature_projection": "detector-semantics-v2/strict-ijson",
         "signature_excluded_metadata_keys": sorted(_LANE_DERIVED_METADATA_KEYS),
         "remote_fixture": "real-threading-http-server/exact-ephemeral-loopback-origin",
+        "remote_fixture_asset_prefix": _REMOTE_FIXTURE_ASSET_PREFIX,
+        "analysis_issue_aggregation": _ANALYSIS_ISSUE_AGGREGATION,
         "local_entrypoint": "bundleInspector.cli._run_local_analysis",
         "remote_entrypoint": "bundleInspector.core.orchestrator.BundleInspector.scan",
     }
@@ -384,7 +408,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "9e573782a3903fa7b3d8c629ab7cb04a7f39dc603622f35ef16a10f2df4216b0"
+    "4010c4ceac095c9d3e1e7db108eda434481c3884931273242877f8af3003bc11"
 )
 
 
@@ -871,21 +895,38 @@ def _expected_cap_issue(shard_index: int, *, remote: bool) -> dict[str, Any]:
 
 def _expected_analysis_issues(shard: PipelineShard) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
+    issues_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     for case in shard.cases:
-        for event in EXPECTED_CASE_ANALYSIS_INCOMPLETE.get(case.case_id, ()):
-            details = dict(event)
+        events = [dict(event) for event in EXPECTED_CASE_ANALYSIS_INCOMPLETE.get(case.case_id, ())]
+        events.sort(
+            key=lambda event: json.dumps(
+                event,
+                sort_keys=True,
+                default=str,
+                separators=(",", ":"),
+            )
+        )
+        for details in events:
             component = str(details["component"])
             reason = str(details["reason"])
-            issues.append(
-                {
-                    "code": "rule_analysis_incomplete",
-                    "stage": "analyze",
-                    "message": (f"Rule analysis was incomplete ({component}: {reason})"),
-                    "retryable": False,
-                    "affected_count": 1,
-                    "details": details,
-                }
-            )
+            code = "rule_analysis_incomplete"
+            stage = "analyze"
+            message = f"Rule analysis was incomplete ({component}: {reason})"
+            key = (code, stage, message)
+            existing = issues_by_key.get(key)
+            if existing is not None:
+                existing["affected_count"] = int(existing["affected_count"]) + 1
+                continue
+            issue = {
+                "code": code,
+                "stage": stage,
+                "message": message,
+                "retryable": False,
+                "affected_count": 1,
+                "details": details,
+            }
+            issues.append(issue)
+            issues_by_key[key] = issue
     return issues
 
 
@@ -1330,7 +1371,8 @@ class _FixtureHTTPServer:
         static_cases = [case for case in ordered if case is not self.manifest_only]
         self.manifest_duplicate = min(static_cases, key=lambda case: case.case_id)
         self.asset_paths = {
-            f"/assets/{case.case_id}{case.asset.suffix}": case for case in shard.cases
+            f"{_REMOTE_FIXTURE_ASSET_PREFIX}/{case.case_id}{case.asset.suffix}": case
+            for case in shard.cases
         }
         static_paths = [
             path for path, case in self.asset_paths.items() if case is not self.manifest_only
@@ -1845,7 +1887,7 @@ async def _run_pipeline_corpus(
                 )
 
     duration = time.perf_counter() - started
-    if duration > MAX_ELAPSED_SECONDS:
+    if MAX_ELAPSED_SECONDS is not None and duration > MAX_ELAPSED_SECONDS:
         failures.add(f"elapsed-time budget exceeded ({duration:.3f} > {MAX_ELAPSED_SECONDS})")
     expected_persisted = SHARD_COUNT * REPEAT_COUNT * 2
     if remote_request_count != EXPECTED_REMOTE_REQUEST_COUNT:
@@ -1912,7 +1954,7 @@ async def run_pipeline_corpus(
     corpus_root: Path,
     work_root: Path,
 ) -> PipelineValidationResult:
-    """Run the frozen operational profile under one absolute elapsed-time budget."""
+    """Run the frozen operational profile without a repository-imposed elapsed cutoff."""
     if PIPELINE_PROFILE_FINGERPRINT != EXPECTED_PIPELINE_PROFILE_FINGERPRINT:
         raise PipelineCorpusError(
             "operational profile fingerprint differs from its literal trust anchor"
@@ -1920,6 +1962,8 @@ async def run_pipeline_corpus(
     resolved_corpus = corpus_root.resolve()
     resolved_work = work_root.resolve()
     resolved_work.mkdir(parents=True, exist_ok=True)
+    if MAX_ELAPSED_SECONDS is None:
+        return await _run_pipeline_corpus(resolved_corpus, resolved_work)
     try:
         return await asyncio.wait_for(
             _run_pipeline_corpus(resolved_corpus, resolved_work),

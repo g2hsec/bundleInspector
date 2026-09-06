@@ -343,6 +343,26 @@ async def test_persisted_authority_is_raw_free_authenticated_and_restart_stable(
     assert snapshot is not None
     assert snapshot[0].source_redaction_authority == reloaded.source_redaction_authority
 
+    authenticated = await FindingStore(job_path).get_authenticated_decoded_report_snapshot(
+        _REPORT_ID,
+        expected_job_id=_JOB_ID,
+    )
+    assert authenticated is not None
+    assert authenticated.report.source_redaction_authority == reloaded.source_redaction_authority
+    assert authenticated.report_revision == authenticated.head.content_sha256
+    assert authenticated.issuance_revision == authenticated.head.sequence == 1
+    assert validate_source_redaction_authority(
+        authenticated.report,
+        authenticated.report_head_key,
+    )
+    assert authenticated.report_head_key not in repr(authenticated).encode("utf-8")
+
+    with pytest.raises(ReportHeadIntegrityError):
+        await FindingStore(job_path).get_authenticated_decoded_report_snapshot(
+            _REPORT_ID,
+            expected_job_id="different-authority-job",
+        )
+
     # An idempotent re-store sees only canonical masks; it must retain the authenticated authority.
     await FindingStore(job_path).store_report(reloaded)
     restarted = await FindingStore(job_path).get_report(_REPORT_ID)

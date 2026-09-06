@@ -14,16 +14,16 @@ under `tests/heldout/source`.
 | Corpus | Cases | Labels / predictions | Release gates | Current result |
 |---|---:|---:|---:|---|
 | Public training/calibration + validation | 53 (40 + 13) | 2,765 / 2,765 | 31 | PASS, 31/31 |
-| Frozen governance | 13 | 2,744 / 2,744 | 31 | PASS, 31/31 |
+| Frozen governance | 13 | 2,772 / 2,772 | 31 | PASS, 31/31 |
 
 The public result also has zero parser, completeness, invariance, graph, and regression failures.
 The current public corpus fingerprint is
 `92169693a8ecdfaba420f2c5862183df40b68d974c17adac0b6ea10abe350f14`, and its gate-profile
 fingerprint is `c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a`. The frozen source
-corpus fingerprint is `bc4eb8112715b8d8ce3f56795826b0ea6d3f0fe14ea60ffc4dcf5583d27f2f9f`, and its gate-profile
+corpus fingerprint is `b754e00592c80f78e298e0a3de9efd9832d1c7634a150c80ece9ce29b252538d`, and its gate-profile
 fingerprint is `5d09d19f42d9c4417e7ac424cd7e5d69c55bec8b9efd6216258eb05f576644ff`. The committed
 `frozen-governance.zip` SHA-256 is
-`f00deabe085fe97ecb71f4785ecf8f7086d6228867b333493403acdd27b5ef3b`.
+`30f98f3b1dd608734c4c62278e09fd2aeb29d92141f55dc55f2c7bc20812ae9b`.
 
 The baselines publish 33 metric rows but enforce 31 release gates. Those 31 gates include the
 parent `config` category and all 11 canonical public-configuration subtypes below. Both committed

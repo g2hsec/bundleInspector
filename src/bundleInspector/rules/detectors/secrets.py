@@ -7,6 +7,7 @@ Detects hardcoded secrets, API keys, tokens, and credentials.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import re
 from bisect import bisect_right
@@ -19,12 +20,14 @@ from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.detectors.flags import match_feature_flag_key
 from bundleInspector.rules.detectors.public_config import (
     PublicConfigurationMatch,
+    PublicStaticAnalysis,
     decoded_source_provenance_payload,
     iter_public_configuration_matches,
     public_static_analysis,
     residuals_after_spans,
     source_bound_ir_view,
 )
+from bundleInspector.rules.semantic_evidence import SafeStringRole, collect_safe_string_roles
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -122,6 +125,13 @@ class SecretDetector(BaseRule):
     description = "Detects hardcoded secrets, API keys, and credentials"
     category = Category.SECRET
     severity = Severity.HIGH
+    _SAFE_ROLE_COUNTER_KEYS = {
+        SafeStringRole.HTTP_TARGET_PATH: "safe_http_target_path",
+        SafeStringRole.QUERY_PARAMETER_NAME: "safe_query_parameter_name",
+        SafeStringRole.ENUM_OR_STATUS_VALUE: "safe_enum_or_status_value",
+        SafeStringRole.CRYPTO_ALPHABET: "safe_crypto_alphabet",
+        SafeStringRole.BABEL_INSTANCE_FIELD_NAME: "safe_babel_field_name",
+    }
     _MAX_PROVIDER_CANDIDATES = 4096
     _MAX_RESIDUAL_CANDIDATES = 4096
     _MAX_QUERY_FIELD_CANDIDATES = 4096
@@ -464,12 +474,69 @@ class SecretDetector(BaseRule):
         re.IGNORECASE,
     )
 
-    # Secret-related vocabulary; used to gate context-less entropy hits down to LOW.
-    _SECRET_CONTEXT_LINE = re.compile(
-        r"secret|token|key|password|passwd|pwd|auth|credential|apikey|bearer|"
-        r"private|access[_-]?token|client[_-]?secret",
+    # Complete identifiers considered by the bounded entropy-context fallback. Their semantic
+    # meaning is delegated to the same exact-slot classifier used for AST property names.
+    _SECRET_CONTEXT_IDENTIFIER = re.compile(r"[A-Za-z][A-Za-z0-9_-]*")
+    _SECRET_CONTEXT_RADIUS = 64
+    _SAFE_ROLE_CONTEXT_RADIUS = 160
+    _CSS_PAINT_PROPERTY_NAMES = frozenset({"fill", "stroke"})
+    _ICON_PROPERTY_NAMES = frozenset({"data-icon", "glyph", "icon", "icon-name", "icon_name"})
+    _ALPHABET_PROPERTY_NAMES = frozenset(
+        {"alphabet", "alphabet_chars", "characters", "character_set", "charset"}
+    )
+    _REGEX_PROPERTY_NAMES = frozenset({"pattern", "regex", "regexp"})
+    _JSON_ENUM_PROPERTY_NAMES = frozenset(
+        {"action", "event", "kind", "mode", "name", "state", "status", "type", "value"}
+    )
+    _CSS_PAINT = re.compile(
+        r"^(?:"
+        r"#[0-9a-f]{3,4}|#[0-9a-f]{6}|#[0-9a-f]{8}|"
+        r"var\(\s*--[A-Za-z_][A-Za-z0-9_-]*\s*\)|"
+        r"url\(\s*#[A-Za-z_][A-Za-z0-9_.:-]*\s*\)|"
+        r"(?:rgb|rgba|hsl|hsla)\(\s*[0-9.,%/+\s-]+\)"
+        r")$",
         re.IGNORECASE,
     )
+    _MIME_TYPE = re.compile(
+        r"^(?:application|audio|font|image|message|model|multipart|text|video)/"
+        r"[A-Za-z0-9!#$&^_.+-]+"
+        r"(?:\s*;\s*[A-Za-z0-9!#$&^_.+-]+="
+        r"(?:[A-Za-z0-9!#$&^_.+-]+|\"[^\"\r\n]*\"))*$",
+        re.IGNORECASE,
+    )
+    _ICON_ATTRIBUTE_PREFIX = re.compile(
+        r"\b(?:data-icon|icon|icon-name)\s*=\s*[\"']?\s*$",
+        re.IGNORECASE,
+    )
+    _REGEXP_CALL_PREFIX = re.compile(r"(?:\bnew\s+)?\bRegExp\s*\(\s*[\"']?\s*$")
+    _TELEMETRY_LABEL_CALLS = frozenset(
+        {
+            "analytics.capture",
+            "analytics.track",
+            "emitTelemetry",
+            "globalThis.analytics.capture",
+            "globalThis.analytics.track",
+            "logEvent",
+            "metrics.record",
+            "telemetry.emit",
+            "telemetry.record",
+            "telemetry.track",
+            "trackEvent",
+            "window.analytics.capture",
+            "window.analytics.track",
+        }
+    )
+    _PUBLIC_CATALOG_PREFIX = re.compile(
+        r"\b(?:[A-Za-z_$][A-Za-z0-9_$]*?)?"
+        r"(?:action|event|kind|mode|role|state|status|type|variant)s?\b\s*=\s*\{",
+        re.IGNORECASE,
+    )
+    _PUBLIC_ENUM_VALUE = re.compile(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){2,}$")
+    _PUBLIC_SEPARATED_LABEL = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:[_.:-][A-Za-z0-9]+){1,}$")
+    _REGEX_META = re.compile(r"[\[\](){}^$*+?|\\]")
+    _MAX_SAFE_JSON_LENGTH = 4096
+    _MAX_SAFE_JSON_DEPTH = 8
+    _MAX_SAFE_JSON_NODES = 256
     _ENCRYPTION_KEY_PROPERTY_NAME = re.compile(
         r"^(?:(?:en|de)crypt(?:ion)?)[_-]?key$",
         re.IGNORECASE,
@@ -526,6 +593,22 @@ class SecretDetector(BaseRule):
             for candidate in static_analysis.atob_candidates
         )
         classified_atob_source_signatures: set[tuple[str, frozenset[tuple[int, int, str]]]] = set()
+        evaluated_public_role_signatures: set[tuple[str, frozenset[tuple[int, int, str]]]] = set()
+        # Atob sources remain raw until the bounded aggregate pass proves their typed consumer.
+        proven_public_role_signatures: set[
+            tuple[str, frozenset[tuple[int, int, str]]]
+        ] = set()
+        proven_safe_role_signatures: dict[
+            tuple[str, frozenset[tuple[int, int, str]]],
+            SafeStringRole,
+        ] = {}
+        counted_safe_role_signatures: set[
+            tuple[str, frozenset[tuple[int, int, str]]]
+        ] = set()
+        safe_string_roles = collect_safe_string_roles(ir, context)
+        suppression_counts = dict.fromkeys(self._SAFE_ROLE_COUNTER_KEYS.values(), 0)
+        context.metadata["secret_suppression_counts"] = suppression_counts
+        telemetry_label_literal_keys = self._telemetry_label_literal_keys(ir)
         direct_static_candidates = {
             key: candidate
             for candidate in static_analysis.candidates
@@ -879,6 +962,23 @@ class SecretDetector(BaseRule):
                     source_value_is_plaintext=secret_candidate.static_transform is None,
                 ):
                     continue
+                if source_signature not in evaluated_public_role_signatures:
+                    evaluated_public_role_signatures.add(source_signature)
+                    if not provider_candidates:
+                        safe_role = self._candidate_safe_string_role(
+                            secret_candidate,
+                            safe_string_roles=safe_string_roles,
+                        )
+                        if safe_role is not None:
+                            proven_safe_role_signatures[source_signature] = safe_role
+                            proven_public_role_signatures.add(source_signature)
+                        elif self._candidate_has_proven_public_role(
+                            secret_candidate,
+                            value=analysis_value,
+                            source_content=context.source_content or "",
+                            telemetry_label_literal_keys=telemetry_label_literal_keys,
+                        ):
+                            proven_public_role_signatures.add(source_signature)
                 entropy_candidates.append((residual, secret_candidate, offset, False))
 
         # Scan source content for assignment context, but emit only exact residual candidates.
@@ -1071,6 +1171,41 @@ class SecretDetector(BaseRule):
                 continue
             if not self._looks_like_secret(value) or not self._is_high_quality_random(value):
                 continue
+            if not exact_secret_context and source_signature in proven_public_role_signatures:
+                should_suppress = True
+                canary_request = context.secret_suppression_canary
+                if canary_request is not None:
+                    from bundleInspector.core.secret_suppression_canary import (
+                        evaluate_secret_suppression_canary,
+                        record_secret_suppression_canary_decision,
+                    )
+
+                    canary_decision = evaluate_secret_suppression_canary(
+                        canary_request,
+                        candidate_value=reported_value,
+                        file_hash=entropy_candidate.source_file_hash or context.file_hash,
+                        source_start=entropy_candidate.source_start,
+                        source_end=entropy_candidate.source_end,
+                        report_id=context.canary_report_id,
+                        report_revision=context.canary_report_revision,
+                    )
+                    if not canary_decision.use_legacy:
+                        record_secret_suppression_canary_decision(
+                            context.metadata,
+                            request=canary_request,
+                            decision=canary_decision,
+                        )
+                        should_suppress = canary_decision.production_suppression
+                if should_suppress:
+                    safe_role = proven_safe_role_signatures.get(source_signature)
+                    if (
+                        safe_role is not None
+                        and source_signature not in counted_safe_role_signatures
+                    ):
+                        counter_key = self._SAFE_ROLE_COUNTER_KEYS[safe_role]
+                        suppression_counts[counter_key] += 1
+                        counted_safe_role_signatures.add(source_signature)
+                    continue
 
             entropy = self._calculate_entropy(value)
             normalized = self._calculate_normalized_entropy(value)
@@ -1092,8 +1227,9 @@ class SecretDetector(BaseRule):
             }
             # Context gate: demote (never drop) high-entropy blobs on lines without secret
             # vocabulary, so real credential-context secrets rank above bland random strings.
-            if not exact_secret_context and not self._line_has_secret_context(
-                self._source_line(context.source_content or "", entropy_candidate.line)
+            if not exact_secret_context and not self._candidate_has_secret_context(
+                entropy_candidate,
+                source_content=context.source_content or "",
             ):
                 confidence = Confidence.LOW
                 tags.append("entropy-no-context")
@@ -1496,9 +1632,379 @@ class SecretDetector(BaseRule):
             return ""
         return lines[index]
 
-    def _line_has_secret_context(self, line_text: str) -> bool:
-        """True when the finding's line carries secret-related vocabulary (assignment context)."""
-        return bool(line_text and self._SECRET_CONTEXT_LINE.search(line_text))
+    def _authenticated_atob_public_role_signatures(
+        self,
+        analysis: PublicStaticAnalysis,
+        *,
+        context: AnalysisContext,
+        ir_file_hash: str,
+    ) -> frozenset[tuple[str, frozenset[tuple[int, int, str]]]]:
+        """Return exact encoded occurrences whose authenticated result is public."""
+        source_content = context.source_content
+        if (
+            not analysis.source_binding_valid
+            or not source_content
+            or context.file_hash != ir_file_hash
+        ):
+            return frozenset()
+
+        ambiguous_ranges = {
+            *analysis.blocked_atob_expression_ranges,
+            *analysis._uncertain_atob_expression_ranges,
+            *analysis._no_normal_completion_expression_ranges,
+        }
+        ambiguous_ranges.update(
+            expression_range
+            for candidate in analysis._degraded_atob_candidates
+            for expression_range in candidate.result_expression_ranges
+        )
+
+        occurrence_by_candidate: dict[
+            int,
+            tuple[str, str, frozenset[tuple[int, int, str]]],
+        ] = {}
+        occurrences_by_result_range: dict[
+            tuple[int, int],
+            set[tuple[str, str, frozenset[tuple[int, int, str]]]],
+        ] = {}
+        exact_ranges_by_candidate: dict[int, frozenset[tuple[int, int]]] = {}
+
+        for candidate in analysis.atob_candidates:
+            if (
+                candidate.source_file_hash != ir_file_hash
+                or candidate.decoded_source_spans is None
+                or not candidate.decoded_source_spans
+                or not candidate.literal_keys
+                or not candidate.result_expression_ranges
+                or not (0 <= candidate.source_start < candidate.source_end <= len(source_content))
+            ):
+                continue
+            result_ranges = frozenset(candidate.result_expression_ranges)
+            if candidate.expression_range in result_ranges or any(
+                type(start) is not int
+                or type(end) is not int
+                or start < 0
+                or start >= end
+                or expression_range in ambiguous_ranges
+                for expression_range in result_ranges
+                for start, end in (expression_range,)
+            ):
+                continue
+
+            occurrence = (
+                candidate.decoded_value,
+                candidate.encoded_value,
+                candidate.literal_keys,
+            )
+            candidate_key = id(candidate)
+            occurrence_by_candidate[candidate_key] = occurrence
+            exact_ranges_by_candidate[candidate_key] = result_ranges
+            for expression_range in result_ranges:
+                occurrences_by_result_range.setdefault(expression_range, set()).add(occurrence)
+
+        proven: set[tuple[str, frozenset[tuple[int, int, str]]]] = set()
+        for candidate in analysis.atob_candidates:
+            candidate_key = id(candidate)
+            candidate_occurrence = occurrence_by_candidate.get(candidate_key)
+            candidate_result_ranges = exact_ranges_by_candidate.get(candidate_key)
+            if candidate_occurrence is None or candidate_result_ranges is None:
+                continue
+            if any(
+                occurrences_by_result_range.get(expression_range) != {candidate_occurrence}
+                for expression_range in candidate_result_ranges
+            ):
+                continue
+            if tuple(self._provider_candidates(candidate.decoded_value, context=context)):
+                continue
+            if not self._is_excluded(
+                candidate.decoded_value,
+                source_value_is_plaintext=False,
+            ):
+                continue
+            proven.add((candidate.encoded_value, candidate.literal_keys))
+        return frozenset(proven)
+
+    @classmethod
+    def _telemetry_label_literal_keys(
+        cls,
+        ir: IntermediateRepresentation,
+    ) -> frozenset[tuple[int, int, str]]:
+        """Return exact first-argument literals for closed telemetry API paths."""
+        keys: set[tuple[int, int, str]] = set()
+        for call in ir.function_calls:
+            if call.full_name not in cls._TELEMETRY_LABEL_CALLS or not call.arguments:
+                continue
+            argument = call.arguments[0]
+            if not isinstance(argument, dict) or argument.get("type") != "Literal":
+                continue
+            value = argument.get("value")
+            location = argument.get("loc")
+            if not isinstance(value, str) or not isinstance(location, dict):
+                continue
+            start = location.get("start")
+            if not isinstance(start, dict):
+                continue
+            line = start.get("line")
+            column = start.get("column")
+            if type(line) is int and line > 0 and type(column) is int and column >= 0:
+                keys.add((line, column, value))
+        return frozenset(keys)
+
+    @classmethod
+    def _candidate_safe_string_role(
+        cls,
+        candidate: _SecretStringCandidate,
+        *,
+        safe_string_roles: dict[tuple[int, int, str], SafeStringRole],
+    ) -> SafeStringRole | None:
+        """Return an exact AST-proven role; composed/transformed/credential slots fail closed."""
+        if (
+            candidate.composed
+            or candidate.static_transform is not None
+            or len(candidate.literal_keys) != 1
+            or (
+                candidate.property_name is not None
+                and cls._is_secret_property_name(candidate.property_name)
+            )
+        ):
+            return None
+        return safe_string_roles.get(next(iter(candidate.literal_keys)))
+
+    def _candidate_has_proven_public_role(
+        self,
+        candidate: _SecretStringCandidate,
+        *,
+        value: str,
+        source_content: str,
+        telemetry_label_literal_keys: frozenset[tuple[int, int, str]],
+    ) -> bool:
+        """Return whether exact role plus value grammar proves a candidate public."""
+        if candidate.static_transform is not None or not value:
+            return False
+
+        property_name = candidate.property_name
+        if property_name is not None and self._is_secret_property_name(property_name):
+            return False
+        normalized_property = property_name.casefold() if property_name is not None else None
+
+        if normalized_property in self._CSS_PAINT_PROPERTY_NAMES and self._is_css_paint(value):
+            return True
+        if self._is_mime_type(value):
+            return True
+        if normalized_property in self._ICON_PROPERTY_NAMES and self._is_public_identifier_label(
+            value
+        ):
+            return True
+        if (
+            candidate.literal_keys & telemetry_label_literal_keys
+            and self._is_public_identifier_label(value)
+        ):
+            return True
+        if normalized_property in self._ALPHABET_PROPERTY_NAMES and self._is_runtime_alphabet(
+            value
+        ):
+            return True
+
+        prefix = self._candidate_source_prefix(
+            candidate,
+            source_content,
+            radius=self._SAFE_ROLE_CONTEXT_RADIUS,
+        )
+        if self._ICON_ATTRIBUTE_PREFIX.search(
+            prefix
+        ) is not None and self._is_public_identifier_label(value):
+            return True
+        if (
+            normalized_property in self._REGEX_PROPERTY_NAMES
+            or self._REGEXP_CALL_PREFIX.search(prefix) is not None
+        ) and self._is_regexp_grammar(value):
+            return True
+        if (
+            self._PUBLIC_ENUM_VALUE.fullmatch(value) is not None
+            and self._PUBLIC_CATALOG_PREFIX.search(prefix) is not None
+        ):
+            return True
+        return self._is_safe_json_document(value)
+
+    @staticmethod
+    def _candidate_source_prefix(
+        candidate: _SecretStringCandidate,
+        source_content: str,
+        *,
+        radius: int,
+    ) -> str:
+        source_start = candidate.source_start
+        if (
+            not source_content
+            or type(source_start) is not int
+            or not (0 <= source_start <= len(source_content))
+        ):
+            return ""
+        return source_content[max(0, source_start - radius) : source_start]
+
+    @classmethod
+    def _is_css_paint(cls, value: str) -> bool:
+        return cls._CSS_PAINT.fullmatch(value.strip()) is not None
+
+    @classmethod
+    def _is_mime_type(cls, value: str) -> bool:
+        return len(value) <= 255 and cls._MIME_TYPE.fullmatch(value.strip()) is not None
+
+    @classmethod
+    def _is_public_identifier_label(cls, value: str) -> bool:
+        if not (3 <= len(value) <= 128):
+            return False
+        if cls._PUBLIC_SEPARATED_LABEL.fullmatch(value) is not None:
+            parts = re.split(r"[_.:-]+", value)
+        else:
+            separated = cls._SEMANTIC_NAME_BOUNDARY.sub(" ", value)
+            parts = re.findall(r"[A-Za-z]+\d*", separated)
+        semantic_parts = [
+            part
+            for part in parts
+            if re.fullmatch(r"(?:[A-Z]?[a-z]{2,}|[A-Z]{2,})(?:\d+)?", part) is not None
+        ]
+        return len(semantic_parts) >= 2
+
+    @classmethod
+    def _is_runtime_alphabet(cls, value: str) -> bool:
+        if not (32 <= len(value) <= 128) or any(character.isspace() for character in value):
+            return False
+        if len(set(value)) < len(value) - 2:
+            return False
+
+        long_runs = 0
+        run_length = 1
+        for previous, current in zip(value, value[1:], strict=False):
+            if ord(current) == ord(previous) + 1:
+                run_length += 1
+                continue
+            if run_length >= 8:
+                long_runs += 1
+            run_length = 1
+        if run_length >= 8:
+            long_runs += 1
+        return long_runs >= 2
+
+    @classmethod
+    def _is_regexp_grammar(cls, value: str) -> bool:
+        if not (1 <= len(value) <= 512) or cls._REGEX_META.search(value) is None:
+            return False
+        try:
+            re.compile(value)
+        except re.error:
+            return False
+        return True
+
+    def _is_safe_json_document(self, value: str) -> bool:
+        if (
+            not (2 <= len(value) <= self._MAX_SAFE_JSON_LENGTH)
+            or value[0] not in "[{"
+            or value[-1] not in "]}"
+        ):
+            return False
+        try:
+            document = json.loads(value)
+        except (json.JSONDecodeError, RecursionError):
+            return False
+        if not isinstance(document, (dict, list)):
+            return False
+
+        nodes = 0
+        saw_leaf = False
+
+        def visit(node: object, *, depth: int, role: str | None = None) -> bool:
+            nonlocal nodes, saw_leaf
+            nodes += 1
+            if depth > self._MAX_SAFE_JSON_DEPTH or nodes > self._MAX_SAFE_JSON_NODES:
+                return False
+            if isinstance(node, dict):
+                for key, child in node.items():
+                    if not isinstance(key, str) or self._is_secret_property_name(key):
+                        return False
+                    if self._looks_like_secret(key) and self._is_high_quality_random(key):
+                        return False
+                    if not visit(child, depth=depth + 1, role=key.casefold()):
+                        return False
+                return True
+            if isinstance(node, list):
+                return all(visit(child, depth=depth + 1) for child in node)
+            if node is None or isinstance(node, (bool, int)):
+                saw_leaf = True
+                return True
+            if isinstance(node, float):
+                saw_leaf = True
+                return math.isfinite(node)
+            if not isinstance(node, str):
+                return False
+
+            saw_leaf = True
+            if role in self._CSS_PAINT_PROPERTY_NAMES and self._is_css_paint(node):
+                return True
+            if self._is_mime_type(node):
+                return True
+            if role in self._JSON_ENUM_PROPERTY_NAMES and self._is_public_identifier_label(node):
+                return True
+            return not (self._looks_like_secret(node) and self._is_high_quality_random(node))
+
+        return visit(document, depth=0) and saw_leaf
+
+    def _candidate_has_secret_context(
+        self,
+        candidate: _SecretStringCandidate,
+        *,
+        source_content: str,
+    ) -> bool:
+        """Return exact-slot or bounded token evidence for one entropy candidate.
+
+        A known property is authoritative in both directions: a credential slot is evidence, while
+        a public or ordinary property cannot borrow vocabulary elsewhere in a minified line. When
+        no slot is available, inspect at most a fixed-size prefix/suffix around the source span.
+        Candidate source ranges have already been normalized to Python code-point offsets by the
+        static string analyzer, including when the parser originally reported UTF-16 positions.
+        """
+        if candidate.property_name is not None:
+            return self._is_secret_property_name(candidate.property_name)
+        if not source_content:
+            return False
+
+        source_start = candidate.source_start
+        source_end = candidate.source_end
+        if (
+            type(source_start) is not int
+            or type(source_end) is not int
+            or not (0 <= source_start < source_end <= len(source_content))
+        ):
+            return False
+
+        radius = self._SECRET_CONTEXT_RADIUS
+        return self._range_has_secret_context(
+            source_content,
+            max(0, source_start - radius),
+            source_start,
+        ) or self._range_has_secret_context(
+            source_content,
+            source_end,
+            min(len(source_content), source_end + radius),
+        )
+
+    @classmethod
+    def _range_has_secret_context(cls, source_content: str, start: int, end: int) -> bool:
+        """Search a bounded source interval without creating token boundaries at slice edges."""
+        if start >= end:
+            return False
+        scan_start = max(0, start - 1)
+        scan_end = min(len(source_content), end + 1)
+        return any(
+            start <= match.start()
+            and match.end() <= end
+            and cls._is_secret_property_name(match.group(0))
+            for match in cls._SECRET_CONTEXT_IDENTIFIER.finditer(
+                source_content,
+                scan_start,
+                scan_end,
+            )
+        )
 
     def _looks_like_secret(self, value: str) -> bool:
         """

@@ -16,6 +16,7 @@ import pytest
 from bundleInspector.core import orchestrator as orchestrator_module
 from bundleInspector.core import safe_http as safe_http_module
 from bundleInspector.reporter.redaction import sanitize_report_copy
+from bundleInspector.rules.context_filter import ContextFilter
 from bundleInspector.storage.models import (
     AssetProvenance,
     Category,
@@ -33,6 +34,7 @@ from bundleInspector.storage.source_redaction_authority import (
     PreparedSourceRedactionAuthority,
     _PreparedWitness,
 )
+from bundleInspector.validation import metrics as metrics_module
 from bundleInspector.validation import pipeline_metrics as pipeline_module
 from bundleInspector.validation.metrics import load_manifest
 from bundleInspector.validation.pipeline_metrics import (
@@ -69,23 +71,33 @@ CORPUS_ROOT = REPO_ROOT / "tests" / "corpus"
 
 def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> None:
     cases = load_manifest(CORPUS_ROOT)
+    gates = metrics_module.load_gates(CORPUS_ROOT / "gates.json")
     shards = build_pipeline_shards(cases)
 
+    assert pipeline_module.MAX_ELAPSED_SECONDS is None
+    assert (
+        pipeline_module._ANALYSIS_ISSUE_AGGREGATION
+        == "code-stage-message-first-details-v1"
+    )
     assert len(cases) == EXPECTED_CASE_COUNT
     assert sum(len(case.labels) for case in cases) == EXPECTED_LABEL_COUNT
     assert tuple(shard.source_bytes for shard in shards) == EXPECTED_SHARD_BYTES
-    assert [len(shard.cases) for shard in shards] == [14, 13, 13, 13]
+    assert [len(shard.cases) for shard in shards] == [13, 13, 15, 12]
     assert sorted(case.case_id for shard in shards for case in shard.cases) == sorted(
         case.case_id for case in cases
+    )
+    assert (
+        metrics_module._gate_profile_fingerprint(gates)
+        == pipeline_module.EXPECTED_GATE_PROFILE_FINGERPRINT
     )
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "9e573782a3903fa7b3d8c629ab7cb04a7f39dc603622f35ef16a10f2df4216b0"
+        == "4010c4ceac095c9d3e1e7db108eda434481c3884931273242877f8af3003bc11"
     )
 
 
-def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
+def test_operational_profile_accepts_only_frozen_case_incompleteness(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -93,6 +105,7 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
     build_corpus(corpus)
     cases = load_manifest(corpus)
     dynamic_case = next(case for case in cases if case.case_id == "route-category-negative")
+    probable_case = next(case for case in cases if case.case_id == "flow-probable-positive")
     expected_event = {
         "component": "route_detector",
         "reason": "route_catalog_dynamic_mutation",
@@ -101,6 +114,24 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
         "mutation_kind": "computed_member_assignment",
         "line": 502,
     }
+    probable_events = (
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 64,
+        },
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": 32,
+        },
+    )
 
     findings = pipeline_module._direct_findings(dynamic_case)
 
@@ -111,7 +142,8 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
         and finding.extracted_value.startswith("/catalog/dynamic/")
     }
     assert pipeline_module.EXPECTED_CASE_ANALYSIS_INCOMPLETE == {
-        "route-category-negative": (expected_event,)
+        "route-category-negative": (expected_event,),
+        "flow-probable-positive": probable_events,
     }
     shard = pipeline_module.PipelineShard(
         index=0,
@@ -129,6 +161,24 @@ def test_operational_profile_accepts_only_frozen_dynamic_route_incompleteness(
             "retryable": False,
             "affected_count": 1,
             "details": expected_event,
+        }
+    ]
+    probable_shard = pipeline_module.PipelineShard(
+        index=0,
+        cases=(probable_case,),
+        source_bytes=probable_case.asset.stat().st_size,
+    )
+    assert pipeline_module._expected_analysis_issues(probable_shard) == [
+        {
+            "code": "rule_analysis_incomplete",
+            "stage": "analyze",
+            "message": (
+                "Rule analysis was incomplete "
+                "(endpoint_detector: provenance_budget_exhausted)"
+            ),
+            "retryable": False,
+            "affected_count": 2,
+            "details": probable_events[1],
         }
     ]
     cap_report = _report_with_cap_projection(0, remote=False)
@@ -312,10 +362,10 @@ def _report_with_cap_projection(
 
 
 def test_remote_cap_oracle_is_a_closed_extension_of_local_exact_loss() -> None:
-    expected_remote_unknown = (4, 4, 4, 2)
+    expected_remote_unknown = (4, 2, 4, 2)
 
-    assert EXPECTED_CAP_AFFECTED == (201_850, 57_025, 42_878, 58_150)
-    assert EXPECTED_CAP_PASSES == (7, 8, 6, 6)
+    assert EXPECTED_CAP_AFFECTED == (206_775, 26_936, 42_878, 84_831)
+    assert EXPECTED_CAP_PASSES == (8, 7, 6, 6)
     assert EXPECTED_REMOTE_RUNTIME_CAP_PASSES == (1, 1, 1, 1)
     assert (
         tuple(
@@ -400,10 +450,10 @@ def test_cap_quality_projection_is_order_invariant_and_rejects_drift() -> None:
 
 
 def test_remote_cap_refresh_leaves_direct_and_local_semantic_oracles_unchanged() -> None:
-    assert EXPECTED_SHARD_FINDINGS == (1_228, 780, 537, 603)
-    assert EXPECTED_ALL_FINDING_COUNT == 3_148
+    assert EXPECTED_SHARD_FINDINGS == (1_332, 541, 542, 765)
+    assert EXPECTED_ALL_FINDING_COUNT == 3_180
     assert EXPECTED_DIRECT_SEMANTIC_SHA256 == (
-        "e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717"
+        "184d97934ec885df73cba74ff66a6fd42b68cca97c88f96737eea1a7aed0fc9b"
     )
 
 
@@ -696,6 +746,7 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
         "export_scopes",
         "exports",
         "fp_reason",
+        "fp_reason_code",
         "import_bindings",
         "imports",
         "initiator",
@@ -1024,25 +1075,38 @@ def test_source_authority_projection_compares_witness_coordinates_independent_of
     assert failures.count == 0
 
 
+def test_remote_fixture_asset_prefix_preserves_context_filter_test_semantics() -> None:
+    assert pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX == "/fixtures/assets"
+
+    context_filter = ContextFilter()
+    assert context_filter._is_test_file(
+        f"http://fixture.invalid{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/case.js"
+    )
+    assert not context_filter._is_test_file("http://fixture.invalid/assets/case.js")
+
+
 def test_remote_discovery_counts_are_derived_from_exact_provenance() -> None:
     static_case = SimpleNamespace(asset_fingerprint="1" * 64)
     duplicate_case = SimpleNamespace(asset_fingerprint="2" * 64)
     manifest_case = SimpleNamespace(asset_fingerprint="3" * 64)
+    static_path = f"{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/static.js"
+    duplicate_path = f"{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/duplicate.js"
+    manifest_path = f"{pipeline_module._REMOTE_FIXTURE_ASSET_PREFIX}/manifest.js"
     fixture = SimpleNamespace(
         unexpected_paths=[],
         requests=Counter(
             {
                 "/index.html": 1,
                 "/asset-manifest.json": 1,
-                "/assets/static.js": 1,
-                "/assets/duplicate.js": 1,
-                "/assets/manifest.js": 1,
+                static_path: 1,
+                duplicate_path: 1,
+                manifest_path: 1,
             }
         ),
         asset_paths={
-            "/assets/static.js": static_case,
-            "/assets/duplicate.js": duplicate_case,
-            "/assets/manifest.js": manifest_case,
+            static_path: static_case,
+            duplicate_path: duplicate_case,
+            manifest_path: manifest_case,
         },
         support_paths=frozenset(),
         manifest_only=manifest_case,
@@ -1051,35 +1115,35 @@ def test_remote_discovery_counts_are_derived_from_exact_provenance() -> None:
     report = Report(
         assets=[
             JSAsset(
-                url="http://fixture/assets/static.js",
+                url=f"http://fixture{static_path}",
                 content_hash=static_case.asset_fingerprint,
                 provenance=[
                     AssetProvenance(
-                        url="http://fixture/assets/static.js",
+                        url=f"http://fixture{static_path}",
                         method=LoadMethod.SCRIPT_TAG,
                     )
                 ],
             ),
             JSAsset(
-                url="http://fixture/assets/duplicate.js",
+                url=f"http://fixture{duplicate_path}",
                 content_hash=duplicate_case.asset_fingerprint,
                 provenance=[
                     AssetProvenance(
-                        url="http://fixture/assets/duplicate.js",
+                        url=f"http://fixture{duplicate_path}",
                         method=LoadMethod.SCRIPT_TAG,
                     ),
                     AssetProvenance(
-                        url="http://fixture/assets/duplicate.js",
+                        url=f"http://fixture{duplicate_path}",
                         method=LoadMethod.MANIFEST,
                     ),
                 ],
             ),
             JSAsset(
-                url="http://fixture/assets/manifest.js",
+                url=f"http://fixture{manifest_path}",
                 content_hash=manifest_case.asset_fingerprint,
                 provenance=[
                     AssetProvenance(
-                        url="http://fixture/assets/manifest.js",
+                        url=f"http://fixture{manifest_path}",
                         method=LoadMethod.MANIFEST,
                     )
                 ],
@@ -1128,7 +1192,7 @@ async def test_public_corpus_passes_real_local_and_remote_operational_gate(
 
     payload = result.to_dict()
     assert payload["passed"] is True
-    assert payload["unadjudicated_finding_count"] == 383
+    assert payload["unadjudicated_finding_count"] == EXPECTED_UNADJUDICATED_COUNT
     assert "false_positive_count" not in payload
     json.dumps(payload, allow_nan=False)
 

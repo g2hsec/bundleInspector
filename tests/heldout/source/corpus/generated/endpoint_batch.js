@@ -44,6 +44,12 @@ let cleanMarkupf042="<span>frozen f 042</span>";governancePane.innerHTML=cleanMa
 let cleanMarkupf043="<span>frozen f 043</span>";governancePane.innerHTML=cleanMarkupf043;
 let cleanMarkupf044="<span>frozen f 044</span>";governancePane.innerHTML=cleanMarkupf044;
 let cleanMarkupf045="<span>frozen f 045</span>";governancePane.innerHTML=cleanMarkupf045;
+fetch(atob("L2Zyb3plbi9lbmNvZGVkL2RpcmVjdA=="),{method:"GET"});
+function decodeFrozenEndpoint(value){return atob(value)}fetch(decodeFrozenEndpoint("L2Zyb3plbi9lbmNvZGVkL3BhcmFtZXRlcg=="),{method:"GET"});
+const frozenEncodedEndpoints=["L2Zyb3plbi9lbmNvZGVkL2FycmF5"];fetch(atob(frozenEncodedEndpoints[0]),{method:"GET"});
+const frozenEncodedEndpointMap={admin:"L2Zyb3plbi9lbmNvZGVkL29iamVjdA=="};fetch(atob(frozenEncodedEndpointMap.admin),{method:"GET"});
+fetch(atob?.("L2Zyb3plbi9lbmNvZGVkL29wdGlvbmFs"),{method:"GET"});
+fetch(atob("L2Zyb3plbi9lbmNvZGVkL2NyZWRlbnRpYWw/YWNjZXNzX3Rva2VuPVJuSnZlbVZ1T1ZSdmEyVnVOMVpoYkhWbE1qbFE="),{method:"GET"});
 queueMicrotask(()=>fetch("/svc/frozen/catalog/000",{method:"GET"}));
 queueMicrotask(()=>fetch("/svc/frozen/catalog/001",{method:"GET"}));
 queueMicrotask(()=>fetch("/svc/frozen/catalog/002",{method:"GET"}));

@@ -125,8 +125,12 @@ def _report(names_flood: int = 0) -> Report:
 def _detected_note_union_report() -> Report:
     encoded = "L2FwaS9hZG1pbi1leHBvcnQ="
     source = (
-        "let d=atob;if(globalThis.flag){d=value=>value}"
-        f'fetch(d("{encoded}"));fetch(globalThis.runtimeValue);'
+        f'const endpoint=atob("{encoded}");\n'
+        "const a=[endpoint];\n"
+        "let useArray=true;\n"
+        "function send(){fetch(useArray?a[0]:endpoint);}\n"
+        "globalThis.outer?(globalThis.inner?(a[0]=globalThis.safe):0):0;\n"
+        "send();"
     )
     parsed = parse_js(source)
     assert parsed.success
@@ -144,7 +148,7 @@ def _detected_note_union_report() -> Report:
         for result in detector.match(ir, context)
         if result.value_type == "api_endpoint" and result.extracted_value == "${dynamic}"
     ]
-    assert len(results) == 2
+    assert len(results) == 1
     finding = detector.to_finding(results[0], context)
     report = Report(id="detected-note-report", job_id=RAW_KEY, findings=[finding])
     report.compute_summary()

@@ -6,10 +6,10 @@ Detects feature flags, A/B tests, and hidden functionality.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterator, Mapping
 
-from bundleInspector.core.url_utils import safe_urlsplit as urlsplit
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.detectors.public_config import (
     public_static_analysis,
@@ -23,6 +23,8 @@ from bundleInspector.storage.models import (
     Category,
     Confidence,
     FunctionCall,
+    GuardCondition,
+    Identifier,
     IntermediateRepresentation,
     Severity,
     StringLiteral,
@@ -114,42 +116,13 @@ class FlagDetector(BaseRule):
         "featureflag",
     ]
 
-    # Config endpoint patterns
-    CONFIG_ENDPOINTS = [
-        r"/(?:api/)?(?:feature[-_]?)?flags?",
-        r"/(?:api/)?config(?:uration)?s?",
-        r"/(?:api/)?experiments?",
-        r"/(?:api/)?settings",
-        r"/(?:api/)?toggles?",
-        r"/(?:api/)?variants?",
-    ]
-
     # DQ-D05: a flag key is a single token (identifier / snake / kebab / dotted), never prose. This
     # shape gate drops sentences like "This experiment shows..." that merely contain a keyword.
     _FLAG_KEY_SHAPE = _FLAG_KEY_SHAPE
-    _CONFIG_SEGMENTS = frozenset(
-        {
-            "flag",
-            "flags",
-            "featureflag",
-            "featureflags",
-            "feature-flag",
-            "feature-flags",
-            "config",
-            "configs",
-            "configuration",
-            "configurations",
-            "experiment",
-            "experiments",
-            "setting",
-            "settings",
-            "toggle",
-            "toggles",
-            "variant",
-            "variants",
-        }
-    )
-    _STATIC_EXTENSIONS = (".js", ".mjs", ".cjs", ".css", ".map", ".json", ".png", ".svg")
+    _AMBIGUOUS_FLAG_KEYWORDS = frozenset({"toggle", "variant"})
+    _CONDITIONAL_GUARD_KINDS = frozenset({"if", "ternary", "logical", "early_return"})
+    _MAX_CONDITIONAL_GUARDS = 2_048
+    _MAX_CONDITIONAL_GUARD_TOKENS = 16_384
     _FLAG_FUNCTIONS = frozenset(
         {
             "isfeatureenabled",
@@ -164,16 +137,60 @@ class FlagDetector(BaseRule):
     def _tokens(value: str) -> list[str]:
         return list(_flag_key_tokens(value))
 
-    def _looks_like_config_endpoint(self, value: str) -> bool:
-        parsed = urlsplit(
-            value if value.startswith(("http://", "https://")) else f"https://host{value}"
+    @classmethod
+    def _bounded_conditional_guards(
+        cls,
+        ir: IntermediateRepresentation,
+    ) -> tuple[GuardCondition, ...]:
+        """Return existing parser-owned guard witnesses within explicit work bounds."""
+        if len(ir.guard_conditions) > cls._MAX_CONDITIONAL_GUARDS:
+            return ()
+        token_work = 0
+        guards: list[GuardCondition] = []
+        for guard in ir.guard_conditions:
+            token_work += len(guard.tokens)
+            if token_work > cls._MAX_CONDITIONAL_GUARD_TOKENS:
+                return ()
+            if (
+                guard.node_kind in cls._CONDITIONAL_GUARD_KINDS
+                and guard.test_start > 0
+                and guard.test_end >= guard.test_start
+                and guard.tokens
+            ):
+                guards.append(guard)
+        return tuple(guards)
+
+    @staticmethod
+    def _guard_references_name(guard: GuardCondition, name: str) -> bool:
+        normalized = name.casefold()
+        return any(
+            isinstance(token, str)
+            and (
+                token.casefold() == normalized
+                or token.casefold().endswith(f".{normalized}")
+            )
+            for token in guard.tokens
         )
-        path = (parsed.path or "").lower().rstrip("/")
-        if not path or path.endswith(self._STATIC_EXTENSIONS):
-            return False
-        for segment in path.split("/"):
-            base = re.sub(r"\.(?:do|action|jsp|php|aspx?)$", "", segment)
-            if base in self._CONFIG_SEGMENTS:
+
+    @staticmethod
+    def _range_has_conditional_witness(
+        *,
+        source_start: int | None,
+        source_end: int | None,
+        line: int,
+        guards: tuple[GuardCondition, ...],
+    ) -> bool:
+        for guard in guards:
+            if (
+                source_start is not None
+                and source_end is not None
+                and guard.test_start_off >= 0
+                and guard.test_end_off > guard.test_start_off
+            ):
+                if guard.test_start_off <= source_start and source_end <= guard.test_end_off:
+                    return True
+                continue
+            if guard.test_start <= line <= guard.test_end:
                 return True
         return False
 
@@ -189,6 +206,11 @@ class FlagDetector(BaseRule):
         source_view = source_bound_ir_view(ir, context, analysis=static_analysis)
         if source_view is None:
             return
+        conditional_guards = (
+            self._bounded_conditional_guards(ir)
+            if static_analysis.authority_valid and not source_view.partial
+            else ()
+        )
         property_names = frozenset(
             name for name in source_view.identifiers if match_feature_flag_key(name) is not None
         )
@@ -224,8 +246,11 @@ class FlagDetector(BaseRule):
                 include_feature_flag=(
                     literal_key not in static_analysis.composed_direct_literal_keys
                 ),
-                include_config_endpoint=(
-                    literal_key not in static_analysis.composed_direct_literal_keys
+                conditional_witness=self._range_has_conditional_witness(
+                    source_start=literal.source_start,
+                    source_end=literal.source_end,
+                    line=literal.line,
+                    guards=conditional_guards,
                 ),
             )
 
@@ -243,22 +268,54 @@ class FlagDetector(BaseRule):
                 column=candidate.column,
                 ast_node_type=candidate.ast_node_type,
                 static_composed=True,
+                conditional_witness=self._range_has_conditional_witness(
+                    source_start=candidate.source_start,
+                    source_end=candidate.source_end,
+                    line=candidate.line,
+                    guards=conditional_guards,
+                ),
             )
             if result is not None:
                 yield result
-                continue
-            config_result = self._config_endpoint_result(
-                candidate.value,
-                line=candidate.line,
-                column=candidate.column,
-                ast_node_type=candidate.ast_node_type,
-                static_composed=True,
-            )
-            if config_result is not None:
-                yield config_result
 
         if not static_analysis.authority_valid or source_view.partial:
             return
+
+        for atob_candidate in static_analysis.atob_candidates:
+            keyword = match_feature_flag_key(atob_candidate.decoded_value)
+            if keyword is None:
+                continue
+            conditional_witness = self._range_has_conditional_witness(
+                source_start=atob_candidate.source_start,
+                source_end=atob_candidate.source_end,
+                line=atob_candidate.line,
+                guards=conditional_guards,
+            )
+            if keyword in self._AMBIGUOUS_FLAG_KEYWORDS and not conditional_witness:
+                continue
+            encoded_value = atob_candidate.encoded_value
+            decoded_value = atob_candidate.decoded_value
+            yield RuleResult(
+                rule_id=self.id,
+                category=self.category,
+                severity=Severity.LOW,
+                confidence=Confidence.MEDIUM,
+                title=f"Feature Flag: {encoded_value[:50]}",
+                description=f"Found potential encoded feature flag reference: {encoded_value}",
+                extracted_value=encoded_value,
+                value_type="feature_flag",
+                line=atob_candidate.line,
+                column=atob_candidate.column,
+                ast_node_type="CallExpression",
+                tags=["flag", keyword, "encoded-source", "static-transform-atob"],
+                metadata={
+                    "static_transform": "atob",
+                    "decoded_value_length": len(decoded_value),
+                    "decoded_value_sha256": hashlib.sha256(
+                        decoded_value.encode("latin-1")
+                    ).hexdigest(),
+                },
+            )
 
         if flag_evidence is not None:
             for property_key in flag_evidence.property_keys:
@@ -267,6 +324,10 @@ class FlagDetector(BaseRule):
                     line=property_key.line,
                     column=property_key.column,
                     ast_node_type="Property",
+                    conditional_witness=any(
+                        self._guard_references_name(guard, property_key.value)
+                        for guard in conditional_guards
+                    ),
                 )
                 if result is not None:
                     yield result
@@ -280,20 +341,18 @@ class FlagDetector(BaseRule):
             )
 
         for name, identifiers in source_view.identifiers.items():
-            yield from self._check_identifier(name, list(identifiers))
+            yield from self._check_identifier(name, list(identifiers), conditional_guards)
 
     def _check_literal(
         self,
         literal: StringLiteral,
         *,
         include_feature_flag: bool = True,
-        include_config_endpoint: bool = True,
+        conditional_witness: bool = False,
     ) -> Iterator[RuleResult]:
         """Check string literals for flag patterns."""
-        value = literal.value.lower()
-
         # Skip short strings
-        if len(value) < 3:
+        if len(literal.value) < 3:
             return
 
         if include_feature_flag:
@@ -302,68 +361,10 @@ class FlagDetector(BaseRule):
                 line=literal.line,
                 column=literal.column,
                 ast_node_type="Literal",
+                conditional_witness=conditional_witness,
             )
             if result is not None:
                 yield result
-                return
-
-        # Check for config endpoints (skip if already matched as keyword). DQ-D05: the value must
-        # look like a path/URL (no spaces), not arbitrary prose; a bare /settings or /config path is
-        # only weak evidence, so it is reported at LOW.
-        if not include_config_endpoint:
-            return
-        result = self._config_endpoint_result(
-            literal.value,
-            line=literal.line,
-            column=literal.column,
-            ast_node_type="Literal",
-        )
-        if result is not None:
-            yield result
-
-    def _config_endpoint_result(
-        self,
-        value: str,
-        *,
-        line: int,
-        column: int,
-        ast_node_type: str,
-        static_composed: bool = False,
-    ) -> RuleResult | None:
-        """Return one complete config endpoint, never a component of a static composition."""
-
-        stripped = value.lower().strip()
-        # DQ-D05: the value must be an ABSOLUTE path/URL (no spaces; leads with '/' or http). A
-        # relative form like "dashboard/settings" or "./config" is a route / require specifier /
-        # asset path, not an API config endpoint -- those false-positived when the gate merely
-        # required a '/'. A genuine relative API endpoint is still surfaced by the endpoint detector.
-        if " " in stripped or not (stripped.startswith("/") or stripped.startswith("http")):
-            return None
-        if self._looks_like_config_endpoint(stripped):
-            bare = (
-                urlsplit(stripped if stripped.startswith("http") else f"https://host{stripped}")
-                .path.rstrip("/")
-                .rsplit("/", 1)[-1]
-            )
-            sev = (
-                Severity.LOW if bare in ("settings", "config", "configuration") else Severity.MEDIUM
-            )
-            return RuleResult(
-                rule_id=self.id,
-                category=self.category,
-                severity=sev,
-                confidence=Confidence.MEDIUM,
-                title=f"Config Endpoint: {value[:50]}",
-                description=f"Found feature/config endpoint: {value}",
-                extracted_value=value,
-                value_type="config_endpoint",
-                line=line,
-                column=column,
-                ast_node_type=ast_node_type,
-                tags=["flag", "endpoint"],
-                metadata={"static_composed": True} if static_composed else {},
-            )
-        return None
 
     def _feature_flag_result(
         self,
@@ -373,9 +374,12 @@ class FlagDetector(BaseRule):
         column: int,
         ast_node_type: str,
         static_composed: bool = False,
+        conditional_witness: bool = False,
     ) -> RuleResult | None:
         keyword = match_feature_flag_key(value)
         if keyword is None:
+            return None
+        if keyword in self._AMBIGUOUS_FLAG_KEYWORDS and not conditional_witness:
             return None
         return RuleResult(
             rule_id=self.id,
@@ -450,6 +454,8 @@ class FlagDetector(BaseRule):
         # Check for common flag function patterns
         if self._looks_like_flag_call_name(name):
             flag_name = self._extract_flag_from_args(call.arguments)
+            if not flag_name:
+                return
 
             yield RuleResult(
                 rule_id=self.id,
@@ -457,9 +463,8 @@ class FlagDetector(BaseRule):
                 severity=Severity.LOW,
                 confidence=Confidence.MEDIUM,
                 title=f"Feature Flag Check: {call.name}",
-                description="Found feature flag check"
-                + (f" for: {flag_name}" if flag_name else ""),
-                extracted_value=flag_name or call.full_name,
+                description=f"Found feature flag check for: {flag_name}",
+                extracted_value=flag_name,
                 value_type="flag_check",
                 line=call.line,
                 column=call.column,
@@ -491,7 +496,12 @@ class FlagDetector(BaseRule):
             return None
         return raw_range[0], raw_range[1]
 
-    def _check_identifier(self, name: str, identifiers: list) -> Iterator[RuleResult]:
+    def _check_identifier(
+        self,
+        name: str,
+        identifiers: list[Identifier],
+        conditional_guards: tuple[GuardCondition, ...],
+    ) -> Iterator[RuleResult]:
         """Check identifier names for flag patterns."""
         # Skip common names
         if len(name) < 5:
@@ -510,7 +520,19 @@ class FlagDetector(BaseRule):
         for pattern in token_sequences:
             width = len(pattern)
             if any(tuple(tokens[i : i + width]) == pattern for i in range(len(tokens) - width + 1)):
-                first = identifiers[0] if identifiers else None
+                witness = next(
+                    (
+                        (guard, identifier)
+                        for guard in conditional_guards
+                        if self._guard_references_name(guard, name)
+                        for identifier in identifiers
+                        if guard.test_start <= identifier.line <= guard.test_end
+                    ),
+                    None,
+                )
+                if witness is None:
+                    return
+                guard, identifier = witness
                 yield RuleResult(
                     rule_id=self.id,
                     category=self.category,
@@ -520,10 +542,15 @@ class FlagDetector(BaseRule):
                     description=f"Found potential admin/debug flag: {name}",
                     extracted_value=name,
                     value_type="admin_flag",
-                    line=first.line if first else 0,
-                    column=first.column if first else 0,
+                    line=identifier.line,
+                    column=identifier.column,
                     ast_node_type="Identifier",
                     tags=["flag", "admin"],
+                    metadata={
+                        "gating_witness": True,
+                        "guard_source": guard.node_kind,
+                        "guard_polarity": guard.polarity,
+                    },
                 )
                 break
 

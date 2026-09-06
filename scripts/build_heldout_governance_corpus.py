@@ -339,7 +339,7 @@ def _add_encoded_endpoint_negatives(builder: _CaseBuilder) -> None:
         (
             "/frozen/encoded/stale-array",
             lambda encoded: (
-                f"const values=[atob(\"{encoded}\")];values[0]='/not-api';fetch(values[0]);"
+                f"const values=[atob(\"{encoded}\")];values[0]='/assets/not-api.js';fetch(values[0]);"
             ),
         ),
         (
@@ -1074,8 +1074,11 @@ def build_corpus(root: Path) -> tuple[int, int]:
         _add_contracts(builder, start, count, variant)
     for builder, start in zip(cases[2:5], (0, 50, 100), strict=True):
         _add_routes(builder, start, 50)
-    _add_direct_endpoints(cases[5], 100)
+    # Keep the static-atob authority checks before the scheduler-wrapped bulk endpoints.
+    # An opaque callback registration conservatively invalidates the mutable global intrinsic;
+    # placing these oracles afterwards would require the impossible claim that atob stayed native.
     _add_encoded_endpoint_semantics(cases[5])
+    _add_direct_endpoints(cases[5], 100)
     _add_transpiled_final_routes(cases[2])
     _add_object_route_semantics(cases[3])
     _add_encoded_endpoint_negatives(cases[3])

@@ -192,3 +192,6 @@ const routes046=[{path:"/workspace/frozen/review/046",component:Review046}];
 const routes047=[{path:"/workspace/frozen/review/047",component:Review047}];
 const routes048=[{path:"/workspace/frozen/review/048",component:Review048}];
 const routes049=[{path:"/workspace/frozen/review/049",component:Review049}];
+var PATHS;(function(PATHS){PATHS["Admin"]="/frozen/compiled/admin-v1";PATHS["Settings"]="/frozen/compiled/settings";PATHS["Audit"]="/frozen/compiled/audit?tab=users";PATHS["Profile"]="/frozen/compiled/profile#security";PATHS["Admin"]="/frozen/compiled/admin-v2";})(PATHS||(PATHS={}));
+PATHS["Admin"]="/frozen/compiled/admin-v3";
+let frozenRoutePrefix="/frozen/snapshot/v1";frozenRoutePrefix="/frozen/snapshot/v2";const FROZEN_ROUTES=[frozenRoutePrefix+"/admin",frozenRoutePrefix+"/settings"];

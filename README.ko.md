@@ -26,6 +26,7 @@
 
 - **두 가지 모드** — 라이브 사이트를 `scan`(크롤 → 렌더 → 다운로드 → 분석)하거나, 로컬 번들을 **네트워크 트래픽 없이** `analyze`.
 - **깊이 있는 정적 추출** — 숨겨진 REST / GraphQL / WebSocket 엔드포인트(서버사이드 `.do`/`.jsp`/`.php`/`.aspx` 경로 포함), ~100종의 시크릿, 자격증명과 별도 분류되는 클라이언트 공개 provider 설정, 내부·스테이징 도메인, 피처 플래그, 디버그 엔드포인트, 최신 **DOM-XSS/코드인젝션 sink**, 도달 가능성을 구분하는 **confirmed/probable 데이터플로우**, 근거 기반 **파일 업로드 표면**을 템플릿 리터럴·문자열 결합·분기·상수·alias·typed receiver·실용적 호출 흐름까지 따라가며 해석.
+- **표시보다 먼저 정밀도 확보** — 문맥·역할 기반 시크릿 판정, 근거가 있는 플래그, endpoint가 소유하는 config 경로를 통해 구조적 신호와 공개 literal 노이즈를 탐지 단계에서 억제합니다. finding 하나는 관측된 **occurrence** 하나이지 취약점 수가 아니며, raw detector severity는 감사용으로 보존하고 effective severity를 트리아지에 사용합니다.
 - **공격 정찰 기능 내장** — 7가지 고도화: 클라이언트 사이드 접근제어 게이팅, **휴면/은닉 엔드포인트**, 재현 가능한 curl/fetch PoC, IDOR + HTTP 메서드-플립 힌트, SPA 라우트 맵 복원, GraphQL/WebSocket 표면, 그리고 정적 분석은 놓쳤지만 크롤 중 response가 관측된 **런타임 엔드포인트**.
 - **기본이 안전** — route/click 탐색이 활성화된 동안 유발된 상태변경 요청은 기본적으로 가로채어 blocked attempt로 기록하고 차단하며, 차단된 시도는 response-observed runtime evidence로 취급하지 않습니다. 도메인별 레이트리밋·적응형 백오프, SSRF·스코프 가드, 시크릿 마스킹도 적용합니다.
 - **자원 경계와 회귀 gate** — 필수 Tree-sitter JS/TS/TSX 백엔드, 선택적 Acorn,
@@ -36,7 +37,7 @@
 - **워크플로에 맞는 리포트** — 단일 파일·오프라인 HTML **대시보드**(기본; 전역 검색,
   first-party focus, 패싯, 드로어, 상관/의존성 그래프, 인쇄, fuzz export), 그리고 JSON과
   **SARIF**(GitHub Code Scanning). HTML은 `file://`로 바로 열리며 자동 브라우저 계약은
-  Chromium에서 검증됩니다.
+  Chromium에서 검증됩니다. 영어/한국어/자동 selector는 서버나 외부 요청 없이 동작합니다.
 
 ## 🚀 설치
 
@@ -134,7 +135,7 @@ workflow를 추가합니다. 설정, 전체 도구 계약, wire limit, 보안 �
 | 영역 | 상태 |
 |---|---|
 | **Runtime** | Python 3.10–3.13 (source). 최종 wheel / installed-stdio 실행과 외부 CI는 별도 release gate로 남습니다. |
-| **탐지** | public corpus 53 case / 2,765 label, visible frozen governance 13 case / 2,744 label이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
+| **탐지** | public corpus 53 case / 2,765 label, visible frozen governance 13 case / 2,772 label이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
 | **MCP** | public three-tool 표면과 기본 비활성 privileged projection은 contract-tested입니다. 실제 Claude Desktop, 설치된 Burp MCP, 라이브 타겟은 **평가되지 않았습니다(not assessed)**. |
 | **성능** | deterministic p95 / RSS / semantic 회귀 gate를 재현성 baseline으로 고정합니다 — 전후 속도 개선률 주장이 **아닙니다**. |
 
@@ -187,8 +188,9 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 
 자주 쓰는 플래그: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`,
 `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `-w/--wordlist`,
-`--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {심각도}`,
+`--locale {en,ko,auto}`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {심각도}`,
 `--allow-private-ips`, `--chains`, `--first-party-only`.
+대시보드 locale 기본값은 `en`입니다. `scan`/`analyze` 우선순위는 명시적 CLI > `output.locale` > `en`이고, `convert`는 명시적 CLI > embedded report locale > `en`입니다. HTML을 연 뒤에도 offline selector로 언어를 바꿀 수 있습니다.
 전체 레퍼런스 → [사용설명서 CLI 섹션 »](docs/USER_GUIDE.ko.md#-cli-레퍼런스)
 
 ## 🔬 무엇을 찾나요

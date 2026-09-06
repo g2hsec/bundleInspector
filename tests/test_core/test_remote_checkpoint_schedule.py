@@ -1587,6 +1587,8 @@ async def test_remote_parallel_fallback_failure_is_not_completed(
                         )
                     ],
                     [],
+                    {},
+                    (),
                 )
             )
         else:
@@ -1606,6 +1608,8 @@ async def test_remote_parallel_fallback_failure_is_not_completed(
             None,
             [],
             [],
+            {},
+            (),
         )
 
     async def _capture_checkpoint(

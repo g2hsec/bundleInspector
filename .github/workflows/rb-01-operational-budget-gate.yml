@@ -1,0 +1,39 @@
+name: RB-01 Operational Budget Gate
+
+on:
+  push:
+    branches:
+      - codex/rb-01-operational-budget-gate-20260823-l
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rb-01-operational-budget-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  frozen-operational-gate:
+    name: Frozen 53-case local/remote operational gate
+    runs-on: ubuntu-latest
+    env:
+      BUNDLEINSPECTOR_BENCHMARK_ORIGIN: github-hosted
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade "pip==26.1.2"
+          python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"
+          python -m pip check
+      - name: Prepare clean-runner pytest base
+        run: mkdir -p .test-tmp
+      - name: Run approved unbounded final operational gate exactly once
+        run: >-
+          python -m pytest
+          tests/test_validation/test_pipeline_detection_metrics.py::test_public_corpus_passes_real_local_and_remote_operational_gate
+          -q -p no:cacheprovider
+          --basetemp=.test-tmp/rb-01-reference-runner-gate

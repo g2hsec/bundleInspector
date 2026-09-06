@@ -875,7 +875,7 @@ def test_view_model_exposes_facets_and_fragments() -> None:
     model = json.loads(_island(DashboardReporter().generate(report), _MODEL_MARKER))
     assert "facets" in model and "fragments" in model
     assert "high" in model["facets"]["severity"]
-    assert set(model["facets"]["party"].keys()) <= {"first-party", "vendor"}
+    assert set(model["facets"]["party"].keys()) <= {"first-party", "vendor", "unknown"}
     frag0 = model["fragments"]["0"]
     assert frag0["ai_finding_ref"].startswith("dashboard-finding-")
     assert frag0["why"] and frag0["impact"] and frag0["fix"]
@@ -1624,6 +1624,199 @@ def test_dashboard_rollups_use_the_same_effective_triage_as_facets() -> None:
     assert model["rollups"]["by_severity"]["medium"] == 1
     assert model["rollups"]["by_tier"]["P0"] == 0
     assert model["rollups"]["by_tier"]["P2"] == 1
+
+
+def test_report_local_secret_groups_are_exact_opaque_and_raw_free() -> None:
+    secret_a = "sk_live_sharedprefix_AAAAA_sharedsuffix"
+    secret_b = "sk_live_sharedprefix_BBBBB_sharedsuffix"
+
+    def secret_finding(value: str, line: int) -> Finding:
+        return Finding(
+            rule_id="secret-detector",
+            category=Category.SECRET,
+            severity=Severity.HIGH,
+            confidence=Confidence.HIGH,
+            title="Secret",
+            value_type="stripe_secret_key",
+            evidence=Evidence(
+                file_url="https://example.test/app.js",
+                file_hash="secret-group-hash",
+                line=line,
+            ),
+            extracted_value=value,
+        )
+
+    report = Report(
+        findings=[
+            secret_finding(secret_a, 1),
+            secret_finding(secret_b, 2),
+            secret_finding(secret_a, 3),
+        ]
+    )
+    html = DashboardReporter(secret_visible_chars=0).generate(report)
+    model = json.loads(_island(html, _MODEL_MARKER))
+    report_island = json.loads(_island(html, _REPORT_MARKER))
+    groups = model["finding_groups"]
+    secret_groups = [
+        (groups["group_ids"][index], groups["occurrence_counts"][index])
+        for index, kind in enumerate(groups["group_kinds"])
+        if kind == "secret_value"
+    ]
+
+    assert secret_groups == [
+        ("sv-000001", 2),
+        ("sv-000002", 1),
+    ]
+    assert [model["fragments"][str(i)]["group_id"] for i in range(3)] == [
+        "sv-000001",
+        "sv-000002",
+        "sv-000001",
+    ]
+    assert all(
+        groups["display_values"][index] is None
+        for index, kind in enumerate(groups["group_kinds"])
+        if kind == "secret_value"
+    )
+    assert len({finding["extracted_value"] for finding in report_island["findings"]}) == 1
+    assert model["occurrences"]["secret_value_groups"] == 2
+    assert model["occurrences"]["group_occurrence_total"] == 3
+    for secret in (secret_a, secret_b):
+        assert secret not in html
+        assert hashlib.sha256(secret.encode()).hexdigest()[:16] not in html
+    assert [finding.extracted_value for finding in report.findings] == [
+        secret_a,
+        secret_b,
+        secret_a,
+    ]
+
+    second_model = json.loads(
+        _island(
+            DashboardReporter(secret_visible_chars=0).generate(
+                Report(findings=[secret_finding(secret_b, 1)])
+            ),
+            _MODEL_MARKER,
+        )
+    )
+    assert second_model["fragments"]["0"]["group_id"] == "sv-000001"
+
+
+def test_occurrence_party_review_and_severity_semantics_are_explicit() -> None:
+    def endpoint_finding(
+        title: str,
+        metadata: dict[str, object],
+        *,
+        confidence: Confidence = Confidence.HIGH,
+    ) -> Finding:
+        return Finding(
+            rule_id="endpoint-detector",
+            category=Category.ENDPOINT,
+            severity=Severity.HIGH,
+            confidence=confidence,
+            title=title,
+            value_type="api_endpoint",
+            evidence=Evidence(
+                file_url="https://example.test/app.js",
+                file_hash="party-semantics-hash",
+                line=1,
+            ),
+            extracted_value="/api/users",
+            metadata=metadata,
+        )
+
+    report = Report(
+        findings=[
+            endpoint_finding(
+                "explicit-first",
+                {
+                    "is_first_party": True,
+                    "third_party_file": "https://vendor.test/a.js",
+                    "confirmed": True,
+                },
+            ),
+            endpoint_finding(
+                "explicit-third",
+                {
+                    "is_first_party": False,
+                    "likely_fp": True,
+                    "effective_noise": False,
+                    "fp_reason": "third_party_inventory_only",
+                },
+            ),
+            endpoint_finding("unknown", {}, confidence=Confidence.LOW),
+        ]
+    )
+    raw_finding_ids = [finding.id for finding in report.findings]
+    model = build_view_model(report)
+    fragments = model["fragments"]
+
+    assert [fragments[str(i)].get("party", "unknown") for i in range(3)] == [
+        "first-party",
+        "third-party",
+        "unknown",
+    ]
+    assert [fragments[str(i)].get("review_state", "needs_review") for i in range(3)] == [
+        "confirmed_signal",
+        "likely_noise",
+        "needs_review",
+    ]
+    assert fragments["1"]["review_reason_code"] == "third_party_inventory_only"
+    assert model["facets"]["first_party"] == {
+        "first-party": [0],
+        "third-party": [1],
+        "unknown": [2],
+    }
+    assert model["rollups"]["by_raw_severity"]["high"] == 3
+    assert model["rollups"]["by_effective_severity"] == model["rollups"]["by_severity"]
+    assert model["rollups"]["by_effective_severity"]["info"] == 1
+    assert model["rollups"]["by_effective_severity"]["medium"] == 1
+    assert model["occurrences"] == {
+        "raw_occurrences": 3,
+        "confirmed_occurrences": 1,
+        "effective_candidate_occurrences": 1,
+        "demoted_occurrences": 1,
+        "candidate_occurrences": 3,
+        "unique_public_values": 1,
+        "secret_value_groups": 0,
+        "review_needed_occurrences": 1,
+        "group_occurrence_total": 3,
+    }
+    assert model["occurrences"]["raw_occurrences"] == sum(
+        model["occurrences"][key]
+        for key in (
+            "confirmed_occurrences",
+            "effective_candidate_occurrences",
+            "demoted_occurrences",
+        )
+    )
+    assert model["finding_groups"]["occurrence_counts"] == [3]
+    assert model["finding_groups"]["finding_group_indexes"] == [0, 0, 0]
+    assert [finding.id for finding in report.findings] == raw_finding_ids
+    assert 0 not in model["facets"]["status"].get("demoted", [])
+
+
+def test_confirmed_occurrence_is_never_in_demoted_status_facet() -> None:
+    finding = Finding(
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.HIGH,
+        confidence=Confidence.HIGH,
+        title="confirmed-noise-precedence",
+        value_type="api_endpoint",
+        evidence=Evidence(
+            file_url="https://example.test/app.js",
+            file_hash="confirmed-noise-precedence-hash",
+            line=1,
+        ),
+        extracted_value="/api/users",
+        metadata={"confirmed": True, "likely_fp": True},
+    )
+
+    model = build_view_model(Report(findings=[finding]))
+
+    assert model["occurrences"]["confirmed_occurrences"] == 1
+    assert model["occurrences"]["demoted_occurrences"] == 0
+    assert model["facets"]["status"] == {"confirmed": [0]}
+    assert model["facets"]["review_state"] == {"confirmed_signal": [0]}
 
 
 def test_mask_off_dashboard_handles_malformed_seed_and_lone_surrogate() -> None:

@@ -1,5 +1,5 @@
-import LD from "launchdarkly-js-client-sdk";
-const client = LD.initialize("synthetic-fixture");
+import * as LDClient from "launchdarkly-js-client-sdk";
+const client = LDClient.initialize("synthetic-fixture");
 client.variation("checkout-redesign-000", false);
 client.variation("checkout-redesign-001", false);
 client.variation("checkout-redesign-002", false);
@@ -25,3 +25,4 @@ client.variation("checkout-redesign-021", false);
 client.variation("checkout-redesign-022", false);
 client.variation("checkout-redesign-023", false);
 client.variation("checkout-redesign-024", false);
+client.variation("QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ",false);

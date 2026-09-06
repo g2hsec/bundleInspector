@@ -219,6 +219,7 @@ semantics, and regex resource limits.
 | Field | Default | Meaning and validation |
 |---|---|---|
 | `format` | `html` | `json`, `html` (the self-contained dashboard; the default), or `sarif` |
+| `locale` | `en` | HTML dashboard presentation locale: `en`, `ko`, or `auto`; matching language tags normalize to their primary locale (`en-US` → `en`, `ko-KR` → `ko`). For `scan`/`analyze`, an explicit `--locale` overrides config; for `convert`, it overrides the embedded report setting. `auto` uses the browser language with English fallback. JSON/SARIF machine data is not translated. |
 | `output_file` | `null` | Configured output path |
 | `output_dir` | `null` | Default directory when no explicit output file is selected |
 | `include_raw_content` | `false` | Include report asset byte payloads in JSON output only; an eligible asset may contain its accepted normalized derivative |

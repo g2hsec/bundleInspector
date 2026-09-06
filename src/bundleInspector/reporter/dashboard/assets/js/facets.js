@@ -8,6 +8,35 @@
   var el = BI.fmt.el;
   var FA = BI.facets = BI.facets || {};
   var nextGroupId = 0;
+  function msg(key, fallback, params, count) {
+    return BI.i18n ? BI.i18n.message(key, fallback, params, count) : fallback;
+  }
+  function bindAttr(node, name, message) {
+    if (BI.i18n && BI.i18n.bindAttrMessage) { BI.i18n.bindAttrMessage(node, name, message); }
+    else { node.setAttribute(name, String(message)); }
+  }
+  function displayValue(dimension, value) {
+    var raw = String(value == null ? "unknown" : value);
+    var normalized = raw.toLowerCase().replace(/-/g, "_");
+    var key = null, fallback = raw.replace(/_/g, " ");
+    if (dimension === "severity") { key = "severity." + normalized; }
+    else if (dimension === "category") { key = "category." + normalized; }
+    else if (dimension === "confidence") { key = "confidence." + normalized; }
+    else if (dimension === "first_party" || dimension === "party") {
+      if (normalized === "true" || normalized === "first_party") {
+        key = "party.first_party"; fallback = "First-party";
+      } else if (normalized === "false" || normalized === "third_party") {
+        key = "party.third_party"; fallback = "Third-party";
+      } else { key = "party.unknown"; fallback = "Unknown"; }
+    } else if (["review_state", "confirmed", "status"].indexOf(dimension) >= 0) {
+      key = "status." + normalized;
+    } else if (dimension === "static_runtime") { key = "runtime." + normalized; }
+    else if (dimension === "sensitive_hidden") {
+      key = normalized === "true" ? "sensitivity.hidden" : "sensitivity.visible";
+      fallback = normalized === "true" ? "Hidden" : "Visible";
+    }
+    return key ? msg(key, fallback) : raw;
+  }
 
   function mask(total) { return new Uint32Array(Math.max(1, Math.ceil(total / 32))); }
   function setBit(m, i) { m[i >> 5] |= (1 << (i & 31)); }
@@ -61,7 +90,7 @@
       selected[key] = (options.initial[key] || []).slice();
     });
     var bar = el("div", "bi-facets");
-    bar.setAttribute("aria-label", options.label || "Finding filters");
+    bindAttr(bar, "aria-label", options.label || msg("filter.finding_filters", "Finding filters"));
 
     function emit() { onChange(engine.apply(selected), selected); }
     function countOf(dim, val) {
@@ -83,14 +112,17 @@
       var chips = el("div", "bi-facet-chips");
       values.forEach(function (val) {
         var isOn = (selected[dim.key] || []).indexOf(val) >= 0;
+        var shownValue = dim.valueLabel ? dim.valueLabel(val) : displayValue(dim.key, val);
         var chip = el("button", "bi-facet-chip" + (isOn ? " on" : ""));
         chip.type = "button";
         chip.setAttribute("aria-pressed", isOn ? "true" : "false");
-        chip.setAttribute("aria-label", dim.label + ": " + val + ", "
-          + countOf(dim.key, val) + " findings");
+        var valueCount = countOf(dim.key, val);
+        bindAttr(chip, "aria-label", msg("aria.facet_value",
+          "{dimension}: {value}, {count} findings",
+          { dimension: dim.label, value: shownValue }, valueCount));
         chip.setAttribute("data-dimension", dim.key);
         chip.setAttribute("data-value", val);
-        chip.appendChild(el("span", null, val));
+        chip.appendChild(el("span", null, shownValue));
         chip.appendChild(el("span", "bi-facet-cnt", String(countOf(dim.key, val))));
         chip.addEventListener("click", function () {
           var set = selected[dim.key] || (selected[dim.key] = []);
@@ -107,7 +139,7 @@
       bar.appendChild(group);
     });
 
-    var clear = el("button", "bi-btn bi-facet-clear", "Clear filters");
+    var clear = el("button", "bi-btn bi-facet-clear", msg("filter.clear", "Clear filters"));
     clear.type = "button";
     clear.addEventListener("click", function () {
       selected = {};

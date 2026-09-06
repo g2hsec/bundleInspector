@@ -25,6 +25,7 @@ from bundleInspector.storage.models import (
     Evidence,
     Finding,
     Report,
+    RiskTier,
     Severity,
 )
 
@@ -44,6 +45,31 @@ def _vendor_secret() -> Finding:
         ),
         extracted_value="not-a-real-secret",
         value_type="generic_secret",
+    )
+
+
+def _contextless_entropy(*, confirmed: bool = False) -> Finding:
+    metadata: dict[str, object] = {"downgrade_reason": "no_secret_context"}
+    if confirmed:
+        metadata["confirmed"] = True
+    return Finding(
+        rule_id="secret-detector",
+        category=Category.SECRET,
+        severity=Severity.MEDIUM,
+        confidence=Confidence.LOW,
+        title="Potential hardcoded secret",
+        evidence=Evidence(
+            file_url="https://app.example/static/app.js",
+            file_hash="b" * 64,
+            line=1,
+            snippet="const candidate = '[redacted]';",
+        ),
+        extracted_value="synthetic-contextless-candidate",
+        value_type="potential_secret",
+        risk_tier=RiskTier.P1,
+        risk_score=7.5,
+        tags=["secret", "entropy", "entropy-no-context"],
+        metadata=metadata,
     )
 
 
@@ -141,6 +167,43 @@ def test_finalizer_never_changes_collection_membership_or_summary() -> None:
     assert after == before
 
 
+def test_finalizer_marks_contextless_entropy_as_effective_noise_without_dropping_it() -> None:
+    finding = _contextless_entropy()
+    report = Report(job_id="contextless-entropy", findings=[finding])
+    original_id = finding.id
+
+    finalize_report(report)
+
+    assert len(report.findings) == 1
+    assert report.findings[0].id == original_id
+    assert finding.severity == Severity.MEDIUM
+    assert finding.risk_tier == RiskTier.P1
+    assert finding.risk_score == 7.5
+    assert finding.metadata["likely_fp"] is True
+    assert finding.metadata["fp_reason_code"] == "contextless_entropy"
+    assert finding.metadata["fp_reason"] == "high-entropy string without credential context"
+    assert finding.metadata["effective_noise"] is True
+    assert finding.metadata["effective_severity"] == "info"
+    assert finding.metadata["effective_risk_score"] == 0.0
+    assert finding.metadata["effective_risk_tier"] == RiskTier.P3.value
+
+
+def test_finalizer_never_marks_confirmed_contextless_entropy_as_noise() -> None:
+    finding = _contextless_entropy(confirmed=True)
+    report = Report(job_id="confirmed-contextless-entropy", findings=[finding])
+
+    finalize_report(report)
+
+    assert len(report.findings) == 1
+    assert "likely_fp" not in finding.metadata
+    assert "fp_reason_code" not in finding.metadata
+    assert "fp_reason" not in finding.metadata
+    assert finding.metadata["effective_noise"] is False
+    assert finding.metadata["effective_severity"] == Severity.MEDIUM.value
+    assert finding.metadata["effective_risk_score"] == 7.5
+    assert finding.metadata["effective_risk_tier"] == RiskTier.P1.value
+
+
 def test_finalizer_recomputes_stale_classifier_metadata_for_first_party_file() -> None:
     finding = _vendor_secret()
     finding.evidence.file_url = "https://app.example/app/lib/auth.js"
@@ -148,6 +211,7 @@ def test_finalizer_recomputes_stale_classifier_metadata_for_first_party_file() -
         "third_party_file": "vendor-dir",
         "likely_fp": True,
         "fp_reason": "legacy directory-only vendor classification",
+        "fp_reason_code": "stale-classifier-code",
     }
     report = Report(
         job_id="job",
@@ -168,6 +232,7 @@ def test_finalizer_recomputes_stale_classifier_metadata_for_first_party_file() -
     assert "third_party_file" not in finding.metadata
     assert "likely_fp" not in finding.metadata
     assert "fp_reason" not in finding.metadata
+    assert "fp_reason_code" not in finding.metadata
     assert finding.metadata["effective_noise"] is False
     assert is_canonical_report(report)
 

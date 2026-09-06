@@ -155,8 +155,12 @@ def test_ordinary_http_request_contract_remains_replayable() -> None:
 def test_detector_note_union_survives_both_dashboard_islands() -> None:
     encoded = "L2FwaS9hZG1pbi1leHBvcnQ="
     source = (
-        "let d=atob;if(globalThis.flag){d=value=>value}"
-        f'fetch(d("{encoded}"));fetch(globalThis.runtimeValue);'
+        f'const endpoint=atob("{encoded}");\n'
+        "const a=[endpoint];\n"
+        "let useArray=true;\n"
+        "function send(){fetch(useArray?a[0]:endpoint);}\n"
+        "globalThis.outer?(globalThis.inner?(a[0]=globalThis.safe):0):0;\n"
+        "send();"
     )
     parsed = parse_js(source)
     assert parsed.success
@@ -174,7 +178,7 @@ def test_detector_note_union_survives_both_dashboard_islands() -> None:
         for result in detector.match(ir, context)
         if result.value_type == "api_endpoint" and result.extracted_value == "${dynamic}"
     ]
-    assert len(results) == 2
+    assert len(results) == 1
     finding = detector.to_finding(results[0], context)
     report = Report(id="detected-dashboard-report", job_id="detected-job", findings=[finding])
     report.compute_summary()

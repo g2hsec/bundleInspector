@@ -9,7 +9,7 @@ import hashlib
 import json
 import os
 import uuid
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,7 +36,16 @@ from bundleInspector.core.asset_analyzer import (
     _ir_incomplete_event,
     _virtual_event_summary,
 )
-from bundleInspector.core.checkpoint_schedule import DurableCheckpointSchedule
+from bundleInspector.core.checkpoint_schedule import (
+    AdaptiveResumeCanaryPlanResultV1,
+    AdaptiveResumeCanaryReason,
+    AdaptiveResumeCanaryStatus,
+    AdaptiveResumeExecutionResultV1,
+    AdaptiveResumeQueueV1,
+    DurableCheckpointSchedule,
+    closed_adaptive_resume_execution,
+    completed_adaptive_resume_execution,
+)
 from bundleInspector.core.completeness_limits import (
     HEADLESS_RUNTIME_OBSERVATION_LIMIT_CODE,
     HEADLESS_RUNTIME_OBSERVATION_LIMIT_MESSAGE,
@@ -91,6 +100,7 @@ from bundleInspector.core.safe_http import (
     origin_bound_auth_headers,
 )
 from bundleInspector.core.security import is_url_safe, ssrf_block_hint
+from bundleInspector.core.semantic_sarg import SargMaterialization
 from bundleInspector.core.text_decode import decode_js_bytes
 from bundleInspector.correlator.graph import CorrelationGraph, Correlator
 from bundleInspector.normalizer.beautify import Beautifier, NormalizationResult
@@ -216,6 +226,8 @@ _AssetAnalysisResult = tuple[
     str | None,
     list[Finding],
     list[dict[str, Any]],
+    dict[str, object],
+    tuple[SargMaterialization, ...],
 ]
 
 _ParseWorkerPayload = tuple[int, bytes, Any, Config]
@@ -351,6 +363,147 @@ async def _run_bounded_process_batches(
             )
 
     return results
+
+
+async def run_adaptive_resume_canary(
+    plan_result: AdaptiveResumeCanaryPlanResultV1,
+    *,
+    task: Callable[[Any], Any],
+    payloads: Mapping[str, Any],
+    initializer: Callable[..., None],
+    initargs: tuple[Any, ...],
+    checkpoint_writer: Callable[[tuple[str, ...]], Awaitable[None]],
+) -> AdaptiveResumeExecutionResultV1:
+    """Execute only a verified pending-pass plan using the existing process executor.
+
+    Every work item is submitted alone, so terminating a hard-timed-out process cannot discard a
+    sibling asset. The supplied writer remains the checkpoint/storage authority; this canary only
+    hands it the deterministic completed-work frontier and never serializes task payload/results.
+    """
+    if type(plan_result) is not AdaptiveResumeCanaryPlanResultV1:
+        raise TypeError("plan_result_must_be_adaptive_resume_canary_plan")
+    if plan_result.telemetry.status is not AdaptiveResumeCanaryStatus.READY:
+        if plan_result.telemetry.status is AdaptiveResumeCanaryStatus.LEGACY:
+            return closed_adaptive_resume_execution(
+                plan_result,
+                status=AdaptiveResumeCanaryStatus.LEGACY,
+                reason=plan_result.telemetry.reason,
+            )
+        if plan_result.telemetry.status is AdaptiveResumeCanaryStatus.CONFLICT:
+            return closed_adaptive_resume_execution(
+                plan_result,
+                status=AdaptiveResumeCanaryStatus.CONFLICT,
+                reason=plan_result.telemetry.reason,
+            )
+        return closed_adaptive_resume_execution(
+            plan_result,
+            status=AdaptiveResumeCanaryStatus.UNAVAILABLE,
+            reason=plan_result.telemetry.reason,
+        )
+    if plan_result.plan is None:
+        return closed_adaptive_resume_execution(
+            plan_result,
+            status=AdaptiveResumeCanaryStatus.UNAVAILABLE,
+            reason=AdaptiveResumeCanaryReason.PRODUCER_UNAVAILABLE,
+        )
+    expected_work_ids = tuple(item.work_id for item in plan_result.plan.work_items)
+    if (
+        not isinstance(payloads, Mapping)
+        or set(payloads) != set(expected_work_ids)
+        or any(type(work_id) is not str for work_id in payloads)
+    ):
+        return closed_adaptive_resume_execution(
+            plan_result,
+            status=AdaptiveResumeCanaryStatus.CONFLICT,
+            reason=AdaptiveResumeCanaryReason.PAYLOAD_BINDING_CONFLICT,
+        )
+    if not callable(task) or not callable(initializer) or not callable(checkpoint_writer):
+        return closed_adaptive_resume_execution(
+            plan_result,
+            status=AdaptiveResumeCanaryStatus.UNAVAILABLE,
+            reason=AdaptiveResumeCanaryReason.EXECUTOR_UNAVAILABLE,
+        )
+
+    schedule = DurableCheckpointSchedule()
+    completed_work_ids: list[str] = []
+    timed_out_work_ids: list[str] = []
+    failed_work_ids: list[str] = []
+    output_results: list[Any] = []
+    checkpoint_write_count = 0
+    escalation_checkpoint_count: Literal[0, 1] = 0
+
+    async def publish_frontier(*, escalation_boundary: bool = False) -> None:
+        nonlocal checkpoint_write_count, escalation_checkpoint_count
+        await checkpoint_writer(tuple(completed_work_ids))
+        checkpoint_write_count += 1
+        if schedule.has_unpublished_progress:
+            schedule.acknowledge()
+        if escalation_boundary:
+            escalation_checkpoint_count = 1
+
+    async def execute_item(work_id: str, hard_budget_ms: int) -> None:
+        outcomes = await _run_bounded_process_batches(
+            task,
+            [payloads[work_id]],
+            workers=1,
+            timeout=hard_budget_ms / 1000,
+            initializer=initializer,
+            initargs=initargs,
+        )
+        if len(outcomes) != 1:
+            raise RuntimeError("isolated adaptive executor returned an invalid outcome count")
+        outcome = outcomes[0]
+        if isinstance(outcome, TimeoutError):
+            timed_out_work_ids.append(work_id)
+        elif isinstance(outcome, BaseException):
+            failed_work_ids.append(work_id)
+        else:
+            completed_work_ids.append(work_id)
+            output_results.append(outcome)
+            if schedule.observe():
+                await publish_frontier()
+
+    initial_items = tuple(
+        item
+        for item in plan_result.plan.work_items
+        if item.queue is AdaptiveResumeQueueV1.INITIAL
+    )
+    escalation_items = tuple(
+        item
+        for item in plan_result.plan.work_items
+        if item.queue is AdaptiveResumeQueueV1.ESCALATION
+    )
+    try:
+        for item in initial_items:
+            await execute_item(item.work_id, item.hard_budget_ms)
+        if escalation_items:
+            # The completed frontier is durable before soft-budget work enters escalation.
+            await publish_frontier(escalation_boundary=True)
+        for item in escalation_items:
+            await execute_item(item.work_id, item.hard_budget_ms)
+        if schedule.has_unpublished_progress:
+            await publish_frontier()
+    except Exception as exc:
+        reason = (
+            AdaptiveResumeCanaryReason.CHECKPOINT_WRITE_UNAVAILABLE
+            if isinstance(exc, (OSError, IOError))
+            else AdaptiveResumeCanaryReason.EXECUTOR_UNAVAILABLE
+        )
+        return closed_adaptive_resume_execution(
+            plan_result,
+            status=AdaptiveResumeCanaryStatus.UNAVAILABLE,
+            reason=reason,
+        )
+
+    return completed_adaptive_resume_execution(
+        plan_result,
+        output_results=tuple(output_results),
+        completed_work_ids=tuple(completed_work_ids),
+        timed_out_work_ids=tuple(timed_out_work_ids),
+        failed_work_ids=tuple(failed_work_ids),
+        checkpoint_write_count=checkpoint_write_count,
+        escalation_checkpoint_count=escalation_checkpoint_count,
+    )
 
 
 _STAGE_ORDER = [
@@ -543,6 +696,10 @@ class Orchestrator:
         self._normalize_stage_state: dict[str, Any] = {}
         self._parse_stage_state: dict[str, Any] = {}
         self._analyze_stage_state: dict[str, Any] = {}
+        # Raw-free, process-local analyzer authority. It is consumed by later proof builders only
+        # and is never copied into checkpoints, reports, findings, or public telemetry.
+        self._semantic_sarg_materializations: dict[str, SargMaterialization] = {}
+        self._semantic_sarg_conflicts: set[str] = set()
         self._checkpoint_lock = asyncio.Lock()
 
     def _init_storage(self) -> None:
@@ -6613,6 +6770,21 @@ class Orchestrator:
         asset.ast_hash = None
         return False
 
+    def _retain_semantic_sarg(self, materialization: SargMaterialization) -> None:
+        source_hash = materialization.source_file_hash
+        if source_hash in self._semantic_sarg_conflicts:
+            return
+        existing = self._semantic_sarg_materializations.get(source_hash)
+        if existing is not None and existing != materialization:
+            self._semantic_sarg_materializations.pop(source_hash, None)
+            self._semantic_sarg_conflicts.add(source_hash)
+            logger.warning(
+                "semantic_sarg_source_conflict",
+                source_hash_prefix=source_hash[:12],
+            )
+            return
+        self._semantic_sarg_materializations[source_hash] = materialization
+
     async def _stage_analyze(
         self,
         assets: list[JSAsset],
@@ -6621,6 +6793,8 @@ class Orchestrator:
     ) -> list[Finding]:
         """Run detection rules."""
         self.progress.start_stage(PipelineStage.ANALYZE, len(assets))
+        self._semantic_sarg_materializations.clear()
+        self._semantic_sarg_conflicts.clear()
 
         # Register default rules
         self.rule_engine.register_defaults()
@@ -6662,16 +6836,16 @@ class Orchestrator:
             skipped = len(assets) - len(to_analyze)
             if skipped:
                 self.progress.update(skipped)
-            payloads = [
-                (
+            payloads = []
+            for idx, asset in enumerate(to_analyze):
+                base_payload = (
                     idx,
                     asset,
                     self._line_mappers.get(asset.content_hash),
                     self._sourcemaps.get(asset.content_hash),
                     self.config,
                 )
-                for idx, asset in enumerate(to_analyze)
-            ]
+                payloads.append(base_payload)
             results = await _run_bounded_process_batches(
                 analyze_asset_task_with_telemetry,
                 payloads,
@@ -6720,6 +6894,8 @@ class Orchestrator:
                         None,
                         [],
                         [],
+                        {},
+                        (),
                     )
                 recovered.append(res)
             for (
@@ -6730,6 +6906,8 @@ class Orchestrator:
                 parser_used,
                 worker_findings,
                 incomplete_events,
+                canary_telemetry,
+                semantic_sarg_materializations,
             ) in sorted(
                 recovered, key=lambda item: item[0]
             ):
@@ -6759,6 +6937,13 @@ class Orchestrator:
                     asset.ast_hash = ast_hash
                 findings.extend(worker_findings)
                 self._promote_analysis_events(incomplete_events)
+                if canary_telemetry:
+                    logger.info(
+                        "secret_suppression_canary_evaluated",
+                        **canary_telemetry,
+                    )
+                for materialization in semantic_sarg_materializations:
+                    self._retain_semantic_sarg(materialization)
                 if parse_success:
                     processed.add(asset.content_hash)
                 self.progress.update(1)
@@ -6879,6 +7064,8 @@ class Orchestrator:
                     is_first_party=asset.is_first_party,
                 )
                 asset_findings = self.rule_engine.analyze(ir, context)
+                if context.semantic_sarg_materialization is not None:
+                    self._retain_semantic_sarg(context.semantic_sarg_materialization)
                 self._promote_analysis_events(context.metadata.get("analysis_incomplete", []))
             except Exception as e:
                 analysis_succeeded = False
@@ -6924,12 +7111,16 @@ class Orchestrator:
             # so it needs its own hook to analyze the sourcemap's sourcesContent as virtual sources
             # (the parallel path gets this inside analyze_asset_standalone). Deduped vs asset_findings.
             virtual_events: list[dict[str, Any]] = []
+            virtual_sarg_materializations: list[SargMaterialization] = []
             virtual_findings = self._analyzer._analyze_virtual_sources(
                 self._sourcemaps.get(asset.content_hash),
                 asset.is_first_party,
                 asset_findings,
                 incomplete_events=virtual_events,
+                semantic_sarg_sink=virtual_sarg_materializations,
             )
+            for materialization in virtual_sarg_materializations:
+                self._retain_semantic_sarg(materialization)
             self._promote_analysis_events(virtual_events)
             for event in virtual_events:
                 summary = _virtual_event_summary(event)
@@ -7264,22 +7455,40 @@ class Orchestrator:
 
     async def _persist_report(self, report: Report) -> bool:
         """Persist findings and return whether the authoritative report commit succeeded."""
-        if not self._finding_store:
+        finding_store = self._finding_store
+        if not finding_store:
             return False
 
-        for finding in report.findings:
+        async def _store_finding(
+            finding: Finding,
+        ) -> AtomicCommitError | UnsafePathError | None:
             try:
-                await self._finding_store.store_finding(finding)
-            except (AtomicCommitError, UnsafePathError):
-                raise
+                await finding_store.store_finding(finding)
+            except (AtomicCommitError, UnsafePathError) as exc:
+                return exc
             except Exception as e:
                 logger.warning(
                     "finding_store_error",
                     finding_id=finding.id,
                     error=str(e),
                 )
+            return None
+
+        finding_batch_size = 16
+        for offset in range(0, len(report.findings), finding_batch_size):
+            errors = await asyncio.gather(
+                *(
+                    _store_finding(finding)
+                    for finding in report.findings[
+                        offset : offset + finding_batch_size
+                    ]
+                )
+            )
+            for error in errors:
+                if error is not None:
+                    raise error
         try:
-            await self._finding_store.store_report(report)
+            await finding_store.store_report(report)
         except (AtomicCommitError, UnsafePathError):
             raise
         except Exception as e:

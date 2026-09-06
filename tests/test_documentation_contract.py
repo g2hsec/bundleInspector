@@ -1583,6 +1583,61 @@ def test_config_reference_covers_every_runtime_field_and_storage_contract() -> N
     assert "build_call_graph: true" in example
 
 
+def test_i18n_precision_release_documentation_matches_runtime_contract() -> None:
+    english_readme = _read("README.en.md")
+    korean_readme = _read("README.ko.md")
+    english_guide = _read("docs/USER_GUIDE.md")
+    korean_guide = _read("docs/USER_GUIDE.ko.md")
+    example = _read("examples/yaml-configs/default.yml")
+
+    assert _read_bytes("README.md") == _read_bytes("README.en.md")
+    assert _markdown_heading_levels(english_readme) == _markdown_heading_levels(korean_readme)
+    assert _markdown_heading_levels(english_guide) == _markdown_heading_levels(korean_guide)
+    assert OutputConfig().locale == "en"
+    assert OutputConfig().format.value == "html"
+
+    for readme in (english_readme, korean_readme):
+        for required in (
+            "`--locale {en,ko,auto}`",
+            "CLI > `output.locale` > `en`",
+            "CLI > embedded report locale > `en`",
+            "occurrence",
+            "raw detector severity",
+            "effective severity",
+            "offline selector",
+        ):
+            assert required in readme, required
+
+    for guide in (english_guide, korean_guide):
+        assert guide.count("`--locale {en,ko,auto}`") >= 3
+        for required in (
+            "CLI > `output.locale` > `en`",
+            "CLI > embedded report locale > `en`",
+            "`navigator.languages`",
+            "localStorage",
+            "ARIA",
+            "raw machine",
+            "evidence",
+            "JSON",
+            "SARIF",
+            "opaque ordinal",
+            "raw-value hash",
+            "Endpoint",
+            "Flag",
+            "fresh `scan`",
+            "`partial`",
+        ):
+            assert required in guide, required
+        assert re.search(r"report[- ]ID", guide, re.IGNORECASE)
+
+    assert "false negatives" in english_guide
+    assert "false negative가 없음을 입증하지 못합니다" in korean_guide
+    assert re.search(r'(?m)^\s*format:\s*"html"', example)
+    assert re.search(r'(?m)^\s*locale:\s*"en"', example)
+    assert "en | ko | auto" in example
+    assert "auto uses the browser language" in example
+
+
 def test_custom_rule_docs_disclose_limits_and_reserved_noop_fields() -> None:
     custom_rules = _read("docs/CUSTOM_RULES.md")
     folded = custom_rules.casefold()

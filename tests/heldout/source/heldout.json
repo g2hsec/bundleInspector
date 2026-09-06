@@ -1,32 +1,32 @@
 {
-  "baseline_sha256": "6594db2ff855e9858d0236e3cdaa62feabe015ee8794cd47dd2e3cfcc0f46978",
+  "baseline_sha256": "2b55c73f974fc5f6930738d342ec17d6292c035de9aa9d47e38285ef79a717cf",
   "cases": [
     {
-      "asset_sha256": "a9438acffa55b5629589d90e759df5ecf159d8abc9b990a7de3aeadfb53acfe4",
+      "asset_sha256": "7cddd229392472f4999703a28accfdf1c7b1eb334f37400aa6776174528ae270",
       "case_id": "governance-config-negative",
       "group_id": "frozen-config-negative",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "ebee948b2ac713966563533109b27bf1c871fc80ab660455490f9f99c982dceb",
+      "asset_sha256": "12a5a173f6eae07f8e4febec405b79426c95288f01169daf972fa2dc5d9a22b4",
       "case_id": "governance-config-public",
       "group_id": "frozen-config-public",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "364e4735f7b3cdf0950c2c6768ba62c309ac9766e1bb238cb464bcdebc4d4cae",
+      "asset_sha256": "9bad96addf9f7394fa4be6957c068703cf7e13c0c4e434ade5b8023fc091ed08",
       "case_id": "governance-confirmed-boundary",
       "group_id": "frozen-confirmed-boundary",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "10e8f3cdf8a1cd607795fcc1fd181da97cbe45ff5295d97c974dbb6f4405633b",
+      "asset_sha256": "00f59aa66ebd9578acd553c4c57e230d4016ff019cf813b5ca9993ac775ab303",
       "case_id": "governance-contract-batch-a",
       "group_id": "frozen-contract-batch-a",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "959c8b961dbe97257abcbcecf19724f6dd6bab464424ca380f502c08d57ea29d",
+      "asset_sha256": "0657f7b59e0507ee1f02d32355b393152264c7345d47692dc0e3e7e3c3b212f1",
       "case_id": "governance-contract-batch-b",
       "group_id": "frozen-contract-batch-b",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
@@ -50,7 +50,7 @@
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "044dfdf8e0b08a290b5d01b79059b756ba2e19cb5014b0deb5f49125ce9ae442",
+      "asset_sha256": "02fa8416c31fdc6a4769b71750e2a18de08f7dc70aab5cb08afa9ee741cd1ec1",
       "case_id": "governance-endpoint-batch",
       "group_id": "frozen-endpoint-batch",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
@@ -62,19 +62,19 @@
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "65dd5c3ee9d360daf312d0703589be5a9369f252ac59c3054fa85fd795e3aaef",
+      "asset_sha256": "68723c6e01970e8b1eef38226c3224f38d768af9eae91e097aa8d79240bb18ba",
       "case_id": "governance-probable-b",
       "group_id": "frozen-probable-b",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "cf8a9e131cccdd5fab6be1c3019144fc4bef8af3b590fec971ed9c2a575f1b41",
+      "asset_sha256": "c1d22a1faea73988fd6a2b3ad3fe367ba6763867b1a8cf4e7146ee56ff9be2dc",
       "case_id": "governance-surface-a",
       "group_id": "frozen-detector-surface-a",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "2704166f4aa262f04f94bdeadb45a3a78e351d7ad5e88516e88ccff0c77f31cf",
+      "asset_sha256": "571e74ce0bbcd45bd7e1851c1345fe41adc5b4342203e21050124fce23fc8f32",
       "case_id": "governance-surface-b",
       "group_id": "frozen-detector-surface-b",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"

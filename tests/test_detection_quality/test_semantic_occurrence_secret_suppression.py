@@ -5,11 +5,19 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from collections.abc import Collection
 
 import pytest
 
 import bundleInspector.rules.semantic_evidence as semantic_evidence
 from bundleInspector.config import Config
+from bundleInspector.core.semantic_sarg import (
+    AnalyzerAuthoritySnapshot,
+    AnalyzerCompletionState,
+    AnalyzerSemanticClass,
+    SargMaterialization,
+    SargMaterializationStatus,
+)
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.parser.js_string_codec import attach_ast_source_coordinate_metadata
@@ -101,6 +109,25 @@ def _potential_secrets(findings: list[Finding]) -> list[Finding]:
 
 def _values(findings: list[Finding], value_type: str) -> list[str]:
     return [finding.extracted_value for finding in findings if finding.value_type == value_type]
+
+
+def _endpoint_owner_contract(
+    findings: list[Finding],
+    *extracted_values: str,
+) -> list[tuple[str, Category, str, int, int]]:
+    selected_values = frozenset(extracted_values)
+    return [
+        (
+            finding.rule_id,
+            finding.category,
+            finding.extracted_value,
+            finding.evidence.line,
+            finding.evidence.column,
+        )
+        for finding in findings
+        if finding.rule_id == "endpoint-detector"
+        and (not selected_values or finding.extracted_value in selected_values)
+    ]
 
 
 def _trusted_route_authorities(
@@ -359,7 +386,10 @@ def test_non_route_endpoint_enum_retains_flag_config_classification() -> None:
     source = 'enum ConfigEndpoints {Settings="/api/settings",Flags="/api/flags"}'
     findings = _analyze(source)
 
-    assert set(_values(findings, "config_endpoint")) == {"/api/settings", "/api/flags"}
+    assert _endpoint_owner_contract(findings) == [
+        ("endpoint-detector", Category.ENDPOINT, "/api/settings", 1, 31),
+        ("endpoint-detector", Category.ENDPOINT, "/api/flags", 1, 53),
+    ]
     assert _values(findings, "client_route") == []
 
 
@@ -367,8 +397,31 @@ def test_route_enum_config_candidate_reaches_context_authority() -> None:
     source = 'enum ROUTES {Admin="/projection/routes/admin",Settings="/settings"}'
     raw_findings, _, _ = _raw_run(source)
 
-    assert _values(raw_findings, "config_endpoint") == ["/settings"]
-    assert _values(_analyze(source), "config_endpoint") == []
+    assert [
+        (
+            finding.rule_id,
+            finding.category,
+            finding.extracted_value,
+            finding.evidence.line,
+            finding.evidence.column,
+        )
+        for finding in raw_findings
+        if finding.extracted_value == "/settings"
+    ] == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 55),
+        ("route-detector", Category.ENDPOINT, "/settings", 1, 55),
+    ]
+    assert [
+        (
+            finding.rule_id,
+            finding.category,
+            finding.extracted_value,
+            finding.evidence.line,
+            finding.evidence.column,
+        )
+        for finding in _analyze(source)
+        if finding.extracted_value == "/settings"
+    ] == [("route-detector", Category.ENDPOINT, "/settings", 1, 55)]
 
 
 @pytest.mark.parametrize(
@@ -405,7 +458,8 @@ def test_protocol_relative_enum_config_is_not_silently_suppressed(name: str) -> 
     source = f'enum {name} {{Admin="/admin",Settings="//api/settings"}}'
     findings = _analyze(source)
 
-    assert "//api/settings" in _values(findings, "config_endpoint")
+    # Bare protocol-relative enum literals are outside EndpointDetector's emitted contract.
+    assert _endpoint_owner_contract(findings, "//api/settings") == []
     assert "//api/settings" not in _values(findings, "client_route")
     if name == "ROUTES":
         assert "/admin" in _values(findings, "client_route")
@@ -435,9 +489,17 @@ def test_flag_route_enum_name_authority_matches_route_detector(name: str) -> Non
     findings = _analyze(source)
 
     if "/settings" in _values(findings, "client_route"):
-        assert "/settings" not in _values(findings, "config_endpoint")
+        assert _endpoint_owner_contract(findings, "/settings") == []
     else:
-        assert "/settings" in _values(findings, "config_endpoint")
+        assert _endpoint_owner_contract(findings, "/settings") == [
+            (
+                "endpoint-detector",
+                Category.ENDPOINT,
+                "/settings",
+                1,
+                source.index('"/settings"'),
+            )
+        ]
 
 
 def test_compiled_route_enum_settings_value_is_not_a_flag_config_endpoint() -> None:
@@ -456,7 +518,17 @@ def test_compiled_route_enum_settings_value_is_not_a_flag_config_endpoint() -> N
 def test_real_settings_fetch_remains_a_flag_config_endpoint() -> None:
     findings = _analyze('fetch("/api/settings");')
 
-    assert "/api/settings" in _values(findings, "config_endpoint")
+    assert [
+        (
+            finding.rule_id,
+            finding.category,
+            finding.extracted_value,
+            finding.evidence.line,
+            finding.evidence.column,
+        )
+        for finding in findings
+        if finding.extracted_value == "/api/settings"
+    ] == [("endpoint-detector", Category.ENDPOINT, "/api/settings", 1, 0)]
 
 
 def test_static_composed_config_endpoint_replaces_direct_component() -> None:
@@ -464,7 +536,7 @@ def test_static_composed_config_endpoint_replaces_direct_component() -> None:
         'const configPrefix="/api";const settingsEndpoint=configPrefix+"/settings";'
     )
 
-    assert _values(findings, "config_endpoint") == ["/api/settings"]
+    assert _endpoint_owner_contract(findings, "/api/settings", "/settings") == []
 
 
 @pytest.mark.parametrize(
@@ -511,30 +583,42 @@ def test_route_catalog_template_quasi_suppresses_only_route_component(
     )
 
     findings = _analyze(source)
-    configs = [finding for finding in findings if finding.value_type == "config_endpoint"]
 
     assert _values(findings, "client_route") == ["/catalog/settings"]
-    assert [finding.extracted_value for finding in configs] == ["/settings"]
-    assert configs[0].evidence.column == source.index("`/settings", source.index("fetch"))
+    assert _endpoint_owner_contract(findings, "/settings${...}") == [
+        (
+            "endpoint-detector",
+            Category.ENDPOINT,
+            "/settings${...}",
+            1,
+            source.index("fetch"),
+        )
+    ]
 
 
 def test_independent_settings_literal_remains_a_config_endpoint() -> None:
     findings = _analyze('const settingsEndpoint="/settings";')
 
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 23)
+    ]
 
 
 def test_unresolved_dynamic_settings_composition_retains_component_signal() -> None:
     findings = _analyze('const prefix=getPrefix();const endpoint=prefix+"/settings";')
 
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 47)
+    ]
 
 
 def test_same_line_route_and_independent_settings_literal_do_not_cross_suppress() -> None:
     findings = _analyze('const ROUTES=["/catalog/admin"];fetch("/settings");')
 
     assert "/catalog/admin" in _values(findings, "client_route")
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 32)
+    ]
 
 
 def test_direct_route_config_suppression_abstains_on_analysis_hash_mismatch() -> None:
@@ -546,7 +630,9 @@ def test_direct_route_config_suppression_abstains_on_analysis_hash_mismatch() ->
     )
 
     assert set(_values(findings, "client_route")) == {"/settings", "/admin"}
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 14)
+    ]
     assert (
         sum(
             event.get("reason") == "file_hash_mismatch"
@@ -599,7 +685,11 @@ def test_direct_route_config_suppression_abstains_on_invalid_ast_authority(
     findings, context, _ = _run(source, parsed_ast=parsed.ast)
 
     assert set(_values(findings, "client_route")) == {"/settings", "/admin"}
-    assert _values(findings, "config_endpoint") == (["/settings"] if authority == "partial" else [])
+    assert _endpoint_owner_contract(findings, "/settings") == (
+        [("endpoint-detector", Category.ENDPOINT, "/settings", 1, 14)]
+        if authority == "partial"
+        else []
+    )
     assert (
         sum(
             event.get("reason") == reason
@@ -638,7 +728,9 @@ def test_typescript_route_enum_config_suppression_requires_semantic_authority(
     )
 
     assert set(_values(findings, "client_route")) == {"/settings", "/admin"}
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 22)
+    ]
     assert (
         sum(
             event.get("reason") == expected_reason
@@ -705,8 +797,16 @@ def test_tsx_security_projection_retains_route_config_semantic_authority() -> No
 def test_forged_same_occurrence_route_finding_cannot_suppress_config() -> None:
     source = 'fetch("/settings");'
     findings, context, ir = _raw_run(source)
-    config = next(finding for finding in findings if finding.value_type == "config_endpoint")
-    forged_route = copy.deepcopy(config)
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 0)
+    ]
+    endpoint_owner = next(
+        finding
+        for finding in findings
+        if finding.rule_id == "endpoint-detector"
+        and finding.extracted_value == "/settings"
+    )
+    forged_route = copy.deepcopy(endpoint_owner)
     forged_route.id = "forged-route-finding"
     forged_route.rule_id = "route-detector"
     forged_route.category = Category.ENDPOINT
@@ -727,7 +827,9 @@ def test_forged_same_occurrence_route_finding_cannot_suppress_config() -> None:
         analysis_file_hash=context.file_hash,
     )
 
-    assert _values(filtered, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(filtered, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 0)
+    ]
 
 
 def test_mutated_real_route_finding_loses_suppression_authority(
@@ -756,14 +858,16 @@ def test_mutated_real_route_finding_loses_suppression_authority(
     findings = _analyze(source)
 
     assert _values(findings, "client_route") == ["/forged/settings"]
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == []
 
 
 def test_route_catalog_sequence_side_effect_does_not_authorize_component_suppression() -> None:
     findings = _analyze('const ROUTES=[(fetch("/settings"),"/catalog/settings")];')
 
     assert _values(findings, "client_route") == ["/catalog/settings"]
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 15)
+    ]
 
 
 def test_route_catalog_conditional_test_does_not_authorize_component_suppression() -> None:
@@ -772,14 +876,18 @@ def test_route_catalog_conditional_test_does_not_authorize_component_suppression
     )
 
     assert _values(findings, "client_route") == ["/catalog/settings"]
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 15)
+    ]
 
 
 def test_route_catalog_equal_branch_test_literal_is_not_a_contributor() -> None:
     findings = _analyze('const ROUTES=["/settings"?"/catalog/settings":"/catalog/settings"];')
 
     assert _values(findings, "client_route") == ["/catalog/settings"]
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 14)
+    ]
 
 
 def test_route_catalog_equal_direct_branches_are_contributors() -> None:
@@ -801,15 +909,52 @@ def test_route_catalog_literal_condition_suppresses_only_selected_branch(
 ) -> None:
     source = f"const ROUTES=[{conditional}];"
     findings, context, ir = _raw_run(source)
-    config_findings = [finding for finding in findings if finding.value_type == "config_endpoint"]
-    assert {finding.extracted_value for finding in config_findings} == {
+    endpoint_template = next(
+        finding
+        for finding in _raw_run('const endpoint="/settings";')[0]
+        if finding.rule_id == "endpoint-detector"
+        and finding.extracted_value == "/settings"
+    )
+    endpoint_findings: list[Finding] = []
+    # ContextFilter needs explicit owner-shaped candidates here: EndpointDetector correctly
+    # flow-eliminates these conditional literals before the aggregate filter runs.
+    for index, value in enumerate(("/catalog/settings", "/settings")):
+        endpoint_finding = copy.deepcopy(endpoint_template)
+        endpoint_finding.id = f"synthetic-conditional-endpoint-{index}-{conditional}"
+        endpoint_finding.rule_id = "endpoint-detector"
+        endpoint_finding.category = Category.ENDPOINT
+        endpoint_finding.value_type = "api_path"
+        endpoint_finding.extracted_value = value
+        endpoint_finding.evidence.line = 1
+        endpoint_finding.evidence.column = source.index(json.dumps(value))
+        endpoint_finding.evidence.ast_node_type = "Literal"
+        endpoint_finding.metadata = {}
+        endpoint_findings.append(endpoint_finding)
+        findings.append(endpoint_finding)
+    assert _endpoint_owner_contract(
+        findings,
         "/catalog/settings",
         "/settings",
-    }
+    ) == [
+        (
+            "endpoint-detector",
+            Category.ENDPOINT,
+            "/catalog/settings",
+            1,
+            source.index('"/catalog/settings"'),
+        ),
+        (
+            "endpoint-detector",
+            Category.ENDPOINT,
+            "/settings",
+            1,
+            source.index('"/settings"'),
+        ),
+    ]
     conditional_node = _first_ast_node(ir.raw_ast, "ConditionalExpression")
     location = (conditional_node.get("loc") or {}).get("start")
     assert isinstance(location, dict)
-    route_finding = copy.deepcopy(config_findings[0])
+    route_finding = copy.deepcopy(endpoint_findings[0])
     route_finding.id = f"conditional-route-{conditional}"
     route_finding.rule_id = "route-detector"
     route_finding.category = Category.ENDPOINT
@@ -836,7 +981,15 @@ def test_route_catalog_literal_condition_suppresses_only_selected_branch(
     )
 
     assert _values(filtered, "client_route") == ["/catalog/settings"]
-    assert _values(filtered, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(filtered, "/catalog/settings", "/settings") == [
+        (
+            "endpoint-detector",
+            Category.ENDPOINT,
+            "/settings",
+            1,
+            source.index('"/settings"'),
+        )
+    ]
 
 
 def test_route_catalog_same_source_key_collision_abstains(
@@ -846,6 +999,36 @@ def test_route_catalog_same_source_key_collision_abstains(
         'let prefix="/catalog/v1";prefix="/catalog";'
         'const ROUTES=[prefix+"/settings",prefix+"/admin"];'
     )
+    endpoint_template = next(
+        finding
+        for finding in _raw_run('const endpoint="/settings";')[0]
+        if finding.rule_id == "endpoint-detector"
+        and finding.extracted_value == "/settings"
+    )
+    original_filter = ContextFilter.filter_findings
+
+    def inject_endpoint_owner(
+        context_filter: ContextFilter,
+        findings: list[Finding],
+        *args: object,
+        **kwargs: object,
+    ) -> list[Finding]:
+        endpoint_finding = copy.deepcopy(endpoint_template)
+        endpoint_finding.id = "synthetic-collision-endpoint"
+        endpoint_finding.rule_id = "endpoint-detector"
+        endpoint_finding.category = Category.ENDPOINT
+        endpoint_finding.value_type = "api_path"
+        endpoint_finding.extracted_value = "/settings"
+        endpoint_finding.evidence.line = 1
+        endpoint_finding.evidence.column = source.index('"/settings"')
+        endpoint_finding.evidence.ast_node_type = "Literal"
+        endpoint_finding.metadata = {}
+        findings.append(endpoint_finding)
+        return original_filter(context_filter, findings, *args, **kwargs)
+
+    # The real detector excludes this authenticated static suffix before ContextFilter; inject
+    # one owner-shaped candidate so this test remains an abstention/collision unit contract.
+    monkeypatch.setattr(ContextFilter, "filter_findings", inject_endpoint_owner)
     original_location = semantic_evidence._SemanticEvidenceAnalyzer._node_location
     collision_location: tuple[int, int] | None = None
 
@@ -873,7 +1056,9 @@ def test_route_catalog_same_source_key_collision_abstains(
         "/catalog/admin",
         "/catalog/settings",
     }
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 64)
+    ]
     assert (
         sum(
             event.get("reason") == "route_component_ambiguous"
@@ -915,7 +1100,7 @@ def test_route_component_suppression_abstains_on_invalid_ast_authority(
     findings, context, _ = _run(source, parsed_ast=parsed.ast)
 
     assert _values(findings, "client_route") == ["/catalog/v2/settings"]
-    assert _values(findings, "config_endpoint") == (["/settings"] if authority == "partial" else [])
+    assert _endpoint_owner_contract(findings, "/settings") == []
     assert (
         sum(
             event.get("reason") == reason
@@ -934,7 +1119,7 @@ def test_route_component_suppression_abstains_on_analysis_hash_mismatch() -> Non
     )
 
     assert _values(findings, "client_route") == ["/catalog/v2/settings"]
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == []
     assert (
         sum(
             event.get("reason") == "file_hash_mismatch"
@@ -1011,7 +1196,7 @@ def test_aggregate_relation_exhaustion_discards_route_and_secret_decisions(
 
     findings, context, _ = _run(source)
 
-    assert _values(findings, "config_endpoint") == ["/settings"]
+    assert _endpoint_owner_contract(findings, "/settings") == []
     assert [finding.extracted_value for finding in _potential_secrets(findings)] == [
         _ENCODED_ENDPOINT
     ]
@@ -4151,7 +4336,7 @@ def test_eafn_supplemental_template_multispan_coordinate_authority(
             f'const root="{_ENCODED_ENDPOINT}";send(root,false);send(root,true);',
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
-            (_eafn_supplemental_event("call_context_ambiguous"),),
+            (),
         ),
         (
             "accepted-then-blocked-helper",
@@ -4691,7 +4876,7 @@ def test_eafn_one_level_helper_carrier_control_remains_occurrence_qualified(
             f'fetch(decode("{_CARRIER_B_ENCODED}"));',
             (_CARRIER_B_ENCODED,),
             ((_CARRIER_A_ENCODED, 88, 126), (_CARRIER_B_ENCODED, 152, 190)),
-            [_eafn_supplemental_event("call_context_ambiguous")],
+            [],
         ),
         (
             "function inner(v){return atob(v)}"
@@ -5562,10 +5747,10 @@ def test_eafn_exact_public_atob_direct_argument_authority(
 @pytest.mark.parametrize(
     ("carrier_kind", "limit", "expect_complete"),
     [
-        ("nested", 450, False),
-        ("nested", 451, True),
-        ("array", 399, False),
-        ("array", 400, True),
+        ("nested", 477, False),
+        ("nested", 478, True),
+        ("array", 424, False),
+        ("array", 425, True),
     ],
 )
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
@@ -5669,3 +5854,203 @@ def test_eafn_recursive_helper_cycle_terminates_fail_open(reverse_rule_order: bo
     )
     reasons = {event.get("reason") for event in context.metadata.get("analysis_incomplete", [])}
     assert reasons == {"helper_cycle_detected", "taint_recursive_summary_incomplete"}
+
+
+def test_semantic_sarg_materializes_once_from_final_complete_secret_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = f'const target="{_ENCODED_ENDPOINT}";fetch(atob(target));'
+    original_analyze = semantic_evidence._SemanticEvidenceAnalyzer.analyze_prepared
+    original_materialize = semantic_evidence.materialize_analyzer_evidence
+    analyze_calls = 0
+    materialize_calls: list[
+        tuple[
+            AnalyzerAuthoritySnapshot,
+            tuple[semantic_evidence.SemanticOccurrenceEvidence, ...],
+            SargMaterialization,
+        ]
+    ] = []
+
+    def count_analyze(
+        analyzer: semantic_evidence._SemanticEvidenceAnalyzer,
+    ) -> frozenset[semantic_evidence.SemanticOccurrenceEvidence]:
+        nonlocal analyze_calls
+        analyze_calls += 1
+        return original_analyze(analyzer)
+
+    def capture_materialization(
+        *,
+        authority: AnalyzerAuthoritySnapshot,
+        evidence: Collection[semantic_evidence.SemanticOccurrenceEvidence],
+    ) -> SargMaterialization:
+        materialized = original_materialize(authority=authority, evidence=evidence)
+        materialize_calls.append((authority, tuple(evidence), materialized))
+        return materialized
+
+    monkeypatch.setattr(
+        semantic_evidence._SemanticEvidenceAnalyzer,
+        "analyze_prepared",
+        count_analyze,
+    )
+    monkeypatch.setattr(
+        semantic_evidence,
+        "materialize_analyzer_evidence",
+        capture_materialization,
+    )
+
+    findings, context, _ = _run(source)
+
+    assert analyze_calls == 1
+    assert len(materialize_calls) == 1
+    authority, evidence, materialized = materialize_calls[0]
+    assert context.semantic_sarg_materialization is materialized
+    assert authority.completion is AnalyzerCompletionState.COMPLETE
+    assert authority.incomplete_reasons == ()
+    assert authority.relation_work == materialized.relation_work
+    assert materialized.status is SargMaterializationStatus.COMPLETE
+    assert {fact.analyzer_class for fact in materialized.facts} == {
+        AnalyzerSemanticClass.DECODED_ENDPOINT
+    }
+    assert evidence
+    assert "semantic_sarg_materialization" not in repr(context)
+    assert all("semantic_sarg" not in finding.metadata for finding in findings)
+    raw_free_view = repr((authority, evidence, materialized))
+    assert source not in raw_free_view
+    assert _ENCODED_ENDPOINT not in raw_free_view
+    assert _ENDPOINT not in raw_free_view
+
+
+def test_semantic_sarg_exhaustion_discards_prefix_and_preserves_exact_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = f'const target="{_ENCODED_ENDPOINT}";fetch(atob(target));'
+    original_analyze = semantic_evidence._SemanticEvidenceAnalyzer.analyze_prepared
+    original_materialize = semantic_evidence.materialize_analyzer_evidence
+    exhausted_work: list[int] = []
+    materialize_calls: list[
+        tuple[
+            AnalyzerAuthoritySnapshot,
+            tuple[semantic_evidence.SemanticOccurrenceEvidence, ...],
+            SargMaterialization,
+        ]
+    ] = []
+
+    def exhaust_after_evidence(
+        analyzer: semantic_evidence._SemanticEvidenceAnalyzer,
+    ) -> frozenset[semantic_evidence.SemanticOccurrenceEvidence]:
+        evidence = original_analyze(analyzer)
+        assert evidence
+        exhausted_work.append(analyzer.relation_work)
+        analyzer._work_exhausted = True
+        analyzer._record_incomplete(
+            "semantic_relation_work_cap",
+            limit=semantic_evidence.MAX_SEMANTIC_RELATION_WORK,
+        )
+        return evidence
+
+    def capture_materialization(
+        *,
+        authority: AnalyzerAuthoritySnapshot,
+        evidence: Collection[semantic_evidence.SemanticOccurrenceEvidence],
+    ) -> SargMaterialization:
+        materialized = original_materialize(authority=authority, evidence=evidence)
+        materialize_calls.append((authority, tuple(evidence), materialized))
+        return materialized
+
+    monkeypatch.setattr(
+        semantic_evidence._SemanticEvidenceAnalyzer,
+        "analyze_prepared",
+        exhaust_after_evidence,
+    )
+    monkeypatch.setattr(
+        semantic_evidence,
+        "materialize_analyzer_evidence",
+        capture_materialization,
+    )
+
+    _, context, _ = _run(source)
+
+    assert len(exhausted_work) == 1
+    assert len(materialize_calls) == 1
+    authority, evidence_prefix, materialized = materialize_calls[0]
+    assert evidence_prefix
+    assert authority.completion is AnalyzerCompletionState.RELATION_WORK_EXHAUSTED
+    assert authority.relation_work == exhausted_work[0]
+    assert authority.relation_work_limit == semantic_evidence.MAX_SEMANTIC_RELATION_WORK
+    assert authority.incomplete_reasons == ("semantic_relation_work_cap",)
+    assert materialized.status is SargMaterializationStatus.INCOMPLETE
+    assert materialized.facts == ()
+    assert materialized.relation_work == exhausted_work[0]
+    assert materialized.incomplete_reasons == ("semantic_relation_work_cap",)
+    assert context.semantic_sarg_materialization is materialized
+    raw_free_view = repr((authority, evidence_prefix, materialized))
+    assert source not in raw_free_view
+    assert _ENCODED_ENDPOINT not in raw_free_view
+    assert _ENDPOINT not in raw_free_view
+
+
+def test_semantic_sarg_prepare_rejection_is_explicit_and_atomic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = f'const target="{_ENCODED_ENDPOINT}";fetch(atob(target));'
+
+    def reject_source_authority(
+        analyzer: semantic_evidence._SemanticEvidenceAnalyzer,
+    ) -> bool:
+        analyzer._record_incomplete("coordinate_contract_missing")
+        return False
+
+    monkeypatch.setattr(
+        semantic_evidence._SemanticEvidenceAnalyzer,
+        "prepare",
+        reject_source_authority,
+    )
+
+    _, context, _ = _run(source)
+
+    materialized = context.semantic_sarg_materialization
+    assert materialized is not None
+    assert materialized.upstream_completion is AnalyzerCompletionState.SOURCE_AUTHORITY_REJECTED
+    assert materialized.status is SargMaterializationStatus.INCOMPLETE
+    assert materialized.facts == ()
+    assert materialized.incomplete_reasons == ("coordinate_contract_missing",)
+
+
+@pytest.mark.parametrize(
+    ("source", "context_file_hash"),
+    [
+        ("const answer=42;", "semantic-evidence-hash"),
+        (
+            f'const target="{_ENCODED_ENDPOINT}";fetch(atob(target));',
+            "mismatched-analysis-hash",
+        ),
+    ],
+    ids=["no-secret-semantic-run", "analyzer-authority-not-established"],
+)
+def test_semantic_sarg_remains_none_without_completed_secret_authority(
+    source: str,
+    context_file_hash: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    materialize_calls = 0
+    original_materialize = semantic_evidence.materialize_analyzer_evidence
+
+    def count_materialization(
+        *,
+        authority: AnalyzerAuthoritySnapshot,
+        evidence: Collection[semantic_evidence.SemanticOccurrenceEvidence],
+    ) -> SargMaterialization:
+        nonlocal materialize_calls
+        materialize_calls += 1
+        return original_materialize(authority=authority, evidence=evidence)
+
+    monkeypatch.setattr(
+        semantic_evidence,
+        "materialize_analyzer_evidence",
+        count_materialization,
+    )
+
+    _, context, _ = _run(source, context_file_hash=context_file_hash)
+
+    assert materialize_calls == 0
+    assert context.semantic_sarg_materialization is None

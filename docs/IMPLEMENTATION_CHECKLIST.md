@@ -253,7 +253,7 @@ PERF-003: `NOT_MET` is an active release blocker, not a deferred optimization or
 | Gate | Current committed fixture | Current result | Scope limit |
 |---|---|---|---|
 | Public metrics | 53 cases, 2,765 labels/predictions, 31 release keys | 31/31 PASS; no labeled FP/FN within these committed artifacts, and no parser, completeness, invariance, graph, or regression failure | Repository-visible synthetic/manual corpus; 40 training/calibration + 13 validation |
-| Frozen governance | 13 cases, 2,744 labels/predictions, 31 release keys | 31/31 PASS | Visible; all 13 share one frozen vendor family |
+| Frozen governance | 13 cases, 2,772 labels/predictions, 31 release keys | 31/31 PASS | Visible; all 13 share one frozen vendor family |
 | Operational pipeline parity | Same 53 cases; 2,765 adjudicated + 383 unadjudicated findings; 3,148 total; shard counts 1,228 / 780 / 537 / 603; 4 shards x 2 orders; 8 local + 8 real-loopback remote persisted reports | 16/16 PASS in 190.38 seconds; direct/local/remote finding, provenance, completeness, correlation-quality, discovery, authenticated repeated persistence, sanitized `Report` payload equality, and trusted `dashboard_join_context` structure; semantic SHA-256 `e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717` | `use_headless=False`; no public Internet, external target, Claude Desktop, Burp, or model-quality certification |
 | Branch coverage | Full source line+branch instrumentation | CI requires at least 80%; no fresh post-Step-45 task-wide percentage is published yet | Coverage is not proof of detector completeness |
 | Full regression | Ubuntu Python 3.10/3.11/3.12/3.13 and Windows Python 3.13 | Required by CI | Platform-specific skips remain capability checks, not silent passes |
@@ -279,7 +279,7 @@ The 31 release gates include the parent `config` gate and 11 provider subtypes:
 `config/google_oauth_client`, `config/google_service_account`, `config/newrelic_browser_key`,
 `config/sentry_dsn`, `config/ssh_public_key`, `config/stripe_publishable_key`,
 `config/twilio_account_sid`, and `config/twilio_api_key_sid`. The public/frozen exact metrics are
-53 cases / 2,765 labels and 13 cases / 2,744 labels respectively, with zero labeled FP/FN only for
+53 cases / 2,765 labels and 13 cases / 2,772 labels respectively, with zero labeled FP/FN only for
 those committed artifacts.
 
 The public metric job runs on every configured workflow trigger. The frozen gate runs only for

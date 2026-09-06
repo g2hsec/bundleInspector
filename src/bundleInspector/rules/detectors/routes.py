@@ -19677,11 +19677,11 @@ class RouteDetector(BaseRule):
                     if self._catalog_is_strict(node):
                         self._mark_catalog_abrupt(node)
                     continue
-                evaluation_order = self._read_order(node, None) if not member else None
+                member_evaluation_order = self._read_order(node, None) if not member else None
                 candidates = (
                     self._finite_static_member_candidates(
                         left,
-                        evaluation_order=evaluation_order,
+                        evaluation_order=member_evaluation_order,
                     )
                     if not member
                     else None
@@ -19730,7 +19730,7 @@ class RouteDetector(BaseRule):
                 if not member:
                     self._static_member_name(
                         left,
-                        evaluation_order=evaluation_order,
+                        evaluation_order=member_evaluation_order,
                         report_dynamic_dependency=True,
                     )
                     candidate_setter = bool(
@@ -19747,14 +19747,14 @@ class RouteDetector(BaseRule):
                         and not candidate_setter
                         and not state.sequence_like
                     ):
-                        for candidate in candidates:
-                            state.members.pop(candidate, None)
-                            state.member_configurable.pop(candidate, None)
-                            state.member_enumerable.pop(candidate, None)
-                            state.member_getters.pop(candidate, None)
-                            state.member_kinds.pop(candidate, None)
-                            state.member_setters.pop(candidate, None)
-                            state.member_writable.pop(candidate, None)
+                        for candidate_name in candidates:
+                            state.members.pop(candidate_name, None)
+                            state.member_configurable.pop(candidate_name, None)
+                            state.member_enumerable.pop(candidate_name, None)
+                            state.member_getters.pop(candidate_name, None)
+                            state.member_kinds.pop(candidate_name, None)
+                            state.member_setters.pop(candidate_name, None)
+                            state.member_writable.pop(candidate_name, None)
                         state.whole_state = "container"
                         self._note_catalog_dynamic(
                             state,

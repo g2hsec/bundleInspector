@@ -1,3 +1,6 @@
+import * as configcat from "configcat-js";
+const frozenConfigCatClient=configcat.getClient("synthetic-frozen-sdk-key");
+frozenConfigCatClient.getValue("RnJvemVuQ29uZmlnQ2F0OVZhcmlhbnRLZXk",false);
 frozenProviders.set("oauth-000",Object.freeze({clientId:"8500000000000-heldout000client.apps.googleusercontent.com"}));
 frozenProviders.set("stripe-000",Object.freeze({publishable:"pk_live_080000000000000000000000"}));
 frozenProviders.set("twilio-key-000",Object.freeze({sid:"SK08000000000000000000000000000000"}));

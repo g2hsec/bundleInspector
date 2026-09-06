@@ -7,6 +7,20 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 
 
+def _findings(source: str):
+    parsed = parse_js(source)
+    assert parsed.success
+    assert not parsed.partial
+    assert parsed.ast is not None
+    ir = build_ir(parsed.ast, "chunk-session4.js", "chunk-session4-hash")
+    context = AnalysisContext(
+        file_url="chunk-session4.js",
+        file_hash="chunk-session4-hash",
+        source_content=source,
+    )
+    return list(chunk_analyzer.ChunkAnalyzer().match(ir, context))
+
+
 def test_chunk_analyzer_source_is_ascii_clean():
     """The module source must contain no non-ASCII bytes, so a corrupted multibyte glyph can never
     silently reappear in user-facing detector output again."""
@@ -110,3 +124,76 @@ def test_comment_mask_preserves_every_javascript_line_terminator():
             mask_block=False,
         )
         assert 'import("./recovered.js")' in recovered
+
+
+def test_runtime_and_structural_routes_are_not_actionable_findings():
+    findings = _findings(
+        """
+        self.webpackChunkapp = self.webpackChunkapp || [];
+        self.webpackChunkapp.push([[123], {}]);
+        const routes = [
+          {path: "/", component: () => import("./pages/index.tsx")},
+          {path: "*", component: () => import("./pages/Fallback.tsx")},
+          {path: "/*", component: () => import("./pages/Shell.tsx")},
+        ];
+        """
+    )
+
+    assert not [finding for finding in findings if finding.value_type == "webpack_chunk_push"]
+    assert not [
+        finding
+        for finding in findings
+        if finding.value_type == "route_path" and finding.extracted_value in {"/", "*", "/*"}
+    ]
+
+
+def test_actionable_chunk_and_route_evidence_is_preserved():
+    findings = _findings(
+        """
+        __webpack_require__.p = "/assets/";
+        __webpack_require__.e("42");
+        const routes = [
+          {path: "/users/:id", component: () => import("./pages/User.tsx")},
+        ];
+        const Admin = lazy(() => import("./pages/Admin.tsx"));
+        import(/* webpackChunkName: "settings" */ "./pages/Settings.tsx");
+        """
+    )
+
+    assert [
+        finding.extracted_value
+        for finding in findings
+        if finding.value_type == "webpack_public_path"
+    ] == ["/assets/"]
+    assert [
+        finding.extracted_value
+        for finding in findings
+        if finding.value_type == "webpack_require_ensure"
+    ] == ["42"]
+    assert [
+        finding.extracted_value for finding in findings if finding.value_type == "route_path"
+    ] == ["/users/:id"]
+    assert any(
+        finding.value_type == "lazy_component"
+        and finding.extracted_value == "./pages/User.tsx"
+        for finding in findings
+    )
+    assert any(
+        finding.value_type == "react_lazy"
+        and finding.metadata == {
+            "chunk_name": "",
+            "import_path": "./pages/Admin.tsx",
+            "inferred_route": "/admin",
+        }
+        for finding in findings
+    )
+    assert any(
+        finding.value_type == "webpack_named_chunk"
+        and finding.extracted_value == "settings -> ./pages/Settings.tsx"
+        and finding.metadata == {
+            "chunk_name": "settings",
+            "import_path": "./pages/Settings.tsx",
+            "inferred_route": "/settings",
+        }
+        for finding in findings
+    )

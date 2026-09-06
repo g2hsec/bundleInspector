@@ -34,7 +34,7 @@ def test_builder_reproduces_reviewed_manifest_gates_and_assets(tmp_path: Path) -
     expected.pop("baseline.json")
     actual = _tree_bytes(generated)
     assert case_count == 13
-    assert label_count == 2_769
+    assert label_count == 2_772
     manifest = [
         json.loads(line)
         for line in (generated / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
@@ -152,6 +152,14 @@ def test_frozen_builder_carries_step45_semantic_oracles_without_new_cases(
     assert encoded_credential_endpoint in credential_source_line
     assert decoded_credential_endpoint not in endpoint_source
     assert credential_endpoint not in endpoint_source
+    direct_endpoint_line = next(
+        label["line"]
+        for label in endpoint["labels"]
+        if label["category"] == "endpoint"
+        and label.get("subtype") is None
+        and label["value"].startswith("/svc/frozen/catalog/")
+    )
+    assert credential_line < direct_endpoint_line
     assert {
         (
             item["category"],
@@ -334,7 +342,7 @@ def test_frozen_builder_carries_step45_semantic_oracles_without_new_cases(
     assert 'eval?.("var atob=value=>value")' in object_source
     assert "atob.call=()=>'/not-api'" in object_source
     assert "atob.bind=()=>()=>'/not-api'" in object_source
-    assert "values[0]='/not-api'" in object_source
+    assert "values[0]='/assets/not-api.js'" in object_source
 
     dynamic_route = entries["governance-probable-b"]
     dynamic_source = (generated / dynamic_route["asset"]).read_text(encoding="utf-8")
@@ -401,6 +409,45 @@ def test_frozen_dynamic_route_case_requires_bounded_incompleteness(
             "line": 361,
         }
     ]
+
+
+def test_frozen_encoded_endpoint_oracles_are_executable(tmp_path: Path) -> None:
+    generated = tmp_path / "corpus"
+    builder.build_corpus(generated)
+    cases = load_manifest(generated)
+
+    positive = next(case for case in cases if "encoded-static-endpoint" in case.tags)
+    positive_predictions = _analyze_case(positive)[0]
+    expected_endpoints = {
+        (label.value, label.method, label.line)
+        for label in positive.labels
+        if label.category == "endpoint"
+        and label.subtype == "api_endpoint"
+        and label.line is not None
+    }
+    predicted_endpoints = {
+        (prediction.value, prediction.method, prediction.line)
+        for prediction in positive_predictions
+        if prediction.category == "endpoint" and prediction.subtype == "api_endpoint"
+    }
+    assert expected_endpoints <= predicted_endpoints
+
+    negative = next(case for case in cases if "atob-static-state" in case.tags)
+    negative_predictions = _analyze_case(negative)[0]
+    forbidden_lines = {
+        item.line
+        for item in negative.forbidden
+        if item.category == "endpoint"
+        and item.subtype == "api_endpoint"
+        and item.line is not None
+    }
+    assert not {
+        prediction.line
+        for prediction in negative_predictions
+        if prediction.category == "endpoint"
+        and prediction.subtype == "api_endpoint"
+        and prediction.line in forbidden_lines
+    }
 
 
 def test_frozen_route_corpus_does_not_duplicate_config_endpoints(

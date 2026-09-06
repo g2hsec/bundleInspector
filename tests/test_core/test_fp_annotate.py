@@ -6,6 +6,8 @@ marked. Rules are added incrementally: A) vendor-file secrets."""
 
 from __future__ import annotations
 
+import pytest
+
 from bundleInspector.core.fp_annotate import annotate_false_positives
 from bundleInspector.storage.models import (
     Category,
@@ -17,10 +19,12 @@ from bundleInspector.storage.models import (
 
 
 def _f(cat, vt, *, url="https://x/static/mall/js/shopfront.js", val="", meta=None,
-       snippet="", snippet_lines=(0, 0), sev=Severity.MEDIUM):
+       snippet="", snippet_lines=(0, 0), sev=Severity.MEDIUM, rule_id="r",
+       confidence=Confidence.MEDIUM, tags=None):
     return Finding(
-        rule_id="r", category=cat, severity=sev, confidence=Confidence.MEDIUM,
+        rule_id=rule_id, category=cat, severity=sev, confidence=confidence,
         title=vt, value_type=vt, extracted_value=val, metadata=meta or {},
+        tags=tags or [],
         evidence=Evidence(file_url=url, file_hash="h", line=1, snippet=snippet,
                           snippet_lines=snippet_lines),
     )
@@ -129,6 +133,66 @@ class TestRuleC_MarkerOnlyPrivateKey:
                snippet='...t+"-----BEGIN "+e+" PRIVATE KEY-----"+n...')
         _mark([f])
         assert _fp(f) and "jsencrypt" in f.metadata["fp_reason"]
+
+
+class TestRuleD_ContextlessEntropy:
+    @staticmethod
+    def _candidate(**overrides):
+        kwargs = {
+            "rule_id": "secret-detector",
+            "confidence": Confidence.LOW,
+            "tags": ["secret", "entropy", "entropy-no-context"],
+            "meta": {"downgrade_reason": "no_secret_context"},
+        }
+        kwargs.update(overrides)
+        return _f(Category.SECRET, "potential_secret", **kwargs)
+
+    def test_exact_contextless_entropy_contract_is_annotated(self):
+        f = self._candidate()
+
+        _mark([f])
+
+        assert _fp(f)
+        assert f.metadata["fp_reason_code"] == "contextless_entropy"
+        assert f.metadata["fp_reason"] == "high-entropy string without credential context"
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"rule_id": "other-secret-rule"},
+            {"confidence": Confidence.MEDIUM},
+            {"tags": ["secret", "entropy-no-context"]},
+            {"tags": ["secret", "entropy"]},
+            {"meta": {}},
+            {"meta": {"downgrade_reason": "other"}},
+            {"meta": {"downgrade_reason": "no_secret_context", "confirmed": True}},
+            {"meta": {"downgrade_reason": "no_secret_context", "static_transform": "atob"}},
+            {
+                "tags": ["secret", "entropy", "entropy-no-context", "encoded-source"],
+            },
+        ],
+    )
+    def test_near_miss_contracts_are_not_annotated(self, overrides):
+        f = self._candidate(**overrides)
+
+        _mark([f])
+
+        assert not _fp(f)
+
+    @pytest.mark.parametrize("value_type", ["aws_access_key", "generic_api_key"])
+    def test_provider_or_credential_classification_is_not_annotated(self, value_type):
+        f = _f(
+            Category.SECRET,
+            value_type,
+            rule_id="secret-detector",
+            confidence=Confidence.LOW,
+            tags=["secret", "entropy", "entropy-no-context"],
+            meta={"downgrade_reason": "no_secret_context"},
+        )
+
+        _mark([f])
+
+        assert not _fp(f)
 
 
 class TestInvariants:

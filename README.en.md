@@ -26,6 +26,7 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 
 - **Two modes** — `scan` a live site (crawl → render → download → analyze) or `analyze` local bundles with **zero network traffic**.
 - **Deep static extraction** — hidden REST / GraphQL / WebSocket endpoints (incl. server-side `.do`/`.jsp`/`.php`/`.aspx` paths), ~100 secret types, client-visible provider configuration classified separately from credentials, internal & staging domains, feature flags, debug endpoints, modern **DOM-XSS / code-injection sinks**, reachability-aware **confirmed/probable dataflow**, and evidence-backed **file-upload surfaces** — resolved through template literals, string concatenation, branches, constants, aliases, typed receivers, and practical call flows.
+- **Precision before presentation** — context/role-aware secret checks, evidence-backed flags, and endpoint-owned config paths suppress structural and public-literal noise at detection time. A finding is one observed **occurrence**, not a vulnerability count; raw detector severity remains auditable while effective severity drives triage.
 - **Offensive recon built in** — seven enhancements: client-side access-control gating, **dormant/hidden endpoints**, replayable curl/fetch PoCs, IDOR + HTTP method-flip hints, reconstructed SPA route maps, GraphQL/WebSocket surface, and **runtime-observed endpoints** whose responses were seen during the crawl but were missed statically.
 - **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting, adaptive backoff, SSRF/scope guards, and secret masking also apply.
 - **Bounded and regression-gated** — required Tree-sitter JS/TS/TSX backends, optional Acorn,
@@ -36,7 +37,8 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 - **Reports that fit your workflow** — a self-contained, offline HTML **dashboard** (the default;
   global search, first-party focus, facets, drawer, correlation/dependency graphs, print and fuzz
   exports), plus JSON and **SARIF** for GitHub Code Scanning. The file opens directly through
-  `file://`; the dashboard's automated browser contract is Chromium.
+  `file://`; its English/Korean/Auto selector works without a server or external request, and the
+  dashboard's automated browser contract is Chromium.
 
 ## 🚀 Install
 
@@ -134,7 +136,7 @@ An honest snapshot of what is tested in this repo today — and what is not.
 | Area | Status |
 |---|---|
 | **Runtime** | Python 3.10–3.13 (source). A final wheel / installed-stdio run and external CI remain separate release gates. |
-| **Detection** | Public corpus: 53 cases / 2,765 labels; visible frozen governance: 13 cases / 2,744 labels; both pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
+| **Detection** | Public corpus: 53 cases / 2,765 labels; visible frozen governance: 13 cases / 2,772 labels; both pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
 | **MCP** | The public three-tool surface and the default-off privileged projection are contract-tested. Real Claude Desktop, an installed Burp MCP, and a live target are **not assessed**. |
 | **Performance** | Deterministic p95 / RSS / semantic regression gates are committed as reproducibility baselines — **not** a before/after speedup claim. |
 
@@ -185,7 +187,8 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 | `convert <report>` | Convert a report between JSON ⇄ HTML |
 | `version` | Print the version |
 
-Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {severity}`, `--allow-private-ips`, `--chains`, and `--first-party-only`.
+Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {severity}`, `--allow-private-ips`, `--chains`, and `--first-party-only`.
+Dashboard locale defaults to `en`. For `scan`/`analyze`, precedence is explicit CLI > `output.locale` > `en`; for `convert`, it is explicit CLI > embedded report locale > `en`. The offline selector can switch language after the HTML opens.
 Full reference → [CLI section of the User Guide »](docs/USER_GUIDE.md#-cli-reference)
 
 ## 🔬 What It Finds

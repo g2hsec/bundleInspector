@@ -357,3 +357,9 @@ governanceConfigNotes.set("note-246",Object.seal({review:"xNRJS-0123456789abcdef
 governanceConfigNotes.set("note-247",Object.seal({review:"service_account",publicIdentifier:false}));
 governanceConfigNotes.set("note-248",Object.seal({review:"review.frozen.firebaseio.com",publicIdentifier:false}));
 governanceConfigNotes.set("note-249",Object.seal({review:"frozen.appspot.com",publicIdentifier:false}));
+var AppNavigation;(function(AppNavigation){AppNavigation["Admin"]="/frozen/dynamic/admin-v1";AppNavigation["Settings"]="/frozen/dynamic/settings";})(AppNavigation||(AppNavigation={}));
+AppNavigation[dynamicRouteMember]="/frozen/dynamic/admin-v2";
+{const Pages={Query:"?tab=frozen",Fragment:"#security"};}
+{const PATHS={Logo:"/assets/frozen.svg?v=1",App:"/assets/frozen.js#main"};}
+{const AppNavigation={Admin:"/frozen/negative/admin",Ready:"ready"};}
+{const Pages={Only:"/frozen/negative/single"};}

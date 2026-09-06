@@ -204,10 +204,10 @@ def test_dqd03_staging_prefix_not_matched_on_filename():
 
     assert _domains('const f="test-data.csv";') == []              # filename, not a staging host
     assert _domains('const f="dev-config.json";') == []            # filename
-    assert "staging.example.com" in _domains('const u="https://staging.example.com/x";')  # real host still flagged
+    assert "staging.acme-services.com" in _domains('const u="https://staging.acme-services.com/x";')  # real host still flagged
     # a real internal/staging HOST whose PATH ends in an asset extension must STILL be flagged
     # (the extension check applies to the host, not the URL path) -- adversarial regression
-    assert "staging.example.com" in _domains('const u="https://staging.example.com/main.js";')
+    assert "staging.acme-services.com" in _domains('const u="https://staging.acme-services.com/main.js";')
     assert "dev.internal.corp" in _domains('const u="https://dev.internal.corp/app.css";')
     assert "dev.internal" in _domains('const h="dev.internal";')   # bare internal host still flagged
 
