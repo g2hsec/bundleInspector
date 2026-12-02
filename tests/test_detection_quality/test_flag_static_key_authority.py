@@ -298,13 +298,19 @@ def test_composed_provider_secret_remains_positive_control() -> None:
 
 
 def test_duplicate_composed_secret_context_never_restores_raw_fragments() -> None:
-    findings, _ = _analyze(
+    source = (
         'const marker="astral-\U0001f600";'
         'const first={secret:"feature_"+"flag_checkout_000"};'
         'const second={secret:"feature_"+"flag_checkout_000"};'
     )
-
-    assert _values(findings, "generic_secret") == [_DECODED_CANONICAL_FLAG]
+    findings, _ = _analyze(source)
+    assert _values(findings, "generic_secret") == [_DECODED_CANONICAL_FLAG] * 2
+    expression = '"feature_"+"flag_checkout_000"'
+    starts = [source.index(expression), source.rindex(expression)]
+    assert [(row.metadata["source_start"], row.metadata["source_end"])
+            for row in _of_type(findings, "generic_secret")] == [
+                (start, start + len(expression)) for start in starts
+            ]
 
 
 def test_encoded_canonical_flag_is_privacy_safe_inventory() -> None:

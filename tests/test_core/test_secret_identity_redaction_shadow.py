@@ -57,7 +57,6 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.reporter.redaction import (
     is_canonical_redaction_mask,
-    sanitize_report_copy,
 )
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
@@ -69,9 +68,9 @@ from bundleInspector.storage.models import (
     SourceRedactionAuthorityV2,
 )
 from bundleInspector.storage.source_redaction_authority import (
-    build_source_redaction_authority,
     validate_source_redaction_authority,
 )
+from tests.fixtures.legacy_source_authority import legacy_shadow_report
 
 _RAW_SECRET = "AKIAABCDEFGHIJKLMNOP"
 _RAW_SECRET_BYTES = _RAW_SECRET.encode("ascii")
@@ -168,12 +167,9 @@ def _complete_materialization(file_hash: str) -> SargMaterialization:
 
 
 def _fixture(*, context_mode: str = "preserved") -> _Fixture:
-    raw_report, raw_finding = _detected_report()
-    source_authority = build_source_redaction_authority(raw_report, _SOURCE_KEY)
-    assert type(source_authority) is SourceRedactionAuthorityV2
-    report = sanitize_report_copy(raw_report)
-    report.source_redaction_authority = source_authority
-    finding = next(item for item in report.findings if item.id == raw_finding.id)
+    # Historical proof readers remain covered without minting new masking authority.
+    report = legacy_shadow_report("identity", _SOURCE_KEY)
+    finding = report.findings[0]
     if context_mode == "collapsed":
         finding.evidence.snippet = "***redacted***"
     elif context_mode == "leaked_variant":

@@ -17,11 +17,20 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field
+from heapq import merge
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard, TypeVar, cast
 
+from bundleInspector.core.admission_dimensions import current_ast_count_capture
+from bundleInspector.core.performance_metrics import record_counter_observation
+from bundleInspector.core.static_cache_runtime import (
+    register_static_fact_producer,
+    static_facts_session,
+)
 from bundleInspector.parser.eval_scope import (
     DirectEvalVarBindingAnalysis,
+    _materialize_authenticated_eval_program,
+    _uninitialized_eval_var_names,
     analyze_sloppy_direct_eval_var_bindings,
 )
 from bundleInspector.parser.ir_builder import build_ir
@@ -42,6 +51,19 @@ from bundleInspector.parser.js_string_codec import (
 from bundleInspector.parser.language import LanguageHint, language_hint_from_path
 from bundleInspector.parser.static_intrinsics import decode_browser_atob
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
+from bundleInspector.rules.eval_projection import (
+    EVAL_PROJECTION_CONTRACT_VERSION,
+    EvalAtobProjectionV1,
+    EvalExecutionV1,
+    EvalProjectionBudget,
+    EvalProjectionSnapshot,
+    EvalProjectionWorkLimit,
+    EvalSourceRegionV1,
+    _compose_eval_encoded_source_spans,
+    _make_eval_source_region,
+    _register_eval_snapshot,
+    _registered_eval_snapshot,
+)
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -53,6 +75,7 @@ from bundleInspector.storage.models import (
     Severity,
     StringLiteral,
 )
+from bundleInspector.storage.static_facts_cache import StaticAnalysisFacts
 
 _MAX_PUBLIC_MATCHES = 4096
 _MAX_STATIC_AST_NODES = 100_000
@@ -70,6 +93,7 @@ _MAX_STATIC_CONCAT_PROVENANCE_NODES = min(
 _MAX_STATIC_VALUE_LENGTH = 16_384
 _MAX_STATIC_ATOB_CANDIDATES = 4096
 _MAX_STATIC_ATOB_ATTEMPT_WORK = 16_384
+_MAX_STATIC_ATOB_VECTOR_OWNERSHIP_WORK = 16_384
 _MAX_STATIC_ATOB_CALLABLE_ATTEMPT_WORK = 4096
 _MAX_STATIC_ATOB_TRACE_WORK = 256
 _MAX_STATIC_ATOB_DEGRADED_REPLAY_WORK = 1024
@@ -78,6 +102,8 @@ _MAX_STATIC_AUTHORITY_WORK = MAX_AST_STRUCTURAL_DIGEST_WORK
 _MAX_SOURCE_BOUND_IR_WORK = MAX_AST_STRUCTURAL_DIGEST_WORK
 _MAX_AUTHENTICATED_REPARSE_SOURCE_BYTES = 64 * 1024 * 1024
 _MAX_AUTHENTICATED_REPARSE_GRAPH_WORK = 4 * MAX_AST_STRUCTURAL_DIGEST_WORK
+# One linear structural-seal check for sealed ASTs past the authority budgets (SHARED-01).
+_MAX_SEALED_STRUCTURE_WORK = 16 * MAX_AST_STRUCTURAL_DIGEST_WORK
 _AUTHENTICATED_REPARSE_CACHE_VERSION = 1
 _AUTHENTICATED_REPARSE_FAST_FINGERPRINT_VERSION = 3
 _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_WORK = MAX_AST_STRUCTURAL_DIGEST_WORK
@@ -97,6 +123,12 @@ _EffectPosition = tuple[int, int, int, int]
 _CallableMethod = Literal["call", "bind", "apply"]
 _CallableMethodState = Literal["native", "custom", "ambiguous"]
 _CallableMethodTarget = Literal["own", "prototype", "reflect", "prototype_link"]
+
+
+def _is_callable_method(value: object) -> TypeGuard[_CallableMethod]:
+    return isinstance(value, str) and value in {"call", "apply", "bind"}
+
+
 _ArrayVectorMethod = Literal["fill", "push", "shift"]
 _ArrayVectorMethodState = Literal["absent", "native", "custom", "ambiguous"]
 _StaticExecutionStatus = Literal["always", "never", "possible"]
@@ -104,10 +136,10 @@ _ARRAY_VECTOR_METHODS: tuple[_ArrayVectorMethod, ...] = ("fill", "push", "shift"
 _CallableIntrinsicObject = Literal["Function", "Function.prototype", "Object", "Reflect"]
 _CallableMethodEffect = tuple[
     _CallableMethodTarget,
-    Literal["assign", "define", "delete", "replace"],
-    _CallableMethodState,
-    bool,
-    bool,
+    Literal["assign", "define", "delete", "replace", "integrity"],
+    Literal["native", "custom", "ambiguous", "unchanged"],
+    bool | None,
+    bool | None,
     bool,
 ]
 _AtobValueState = Literal["native", "custom", "noncallable", "ambiguous"]
@@ -283,12 +315,48 @@ class StaticAtobCandidate:
     source_file_hash: str | None
 
 
+@dataclass(frozen=True, eq=False)
+class _StaticAtobVectorOperation:
+    call_node: dict[str, Any] = field(repr=False)
+    receiver_reference: dict[str, Any] = field(repr=False)
+    selected_method_node: dict[str, Any] | None = field(repr=False)
+    method: str
+    epoch: int
+    before_origins: tuple[dict[str, Any], ...] = field(repr=False)
+    after_origins: tuple[dict[str, Any], ...] = field(repr=False)
+
+
+@dataclass(frozen=True, eq=False)
+class StaticAtobVectorOwnershipProof:
+    """Native, analysis-local slot lineage; never a persisted fact or grant."""
+
+    candidate: StaticAtobCandidate = field(repr=False)
+    allocation_node: dict[str, Any] = field(repr=False)
+    origin_node: dict[str, Any] = field(repr=False)
+    capture_call: dict[str, Any] = field(repr=False)
+    consuming_call: dict[str, Any] = field(repr=False)
+    receiver_references: tuple[dict[str, Any], ...] = field(repr=False)
+    operations: tuple[_StaticAtobVectorOperation, ...] = field(repr=False)
+
+
+@dataclass(frozen=True, eq=False)
+class _StaticAtobVectorRegistration:
+    context: AnalysisContext = field(repr=False)
+    source: str = field(repr=False)
+    raw_ast: dict[str, Any] = field(repr=False)
+    file_hash: str
+    cache_key: object = field(repr=False)
+    analysis: PublicStaticAnalysis = field(repr=False)
+    proofs_by_candidate: Mapping[int, StaticAtobVectorOwnershipProof] = field(repr=False)
+
+
 @dataclass(frozen=True, slots=True)
 class _NoNormalCompletionBarrier:
     expression_range: tuple[int, int]
     phase: _NoNormalCompletionPhase
     barrier_range: tuple[int, int] | None = None
     argument_index: int | None = None
+    native_receiver_rejected: bool = False
 
 
 @dataclass(frozen=True)
@@ -316,6 +384,12 @@ class PublicStaticAnalysis:
         tuple[_LiteralKey, tuple[PublicConfigurationMatch, ...]], ...
     ] = field(repr=False)
     source_offsets_are_utf16: bool
+    _eval_projection_snapshot: EvalProjectionSnapshot | None = field(
+        default=None, repr=False, compare=False,
+    )
+    # True only for the degraded result whose binding rests on the parser seal after a budget cap
+    # of the authenticated-reparse proof (SHARED-01). It carries no AST-derived facts.
+    _sealed_binding: bool = field(default=False, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -462,7 +536,9 @@ class _ValidatedFingerprintPickler(pickle.Pickler):
             or value_type is float
         ):
             raise _FastFingerprintInvalidStructureError
-        if value_type is float and not math.isfinite(value):
+        if value_type is float and math.isnan(value):
+            # +/-Infinity is the value of a number literal such as `1e999` (the parsers emit it);
+            # NaN is no literal's value, so it is never parser output.
             raise _FastFingerprintInvalidStructureError
 
         if value_type is dict or value_type is list:
@@ -483,6 +559,162 @@ class _ValidatedFingerprintPickler(pickle.Pickler):
         if not self._is_exact_builtin(type(value)):
             raise _FastFingerprintInvalidStructureError
         return NotImplemented
+
+
+class _ExactStateRefused(Exception):
+    """The graph holds an object outside the exact state an authority memo can key (FIX-RX3)."""
+
+
+def _exact_state_model(*_state: object) -> None:
+    """Reduction marker of an IR model in an exact-state stream; the stream is hashed, never loaded."""
+    raise TypeError("an exact-state stream is never unpickled")
+
+
+# IR models whose exact state is their class and field dictionary (pydantic keeps every field value
+# in the instance ``__dict__``; their signatures read nothing else).
+_EXACT_STATE_MODEL_TYPES: Mapping[type, str] = MappingProxyType(
+    {
+        StringLiteral: "StringLiteral",
+        FunctionCall: "FunctionCall",
+        Identifier: "Identifier",
+        ImportDecl: "ImportDecl",
+        DecodedSourceSpan: "DecodedSourceSpan",
+    }
+)
+_EXACT_STATE_MEMO_ATTRIBUTE = "_public_static_exact_state_memo"
+# The memo's record of the fingerprint kinds an analysis context requested before.
+_EXACT_STATE_REQUESTED_KEY: tuple[object, ...] = ("requested_kinds",)
+# Entries of one analysis context's memo (a few kinds per tree state; the oldest entry goes first).
+_EXACT_STATE_MEMO_LIMIT = 64
+
+
+class _ExactStatePickler(pickle.Pickler):
+    """Protocol-5 stream of an exact built-in graph that runs no code of the graph (FIX-RX3).
+
+    The C pickler writes exact ``dict``/``list``/``tuple``/``set``/``frozenset``/``str``/``bytes``/
+    ``bytearray``/``int``/``float``/``bool``/``None`` through its own fast paths - dict items and list
+    items in order, scalars bit-exact, each container and string memoized so that a second reference
+    is a back-reference (the alias topology) - without calling Python code. Every other object,
+    subclasses of those types included, reaches :meth:`reducer_override` before any reduction
+    protocol: the IR model classes are written as their class name and field dictionary, anything
+    else is refused.
+    """
+
+    def reducer_override(self, value: Any) -> Any:
+        if value is _exact_state_model:
+            # The marker itself: written by name (a global), like any module-level function.
+            return NotImplemented
+        name = _EXACT_STATE_MODEL_TYPES.get(type(value))
+        if name is None:
+            raise _ExactStateRefused
+        return _exact_state_model, (name, object.__getattribute__(value, "__dict__"))
+
+
+class _ExactStateSink:
+    __slots__ = ("write",)
+
+    def __init__(self, write: Callable[[bytes], object]) -> None:
+        self.write = write
+
+
+def _exact_state_digest(graph: object) -> str | None:
+    """SHA-256 of the exact-state stream of ``graph``; None when the graph cannot be streamed.
+
+    Equal digests mean, up to a SHA-256 collision, the same exact state: the stream loads into an
+    isomorphic graph (pickle's contract), so equal streams have equal types, values, container
+    orders and alias topology. A refused object, a nesting beyond the recursion limit or a graph
+    changing while it is streamed gives None (no memo). Never raises for such a graph.
+    """
+    digest = hashlib.sha256()
+    try:
+        _ExactStatePickler(
+            _ExactStateSink(digest.update), protocol=5, fix_imports=False
+        ).dump(graph)
+    except (
+        _ExactStateRefused,
+        pickle.PicklingError,
+        MemoryError,
+        OverflowError,
+        RecursionError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    return digest.hexdigest()
+
+
+_ExactStateValue = TypeVar("_ExactStateValue")
+
+
+class _GrantState:
+    """The exact state of the tree one authority grant is given, digested at most once (FIX-RX3).
+
+    Every grant re-verifies its tree: before a fingerprint that is a pure function of the exact
+    graph state is reused, the grant digests the LIVE graph (``_exact_state_digest``, one protocol-
+    free C pass) and looks the fingerprint up under that digest. The digest is taken lazily, on the
+    grant's first lookup, before the grant runs any code that could change the tree (the authority's
+    own pure helpers only). The memo engages on the second request of a fingerprint kind in one
+    analysis context: a fingerprint requested once (the sealed and fast paths, which then reuse
+    their own caches) is computed exactly as before, with no digest at all. A computed value is
+    stored only when the graph still has the grant's digest afterwards. No memo while an AST
+    node-count capture is active: the structural digest records the count as a side effect.
+    """
+
+    __slots__ = ("_computed", "_digest", "graph", "memo")
+
+    def __init__(self, graph: object, context: AnalysisContext | None) -> None:
+        self.graph = graph
+        self.memo = _exact_state_memo(context)
+        self._digest: str | None = None
+        self._computed = False
+
+    def digest(self) -> str | None:
+        if not self._computed:
+            self._digest = _exact_state_digest(self.graph) if self.memo is not None else None
+            self._computed = True
+        return self._digest
+
+    def memoized(
+        self,
+        key: tuple[object, ...],
+        compute: Callable[[], _ExactStateValue],
+    ) -> _ExactStateValue:
+        if self.memo is None or current_ast_count_capture() is not None:
+            return compute()
+        requested = self.memo.get(_EXACT_STATE_REQUESTED_KEY)
+        if type(requested) is not set:
+            requested = set()
+            self.memo[_EXACT_STATE_REQUESTED_KEY] = requested
+        if key not in requested:
+            requested.add(key)
+            return compute()
+        state_digest = self.digest()
+        if state_digest is None:
+            return compute()
+        entry_key = (state_digest, *key)
+        if entry_key in self.memo:
+            return cast(_ExactStateValue, self.memo[entry_key])
+        value = compute()
+        if _exact_state_digest(self.graph) == state_digest:
+            if len(self.memo) > _EXACT_STATE_MEMO_LIMIT:
+                oldest = next(
+                    entry for entry in self.memo if entry != _EXACT_STATE_REQUESTED_KEY
+                )
+                self.memo.pop(oldest)
+            self.memo[entry_key] = value
+        return value
+
+
+def _exact_state_memo(context: AnalysisContext | None) -> dict[tuple[object, ...], object] | None:
+    if type(context) is not AnalysisContext:
+        return None
+    backing = context.__dict__
+    memo = backing.get(_EXACT_STATE_MEMO_ATTRIBUTE)
+    if type(memo) is not dict:
+        memo = {}
+        backing[_EXACT_STATE_MEMO_ATTRIBUTE] = memo
+    return cast(dict[tuple[object, ...], object], memo)
 
 
 @dataclass(frozen=True)
@@ -701,10 +933,15 @@ _PUBLIC_PATTERNS: tuple[_PublicPattern, ...] = (
         "New Relic browser key",
     ),
     _PublicPattern(
+        # A client DSN carries only Sentry's public key in its userinfo. Keys are hex (32 chars in
+        # current DSNs; shorter test/sample keys are equally public). Hosts are the SaaS ingest
+        # hosts (o<org>.ingest[.us|.de].sentry.io) and the legacy sentry.io / app.getsentry.com
+        # form. A ``public:secret@`` legacy private DSN never matches (no ``:`` in the key class).
         re.compile(
             r"(?<![0-9A-Za-z_.-])"
-            r"(?P<value>https://[a-fA-F0-9]{32}@o[0-9]{1,20}\."
-            r"ingest(?:\.(?:us|de))?\.sentry\.io/[0-9]{1,20})"
+            r"(?P<value>https://[a-fA-F0-9]{1,64}@"
+            r"(?:o[0-9]{1,20}\.ingest(?:\.(?:us|de))?\.sentry\.io|sentry\.io|app\.getsentry\.com)"
+            r"/[0-9]{1,20})"
             r"(?![0-9A-Za-z_.-])"
         ),
         "sentry_dsn",
@@ -907,6 +1144,8 @@ def _record_public_incomplete(
     reason: str,
     limit: int | None,
     work: int | None = None,
+    coverage_preserved: bool = False,
+    structure_verified: bool | None = None,
 ) -> None:
     if context is None:
         return
@@ -921,6 +1160,17 @@ def _record_public_incomplete(
         event["limit"] = limit
     if work is not None:
         event["work"] = work
+    if coverage_preserved:
+        # Only advanced static facts were lost; every site still reaches the detectors
+        # through the source-bound IR (00_WORKPLAN 2.2). The event itself becomes the promoted
+        # completeness issue's details, so the canonical flag is a top-level event key -- the
+        # form core.completeness_semantics and every issue-merge path read. The nested mapping
+        # keeps the binding detail (structure_verified) next to it.
+        event["coverage_preserved"] = True
+        details: dict[str, object] = {"coverage_preserved": True}
+        if structure_verified is not None:
+            details["structure_verified"] = structure_verified
+        event["details"] = details
     events = context.metadata.setdefault("analysis_incomplete", [])
     if isinstance(events, list) and event not in events:
         events.append(event)
@@ -993,6 +1243,9 @@ class _AtobInvocationFrame:
     parameter_execution_node_ids: set[int] = field(default_factory=set)
     parameter_definitely_abrupt: bool = False
     parameter_abrupt_range: tuple[int, int] | None = None
+    parameter_effects_unresolved: bool = False
+    parameter_requires_pristine_prefix: bool = False
+    parameter_initializers_inert: bool = False
     parameter_plan_identity: tuple[tuple[int, int], ...] = ()
     execution_node_ids: frozenset[int] | None = field(default=None, repr=False)
     async_completion: _AtobAsyncCompletion | None = None
@@ -1050,6 +1303,7 @@ class _CapturedAtobMethod:
     method: _CallableMethod
     intrinsic_callee: dict[str, Any] = field(repr=False)
     capture_frame: _AtobInvocationFrame | None = field(repr=False)
+    requires_callable_receiver: bool = False
 
 
 @dataclass(frozen=True)
@@ -1113,6 +1367,16 @@ class _StaticArgumentVectorState:
     extensible: bool | None = True
     length_writable: bool | None = True
     ambiguous: bool = False
+
+
+@dataclass(eq=False)
+class _StaticAtobVectorTrace:
+    identity: _StaticAtobArrayIdentity
+    capture_call: dict[str, Any]
+    consuming_call: dict[str, Any]
+    operations: list[_StaticAtobVectorOperation] = field(default_factory=list)
+    installations: list[tuple[dict[str, Any], dict[str, Any]]] = field(default_factory=list)
+    final_origin: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1219,6 +1483,26 @@ class _StaticStringAnalyzer:
         self.degraded_replay_total_work = 0
         self.degraded_replay_total_work_limit_hit = False
         self.degraded_atob_candidates: tuple[StaticAtobCandidate, ...] = ()
+        self.effect_uncertain_atob_candidates: list[StaticAtobCandidate] = []
+        self.atob_effect_nodes_by_scope: dict[int, tuple[dict[str, Any], ...]] | None = None
+        self.atob_effect_cell_writes: dict[tuple[int, int], tuple[dict[str, Any], ...]] = {}
+        self.atob_effect_authority_cache: dict[
+            tuple[int, _EffectPosition, int, bool, int], bool
+        ] = {}
+        self.atob_effect_authority_positions: dict[
+            tuple[int, int, bool, int], list[_EffectPosition]
+        ] = {}
+        self.atob_candidate_method_acquisitions: list[
+            tuple[dict[str, Any], _Scope, _AtobInvocationFrame | None]
+        ] | None = None
+        self.atob_candidate_cell_reads: list[
+            tuple[_Binding, dict[str, Any], _Scope, _AtobInvocationFrame | None]
+        ] | None = None
+        self.atob_candidate_vector_traces: list[_StaticAtobVectorTrace] | None = None
+        self.active_vector_ownership_trace: _StaticAtobVectorTrace | None = None
+        self.vector_ownership_proofs: list[StaticAtobVectorOwnershipProof] = []
+        self.vector_ownership_work = 0
+        self.vector_ownership_work_exhausted = False
         self.source_content = context.source_content if context is not None else ""
         self.source_identity_matches = bool(
             context is not None and context.file_hash == file_hash and self.source_content
@@ -1233,7 +1517,7 @@ class _StaticStringAnalyzer:
             else None
         )
         utf16_length = (
-            len(self.source_content.encode("utf-16-le")) // 2
+            len(self.source_content.encode("utf-16-le", "surrogatepass")) // 2
             if self.source_has_supplementary
             else len(self.source_content)
         )
@@ -1372,6 +1656,8 @@ class _StaticStringAnalyzer:
         self.eval_source_literal_keys: set[_LiteralKey] = set()
         self.caller_neutral_eval_expression_ranges: set[tuple[int, int]] = set()
         self.direct_eval_incomplete_reasons: set[str] = set()
+        self.eval_dormant_scope_cache: dict[int, bool] = {}
+        self.eval_root_declaration_only: bool | None = None
         self.dynamic_with_scope_unresolved = False
         self.parameter_default_tdz_owner_ids: frozenset[int] | None = None
 
@@ -1394,7 +1680,20 @@ class _StaticStringAnalyzer:
             self._collect_active_parameter_default_tdz_ranges()
         candidates = self._collect_candidates()
         atob_candidates = self._collect_atob_candidates() if has_atob_authority_witness else []
-        self.degraded_atob_candidates = self._collect_degraded_atob_candidates()
+        self.degraded_atob_candidates = (
+            *(
+                self.effect_uncertain_atob_candidates
+                if not _static_analyzer_incomplete(self) else ()
+            ),
+            *self._collect_degraded_atob_candidates(),
+        )
+        if self.effect_uncertain_atob_candidates:
+            _record_public_incomplete(
+                self.context,
+                phase="static_atob_authority",
+                reason="static_atob_effect_authority_unresolved",
+                limit=_MAX_STATIC_RESOLVE_NODES,
+            )
         if self.ast_node_cap_hit:
             _record_public_incomplete(
                 self.context,
@@ -1546,7 +1845,7 @@ class _StaticStringAnalyzer:
             return ()
         value_result_ranges = replay._degraded_value_result_expression_ranges()
         degraded: list[StaticAtobCandidate] = []
-        for candidate in atob_candidates:
+        for candidate in (*atob_candidates, *replay.effect_uncertain_atob_candidates):
             if not replay._consume_degraded_replay_total_work():
                 return ()
             if (
@@ -1576,6 +1875,18 @@ class _StaticStringAnalyzer:
         replay.degraded_replay_total_work_limit_hit = False
         replay.enable_degraded_replay = False
         replay.degraded_atob_candidates = ()
+        replay.effect_uncertain_atob_candidates = []
+        replay.atob_effect_nodes_by_scope = None
+        replay.atob_effect_cell_writes = {}
+        replay.atob_effect_authority_cache = {}
+        replay.atob_effect_authority_positions = {}
+        replay.atob_candidate_method_acquisitions = None
+        replay.atob_candidate_cell_reads = None
+        replay.atob_candidate_vector_traces = None
+        replay.active_vector_ownership_trace = None
+        replay.vector_ownership_proofs = []
+        replay.vector_ownership_work = 0
+        replay.vector_ownership_work_exhausted = False
 
         for flag_name in (
             "ast_node_cap_hit",
@@ -1942,6 +2253,15 @@ class _StaticStringAnalyzer:
         binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
         if binding is None:
             return "unknown"
+        execution_scope = self._nearest_function_scope(scope)
+        if (
+            binding.kind in {"const", "let", "var"}
+            and self._nearest_function_scope(binding.scope) is not execution_scope
+        ):
+            # A closure's source position is not its invocation time. Source order
+            # alone cannot publish an unconditional TDZ/undefined call barrier
+            # for a captured binding; the executing flow must check its live value.
+            return "unknown"
         if binding.kind in {"const", "let"} and self._binding_is_lexically_uninitialized_at(
             binding,
             node,
@@ -1952,7 +2272,6 @@ class _StaticStringAnalyzer:
             return "initialized"
         if binding.init is not None and binding.declaration_start < self._range_start(node):
             return "initialized"
-        execution_scope = self._nearest_function_scope(scope)
         if any(write_scope is not execution_scope for write_scope, _position in binding.writes):
             return "unknown"
         cutoff = self._effect_position(node, at_end=False)
@@ -3073,6 +3392,87 @@ class _StaticStringAnalyzer:
         self.statement_abrupt_cache[id(node)] = result
         return result
 
+    def _syntax_nullish_value(self, node: Any, scope: _Scope, *, depth: int = 0) -> bool:
+        """Prove nullishness without resolving mutable bindings or future initializers.
+
+        During the first traversal not all declarations have been indexed. Global
+        ``undefined`` therefore needs a whole-source no-shadow witness, including
+        hoisted declarations; a currently empty scope alone is insufficient.
+        """
+        if not isinstance(node, dict) or depth > _MAX_STATIC_RESOLVE_DEPTH:
+            return False
+        kind = node.get("type")
+        if kind == "Literal":
+            return "value" in node and node["value"] is None and not node.get("regex")
+        if kind == "UnaryExpression" and node.get("operator") == "void":
+            return True
+        if kind in {"ParenthesizedExpression", "TSAsExpression", "TSNonNullExpression"}:
+            return self._syntax_nullish_value(node.get("expression"), scope, depth=depth + 1)
+        if kind == "SequenceExpression":
+            parts = node.get("expressions")
+            return bool(parts and self._syntax_nullish_value(parts[-1], scope, depth=depth + 1))
+        if kind != "Identifier" or node.get("name") != "undefined":
+            return False
+        if self._lookup_binding("undefined", scope) is not None:
+            return False
+        cached = getattr(self, "_undefined_unshadowed_witness", None)
+        if cached is not None:
+            return bool(cached)
+        pending = [(self.root, False)]
+        seen: set[tuple[int, bool]] = set()
+        safe = True
+        while pending:
+            current, binding_position = pending.pop()
+            identity = (id(current), binding_position)
+            if not isinstance(current, dict) or identity in seen:
+                continue
+            seen.add(identity)
+            if len(seen) > _MAX_STATIC_AST_NODES:
+                safe = False
+                break
+            current_kind = current.get("type")
+            # Any binding occurrence named undefined is conservatively a shadow,
+            # even in another scope. Dynamic scopes cannot supply this proof.
+            if (
+                current_kind == "WithStatement"
+                or current_kind == "CallExpression"
+                and (current.get("callee") or {}).get("name") == "eval"
+                or binding_position and current_kind == "Identifier"
+                and current.get("name") == "undefined"
+            ):
+                safe = False
+                break
+            for key, child in current.items():
+                if key in {"loc", "range", "raw"}:
+                    continue
+                is_binding = binding_position or key in {"id", "param", "params", "local"}
+                if isinstance(child, dict):
+                    pending.append((child, is_binding))
+                elif isinstance(child, list):
+                    pending.extend((item, is_binding) for item in child)
+        self._undefined_unshadowed_witness = safe
+        return safe
+
+    @staticmethod
+    def _syntax_may_short_circuit_chain(node: Any) -> bool:
+        """A chain link can skip later property keys and call arguments.
+
+        A ChainExpression or parenthesized wrapper ends the inner chain. Some
+        parser projections omit those wrappers; treating their optional links
+        as a barrier is conservative here because this only prevents an
+        unconditional-abrupt proof, rather than proving normal execution.
+        """
+        for _ in range(_MAX_STATIC_RESOLVE_DEPTH):
+            if not isinstance(node, dict):
+                return False
+            kind = node.get("type")
+            if kind not in {"MemberExpression", "CallExpression"}:
+                return False
+            if node.get("optional"):
+                return True
+            node = node.get("object" if kind == "MemberExpression" else "callee")
+        return True
+
     def _expression_always_throws_invalid_eval(
         self,
         node: Any,
@@ -3084,6 +3484,10 @@ class _StaticStringAnalyzer:
             return False
         local_scope = self.node_scopes.get(id(node), scope)
         node_type = node.get("type")
+        # A chain can skip a throwing key/argument. Without a chain completion
+        # witness, do not use a nested operation to prune following statements.
+        if node_type == "ChainExpression":
+            return False
         if node_type == "CallExpression":
             if self._expression_always_throws_invalid_atob(
                 node,
@@ -3093,7 +3497,7 @@ class _StaticStringAnalyzer:
             eval_analysis = self._eval_call_analysis(node, local_scope)
             if eval_analysis is not None and "normal" not in eval_analysis[1].completion_outcomes:
                 return True
-            if node.get("optional"):
+            if self._syntax_may_short_circuit_chain(node):
                 return False
             ordered = [node.get("callee"), *(node.get("arguments") or [])]
             return any(
@@ -3191,18 +3595,22 @@ class _StaticStringAnalyzer:
                 for key in ("left", "right")
             )
         if node_type == "MemberExpression":
+            if self._expression_always_throws_invalid_eval(
+                node.get("object"),
+                local_scope,
+                depth=depth + 1,
+            ):
+                return True
+            if self._syntax_may_short_circuit_chain(node):
+                return False
             return bool(
-                self._expression_always_throws_invalid_eval(
-                    node.get("object"),
-                    local_scope,
-                    depth=depth + 1,
-                )
-                or node.get("computed")
+                node.get("computed")
                 and self._expression_always_throws_invalid_eval(
                     node.get("property"),
                     local_scope,
                     depth=depth + 1,
                 )
+                or self._syntax_nullish_value(node.get("object"), local_scope)
             )
         if node_type == "ArrayExpression":
             return any(
@@ -3638,6 +4046,7 @@ class _StaticStringAnalyzer:
                     synthetic_member["range"] = list(init["range"])
                 if isinstance(init.get("loc"), dict):
                     synthetic_member["loc"] = init["loc"]
+                self.node_scopes[id(synthetic_member)] = scope
                 self._declare_pattern(
                     target,
                     scope,
@@ -10219,7 +10628,7 @@ class _StaticStringAnalyzer:
     ) -> tuple[_ResolvedEvalCall, DirectEvalVarBindingAnalysis] | None:
         cached = self.eval_call_analysis_cache.get(id(node))
         if cached is not None:
-            return cached
+            return self._eval_analysis_in_caller(node, scope, cached)
         resolution = self._eval_call_resolution(node, scope)
         if resolution is None:
             return None
@@ -10262,7 +10671,43 @@ class _StaticStringAnalyzer:
             self.eval_source_literal_keys.update(resolved.literal_keys)
         result = (resolution, analysis)
         self.eval_call_analysis_cache[id(node)] = result
-        return result
+        return self._eval_analysis_in_caller(node, scope, result)
+
+    def _eval_analysis_in_caller(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        result: tuple[_ResolvedEvalCall, DirectEvalVarBindingAnalysis],
+    ) -> tuple[_ResolvedEvalCall, DirectEvalVarBindingAnalysis]:
+        """Reject var declarations that collide before any eval body executes."""
+        resolution, analysis = result
+        if not resolution.authenticated or analysis.kind != "exact" or not analysis.names:
+            return result
+        direct = resolution.form == "direct"
+        if direct and (
+            id(self._nearest_function_scope(scope)) in self.strict_execution_scope_ids
+            or self._scope_has_class_strictness(scope)
+        ):
+            return result
+        current = scope if direct else self.root_scope
+        owner = self._nearest_var_scope(current)
+        while True:
+            if any(
+                binding.kind in {"let", "const", "ClassDeclaration", "ClassExpression", "import"}
+                for name, binding in current.bindings.items()
+                if name in analysis.names
+            ):
+                # Keep the source-text cache independent of caller scope. The
+                # same eval text can be valid in a parameter/var environment.
+                result = (resolution, DirectEvalVarBindingAnalysis("invalid"))
+                self.eval_call_analysis_cache[id(node)] = result
+                self._record_no_normal_completion_expression(node)
+                self.statement_abrupt_cache.clear()
+                self.runtime_receiver_throw_cache.clear()
+                return result
+            if current is owner or current.parent is None:
+                return result
+            current = current.parent
 
     def _record_eval_analysis_loss(
         self,
@@ -10749,7 +11194,13 @@ class _StaticStringAnalyzer:
         program = projection.materialize()
         global_read_host = self._eval_plain_global_read_declaration_host(program)
         if global_read_host is not None:
-            return self._lookup_binding(global_read_host, scope) is not None
+            # An unshadowed global host does not make its properties pure data.
+            # Optional/nullish reads still execute a reachable getter before
+            # short-circuiting; retain the authenticated eval walk's effects.
+            return (
+                self._lookup_binding(global_read_host, scope) is not None
+                or analysis.has_unknown_effects
+            )
         body = program.get("body")
         statement = body[0] if isinstance(body, list) and len(body) == 1 else None
         expression = statement.get("expression") if isinstance(statement, dict) else None
@@ -10853,6 +11304,58 @@ class _StaticStringAnalyzer:
             stack.extend(reversed(list(current.values())))
         return False if saw_declaration else None
 
+    def _eval_scope_is_proven_dormant(self, execution_scope: _Scope) -> bool:
+        """Recognize only an unused named declaration in a declaration-only program."""
+        if self.ast_node_cap_hit or self.ast_depth_cap_hit:
+            return False
+        scope_id = id(execution_scope)
+        cached = self.eval_dormant_scope_cache.get(scope_id)
+        if cached is not None:
+            return cached
+        self.eval_dormant_scope_cache[scope_id] = False
+        if self.eval_root_declaration_only is None:
+            body = self.root.get("body")
+            self.eval_root_declaration_only = bool(
+                isinstance(body, list)
+                and all(
+                    isinstance(statement, dict)
+                    and statement.get("type") in {"FunctionDeclaration", "EmptyStatement"}
+                    for statement in body
+                )
+            )
+        if not self.eval_root_declaration_only:
+            return False
+        function_node = self.function_scope_nodes.get(scope_id)
+        identifier = function_node.get("id") if isinstance(function_node, dict) else None
+        if (
+            not isinstance(function_node, dict)
+            or function_node.get("type") != "FunctionDeclaration"
+            or self.parents.get(id(function_node)) is not self.root
+            or not isinstance(identifier, dict)
+            or identifier.get("type") != "Identifier"
+            or not isinstance(identifier.get("name"), str)
+        ):
+            return False
+        binding = self.root_scope.bindings.get(identifier["name"])
+        if (
+            binding is None
+            or binding.kind != "function"
+            or binding.mutable
+            or binding.writes
+            or binding.declaration_node is not identifier
+            or binding.function_scope is not execution_scope
+        ):
+            return False
+        self._ensure_object_owner_reference_index()
+        assert self.object_owner_identifier_uses is not None
+        if any(
+            occurrence is not identifier
+            for occurrence in self.object_owner_identifier_uses.get(id(binding), ())
+        ):
+            return False
+        self.eval_dormant_scope_cache[scope_id] = True
+        return True
+
     def _eval_atob_effects(
         self,
         resolution: _ResolvedEvalCall,
@@ -10901,7 +11404,19 @@ class _StaticStringAnalyzer:
             if "atob" in analysis.names
             else False
         )
-        declared_local = direct_names_apply and declaration_initializes_atob is not False
+        declares_new_local_atob = bool(
+            "atob" in analysis.names
+            and execution_scope is not self.root_scope
+            and (
+                direct_binding is None
+                or self._nearest_function_scope(direct_binding.scope) is not execution_scope
+            )
+        )
+        # A sloppy direct eval creates an undefined function-local var even when
+        # it has no initializer. It cannot inherit an outer/global native value.
+        declared_local = direct_names_apply and (
+            declaration_initializes_atob is not False or declares_new_local_atob
+        )
         declared_global = (
             resolution.form == "indirect" and declaration_initializes_atob is not False
         )
@@ -10915,7 +11430,7 @@ class _StaticStringAnalyzer:
             or possible_bare
             or completion_ambiguous
         )
-        if ambiguous:
+        if ambiguous and not self._eval_scope_is_proven_dormant(execution_scope):
             self.direct_eval_incomplete_reasons.add("static_atob_origin_ambiguous")
 
         global_effect = bool(
@@ -12205,6 +12720,10 @@ class _StaticStringAnalyzer:
             binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
             if binding is None or id(binding) in resolving:
                 return None
+            if not self._object_owner_binding_unescaped_before(
+                binding, node, scope, member_name, frame,
+            ):
+                return None
             if binding.kind == "parameter":
                 projection = self._parameter_projection(binding, frame)
                 if projection is None:
@@ -12932,6 +13451,8 @@ class _StaticStringAnalyzer:
                     scope,
                     frame,
                 ):
+                    if self._object_method_call_keeps_receiver_private(unsafe_node, unsafe_scope, frame):
+                        continue
                     return False
             for alias_start, alias_binding in self.object_owner_alias_edges.get(
                 current_id,
@@ -12950,6 +13471,63 @@ class _StaticStringAnalyzer:
                         ),
                     )
                 )
+        return True
+
+    def _object_method_call_keeps_receiver_private(
+        self, reference: dict[str, Any], scope: _Scope, frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """A proved one-step native decoder neither publishes nor mutates its receiver."""
+        member = self.parents.get(id(reference))
+        call = self.parents.get(id(member)) if isinstance(member, dict) else None
+        if not (
+            isinstance(member, dict) and member.get("type") == "MemberExpression"
+            and member.get("object") is reference and not member.get("optional")
+            and isinstance(call, dict) and call.get("type") == "CallExpression"
+            and not call.get("optional") and call.get("callee") is member
+        ):
+            return False
+        caller = self._matching_execution_frame(self._nearest_function_scope(scope), frame)
+        children = [
+            child for child in self.rooted_atob_frames_by_call.get(id(call), ())
+            if child.caller_frame is caller and not child.deferred_from_caller
+        ]
+        if not children:
+            return False
+        for child in children:
+            function = self.function_scope_nodes.get(id(child.execution_scope))
+            params = function.get("params") if isinstance(function, dict) else None
+            body = function.get("body") if isinstance(function, dict) else None
+            if not (
+                isinstance(function, dict) and not function.get("async") and not function.get("generator")
+                and isinstance(params, list) and len(params) == 1
+                and isinstance(params[0], dict) and params[0].get("type") == "Identifier"
+            ):
+                return False
+            if isinstance(body, dict) and body.get("type") == "BlockStatement":
+                statements = body.get("body")
+                if not (
+                    isinstance(statements, list) and len(statements) == 1
+                    and isinstance(statements[0], dict) and statements[0].get("type") == "ReturnStatement"
+                ):
+                    return False
+                body = statements[0].get("argument")
+            if not isinstance(body, dict) or body.get("type") != "CallExpression":
+                return False
+            callee = body.get("callee")
+            if not isinstance(callee, dict) or callee.get("type") != "Identifier":
+                return False
+            arguments = body.get("arguments")
+            if not (
+                isinstance(arguments, list) and len(arguments) == 1
+                and isinstance(arguments[0], dict) and arguments[0].get("type") == "Identifier"
+                and arguments[0].get("name") == params[0].get("name")
+            ):
+                return False
+            shape = self._atob_effect_native_call_shape(body, child.execution_scope, child)
+            if shape is None or not self._atob_effect_result_is_primitive(
+                shape.argument, shape.argument_scope, shape.argument_frame,
+            ):
+                return False
         return True
 
     def _object_alias_identity_end(
@@ -13556,6 +14134,8 @@ class _StaticStringAnalyzer:
     def _exact_callable_return_expression(
         self,
         frame: _AtobInvocationFrame,
+        *,
+        record_ambiguity: bool = True,
     ) -> dict[str, Any] | None:
         execution_scope = frame.execution_scope
         function_node = self.function_scope_nodes.get(id(execution_scope))
@@ -13588,7 +14168,8 @@ class _StaticStringAnalyzer:
             return None
         for statement in prefix:
             if not isinstance(statement, dict):
-                self.static_atob_origin_ambiguous = True
+                if record_ambiguity:
+                    self.static_atob_origin_ambiguous = True
                 return None
             statement_type = statement.get("type")
             if statement_type in {"EmptyStatement", "FunctionDeclaration"}:
@@ -13606,7 +14187,8 @@ class _StaticStringAnalyzer:
                 and self._return_prefix_is_exact_intrinsic_capture(statement, frame)
             ):
                 continue
-            self.static_atob_origin_ambiguous = True
+            if record_ambiguity:
+                self.static_atob_origin_ambiguous = True
             return None
         argument = returns[0].get("argument")
         return argument if isinstance(argument, dict) else None
@@ -14680,8 +15262,10 @@ class _StaticStringAnalyzer:
     ) -> bool:
         if depth > _MAX_STATIC_RESOLVE_DEPTH:
             self.execution_graph_depth_cap_hit = True
+            frame.parameter_effects_unresolved = True
             return True
         if not self._parameter_projection_work_available(budget) or not isinstance(pattern, dict):
+            frame.parameter_effects_unresolved = True
             return True
         pattern_type = pattern.get("type")
         if pattern_type == "AssignmentPattern":
@@ -14783,13 +15367,19 @@ class _StaticStringAnalyzer:
             values_by_name: dict[str, dict[str, Any]] = {}
             container_scope = supplied_scope
             container_frame = supplied_frame
+            plain_own_properties = container is not None
+            if container is not None and container[0] is not supplied:
+                frame.parameter_requires_pristine_prefix = True
             if container is not None:
                 container_node, container_scope, container_frame = container
                 for prop in container_node.get("properties") or []:
                     if not isinstance(prop, dict) or prop.get("type") != "Property":
+                        plain_own_properties = False
                         continue
                     name = _static_property_name(prop)
                     value = prop.get("value")
+                    if name is None or name == "__proto__" or prop.get("kind", "init") != "init":
+                        plain_own_properties = False
                     if name is not None and isinstance(value, dict):
                         values_by_name[name] = value
             unknown_value = {
@@ -14800,6 +15390,7 @@ class _StaticStringAnalyzer:
                 if not isinstance(prop, dict):
                     continue
                 if prop.get("type") == "RestElement":
+                    frame.parameter_effects_unresolved |= not plain_own_properties
                     if not self._plan_parameter_pattern(
                         prop.get("argument"),
                         unknown_value,
@@ -14833,6 +15424,14 @@ class _StaticStringAnalyzer:
                 if not isinstance(target, dict):
                     continue
                 property_name = _static_property_name(prop)
+                # A stable container's own data slots remain plain only if later
+                # arguments and active parameter initializers cannot change them.
+                # A missing slot additionally depends on the inherited prototype.
+                frame.parameter_effects_unresolved |= not (
+                    plain_own_properties and property_name is not None
+                )
+                if property_name not in values_by_name:
+                    frame.parameter_requires_pristine_prefix = True
                 property_value = (
                     values_by_name.get(property_name)
                     if property_name is not None and container is not None
@@ -14884,6 +15483,13 @@ class _StaticStringAnalyzer:
                 container_node, container_scope, container_frame = container
                 raw_elements = container_node.get("elements")
                 elements = raw_elements if isinstance(raw_elements, list) else []
+            if container is None or any(
+                not isinstance(element, dict) or element.get("type") == "SpreadElement"
+                for element in elements
+            ):
+                frame.parameter_effects_unresolved = True
+            else:
+                frame.parameter_requires_pristine_prefix = True
             unknown_value = {
                 "type": "Identifier",
                 "name": "__bundleinspector_parameter_unknown__",
@@ -15021,6 +15627,7 @@ class _StaticStringAnalyzer:
                 and self._node_range(node)[1] > self._node_range(node)[0]
             )
         )
+        frame.parameter_initializers_inert = self._parameter_initializers_are_inert(frame)
         return projections, active_default_ids
 
     def _populate_frame_parameter_projections(
@@ -16891,6 +17498,26 @@ class _StaticStringAnalyzer:
             depth=depth + 1,
         )
 
+    def _atob_identifier_may_be_eval_shadowed(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+        binding: _Binding | None,
+    ) -> bool:
+        return bool(
+            node.get("name") == "atob"
+            and (
+                binding is None
+                or self._nearest_function_scope(binding.scope) is not self._nearest_function_scope(scope)
+            )
+            and self._direct_eval_poisoned_before_frame(
+                self._nearest_function_scope(scope),
+                self._effect_position(node, at_end=False),
+                frame,
+            )
+        )
+
     def _ambiguous_atob_property_state(self) -> _AtobGlobalPropertyState:
         self.static_atob_origin_ambiguous = True
         return _AtobGlobalPropertyState(
@@ -17144,6 +17771,11 @@ class _StaticStringAnalyzer:
         if method is None or not isinstance(arguments, list):
             return self._ambiguous_atob_property_state()
         owner, operation = method
+        if (owner, operation) == ("Reflect", "set") and len(arguments) > 3:
+            target_global = self._is_global_host(arguments[0], scope)
+            receiver_global = self._is_global_host(arguments[3], scope)
+            if (target_global or receiver_global) and target_global != receiver_global and self._literal_string(arguments[1]) in {None, "atob"}:
+                return self._ambiguous_atob_property_state()
         if not arguments or not self._is_global_host(arguments[0], scope):
             return state
         if (owner, operation) == ("Reflect", "set"):
@@ -17376,6 +18008,1619 @@ class _StaticStringAnalyzer:
             ).value
             == "native"
         )
+
+    def _atob_effect_member_is_plain_data(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """Prove data-only member access using exact identities and a clean effect prefix."""
+        owner = node.get("object")
+        member = self._resolved_member_name(node, scope)
+        index = self._direct_aggregate_array_index(node)
+        if member == "__proto__" or (member is None and index is None):
+            return False
+        plain = bool(
+            member in {"fill", "push", "shift"}
+            and self._is_array_prototype(owner, scope, frame, depth=0, resolving=set())
+        )
+        current, current_scope, current_frame = owner, scope, frame
+        seen: set[int] = set()
+        for _ in range(_MAX_STATIC_RESOLVE_DEPTH):
+            if plain or not isinstance(current, dict) or id(current) in seen:
+                break
+            seen.add(id(current))
+            current = self._unwrap_parenthesized(current)
+            if current.get("type") == "Identifier":
+                binding = self._lookup_binding(current.get("name"), current_scope)
+                if binding is not None and binding.kind == "parameter" and not self._binding_has_prior_write_frame(
+                    binding, current, current_scope, current_frame,
+                ):
+                    projection = self._parameter_projection(binding, current_frame)
+                    if projection is not None:
+                        current, current_scope, current_frame = projection.node, projection.scope, projection.frame
+                        continue
+                exact = self._exact_binding_value_before(
+                    binding, current, current_scope, current_frame,
+                ) if binding is not None else None
+                if exact is None:
+                    break
+                current, current_scope = exact
+                continue
+            if current.get("type") == "MemberExpression":
+                projection = self._projected_aggregate_member(
+                    current, current_scope, current_frame, depth=0, budget=[0],
+                    allow_object_member_observation=True,
+                )
+                if projection is None:
+                    break
+                current, current_scope, current_frame = projection.node, projection.scope, projection.frame
+                continue
+            if current.get("type") == "ObjectExpression":
+                properties = current.get("properties")
+                key_budget = [0]
+                plain = isinstance(properties, list) and len(properties) <= _MAX_STATIC_RESOLVE_NODES
+                if plain:
+                    for prop in properties:
+                        if not isinstance(prop, dict) or prop.get("type") != "Property" or (
+                            prop.get("kind", "init") not in {"init", "method"}
+                        ):
+                            plain = False
+                            break
+                        name = self._resolved_object_property_name(
+                            prop, current_scope, depth=0, budget=key_budget, resolving=set(),
+                        )
+                        if name is None or name == "__proto__":
+                            plain = False
+                            break
+            elif current.get("type") == "ArrayExpression":
+                plain = bool(
+                    (index is not None or member in {"fill", "push", "shift"})
+                    and self._direct_aggregate_exact_members(current, [0]) is not None
+                )
+            break
+        if not plain:
+            return False
+        # A preceding opaque effect or descriptor/prototype operation can turn a
+        # formerly plain slot into an accessor. Do not clear that uncertainty even
+        # if a separate assignment restored the global atob value in the meantime.
+        return not self._atob_unmodeled_effects_before(
+            self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+            allow_global_restore=False, active=set(), budget=[0],
+        )
+
+    def _atob_effect_fresh_bound_function(
+        self,
+        node: Any,
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """Identify an immediately created bound function through the callable ledger.
+
+        Its own name and length are freshly installed data properties. Resolving
+        every inner bind also checks method overrides; the outer method lookup
+        still needs its separate prototype authority check.
+        """
+        if not isinstance(node, dict) or node.get("type") != "CallExpression" or node.get("optional"):
+            return False
+        callee = node.get("callee")
+        if not isinstance(callee, dict) or callee.get("type") != "MemberExpression" or (
+            callee.get("optional") or self._resolved_member_name(callee, scope) != "bind"
+        ):
+            return False
+        return self._resolve_callable_target(
+            node, scope, frame, depth=0, budget=[0], resolving=set(),
+        ) is not None
+
+    def _atob_effect_member_is_plain_read(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """Recognize reads which cannot invoke an unmodeled accessor or key conversion."""
+        if self._member_is_mutation_target(node):
+            return True  # The enclosing Put/update is checked separately.
+        member = self._resolved_member_name(node, scope)
+        owner = node.get("object")
+        primitive = self._static_atob_exact_primitive(owner, scope)
+        if primitive is not None and self._static_atob_primitive_nullishness(primitive):
+            # Optional access skips; ordinary access throws before invoking a
+            # getter or converting the key. Operand effects remain indexed.
+            return True
+        if self._projected_aggregate_member(
+            node, scope, frame, depth=0, budget=[0], allow_object_member_observation=True,
+        ) is not None:
+            return True
+        if self._is_function_prototype(node, scope, frame) or self._is_array_prototype(
+            node, scope, frame, depth=0, resolving=set(),
+        ):
+            return True
+        if self._atob_effect_member_is_plain_data(node, scope, frame):
+            return True
+        if member is None:
+            return False
+        if self._atob_projected_member_value(owner, member, scope, frame) is not None and not (
+            self._atob_unmodeled_effects_before(
+                self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+                allow_global_restore=False, active=set(), budget=[0],
+            )
+        ):
+            # A native iterator result installs its value as an own data property.
+            # Projection verifies the exact result and its unescaped aliases;
+            # the prefix check excludes descriptor changes and opaque effects.
+            return True
+        if member in {"next", "return", "throw"} and self._resolve_atob_iterator_projection(
+            owner, scope, frame,
+        ) is not None and not self._atob_unmodeled_effects_before(
+            self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+            allow_global_restore=False, active=set(), budget=[0],
+        ):
+            # A fresh generator inherits native data methods. Any preceding
+            # override, getter installation or escape revokes this proof.
+            return True
+        if isinstance(owner, dict) and owner.get("type") == "NewExpression" and (
+            self._atob_effect_inert_local_invocation(owner, scope, frame)
+        ):
+            class_node = self._atob_effect_local_callable_value(owner.get("callee"), scope, frame)
+            class_body = class_node.get("body") if isinstance(class_node, dict) else None
+            elements = class_body.get("body") if isinstance(class_body, dict) else None
+            selected_method = None
+            if isinstance(elements, list):
+                for element in elements:
+                    if not isinstance(element, dict) or element.get("static") or element.get("type") == "StaticBlock":
+                        continue
+                    name = _static_property_name(element)
+                    if name is None:
+                        selected_method = None
+                        break
+                    if name == member:
+                        selected_method = element
+            if isinstance(selected_method, dict) and selected_method.get("kind") == "method" and not self._atob_unmodeled_effects_before(
+                self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+                allow_global_restore=False, active=set(), budget=[0],
+            ):
+                return True
+        if member in {"call", "apply"}:
+            parent = self.parents.get(id(node))
+            eval_call = self.eval_call_analysis_cache.get(id(parent))
+            if (
+                isinstance(parent, dict) and parent.get("callee") is node
+                and eval_call is not None and eval_call[0].authenticated
+            ):
+                # The eval resolver has proved this exact method acquisition,
+                # including own/prototype overrides and the effective argument list.
+                return True
+        if self._atob_effect_array_join_method(node, scope, frame) or self._atob_effect_array_join_method(
+            node, scope, frame, member="constructor",
+        ):
+            return True
+        if _is_callable_method(member) and self._atob_effect_array_join_method(owner, scope, frame):
+            return self._callable_method_state_at(
+                member, node, scope, frame, target_mode="prototype", depth=0,
+            ) == "native"
+        if member == "length" and isinstance(owner, dict) and owner.get("type") == "Identifier":
+            name = owner.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is not None and binding.kind == "parameter" and not self._binding_has_prior_write_frame(
+                binding, node, scope, frame,
+            ):
+                projection = self._parameter_projection(binding, frame)
+                budget = [0]
+                if projection is not None and self._parameter_projection_binding_unobserved_before(
+                    binding, node, budget, frame,
+                ) and self._parameter_projection_container(
+                    projection.node, projection.scope, projection.frame, expected_type="ArrayExpression",
+                    depth=0, budget=budget, resolving=set(),
+                ) is not None:
+                    # An actual Array's own, nonconfigurable length is data.
+                    # This proves the read's effects, not the array's current size.
+                    return True
+        if self._is_global_host(owner, scope):
+            if member == "eval":
+                parent = self.parents.get(id(node))
+                resolved_eval = self.eval_call_analysis_cache.get(id(parent))
+                return bool(
+                    isinstance(parent, dict) and parent.get("callee") is node
+                    and resolved_eval is not None and resolved_eval[0].authenticated
+                )
+            return member in {
+                # Window.window is the non-replaceable WindowProxy self alias.
+                # Other host aliases such as self/frames are replaceable.
+                "window",
+                "atob", "fetch", "XMLHttpRequest", "Request", "URL", "WebSocket",
+                "Object", "Reflect", "Array", "String", "Number", "Boolean", "JSON",
+                "addEventListener",
+            }
+        if self._global_object_method(node, scope, frame=frame) is not None:
+            return True
+        if _is_callable_method(member) and self._is_function_prototype(owner, scope, frame) and (
+            self._callable_method_state_at(
+                member, node, scope, frame, target_mode="prototype", depth=0,
+            ) == "native"
+        ):
+            return True
+        if member in {"call", "apply", "bind"} and (
+            self._resolve_raw_atob_object(owner, scope, frame, depth=0, resolving=set())
+        ):
+            # The method's acquisition time has its own authority check. Its later
+            # invocation must not move that lookup past argument-side effects.
+            return True
+        if _is_callable_method(member) and (
+            self._resolve_invoked_function(
+                owner, scope, depth=0, budget=[0], resolving=set(), frame=frame,
+            ) is not None or self._atob_effect_fresh_bound_function(owner, scope, frame)
+            or self._resolve_captured_atob_method(
+                owner, scope, frame, depth=0, budget=[0], resolving=set(),
+            ) is not None
+        ) and self._callable_method_state_at(
+            member, node, scope, frame, target_mode="prototype", depth=0,
+        ) == "native":
+            return True
+        if self._atob_intrinsic_promise_method(node, scope) is not None:
+            return True
+        if member in {"then", "catch", "finally"} and self._atob_promise_projection(
+            owner, scope, frame,
+        ) is not None:
+            return True
+        if isinstance(owner, dict) and owner.get("type") == "Identifier":
+            name = owner.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is None or not self._binding_is_stable_at_frame(
+                binding, node, scope, frame,
+            ):
+                return False
+            if not self._object_owner_binding_unescaped_before(
+                binding, node, scope, member, frame,
+            ):
+                return False
+        value = self._static_atob_cfg_semantic_value(
+            owner, scope, frame, resolving=set(),
+        )
+        if value.kind == "object" and value.complete:
+            selected = next(
+                (item for item in reversed(value.properties) if item[0] == member),
+                None,
+            )
+            return selected is not None and not selected[2]
+        if value.kind == "array" and value.complete:
+            return member == "length" or (
+                member.isdecimal() and int(member) < len(value.elements)
+            )
+        return primitive is not None and not self._static_atob_primitive_nullishness(primitive)
+
+    def _atob_effect_global_data_write(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Reuse the global descriptor ledger only for plain, exact data operations."""
+        method = self._global_object_method(node.get("callee"), scope, frame=frame)
+        arguments = node.get("arguments") or []
+        if not arguments or not self._is_global_host(arguments[0], scope):
+            return False, None
+        descriptor = None
+        if method == ("Object", "defineProperty") and len(arguments) == 3:
+            if self._literal_string(arguments[1]) != "atob":
+                return False, None
+            descriptor = self._exact_with_properties(arguments[2])
+        elif method == ("Object", "defineProperties") and len(arguments) == 2:
+            descriptors = self._exact_with_properties(arguments[1])
+            if descriptors is None or set(descriptors) != {"atob"}:
+                return False, None
+            descriptor = self._exact_with_properties(descriptors["atob"])
+        elif method == ("Reflect", "set") and len(arguments) == 3:
+            return self._literal_string(arguments[1]) == "atob", arguments[2]
+        elif method == ("Object", "assign") and len(arguments) == 2:
+            properties = self._exact_with_properties(arguments[1])
+            if properties is not None and set(properties) == {"atob"}:
+                return True, properties["atob"]
+        if descriptor is None or not set(descriptor) <= {
+            "value", "writable", "enumerable", "configurable",
+        }:
+            return False, None
+        return True, descriptor.get("value")
+
+    def _atob_effect_array_receiver(
+        self, node: Any, scope: _Scope, frame: _AtobInvocationFrame | None,
+    ) -> tuple[dict[str, Any], _Scope, _AtobInvocationFrame | None] | None:
+        """Resolve an unobserved Array identity, without assuming arbitrary length reads are inert."""
+        if not isinstance(node, dict):
+            return None
+        budget = [0]
+        if node.get("type") == "Identifier":
+            name = node.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is None or self._binding_has_prior_write_frame(binding, node, scope, frame) or not (
+                self._parameter_projection_binding_unobserved_before(binding, node, budget, frame)
+            ):
+                return None
+        container = self._parameter_projection_container(
+            node, scope, frame, expected_type="ArrayExpression", depth=0,
+            budget=budget, resolving=set(),
+        )
+        if container is None or self._direct_aggregate_exact_members(container[0], budget) is None:
+            return None
+        return container
+
+    def _atob_effect_callable_origin(
+        self, node: Any, scope: _Scope, frame: _AtobInvocationFrame | None,
+    ) -> _ArgumentProjection | None:
+        """Follow stable callable aliases at their acquisition scope and frame."""
+        seen: set[tuple[int, int]] = set()
+        for _ in range(_MAX_STATIC_RESOLVE_DEPTH + 1):
+            if not isinstance(node, dict) or (id(node), id(frame)) in seen:
+                return None
+            seen.add((id(node), id(frame)))
+            node_type = node.get("type")
+            if node_type == "ParenthesizedExpression":
+                node = node.get("expression")
+                continue
+            if node_type == "SequenceExpression":
+                expressions = node.get("expressions")
+                node = expressions[-1] if isinstance(expressions, list) and expressions else None
+                continue
+            if node_type != "Identifier":
+                return _ArgumentProjection(node, scope, frame)
+            name = node.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is None or self._binding_has_prior_write_frame(binding, node, scope, frame):
+                return None
+            if binding.kind == "parameter":
+                projection = self._parameter_projection(binding, frame)
+                if projection is None:
+                    return None
+                node, scope, frame = projection.node, projection.scope, projection.frame
+            elif binding.kind in {"const", "let", "var"} and isinstance(binding.init, dict) and (
+                self._binding_is_stable_at_frame(binding, node, scope, frame)
+            ):
+                node, scope = binding.init, binding.scope
+            else:
+                return None
+        return None
+
+    def _atob_effect_array_join_method(
+        self, node: Any, scope: _Scope, frame: _AtobInvocationFrame | None,
+        *, member: str = "join",
+    ) -> bool:
+        origin = self._atob_effect_callable_origin(node, scope, frame)
+        if origin is None:
+            return False
+        node, scope, frame = origin.node, origin.scope, origin.frame
+        if (
+            not isinstance(node, dict) or node.get("type") != "MemberExpression"
+            or self._resolved_member_name(node, scope) != member
+            or self._atob_effect_array_receiver(node.get("object"), scope, frame) is None
+        ):
+            return False
+        return not self._atob_unmodeled_effects_before(
+            self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+            allow_global_restore=False, active=set(), budget=[0],
+        )
+
+    def _atob_effect_array_join_call(
+        self, node: dict[str, Any], scope: _Scope, frame: _AtobInvocationFrame | None,
+        *, depth: int = 0, budget: list[int] | None = None,
+    ) -> bool:
+        """Prove native join effects only for exact arrays of primitives and primitive separators."""
+        if budget is None:
+            budget = [0]
+        budget[0] += 1
+        if depth > _MAX_STATIC_RESOLVE_DEPTH or budget[0] > _MAX_STATIC_RESOLVE_NODES:
+            return False
+        if node.get("type") == "TaggedTemplateExpression":
+            tag, template = node.get("tag"), node.get("quasi")
+            if not isinstance(tag, dict) or not isinstance(template, dict) or template.get("expressions") != [] or not (
+                self._atob_effect_array_join_method(tag, scope, frame)
+            ):
+                return False
+            container = self._atob_effect_array_receiver(tag.get("object"), scope, frame)
+            return bool(container is not None and all(
+                self._atob_effect_result_is_primitive(
+                    element, container[1], container[2], depth=depth + 1, budget=budget,
+                )
+                for element in container[0].get("elements", [])
+            ))
+        if node.get("type") != "CallExpression":
+            return False
+        callee, raw_arguments = node.get("callee"), node.get("arguments")
+        if not isinstance(callee, dict) or not isinstance(raw_arguments, list) or any(
+            not isinstance(argument, dict) or argument.get("type") == "SpreadElement"
+            for argument in raw_arguments
+        ):
+            return False
+        arguments = [_ArgumentProjection(argument, scope, frame) for argument in raw_arguments]
+        origin = self._atob_effect_callable_origin(callee, scope, frame)
+        callee_scope, callee_frame = scope, frame
+        # A stored bind retains its acquisition-time receiver and argument prefix.
+        # A bare alias of join does not retain the original Member receiver.
+        if origin is not None and origin.node.get("type") == "CallExpression":
+            callee, callee_scope, callee_frame = origin.node, origin.scope, origin.frame
+        bound = callee.get("type") == "CallExpression"
+        immediate_empty_bind = False
+        if bound:
+            bound_arguments = callee.get("arguments")
+            if not isinstance(bound_arguments, list) or any(
+                not isinstance(argument, dict) or argument.get("type") == "SpreadElement"
+                for argument in bound_arguments
+            ):
+                return False
+            immediate_empty_bind = (
+                callee is node.get("callee") and len(bound_arguments) == 1 and not raw_arguments
+            )
+            arguments = [
+                *(_ArgumentProjection(argument, callee_scope, callee_frame) for argument in bound_arguments),
+                *arguments,
+            ]
+            callee = callee.get("callee")
+        if not isinstance(callee, dict) or callee.get("type") != "MemberExpression":
+            return False
+        operation = self._resolved_member_name(callee, callee_scope)
+        if operation == "join" and not bound and self._atob_effect_array_join_method(callee, callee_scope, callee_frame):
+            owner = callee.get("object")
+            if not isinstance(owner, dict):
+                return False
+            receiver = _ArgumentProjection(owner, callee_scope, callee_frame)
+        elif _is_callable_method(operation) and self._atob_effect_array_join_method(
+            callee.get("object"), callee_scope, callee_frame,
+        ) and self._callable_method_state_at(
+            operation, callee, callee_scope, callee_frame, target_mode="prototype", depth=0,
+        ) == "native":
+            if operation == "bind" and not bound:
+                return True
+            if bound != (operation == "bind") or not arguments:
+                return False
+            receiver = arguments[0]
+            if bound and receiver.node.get("type") != "ArrayExpression" and not immediate_empty_bind:
+                # Binding retains the object, not its indexed-value snapshot.
+                # A shared array may gain a converting element before invocation.
+                # A fresh literal with primitive elements has no mutable alias.
+                # An immediately invoked bind with no other arguments also has
+                # no intervening evaluation that could mutate the shared array.
+                return False
+            arguments = arguments[1:]
+            if operation == "apply":
+                if not arguments:
+                    arguments = []
+                else:
+                    vector = self._atob_effect_array_receiver(
+                        arguments[0].node, arguments[0].scope, arguments[0].frame,
+                    )
+                    if vector is None:
+                        return False
+                    elements = vector[0].get("elements", [])
+                    if not isinstance(elements, list) or any(not isinstance(element, dict) for element in elements):
+                        return False
+                    arguments = [_ArgumentProjection(element, vector[1], vector[2]) for element in elements]
+        else:
+            return False
+        container = self._atob_effect_array_receiver(receiver.node, receiver.scope, receiver.frame)
+        if container is None:
+            return False
+        array, array_scope, array_frame = container
+        elements = array.get("elements")
+        return bool(
+            isinstance(elements, list)
+            and all(self._atob_effect_result_is_primitive(
+                element, array_scope, array_frame, depth=depth + 1, budget=budget,
+            ) for element in elements)
+            and (not arguments or self._atob_effect_result_is_primitive(
+                arguments[0].node, arguments[0].scope, arguments[0].frame, depth=depth + 1, budget=budget,
+            ))
+        )
+
+    def _atob_primitive_return_expression(self, frame: _AtobInvocationFrame) -> dict[str, Any] | None:
+        """Read the sole normal return of a straight-line body for a type-only proof.
+
+        Prefix effects still belong to the execution ledger. This does not grant
+        the stricter expression projection used to authenticate decoded values.
+        """
+        exact = self._exact_callable_return_expression(frame, record_ambiguity=False)
+        if exact is not None:
+            return exact
+        function = self.function_scope_nodes.get(id(frame.execution_scope))
+        body = function.get("body") if isinstance(function, dict) else None
+        statements = body.get("body") if isinstance(body, dict) and body.get("type") == "BlockStatement" else None
+        if not isinstance(statements, list) or not statements or any(
+            not isinstance(statement, dict) or statement.get("type") not in {
+                "EmptyStatement", "ExpressionStatement", "VariableDeclaration", "FunctionDeclaration",
+            } for statement in statements[:-1]
+        ):
+            return None
+        last = statements[-1]
+        argument = last.get("argument") if isinstance(last, dict) and last.get("type") == "ReturnStatement" else None
+        return argument if isinstance(argument, dict) else None
+
+    def _atob_effect_native_call_shape(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> _AtobCallShape | None:
+        """Reuse the full invocation proof for direct, bound and reflected atob calls."""
+        if not self._potential_atob_invocation(node, scope, frame, depth=0, resolving=set()):
+            return None
+        shape = self._atob_call_shape(node, frame=frame)
+        if shape is None or not self._atob_intrinsic_is_active(
+            shape.intrinsic_callee, scope, shape.capture_frame,
+        ):
+            return None
+        return shape
+
+    def _atob_effect_result_is_primitive(
+        self,
+        node: Any,
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+        *,
+        depth: int = 0,
+        budget: list[int] | None = None,
+    ) -> bool:
+        """Prove conversions from the existing exact return frames, without executing a body."""
+        if budget is None:
+            budget = [0]
+        budget[0] += 1
+        if (
+            not isinstance(node, dict) or depth > _MAX_STATIC_RESOLVE_DEPTH
+            or budget[0] > _MAX_STATIC_RESOLVE_NODES
+        ):
+            return False
+        if self._static_atob_exact_primitive(node, scope) is not None or self._resolve(
+            node, scope, depth=0, budget=[0], resolving=set(), frame=frame,
+        ) is not None:
+            return True
+        if self._runtime_expression_always_throws_receiver(node, scope, frame, depth=0):
+            # An invalid native receiver produces no normal value to coerce.
+            # Its evaluated prefixes remain covered by the effect ledger.
+            return True
+        kind = node.get("type")
+        if kind == "Identifier":
+            name = node.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is not None and binding.kind in {"let", "var"} and (
+                self._static_atob_binding_state_before(binding, node, scope, frame).primitive is not None
+                and not self._atob_unmodeled_effect_prefix(
+                    self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+                    allow_global_restore=False, cell=binding,
+                )
+            ):
+                return True
+            if binding is not None and binding.kind == "const" and not binding.mutable and (
+                not binding.write_nodes and isinstance(binding.init, dict)
+                and binding.declaration_start < self._range_start(node)
+            ):
+                return self._atob_effect_result_is_primitive(
+                    binding.init, binding.scope, frame, depth=depth + 1, budget=budget,
+                )
+        if kind == "UnaryExpression" and node.get("operator") in {"!", "typeof", "void", "+", "-", "~"}:
+            return True
+        if kind == "UpdateExpression" or kind == "TemplateLiteral":
+            return True
+        if kind == "BinaryExpression" and node.get("operator") in {
+            "+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^",
+            "==", "!=", "===", "!==", "<", "<=", ">", ">=", "in", "instanceof",
+        }:
+            # These operators only produce primitives on normal completion.
+            # Their operand coercions remain separate ordered effect events.
+            return True
+        results: list[Any] | None = None
+        if kind in {"ParenthesizedExpression", "ChainExpression", "TSAsExpression", "TSNonNullExpression", "TSTypeAssertion", "TypeCastExpression"}:
+            results = [node.get("expression")]
+        elif kind == "SequenceExpression":
+            expressions = node.get("expressions") or []
+            results = expressions[-1:] if isinstance(expressions, list) else []
+        elif kind == "ConditionalExpression":
+            truthiness = self._static_truthiness(node.get("test"), scope)
+            results = [node.get("consequent"), node.get("alternate")] if truthiness is None else [
+                node.get("consequent") if truthiness else node.get("alternate")
+            ]
+        elif kind == "LogicalExpression":
+            left, right, operator = node.get("left"), node.get("right"), node.get("operator")
+            if operator == "??":
+                take_right = self._static_nullishness(left, scope)
+            elif operator in {"&&", "||"}:
+                truthiness = self._static_truthiness(left, scope)
+                take_right = None if truthiness is None else truthiness if operator == "&&" else not truthiness
+            else:
+                return False
+            results = [left, right] if take_right is None else [right if take_right else left]
+        if results is not None:
+            # Prefix/condition effects are checked separately by the execution
+            # ledger; this proof only excludes conversion of an object result.
+            return bool(results) and all(self._atob_effect_result_is_primitive(
+                result, scope, frame, depth=depth + 1, budget=budget,
+            ) for result in results)
+        if node.get("type") != "CallExpression":
+            return False
+        if self._atob_effect_array_join_call(node, scope, frame, depth=depth + 1, budget=budget) and not (
+            isinstance(node.get("callee"), dict)
+            and self._resolved_member_name(node["callee"], scope) == "bind"
+        ):
+            return True
+        if self._atob_effect_native_call_shape(node, scope, frame) is not None:
+            return True  # Native atob always returns a string on normal completion.
+        matching = self._matching_execution_frame(self._nearest_function_scope(scope), frame)
+        children = [
+            child for child in self.rooted_atob_frames_by_call.get(id(node), ())
+            if child.caller_frame is matching and not child.deferred_from_caller
+        ]
+        return bool(children) and all(
+            self._function_scope_call_mode(child.execution_scope) == "sync"
+            and self._atob_effect_result_is_primitive(
+                self._atob_primitive_return_expression(child),
+                child.execution_scope, child,
+                depth=depth + 1, budget=budget,
+            )
+            for child in children
+        )
+
+    def _atob_reflect_set_separate_plain_receiver(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """A native function's data descriptor can write a separate plain object."""
+        if self._global_object_method(node.get("callee"), scope, frame=frame) != ("Reflect", "set"):
+            return False
+        arguments = node.get("arguments") or []
+        if len(arguments) != 4 or not isinstance(arguments[3], dict) or not self._resolve_raw_atob_object(
+            arguments[0], scope, frame, depth=0, resolving=set(),
+        ):
+            return False
+        method = self._literal_string(arguments[1])
+        if not _is_callable_method(method):
+            return False
+        start, end = self._node_range(node)
+        if end <= start or id(node) in self.node_effect_prefixes:
+            return False
+        target = {
+            "type": "MemberExpression", "computed": True,
+            "object": arguments[0], "property": arguments[1], "range": [end - 1, end],
+        }
+        if self._callable_method_state_at(
+            method, arguments[3], scope, frame, target_mode="effective", depth=0,
+        ) == "ambiguous":
+            return False
+        # This proof requires an ordinary literal object and a clean prefix.
+        # It therefore cannot alias the callable target or hide a Proxy setter.
+        return self._atob_effect_member_is_plain_data(
+            {**target, "object": arguments[3]}, scope, frame,
+        )
+
+    def _atob_effect_local_callable_value(
+        self, node: Any, scope: _Scope, frame: _AtobInvocationFrame | None,
+    ) -> dict[str, Any] | None:
+        """Resolve a local callable's current identity without executing its body."""
+        seen: set[int] = set()
+        for _ in range(_MAX_STATIC_RESOLVE_DEPTH + 1):
+            if not isinstance(node, dict) or id(node) in seen:
+                return None
+            seen.add(id(node))
+            kind = node.get("type")
+            if kind in {"ParenthesizedExpression", "ChainExpression"}:
+                node = node.get("expression")
+                continue
+            if kind == "SequenceExpression":
+                expressions = node.get("expressions")
+                node = expressions[-1] if isinstance(expressions, list) and expressions else None
+                continue
+            if kind == "ConditionalExpression":
+                truthiness = self._static_truthiness(node.get("test"), scope)
+                if truthiness is None:
+                    return None
+                node = node.get("consequent" if truthiness else "alternate")
+                continue
+            if kind != "Identifier":
+                return node
+            name = node.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is None or binding.kind in {"parameter", "dynamic", "with_property", "import"}:
+                return None
+            if self._nearest_function_scope(binding.scope) is not self._nearest_function_scope(scope):
+                return None
+            if self._atob_unmodeled_effect_prefix(
+                self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+                allow_global_restore=False, cell=binding,
+            ):
+                return None
+            exact = self._exact_binding_value_before(binding, node, scope, frame)
+            if exact is not None:
+                node, scope = exact
+                continue
+            if not self._binding_has_prior_write_frame(binding, node, scope, frame):
+                if binding.function_scope is not None:
+                    return self.function_scope_nodes.get(id(binding.function_scope))
+                if binding.class_node is not None and binding.declaration_start < self._range_start(node):
+                    return binding.class_node
+            return None
+        return None
+
+    @staticmethod
+    def _atob_effect_function_has_inert_body(node: Any) -> bool:
+        if not isinstance(node, dict) or node.get("type") not in {
+            "FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression",
+        } or node.get("decorators"):
+            return False
+        params, body = node.get("params"), node.get("body")
+        if not isinstance(params, list) or any(
+            not isinstance(param, dict) or param.get("type") != "Identifier" for param in params
+        ) or not isinstance(body, dict):
+            return False
+        if body.get("type") != "BlockStatement":
+            return body.get("type") == "Literal" and body.get("regex") is None
+        statements = body.get("body")
+        return isinstance(statements, list) and len(statements) <= _MAX_STATIC_RESOLVE_NODES and all(
+            isinstance(statement, dict) and (
+                statement.get("type") == "EmptyStatement"
+                or statement.get("type") == "ReturnStatement" and statement.get("argument") is None
+                or statement.get("type") == "ExpressionStatement" and isinstance(statement.get("expression"), dict)
+                and statement["expression"].get("type") == "Literal"
+            )
+            for statement in statements
+        )
+
+    def _atob_effect_inert_local_invocation(
+        self, node: dict[str, Any], scope: _Scope, frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """Prove bodyless throws and exact empty local calls; keep operand effects separate."""
+        arguments = node.get("arguments")
+        if not isinstance(arguments, list) or any(
+            not isinstance(argument, dict) or argument.get("type") == "SpreadElement" for argument in arguments
+        ):
+            return False
+        callee = node.get("callee")
+        if isinstance(callee, dict) and callee.get("type") == "Identifier":
+            name = callee.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is not None and binding.kind in {"const", "let", "ClassDeclaration", "ClassExpression"} and (
+                self._nearest_function_scope(binding.scope) is self._nearest_function_scope(scope)
+                and self._binding_is_lexically_uninitialized_at(binding, callee, scope)
+            ):
+                return True  # GetBindingValue throws before invoking a body.
+        value = self._atob_effect_local_callable_value(callee, scope, frame)
+        if value is None:
+            return False
+        if value.get("type") not in {"ClassDeclaration", "ClassExpression"}:
+            return self._atob_effect_function_has_inert_body(value)
+        if node.get("type") == "CallExpression":
+            return True  # Class constructors reject [[Call]] before their body.
+        if value.get("superClass") is not None or value.get("decorators"):
+            return False
+        body = value.get("body")
+        elements = body.get("body") if isinstance(body, dict) else None
+        if not isinstance(elements, list) or len(elements) > _MAX_STATIC_RESOLVE_NODES:
+            return False
+        return all(
+            isinstance(element, dict) and (
+                element.get("static") or element.get("type") == "StaticBlock"
+                or element.get("type") == "MethodDefinition" and (
+                    element.get("kind") != "constructor"
+                    or self._atob_effect_function_has_inert_body(element.get("value"))
+                )
+            )
+            for element in elements
+        )
+
+    def _atob_effect_fetch_options_are_inert(
+        self,
+        node: Any,
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """Admit bounded own scalar RequestInit fields in an unchanged realm.
+
+        The caller proves the preceding effect prefix. Fresh plain literals then
+        have no inherited dictionary getters; spreads, accessors, custom
+        prototypes, headers/streams/signals and object conversions stay unknown.
+        See https://fetch.spec.whatwg.org/#requestinit and Web IDL dictionaries.
+        """
+        if self._static_atob_exact_primitive(node, scope) is not None:
+            # Null/undefined form an empty dictionary. Other primitives fail
+            # dictionary conversion without executing application code.
+            return True
+        if not isinstance(node, dict) or node.get("type") != "ObjectExpression":
+            return False
+        properties = node.get("properties")
+        if not isinstance(properties, list) or len(properties) > 16:
+            return False
+        fields = self._exact_with_properties(node)
+        if fields is None or not fields.keys() <= {
+            "method", "body", "referrer", "referrerPolicy", "mode", "credentials",
+            "cache", "redirect", "integrity", "keepalive", "duplex", "priority",
+        }:
+            return False
+        budget = [len(properties)]
+        return all(self._atob_effect_result_is_primitive(value, scope, frame, budget=budget)
+                   for value in fields.values())
+
+    def _atob_effect_call_is_native(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+        *,
+        cell: _Binding | None = None,
+    ) -> bool:
+        """Exclude native calls only when their implicit conversions cannot call code."""
+        callee = node.get("callee")
+        if not isinstance(callee, dict):
+            return False
+        eval_analysis = self.eval_call_analysis_cache.get(id(node))
+        if eval_analysis is not None:
+            resolution, analysis = eval_analysis
+            externally_declared_names = analysis.names
+            execution_scope = self._nearest_function_scope(scope)
+            strict_direct_eval = resolution.form == "direct" and (
+                id(execution_scope) in self.strict_execution_scope_ids
+                or self._scope_has_class_strictness(scope)
+            )
+            if resolution.authenticated and strict_direct_eval:
+                # Strict eval declarations belong to the eval's own environment.
+                # Explicit outer/global assignments are still checked below.
+                externally_declared_names = frozenset()
+            elif (
+                resolution.authenticated and resolution.form == "direct"
+                and execution_scope is not self.root_scope and cell is None
+            ):
+                # A sloppy function-local var can shadow bare atob, but cannot
+                # replace the global property. The lexical ledger owns the shadow.
+                externally_declared_names = analysis.names - {"atob"}
+            if resolution.authenticated and self._node_range(node) in self.caller_neutral_eval_expression_ranges:
+                # The same occurrence-specific caller/prototype proof is already
+                # consumed by endpoint analysis. Do not discard it in this gate.
+                return True
+            declaration_names = _uninitialized_eval_var_names(analysis)
+            if resolution.authenticated and declaration_names and resolution.form == "direct":
+                # A var with no initializer preserves a parameter or var already
+                # owned by this function. An outer binding is a different cell.
+                externally_declared_names -= {
+                    name for name in declaration_names
+                    if (existing := self._lookup_binding(name, scope)) is not None
+                    and existing.kind in {"parameter", "var", "function"}
+                    and self._nearest_function_scope(existing.scope) is execution_scope
+                }
+            if (
+                resolution.authenticated and declaration_names
+                and declaration_names <= {
+                    "atob", "fetch", "Object", "Reflect", "Function", "window", "self", "globalThis",
+                }
+                and (
+                    resolution.form == "indirect"
+                    or self._nearest_function_scope(scope) is self.root_scope
+                )
+                and all(
+                    self._lookup_binding(name, self.root_scope) is None
+                    and (resolution.form == "indirect" or self._lookup_binding(name, scope) is None)
+                    for name in declaration_names
+                )
+            ):
+                # This authenticated declaration neither writes a global value
+                # nor introduces a new local cell. Earlier effects remain active.
+                return True
+            if analysis.kind in {"no_eval", "invalid"} or (
+                analysis.kind == "exact" and not analysis.has_unknown_effects
+                and not externally_declared_names.intersection({
+                    "atob", "Object", "Reflect", "Function", "window", "self", "globalThis",
+                    cell.declaration_node.get("name") if cell is not None and isinstance(
+                        cell.declaration_node, dict,
+                    ) else None,
+                }) and not analysis.bare_writes
+                and not analysis.possible_bare_writes and not analysis.global_member_writes
+                and not analysis.possible_global_member_writes
+            ):
+                return True
+        arguments = node.get("arguments") or []
+        if self._atob_effect_inert_local_invocation(node, scope, frame):
+            return True
+        if node.get("type") == "CallExpression":
+            invocation = self._resolve_callable_invocation(node, scope, frame)
+            target_scope = invocation[0].execution_scope if invocation is not None else None
+            target_node = self.function_scope_nodes.get(id(target_scope))
+            params = target_node.get("params") if isinstance(target_node, dict) else None
+            if self._function_scope_call_mode(target_scope) in {"generator", "async_generator"} and (
+                isinstance(params, list) and all(
+                    isinstance(parameter, dict) and parameter.get("type") == "Identifier" for parameter in params
+                )
+            ):
+                # Creating an iterator binds simple parameters but does not run
+                # its body. Native next/return/throw use their rooted frames.
+                return True
+        if not any(isinstance(argument, dict) and argument.get("type") == "SpreadElement"
+                   for argument in arguments) and (
+            self._atob_effect_result_is_primitive(callee, scope, frame)
+            or node.get("type") == "NewExpression" and callee.get("type") == "ArrowFunctionExpression"
+        ):
+            # Neither a primitive nor an arrow constructor can execute a body.
+            # Argument expressions still run and have separate effect events;
+            # spread iteration has no equivalent proof in this gate.
+            return True
+        if node.get("optional"):
+            primitive = self._static_atob_exact_primitive(callee, scope)
+            if primitive is not None and self._static_atob_primitive_nullishness(primitive):
+                return True
+        if any(self._runtime_expression_always_throws_receiver(
+            child, scope, frame, depth=0,
+        ) for child in [callee, *arguments]):
+            return True  # Their already-indexed prefix effects still run.
+        if any(
+            isinstance(child, dict) and child.get("type") == "CallExpression" and not child.get("optional")
+            and isinstance(child.get("callee"), dict) and child["callee"].get("type") in {"Identifier", "Literal"}
+            and not any(isinstance(argument, dict) and argument.get("type") == "SpreadElement"
+                        for argument in child.get("arguments") or [])
+            and self._atob_effect_result_is_primitive(child["callee"], scope, frame)
+            for child in [callee, *arguments]
+        ):
+            # A proven noncallable inner invocation prevents this outer body
+            # from running. Its argument effects remain separately indexed.
+            return True
+        shape = self._atob_effect_native_call_shape(node, scope, frame)
+        if (id(node), self._atob_frame_state_key(frame)) in self.invalid_atob_receiver_call_keys:
+            # This exact native body rejects its receiver before executing any
+            # user code. Do not extend this exemption to a throwing helper:
+            # that helper's preceding body effects still need traversal.
+            return True
+        if shape is not None:
+            if self._runtime_expression_always_throws_receiver(node, scope, frame, depth=0):
+                return True
+            return self._atob_effect_result_is_primitive(
+                shape.argument, shape.argument_scope, shape.argument_frame,
+            )
+        if self._atob_effect_array_join_call(node, scope, frame):
+            return True
+        native_name = None
+        if callee.get("type") == "Identifier":
+            name = callee.get("name")
+            if isinstance(name, str) and self._lookup_binding(name, scope) is None:
+                native_name = name
+        if callee.get("type") == "MemberExpression":
+            member = self._resolved_member_name(callee, scope)
+            if self._is_global_host(callee.get("object"), scope):
+                native_name = member
+            owner = callee.get("object")
+            if member == "bind" and (
+                self._resolve_raw_atob_object(owner, scope, frame, depth=0, resolving=set())
+                and self._callable_method_is_native("bind", owner, callee, scope, frame)
+                or (self._resolve_invoked_function(
+                    owner, scope, depth=0, budget=[0], resolving=set(), frame=frame,
+                ) is not None or self._atob_effect_fresh_bound_function(owner, scope, frame)
+                or self._resolve_captured_atob_method(
+                    owner, scope, frame, depth=0, budget=[0], resolving=set(),
+                ) is not None)
+                and self._callable_method_state_at(
+                    "bind", callee, scope, frame, target_mode="prototype", depth=0,
+                ) == "native"
+            ):
+                return True
+            if self._atob_intrinsic_promise_method(callee, scope) is not None:
+                return not arguments or self._static_atob_exact_primitive(arguments[0], scope) is not None
+            if member in {"then", "catch", "finally"} and self._atob_promise_projection(
+                owner, scope, frame,
+            ) is not None:
+                return True
+        if native_name is not None and self._atob_unmodeled_effects_before(
+            self._nearest_function_scope(scope), self._effect_position(callee, at_end=False), frame,
+            allow_global_restore=False, active=set(), budget=[0],
+        ):
+            # Restoring atob does not restore another global callable that an
+            # earlier write, getter or opaque invocation may have replaced.
+            native_name = None
+        if native_name in {"Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError"}:
+            return len(arguments) <= 1 and all(
+                self._atob_effect_result_is_primitive(argument, scope, frame) for argument in arguments
+            )
+        if node.get("type") == "NewExpression":
+            if not arguments and self._atob_effect_array_join_method(callee, scope, frame, member="constructor"):
+                return True
+            # Native WebSocket construction performs string conversion before
+            # asynchronous network work. Object protocols can invoke iteration
+            # or conversion hooks, so only primitive arguments are admitted.
+            return native_name == "WebSocket" and 1 <= len(arguments) <= 2 and all(
+                self._atob_effect_result_is_primitive(argument, scope, frame)
+                for argument in arguments
+            )
+        if native_name == "queueMicrotask":
+            return True
+        if native_name == "setTimeout":
+            return len(arguments) < 2 or self._static_atob_exact_primitive(arguments[1], scope) is not None
+        if native_name == "fetch":
+            return len(arguments) <= 2 and (
+                not arguments or self._atob_effect_result_is_primitive(arguments[0], scope, frame)
+            ) and (
+                len(arguments) < 2 or self._atob_effect_fetch_options_are_inert(arguments[1], scope, frame)
+            )
+        if native_name == "clearTimeout":
+            return len(arguments) <= 1 and (
+                not arguments or self._atob_effect_result_is_primitive(arguments[0], scope, frame)
+            )
+        if native_name == "addEventListener":
+            return bool(
+                arguments and self._static_atob_exact_primitive(arguments[0], scope) is not None
+                and (len(arguments) < 3 or self._static_atob_exact_primitive(arguments[2], scope) is not None)
+            )
+        if self._atob_effect_global_data_write(node, scope, frame)[0]:
+            return True
+        if self._atob_reflect_set_separate_plain_receiver(node, scope, frame):
+            return True
+        method = self._global_object_method(callee, scope, frame=frame)
+        for callable_method in ("call", "apply", "bind"):
+            effect = self._callable_method_call_effect(node, callable_method, scope, frame)
+            if effect is None or effect[-1]:
+                continue
+            if method == ("Object", "defineProperties"):
+                properties = self._exact_with_properties(arguments[1])
+                if properties is None or set(properties) != {callable_method}:
+                    continue
+            elif method == ("Object", "assign"):
+                properties = self._exact_with_properties(arguments[1])
+                if len(arguments) != 2 or properties is None or set(properties) != {callable_method}:
+                    continue
+            elif method not in {("Object", "defineProperty"), ("Reflect", "set")} or len(arguments) != 3:
+                continue
+            target = self._callable_method_effect_target(effect[0], callable_method, scope, frame)
+            if target is not None and self._callable_method_state_at(
+                callable_method, effect[0], scope, frame,
+                target_mode=("prototype" if target[0] == "prototype" else
+                             "reflect" if target[0] == "reflect" else "effective"), depth=0,
+            ) != "ambiguous":
+                return True
+        if method in {
+            ("Object", "freeze"), ("Object", "seal"), ("Object", "preventExtensions"),
+        }:
+            return True
+        return False
+
+    def _atob_eval_restores_native_cell(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+        cell: _Binding,
+    ) -> bool:
+        """Recognize one already-authenticated direct-eval native assignment."""
+        cached = self.eval_call_analysis_cache.get(id(node))
+        if cached is None:
+            return False
+        resolution, analysis = cached
+        if resolution.form != "direct" or analysis.has_unknown_effects:
+            return False
+        program = _materialize_authenticated_eval_program(analysis)
+        body = program.get("body") if isinstance(program, dict) else None
+        if not isinstance(body, list) or len(body) != 1:
+            return False
+        statement = body[0]
+        assignment = statement.get("expression") if isinstance(statement, dict) else None
+        if not isinstance(assignment, dict) or assignment.get("type") != "AssignmentExpression":
+            return False
+        target, value = assignment.get("left"), assignment.get("right")
+        name = target.get("name") if isinstance(target, dict) else None
+        if not (
+            assignment.get("operator") == "="
+            and isinstance(target, dict) and target.get("type") == "Identifier"
+            and isinstance(name, str) and self._lookup_binding(name, scope) is cell
+            and isinstance(value, dict) and value.get("type") == "Identifier"
+            and value.get("name") == "atob" and self._lookup_binding("atob", scope) is None
+            and self._effect_is_linear_in_execution_scope(node, self._nearest_function_scope(scope))
+        ):
+            return False
+        return self._atob_global_property_before_frame(
+            self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+        ).value == "native" and not self._atob_unmodeled_effects_before(
+            self._nearest_function_scope(scope), self._effect_position(node, at_end=False), frame,
+            allow_global_restore=True, active=set(), budget=[0],
+        )
+
+    def _atob_effect_conversion_operands(self, node: dict[str, Any]) -> list[Any] | None:
+        """Identify coercions at their operand completion, including key/template order."""
+        operands: list[Any] = []
+        parent = self.parents.get(id(node))
+        if isinstance(parent, dict):
+            if parent.get("type") in {"Property", "MethodDefinition", "PropertyDefinition", "FieldDefinition"} and (
+                parent.get("computed") and parent.get("key") is node
+            ):
+                operands.append(node)
+            elif parent.get("type") == "TemplateLiteral" and any(
+                expression is node for expression in parent.get("expressions") or []
+            ):
+                outer = self.parents.get(id(parent))
+                if not (isinstance(outer, dict) and outer.get("type") == "TaggedTemplateExpression"):
+                    operands.append(node)
+        kind, operator = node.get("type"), node.get("operator")
+        if kind == "BinaryExpression" and operator not in {"===", "!=="}:
+            if operator in {"in", "instanceof"}:
+                # Membership may invoke Proxy/@@hasInstance as well as key
+                # conversion. This gate has no proof for those host effects.
+                operands.append(None)
+            else:
+                operands.extend((node.get("left"), node.get("right")))
+        elif kind == "UnaryExpression" and operator in {"+", "-", "~"}:
+            operands.append(node.get("argument"))
+        elif kind == "UpdateExpression":
+            operands.append(node.get("argument"))
+        elif kind == "AssignmentExpression" and operator not in {"=", "||=", "&&=", "??="}:
+            operands.extend((node.get("left"), node.get("right")))
+        return operands or None
+
+    def _parameter_initializers_are_inert(self, frame: _AtobInvocationFrame) -> bool:
+        """Admit only initializers with no calls, property reads or conversions.
+
+        This is separate from their value/TDZ proof. It lets pristine container
+        and prototype checks include plain defaults without ignoring an earlier
+        default that mutates a later parameter's container or iterator.
+        """
+        if not frame.parameter_execution_node_ids:
+            return True
+        for node in self.nodes:
+            if id(node) not in frame.parameter_execution_node_ids:
+                continue
+            node_type = node.get("type")
+            if node_type in {"Literal", "ObjectExpression", "ArrayExpression"}:
+                continue
+            if node_type == "Property" and node.get("kind", "init") == "init" and not node.get("computed"):
+                continue
+            if node_type == "UnaryExpression" and node.get("operator") in {"void", "!", "typeof"}:
+                continue
+            if node_type == "Identifier":
+                name = node.get("name")
+                scope = self.node_scopes.get(id(node), frame.execution_scope)
+                parent = self.parents.get(id(node))
+                if isinstance(parent, dict) and parent.get("type") == "Property" and (
+                    parent.get("key") is node and parent.get("value") is not node
+                    and not parent.get("computed")
+                ):
+                    continue
+                if isinstance(name, str) and (name == "undefined" or self._lookup_binding(name, scope) is not None):
+                    continue
+            return False
+        return True
+
+    def _atob_unmodeled_effects_before(
+        self,
+        execution_scope: _Scope,
+        position: _EffectPosition,
+        frame: _AtobInvocationFrame | None,
+        *,
+        allow_global_restore: bool,
+        active: set[tuple[int, _EffectPosition, int, bool, int]],
+        budget: list[int],
+        cell: _Binding | None = None,
+    ) -> bool:
+        """Check a bounded execution prefix without inventing getter/call semantics.
+
+        The main ledger proves exact global writes and captures. This companion
+        gate isolates effects that ledger does not execute; endpoint flow can
+        subsequently prove their native result, but other detectors cannot.
+        """
+        key = (id(execution_scope), position, id(frame), allow_global_restore, id(cell))
+        cached = self.atob_effect_authority_cache.get(key)
+        if cached is not None:
+            return cached
+        if key in active or len(active) > _MAX_STATIC_RESOLVE_DEPTH:
+            return True
+        if self.atob_effect_nodes_by_scope is None:
+            indexed: dict[int, list[dict[str, Any]]] = {}
+            lexical_writes: dict[tuple[int, int], list[dict[str, Any]]] = {}
+            for event in self.nodes:
+                conversion = self._atob_effect_conversion_operands(event)
+                if id(event) not in self.effect_reachable_node_ids or conversion is None and event.get("type") not in {
+                    "CallExpression", "NewExpression", "TaggedTemplateExpression",
+                    "MemberExpression", "AssignmentExpression", "UpdateExpression",
+                    "AwaitExpression", "YieldExpression",
+                }:
+                    continue
+                event_scope = self.node_scopes.get(id(event), self.root_scope)
+                execution_id = id(self._nearest_function_scope(event_scope))
+                target = event.get("left")
+                if conversion is None and event.get("type") == "AssignmentExpression" and event.get("operator") in {
+                    "=", "||=", "&&=", "??=",
+                } and isinstance(target, dict) and target.get("type") == "Identifier":
+                    name = target.get("name")
+                    binding = self._lookup_binding(name, event_scope) if isinstance(name, str) else None
+                    if binding is not None:
+                        # Lexical storage and truthiness cannot call user code.
+                        # Keep these writes only for a query of that exact cell,
+                        # where a native restore can clear previous uncertainty.
+                        # RHS calls, reads and coercions have their own events.
+                        lexical_writes.setdefault((execution_id, id(binding)), []).append(event)
+                        continue
+                indexed.setdefault(execution_id, []).append(event)
+            self.atob_effect_nodes_by_scope = {
+                scope_id: tuple(sorted(events, key=lambda item: self._effect_position(item, at_end=True)))
+                for scope_id, events in indexed.items()
+            }
+            self.atob_effect_cell_writes = {
+                cell_key: tuple(sorted(events, key=lambda item: self._effect_position(item, at_end=True)))
+                for cell_key, events in lexical_writes.items()
+            }
+        active.add(key)
+        try:
+            matching = self._matching_execution_frame(execution_scope, frame)
+            if matching is not None and (
+                matching.parameter_effects_unresolved
+                or matching.parameter_requires_pristine_prefix and (
+                    not matching.parameter_initializers_inert
+                    or self._atob_unmodeled_effects_before(
+                        self._nearest_function_scope(matching.call_scope),
+                        self._effect_position(matching.call_node, at_end=True), matching.caller_frame,
+                        allow_global_restore=False, active=active, budget=budget,
+                    )
+                )
+            ):
+                return True
+            if cell is not None and matching is not None and matching.deferred_from_caller:
+                # A mutable capture can change between registration and the
+                # deferred callback. Native registration only proves its timing.
+                return True
+            cell_scope = self._nearest_function_scope(cell.scope) if cell is not None else None
+            cell_start = (
+                self._effect_position(cell.init, at_end=True)
+                if cell is not None and cell_scope is execution_scope and isinstance(cell.init, dict)
+                else None
+            )
+            prefix_key = (id(execution_scope), id(frame), allow_global_restore, id(cell))
+            positions = self.atob_effect_authority_positions.get(prefix_key, [])
+            previous_index = bisect_left(positions, position) - 1
+            previous_position = positions[previous_index] if previous_index >= 0 else None
+            if previous_position is not None:
+                # A completed query proves every event strictly before its
+                # position. Reuse only that exact scope/frame/cell policy, then
+                # charge the existing work budget for the unexamined suffix.
+                uncertain = self.atob_effect_authority_cache[
+                    (id(execution_scope), previous_position, id(frame), allow_global_restore, id(cell))
+                ]
+            else:
+                uncertain = bool(
+                    matching is not None
+                    and cell_scope is not execution_scope
+                    and self._atob_unmodeled_effects_before(
+                        self._nearest_function_scope(matching.call_scope),
+                        self._effect_position(matching.call_node, at_end=True),
+                        matching.caller_frame,
+                        allow_global_restore=allow_global_restore,
+                        active=active,
+                        budget=budget,
+                        cell=cell,
+                    )
+                )
+            events = self.atob_effect_nodes_by_scope.get(id(execution_scope), ())
+            cell_events = self.atob_effect_cell_writes.get((id(execution_scope), id(cell)), ())
+            first_event = 0 if previous_position is None else bisect_left(
+                events, previous_position, key=lambda event: self._effect_position(event, at_end=True),
+            )
+            first_cell_event = 0 if previous_position is None else bisect_left(
+                cell_events, previous_position, key=lambda event: self._effect_position(event, at_end=True),
+            )
+            for event in merge(
+                (events[index] for index in range(first_event, len(events))),
+                (cell_events[index] for index in range(first_cell_event, len(cell_events))),
+                key=lambda item: self._effect_position(item, at_end=True),
+            ):
+                if self._effect_position(event, at_end=True) >= position:
+                    break
+                if cell_start is not None and self._effect_position(event, at_end=True) <= cell_start:
+                    continue
+                budget[0] += 1
+                if budget[0] > _MAX_STATIC_RESOLVE_NODES:
+                    return True
+                if matching is not None and not self._frame_executes_node(matching, event):
+                    continue
+                event_scope = self.node_scopes.get(id(event), self.root_scope)
+                event_type = event.get("type")
+                conversion = self._atob_effect_conversion_operands(event)
+                conversion_cannot_run = conversion is not None and any(
+                    isinstance(operand, dict)
+                    and (eval_result := self.eval_call_analysis_cache.get(id(operand))) is not None
+                    and eval_result[0].authenticated
+                    and eval_result[1].kind == "invalid"
+                    for operand in conversion
+                )
+                if conversion is not None and not conversion_cannot_run and not all(
+                    self._atob_effect_result_is_primitive(operand, event_scope, frame)
+                    for operand in conversion
+                ):
+                    # A conversion follows its operand's evaluation. Even an
+                    # exact native restore inside that operand cannot discharge
+                    # hooks that run after it has produced an object.
+                    uncertain = True
+                    continue
+                # An authenticated eval SyntaxError produces no value for this
+                # conversion. Earlier operand effects keep their separate ledger
+                # entries; in templates each interpolation is a separate event.
+                if conversion is not None and event_type not in {
+                    "CallExpression", "NewExpression", "TaggedTemplateExpression",
+                    "MemberExpression", "AssignmentExpression", "UpdateExpression",
+                    "AwaitExpression", "YieldExpression",
+                }:
+                    continue
+                if event_type == "MemberExpression":
+                    uncertain |= not self._atob_effect_member_is_plain_read(event, event_scope, frame)
+                    continue
+                if event_type in {"AssignmentExpression", "UpdateExpression"}:
+                    target = event.get("left") if event_type == "AssignmentExpression" else event.get("argument")
+                    if cell is not None and any(event is write for write in cell.write_nodes):
+                        operator = event.get("operator")
+                        if operator == "=" and (
+                            self._effect_is_linear_in_execution_scope(event, execution_scope)
+                            and self._atob_expression_value_state(
+                                event.get("right"), event_scope, frame, depth=0, resolving=set(),
+                            ) == "native"
+                        ):
+                            uncertain = False
+                        elif cell_scope is not execution_scope:
+                            # A rooted callback can write an outer cell through
+                            # a parameter invocation absent from the potential
+                            # call graph. Its old value is no longer authority
+                            # for a later sibling invocation of the decoder.
+                            uncertain = True
+                        # A lexical Put and short-circuit truthiness do not run
+                        # user code. Arithmetic conversions have already been
+                        # proved primitive above. RHS effects are separate. Only a
+                        # proven linear native restore clears earlier uncertainty.
+                        continue
+                    if self._is_global_atob_target(target, event_scope):
+                        if (
+                            allow_global_restore
+                            and event.get("operator") == "="
+                            and self._effect_is_linear_in_execution_scope(event, execution_scope)
+                            and self._atob_expression_value_state(
+                                event.get("right"), event_scope, frame, depth=0, resolving=set(),
+                            ) == "native"
+                        ):
+                            uncertain = False
+                        continue
+                    if isinstance(target, dict) and target.get("type") == "MemberExpression":
+                        if event.get("operator") == "=" and self._atob_effect_member_is_plain_data(
+                            target, event_scope, frame,
+                        ):
+                            continue
+                        method = self._resolved_member_name(target, event_scope)
+                        method_target = (
+                            self._callable_method_effect_target(target, method, event_scope, frame)
+                            if _is_callable_method(method) else None
+                        )
+                        if event.get("operator") == "=" and _is_callable_method(method) and method_target is not None and (
+                            self._callable_method_state_at(
+                                method, target, event_scope, frame,
+                                target_mode="prototype" if method_target[0] == "prototype" else "effective",
+                                depth=0,
+                            ) != "ambiguous"
+                        ):
+                            continue
+                        uncertain = True
+                    elif isinstance(target, dict) and target.get("type") == "Identifier":
+                        name = target.get("name")
+                        if isinstance(name, str) and self._lookup_binding(name, event_scope) is None:
+                            uncertain = True
+                    continue
+                if event_type in {"AwaitExpression", "YieldExpression"}:
+                    if event_type == "YieldExpression" and not event.get("delegate") and (
+                        self._function_scope_call_mode(execution_scope) == "generator"
+                    ):
+                        # A synchronous yield only returns to the tracked caller;
+                        # operand effects and the caller's later effects are
+                        # separately visited before the next continuation.
+                        continue
+                    uncertain = True
+                    continue
+                if event_type == "CallExpression" and cell is not None and (
+                    self._atob_eval_restores_native_cell(event, event_scope, frame, cell)
+                ):
+                    uncertain = False
+                    continue
+                if event_type in {"CallExpression", "NewExpression"} and self._atob_effect_call_is_native(
+                    event, event_scope, frame, cell=cell,
+                ):
+                    plain_write, assigned = self._atob_effect_global_data_write(event, event_scope, frame)
+                    if allow_global_restore and plain_write and assigned is not None and (
+                        self._effect_is_linear_in_execution_scope(event, execution_scope)
+                        and self._atob_expression_value_state(
+                            assigned, event_scope, frame, depth=0, resolving=set(),
+                        ) == "native"
+                        and self._apply_direct_atob_state_effect(
+                            self._atob_global_property_before_frame(
+                                execution_scope, self._effect_position(event, at_end=True), frame,
+                            ), event, event_scope, frame, depth=0, resolving=set(),
+                        ).value == "native"
+                    ):
+                        uncertain = False
+                    continue
+                child_frames = tuple(
+                    child for child in self.rooted_atob_frames_by_call.get(id(event), ())
+                    if child.caller_frame is matching and not child.deferred_from_caller
+                )
+                if child_frames:
+                    uncertain |= any(
+                        self._atob_unmodeled_effects_before(
+                            child.execution_scope,
+                            (2**63 - 1,) * 4,
+                            child,
+                            allow_global_restore=allow_global_restore,
+                            active=active,
+                            budget=budget,
+                            cell=cell,
+                        )
+                        for child in child_frames
+                    )
+                    continue
+                if event_type == "CallExpression":
+                    callee = event.get("callee")
+                    name = callee.get("name") if isinstance(callee, dict) else None
+                    binding = (
+                        self._lookup_binding(name, event_scope)
+                        if isinstance(callee, dict) and callee.get("type") == "Identifier" and isinstance(name, str)
+                        else None
+                    )
+                    target = (
+                        self.function_node_scopes.get(id(binding.init))
+                        if binding is not None and binding.kind == "with_property"
+                        and not binding.mutable and not binding.write_nodes else None
+                    )
+                    if target is not None:
+                        uncertain |= self._atob_unmodeled_effects_before(
+                            target, (2**63 - 1,) * 4, None,
+                            allow_global_restore=False, active=active, budget=budget, cell=cell,
+                        )
+                        continue
+                if event_type == "TaggedTemplateExpression":
+                    if self._static_atob_exact_primitive(event.get("tag"), event_scope) is not None:
+                        # A noncallable tag throws after evaluating substitutions;
+                        # tagged substitutions themselves are not string-coerced.
+                        continue
+                    if self._atob_effect_array_join_call(event, event_scope, frame):
+                        continue
+                    target = self._resolve_invoked_function(
+                        event.get("tag"), event_scope, depth=0, budget=[0], resolving=set(),
+                    )
+                    if target is not None and id(target) not in self.atob_mutating_scope_ids:
+                        uncertain |= self._atob_unmodeled_effects_before(
+                            target, (2**63 - 1,) * 4, None,
+                            allow_global_restore=False, active=active, budget=budget, cell=cell,
+                        )
+                        continue
+                uncertain = True
+            self.atob_effect_authority_cache[key] = uncertain
+            positions = self.atob_effect_authority_positions.setdefault(prefix_key, [])
+            insertion = bisect_left(positions, position)
+            if insertion == len(positions) or positions[insertion] != position:
+                positions.insert(insertion, position)
+            return uncertain
+        finally:
+            active.remove(key)
+
+    def _atob_unmodeled_effect_prefix(
+        self,
+        execution_scope: _Scope,
+        position: _EffectPosition,
+        frame: _AtobInvocationFrame | None,
+        *,
+        allow_global_restore: bool,
+        cell: _Binding | None = None,
+    ) -> bool:
+        """Resolve caller prefixes before bodies under the same event budget.
+
+        A prior sibling invocation is not nested inside the current callee.
+        Warming exact prefix queries from the outer caller inward prevents the
+        recursion guard from counting both sibling call chains as one depth.
+        """
+        queries: list[tuple[_Scope, _EffectPosition, _AtobInvocationFrame | None]] = []
+        seen: set[tuple[int, _EffectPosition, int]] = set()
+        cell_scope = self._nearest_function_scope(cell.scope) if cell is not None else None
+        while True:
+            key = (id(execution_scope), position, id(frame))
+            # The root program is not another helper invocation. Allow the
+            # existing helper-depth limit plus its root execution prefix.
+            if key in seen or len(queries) > _MAX_STATIC_RESOLVE_DEPTH:
+                return True
+            seen.add(key)
+            queries.append((execution_scope, position, frame))
+            matching = self._matching_execution_frame(execution_scope, frame)
+            if matching is None or cell_scope is execution_scope:
+                break
+            execution_scope = self._nearest_function_scope(matching.call_scope)
+            position = self._effect_position(matching.call_node, at_end=True)
+            frame = matching.caller_frame
+        budget = [0]
+        uncertain = True
+        for query_scope, query_position, query_frame in reversed(queries):
+            uncertain = self._atob_unmodeled_effects_before(
+                query_scope, query_position, query_frame,
+                allow_global_restore=allow_global_restore,
+                active=set(), budget=budget, cell=cell,
+            )
+            if budget[0] > _MAX_STATIC_RESOLVE_NODES:
+                return True
+        return uncertain
+
+    def _atob_candidate_effect_authority_is_safe(
+        self,
+        callee: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+        method_acquisitions: list[tuple[dict[str, Any], _Scope, _AtobInvocationFrame | None]],
+        cell_reads: list[tuple[_Binding, dict[str, Any], _Scope, _AtobInvocationFrame | None]],
+    ) -> bool:
+        callee_scope = self.node_scopes.get(id(callee), scope)
+        capture = self._resolve_atob_intrinsic_capture(
+            callee, callee_scope, depth=0, budget=[0], resolving=set(), frame=frame,
+            allow_array_member_snapshot=True,
+        )
+        if capture is None:
+            return False
+        if len(cell_reads) > _MAX_STATIC_RESOLVE_NODES:
+            return False
+        capture_scope, position, capture_frame = capture
+        if self._atob_unmodeled_effect_prefix(
+            self._nearest_function_scope(capture_scope), position, capture_frame,
+            allow_global_restore=True,
+        ):
+            return False
+        if any(
+            self._atob_unmodeled_effect_prefix(
+                self._nearest_function_scope(method_scope),
+                self._effect_position(method_node, at_end=True), method_frame,
+                allow_global_restore=False,
+            )
+            for method_node, method_scope, method_frame in method_acquisitions
+        ):
+            return False
+        return self._atob_candidate_cells_are_safe(cell_reads)
+
+    def _atob_candidate_cells_are_safe(
+        self,
+        cell_reads: list[tuple[_Binding, dict[str, Any], _Scope, _AtobInvocationFrame | None]],
+    ) -> bool:
+        if len(cell_reads) > _MAX_STATIC_RESOLVE_NODES:
+            return False
+        return not any(
+            self._atob_unmodeled_effect_prefix(
+                self._nearest_function_scope(read_scope),
+                self._effect_position(read_node, at_end=False), read_frame,
+                allow_global_restore=False, cell=binding,
+            )
+            for binding, read_node, read_scope, read_frame in cell_reads
+        )
+
+    def _record_atob_candidate_cell_read(
+        self,
+        binding: _Binding,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+    ) -> None:
+        reads = self.atob_candidate_cell_reads
+        if reads is None or binding.kind not in {"let", "var", "parameter"}:
+            return
+        if self._atob_local_cell_has_no_writers(binding):
+            return
+        if len(reads) <= _MAX_STATIC_RESOLVE_NODES and not any(
+            old_binding is binding and old_node is node and old_frame is frame
+            for old_binding, old_node, _old_scope, old_frame in reads
+        ):
+            reads.append((binding, node, scope, frame))
+
+    def _atob_local_cell_has_no_writers(self, binding: _Binding) -> bool:
+        """External code cannot reach an unwritten local lexical cell."""
+        if binding.scope is self.root_scope or binding.write_nodes or binding.mutable:
+            return False
+        declaration = binding.declaration_node
+        name = declaration.get("name") if isinstance(declaration, dict) else None
+        if not isinstance(name, str) or len(self.eval_call_analysis_cache) > _MAX_STATIC_RESOLVE_NODES:
+            return False
+        for node_id, (resolution, analysis) in self.eval_call_analysis_cache.items():
+            eval_scope = self.node_scopes.get(node_id)
+            if (
+                eval_scope is not None
+                and resolution.form == "direct"
+                and self._lookup_binding(name, eval_scope) is binding
+                and (
+                    analysis.has_unknown_effects
+                    or name in analysis.names | analysis.bare_writes | analysis.possible_bare_writes
+                )
+            ):
+                return False
+        return True
 
     def _resolve_static_atob_object_identity(
         self,
@@ -18054,13 +20299,14 @@ class _StaticStringAnalyzer:
             return state
         method = self._global_object_method(callee, scope)
         if method == ("Reflect", "set"):
-            if len(arguments) < 3 or not self._static_atob_object_target_matches(
-                arguments[0],
-                identity,
-                scope,
-                frame,
-            ):
+            if len(arguments) < 3:
                 return state
+            target_matches = self._static_atob_object_target_matches(arguments[0], identity, scope, frame)
+            receiver_matches = len(arguments) > 3 and self._static_atob_object_target_matches(arguments[3], identity, scope, frame)
+            if not target_matches and not receiver_matches:
+                return state
+            if len(arguments) > 3 and not (target_matches and receiver_matches):
+                return self._ambiguous_static_atob_object_state(state)
             return self._apply_static_atob_object_member_effect(
                 state,
                 self._static_atob_array_property_key(arguments[1], scope),
@@ -18952,13 +21198,14 @@ class _StaticStringAnalyzer:
                 conditional=conditional,
             )
         if method == ("Reflect", "set"):
-            if len(arguments) < 3 or not self._static_atob_array_target_matches(
-                arguments[0],
-                identity,
-                scope,
-                frame,
-            ):
+            if len(arguments) < 3:
                 return state
+            target_matches = self._static_atob_array_target_matches(arguments[0], identity, scope, frame)
+            receiver_matches = len(arguments) > 3 and self._static_atob_array_target_matches(arguments[3], identity, scope, frame)
+            if not target_matches and not receiver_matches:
+                return state
+            if len(arguments) > 3 and not (target_matches and receiver_matches):
+                return self._ambiguous_static_atob_array_state(state)
             return self._apply_static_atob_array_member_effect(
                 state,
                 self._static_atob_array_property_key(arguments[1], scope),
@@ -19410,6 +21657,7 @@ class _StaticStringAnalyzer:
         *,
         depth: int,
         resolving: set[int],
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] | None = None,
     ) -> tuple[_ArrayVectorMethodState, _ArgumentProjection | None]:
         if not isinstance(value_node, dict):
             return "ambiguous", None
@@ -19428,7 +21676,10 @@ class _StaticStringAnalyzer:
                 resolving=set(),
             )
         ):
-            entry = self._static_argument_vector_method_entry(state, method)
+            capture_frame = self._matching_execution_frame(self._nearest_function_scope(scope), frame)
+            entry = (method_snapshots or {}).get((id(value_node), id(capture_frame)))
+            if entry is None:
+                return "ambiguous", None
             return entry.prototype_state, entry.prototype_projection
         if value_node.get("type") == "Identifier":
             name = value_node.get("name")
@@ -19449,6 +21700,7 @@ class _StaticStringAnalyzer:
                             frame,
                             depth=depth + 1,
                             resolving=resolving,
+                            method_snapshots=method_snapshots,
                         )
                     finally:
                         resolving.remove(id(binding))
@@ -19651,6 +21903,7 @@ class _StaticStringAnalyzer:
         *,
         writable: bool = True,
         configurable: bool = True,
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] | None = None,
     ) -> _StaticArgumentVectorState:
         if key is None:
             return self._ambiguous_static_argument_vector_state(
@@ -19701,6 +21954,7 @@ class _StaticStringAnalyzer:
                     frame,
                     depth=0,
                     resolving=set(),
+                    method_snapshots=method_snapshots,
                 )
                 replacement = (
                     _StaticArgumentVectorMethod(
@@ -19771,6 +22025,8 @@ class _StaticStringAnalyzer:
         descriptor: Any,
         scope: _Scope,
         frame: _AtobInvocationFrame | None,
+        *,
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] | None = None,
     ) -> _StaticArgumentVectorState:
         properties = self._exact_with_properties(descriptor)
         if properties is None or "get" in properties or "set" in properties:
@@ -19795,6 +22051,7 @@ class _StaticStringAnalyzer:
             frame,
             writable=writable,
             configurable=configurable,
+            method_snapshots=method_snapshots,
         )
 
     def _apply_static_argument_vector_direct_effect(
@@ -19803,17 +22060,24 @@ class _StaticStringAnalyzer:
         node: dict[str, Any],
         identity: _StaticAtobArrayIdentity,
         frame: _AtobInvocationFrame | None,
+        *,
+        prototype_only: bool = False,
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] | None = None,
     ) -> _StaticArgumentVectorState:
         scope = self.node_scopes.get(id(node), self.root_scope)
         status = self._static_argument_vector_execution_status(node, scope)
         if status == "never":
             return state
         node_type = node.get("type")
+        if node_type == "UnaryExpression" and node.get("operator") in {"void", "typeof", "!"}:
+            # These operators read the selected cell without writing it or
+            # invoking ToPrimitive. A getter/unknown cell is already ambiguous.
+            return state
         target = node.get("left") if node_type == "AssignmentExpression" else node.get("argument")
         if not isinstance(target, dict) or target.get("type") != "MemberExpression":
             return state
         owner = self._static_argument_vector_member_owner(target, identity, scope, frame)
-        if owner is None:
+        if owner is None or (prototype_only and owner != "prototype"):
             return state
         operation: Literal["assign", "define", "delete", "update"]
         if node_type == "AssignmentExpression" and node.get("operator") == "=":
@@ -19830,6 +22094,7 @@ class _StaticStringAnalyzer:
             node.get("right"),
             scope,
             frame,
+            method_snapshots=method_snapshots,
         )
         return self._conditional_static_argument_vector_state(state, after, status)
 
@@ -19946,6 +22211,8 @@ class _StaticStringAnalyzer:
         *,
         depth: int,
         budget: list[int],
+        prototype_only: bool = False,
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] | None = None,
     ) -> tuple[_StaticArgumentVectorState, ...]:
         children = tuple(
             child
@@ -19967,9 +22234,172 @@ class _StaticStringAnalyzer:
                     active_frame_ids | {id(child)},
                     depth=depth + 1,
                     budget=budget,
+                    prototype_only=prototype_only,
+                    method_snapshots=method_snapshots,
                 )
             )
         return tuple(states)
+
+    def _spend_vector_ownership_work(self, amount: int = 1) -> bool:
+        if self.vector_ownership_work_exhausted:
+            return False
+        self.vector_ownership_work += amount
+        if self.vector_ownership_work <= _MAX_STATIC_ATOB_VECTOR_OWNERSHIP_WORK:
+            return True
+        self.vector_ownership_work_exhausted = True
+        self.vector_ownership_proofs.clear()
+        _record_public_incomplete(
+            self.context, phase="static_atob_vector_ownership",
+            reason="vector_ownership_work_cap", limit=_MAX_STATIC_ATOB_VECTOR_OWNERSHIP_WORK,
+        )
+        return False
+
+    def _vector_ownership_origins(
+        self, state: _StaticArgumentVectorState,
+    ) -> tuple[dict[str, Any], ...] | None:
+        if state.ambiguous or state.cells is None or not self._spend_vector_ownership_work(
+            1 + len(state.cells),
+        ):
+            return None
+        origins: list[dict[str, Any]] = []
+        for cell in state.cells:
+            projection = cell.projection
+            if (
+                cell.present is not True or projection is None or projection.frame is not None
+                or projection.node.get("type") != "Literal"
+                or not isinstance(projection.node.get("value"), str)
+            ):
+                return None
+            origins.append(projection.node)
+        return tuple(origins)
+
+    def _vector_length_only_method(
+        self, projection: _ArgumentProjection | None,
+    ) -> dict[str, Any] | None:
+        """Only the exact receiver-length body can discard its argument here."""
+        if projection is None or projection.frame is not None or not self._spend_vector_ownership_work(8):
+            return None
+        function = projection.node
+        parameters, body = function.get("params"), function.get("body")
+        if (
+            function.get("type") != "FunctionExpression" or function.get("async")
+            or function.get("generator") or not isinstance(parameters, list) or len(parameters) != 1
+            or not isinstance(parameters[0], dict) or parameters[0].get("type") != "Identifier"
+            or not isinstance(body, dict) or body.get("type") != "BlockStatement"
+        ):
+            return None
+        statements = body.get("body")
+        if not isinstance(statements, list) or len(statements) != 2 or any(
+            not isinstance(statement, dict) for statement in statements
+        ):
+            return None
+        ignored, returned = statements
+        expression, result = ignored.get("expression"), returned.get("argument")
+        if not isinstance(expression, dict) or not isinstance(result, dict):
+            return None
+        argument, owner, key = expression.get("argument"), result.get("object"), result.get("property")
+        if (
+            ignored.get("type") != "ExpressionStatement" or expression.get("type") != "UnaryExpression"
+            or expression.get("operator") != "void" or not isinstance(argument, dict)
+            or argument.get("type") != "Identifier" or argument.get("name") != parameters[0].get("name")
+            or returned.get("type") != "ReturnStatement" or result.get("type") != "MemberExpression"
+            or result.get("computed") or result.get("optional") or not isinstance(owner, dict)
+            or owner.get("type") != "ThisExpression" or not isinstance(key, dict)
+            or key.get("type") != "Identifier" or key.get("name") != "length"
+        ):
+            return None
+        return function
+
+    def _record_vector_ownership_operation(
+        self, before: _StaticArgumentVectorState, after: _StaticArgumentVectorState,
+        node: dict[str, Any], identity: _StaticAtobArrayIdentity,
+        frame: _AtobInvocationFrame | None, method: _ArrayVectorMethod,
+        method_state: _ArrayVectorMethodState, projection: _ArgumentProjection | None,
+        status: _StaticExecutionStatus,
+    ) -> None:
+        trace = self.active_vector_ownership_trace
+        if trace is None or trace.identity is not identity or frame is not None or status != "always":
+            return
+        if not self._spend_vector_ownership_work():
+            return
+        callee, arguments, parent = node.get("callee"), node.get("arguments"), self.parents.get(id(node))
+        if (
+            node.get("optional") or not isinstance(callee, dict) or callee.get("optional")
+            or callee.get("computed") or not isinstance(arguments, list)
+            or not isinstance(parent, dict) or parent.get("type") != "ExpressionStatement"
+            or parent.get("expression") is not node
+            or any(not isinstance(arg, dict) or arg.get("type") != "Literal"
+                   or not isinstance(arg.get("value"), str) for arg in arguments)
+            or (method == "shift" and arguments) or (method == "fill" and len(arguments) != 1)
+        ):
+            return
+        receiver = callee.get("object")
+        if not isinstance(receiver, dict) or receiver.get("type") != "Identifier":
+            return
+        selected = None
+        if method_state != "native":
+            if method_state != "custom" or method != "push":
+                return
+            selected = self._vector_length_only_method(projection)
+            if selected is None:
+                return
+        before_origins = self._vector_ownership_origins(before)
+        after_origins = self._vector_ownership_origins(after)
+        if before_origins is None or after_origins is None:
+            return
+        trace.operations.append(_StaticAtobVectorOperation(
+            node, receiver, selected, method, len(trace.operations), before_origins, after_origins,
+        ))
+
+    def _record_vector_ownership_installation(
+        self, before: _StaticArgumentVectorState, after: _StaticArgumentVectorState,
+        node: dict[str, Any], identity: _StaticAtobArrayIdentity,
+        frame: _AtobInvocationFrame | None,
+    ) -> None:
+        trace = self.active_vector_ownership_trace
+        if trace is None or trace.identity is not identity or frame is not None:
+            return
+        if not self._spend_vector_ownership_work():
+            return
+        member, selected, parent = node.get("left"), node.get("right"), self.parents.get(id(node))
+        scope = self.node_scopes.get(id(node), self.root_scope)
+        if (
+            node.get("type") != "AssignmentExpression" or node.get("operator") != "="
+            or not isinstance(member, dict) or member.get("type") != "MemberExpression"
+            or member.get("computed") or member.get("optional")
+            or not isinstance(selected, dict) or selected.get("type") != "FunctionExpression"
+            or not isinstance(parent, dict) or parent.get("type") != "ExpressionStatement"
+            or parent.get("expression") is not node
+            or self._static_argument_vector_execution_status(node, scope) != "always"
+            or not self._static_argument_vector_direct_reference(member.get("object"), identity, scope, frame)
+            or self._resolved_member_name(member, scope) != "push"
+            or before.cells != after.cells or after.ambiguous
+        ):
+            return
+        receiver = member.get("object")
+        if isinstance(receiver, dict) and receiver.get("type") == "Identifier":
+            trace.installations.append((receiver, selected))
+
+    def _publish_vector_ownership_proof(
+        self, candidate: StaticAtobCandidate, node: dict[str, Any], origin: dict[str, Any],
+        traces: list[_StaticAtobVectorTrace],
+    ) -> None:
+        if self.context is None or len(candidate.literal_keys) != 1:
+            return
+        for trace in traces:
+            if not self._spend_vector_ownership_work(1 + len(trace.operations) + len(trace.installations)):
+                return
+            if trace.consuming_call is not node or trace.final_origin is not origin or not trace.operations:
+                continue
+            selected = {id(operation.selected_method_node) for operation in trace.operations
+                        if operation.selected_method_node is not None}
+            references = [operation.receiver_reference for operation in trace.operations]
+            references.extend(reference for reference, method in trace.installations if id(method) in selected)
+            self.vector_ownership_proofs.append(StaticAtobVectorOwnershipProof(
+                candidate, trace.identity.allocation, origin, trace.capture_call, node,
+                tuple(references), tuple(trace.operations),
+            ))
+            return
 
     def _apply_static_argument_vector_call_effect(
         self,
@@ -19982,6 +22412,8 @@ class _StaticStringAnalyzer:
         *,
         depth: int,
         budget: list[int],
+        prototype_only: bool = False,
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] | None = None,
     ) -> _StaticArgumentVectorState:
         if node is capture_call:
             return state
@@ -20001,7 +22433,7 @@ class _StaticStringAnalyzer:
             ("Object", "preventExtensions"),
             ("Object", "seal"),
         }:
-            if arguments and self._static_argument_vector_direct_reference(
+            if not prototype_only and arguments and self._static_argument_vector_direct_reference(
                 arguments[0], identity, scope, frame
             ):
                 cells = state.cells
@@ -20045,7 +22477,16 @@ class _StaticStringAnalyzer:
                 )
                 else None
             )
-            if owner is not None:
+            if len(arguments) > 3:
+                receiver = arguments[3]
+                receiver_owner = (
+                    "vector" if self._static_argument_vector_direct_reference(receiver, identity, scope, frame)
+                    else "prototype" if self._is_array_prototype(receiver, scope, frame, depth=0, resolving=set())
+                    else None
+                )
+                if owner != receiver_owner and (owner is not None or receiver_owner is not None):
+                    return self._ambiguous_static_argument_vector_state(state, method_authority=True)
+            if owner is not None and (not prototype_only or owner == "prototype"):
                 after = self._apply_static_argument_vector_member_effect(
                     state,
                     owner,
@@ -20054,6 +22495,7 @@ class _StaticStringAnalyzer:
                     arguments[2],
                     scope,
                     frame,
+                    method_snapshots=method_snapshots,
                 )
                 return self._conditional_static_argument_vector_state(before, after, status)
         if global_method == ("Object", "defineProperty") and len(arguments) >= 3:
@@ -20071,7 +22513,7 @@ class _StaticStringAnalyzer:
                 )
                 else None
             )
-            if owner is not None:
+            if owner is not None and (not prototype_only or owner == "prototype"):
                 after = self._apply_static_argument_vector_descriptor(
                     state,
                     owner,
@@ -20079,6 +22521,7 @@ class _StaticStringAnalyzer:
                     arguments[2],
                     scope,
                     frame,
+                    method_snapshots=method_snapshots,
                 )
                 return self._conditional_static_argument_vector_state(before, after, status)
         if global_method == ("Object", "assign") and arguments:
@@ -20096,7 +22539,7 @@ class _StaticStringAnalyzer:
                 )
                 else None
             )
-            if owner is not None:
+            if owner is not None and (not prototype_only or owner == "prototype"):
                 after = state
                 for source in arguments[1:]:
                     properties = self._static_atob_array_object_properties(source, scope)
@@ -20115,9 +22558,10 @@ class _StaticStringAnalyzer:
                             value_node,
                             scope,
                             frame,
+                            method_snapshots=method_snapshots,
                         )
                 return self._conditional_static_argument_vector_state(before, after, status)
-        if callee.get(
+        if not prototype_only and callee.get(
             "type"
         ) == "MemberExpression" and self._static_argument_vector_direct_reference(
             callee.get("object"), identity, scope, frame
@@ -20152,6 +22596,9 @@ class _StaticStringAnalyzer:
                         state,
                         method_authority=method_state == "ambiguous",
                     )
+                self._record_vector_ownership_operation(
+                    before, after, node, identity, frame, method, method_state, projection, status,
+                )
                 return self._conditional_static_argument_vector_state(before, after, status)
             return self._conditional_static_argument_vector_state(
                 before,
@@ -20167,6 +22614,8 @@ class _StaticStringAnalyzer:
             active_frame_ids,
             depth=depth,
             budget=budget,
+            prototype_only=prototype_only,
+            method_snapshots=method_snapshots,
         )
         if child_states:
             after = child_states[0]
@@ -20176,7 +22625,7 @@ class _StaticStringAnalyzer:
                     method_authority=True,
                 )
             return self._conditional_static_argument_vector_state(before, after, status)
-        if any(
+        if not prototype_only and any(
             self._static_argument_vector_direct_reference(argument, identity, scope, frame)
             for argument in arguments
         ):
@@ -20202,6 +22651,8 @@ class _StaticStringAnalyzer:
         *,
         depth: int,
         budget: list[int],
+        prototype_only: bool = False,
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] | None = None,
     ) -> _StaticArgumentVectorState:
         budget[0] += 1
         if depth > _MAX_STATIC_RESOLVE_DEPTH:
@@ -20223,27 +22674,33 @@ class _StaticStringAnalyzer:
                 candidate
                 for candidate in self.nodes
                 if id(candidate) in self.effect_reachable_node_ids
-                and candidate.get("type")
-                in {
-                    "AssignmentExpression",
-                    "CallExpression",
-                    "UnaryExpression",
-                    "UpdateExpression",
-                }
+                and (
+                    candidate.get("type") in {
+                        "AssignmentExpression", "CallExpression", "UnaryExpression", "UpdateExpression",
+                    }
+                    or candidate.get("type") == "MemberExpression"
+                    and self._static_argument_vector_method(self._resolved_member_name(
+                        candidate, self.node_scopes.get(id(candidate), self.root_scope),
+                    )) is not None
+                    and not self._member_is_mutation_target(candidate)
+                    and self._is_array_prototype(
+                        candidate.get("object"),
+                        self.node_scopes.get(id(candidate), self.root_scope), frame,
+                        depth=0, resolving=set(),
+                    )
+                )
                 and self._nearest_function_scope(
                     self.node_scopes.get(id(candidate), self.root_scope)
                 )
                 is execution_scope
                 and (frame is None or self._frame_executes_node(frame, candidate))
                 and self._effect_position(candidate, at_end=True) < cutoff
-                and (
-                    execution_scope is not allocation_scope
-                    or self._effect_position(candidate, at_end=True) > allocation_position
-                )
             ),
             key=lambda candidate: self._effect_position(candidate, at_end=True),
         )
         current = state
+        if method_snapshots is None:
+            method_snapshots = {}
         for effect in effects:
             budget[0] += 1
             if budget[0] > _MAX_STATIC_RESOLVE_NODES:
@@ -20252,6 +22709,28 @@ class _StaticStringAnalyzer:
                     current,
                     method_authority=True,
                 )
+            if effect.get("type") == "MemberExpression":
+                effect_scope = self.node_scopes.get(id(effect), self.root_scope)
+                method = self._static_argument_vector_method(
+                    self._resolved_member_name(effect, effect_scope),
+                )
+                if method is not None and not self._member_is_mutation_target(effect) and (
+                    self._is_array_prototype(
+                        effect.get("object"), effect_scope, frame, depth=0, resolving=set(),
+                    )
+                ):
+                    capture_frame = self._matching_execution_frame(execution_scope, frame)
+                    method_snapshots[id(effect), id(capture_frame)] = (
+                        self._static_argument_vector_method_entry(current, method)
+                    )
+                continue
+            # Inherited methods exist before this array is allocated. Replay
+            # those prototype effects without applying writes to the later
+            # instance, including effects reached through known helper frames.
+            effect_prototype_only = prototype_only or (
+                execution_scope is allocation_scope
+                and self._effect_position(effect, at_end=True) <= allocation_position
+            )
             if effect.get("type") == "CallExpression":
                 current = self._apply_static_argument_vector_call_effect(
                     current,
@@ -20262,14 +22741,23 @@ class _StaticStringAnalyzer:
                     active_frame_ids,
                     depth=depth + 1,
                     budget=budget,
+                    prototype_only=effect_prototype_only,
+                    method_snapshots=method_snapshots,
                 )
             else:
+                before_direct = current
                 current = self._apply_static_argument_vector_direct_effect(
                     current,
                     effect,
                     identity,
                     frame,
+                    prototype_only=effect_prototype_only,
+                    method_snapshots=method_snapshots,
                 )
+                if not effect_prototype_only:
+                    self._record_vector_ownership_installation(
+                        before_direct, current, effect, identity, frame,
+                    )
         return current
 
     def _static_argument_vector_state_before(
@@ -20305,18 +22793,39 @@ class _StaticStringAnalyzer:
             if context_frame is not None
         )
         budget = [0]
-        for context_scope, context_cutoff, context_frame in reversed(contexts):
-            state = self._static_argument_vector_effects_before(
-                state,
-                identity,
-                context_scope,
-                context_cutoff,
-                context_frame,
-                capture_call,
-                active_frame_ids,
-                depth=0,
-                budget=budget,
-            )
+        method_snapshots: dict[tuple[int, int], _StaticArgumentVectorMethod] = {}
+        trace = None
+        if (
+            self.atob_candidate_vector_traces is not None and self.context is not None
+            and frame is None and identity.frame is None
+            and self._nearest_function_scope(identity.scope) is self.root_scope
+            and self._nearest_function_scope(use_scope) is self.root_scope
+            and self._vector_ownership_origins(state) is not None
+        ):
+            trace = _StaticAtobVectorTrace(identity, capture_call, use_node)
+        saved_trace = self.active_vector_ownership_trace
+        self.active_vector_ownership_trace = trace
+        try:
+            for context_scope, context_cutoff, context_frame in reversed(contexts):
+                state = self._static_argument_vector_effects_before(
+                    state,
+                    identity,
+                    context_scope,
+                    context_cutoff,
+                    context_frame,
+                    capture_call,
+                    active_frame_ids,
+                    depth=0,
+                    budget=budget,
+                    method_snapshots=method_snapshots,
+                )
+            if trace is not None:
+                origins = self._vector_ownership_origins(state)
+                if origins and self.atob_candidate_vector_traces is not None:
+                    trace.final_origin = origins[0]
+                    self.atob_candidate_vector_traces.append(trace)
+        finally:
+            self.active_vector_ownership_trace = saved_trace
         return state
 
     def _static_argument_vector_projection_before(
@@ -20496,7 +23005,9 @@ class _StaticStringAnalyzer:
             if self._resolved_member_name(node, scope) == "atob" and self._is_global_host(
                 node.get("object"), scope
             ):
-                return scope, self._effect_position(node, at_end=False), frame
+                # The property is acquired after its receiver and computed key
+                # run, and before any arguments of the surrounding call run.
+                return scope, self._effect_position(node, at_end=True), frame
             if allow_array_member_snapshot or self._array_member_is_bare_snapshot_initializer(node):
                 array_capture = self._resolve_static_atob_array_member_capture(
                     node,
@@ -20517,6 +23028,10 @@ class _StaticStringAnalyzer:
         if not isinstance(name, str):
             return None
         binding = self._lookup_binding(name, scope)
+        if self._atob_identifier_may_be_eval_shadowed(node, scope, frame, binding):
+            return None
+        if binding is not None:
+            self._record_atob_candidate_cell_read(binding, node, scope, frame)
         if binding is not None and binding.kind == "parameter":
             projection = self._parameter_projection(binding, frame)
             if projection is None:
@@ -20531,12 +23046,6 @@ class _StaticStringAnalyzer:
                 allow_array_member_snapshot=allow_array_member_snapshot,
             )
         if name == "atob" and binding is None:
-            if self._direct_eval_poisoned_before_frame(
-                self._nearest_function_scope(scope),
-                self._effect_position(node, at_end=False),
-                frame,
-            ):
-                return None
             return scope, self._effect_position(node, at_end=False), frame
         if binding is None or binding.kind not in {"const", "let", "var"}:
             return None
@@ -20601,6 +23110,8 @@ class _StaticStringAnalyzer:
             if not isinstance(name, str):
                 return None
             binding = self._lookup_binding(name, scope)
+            if binding is not None:
+                self._record_atob_candidate_cell_read(binding, node, scope, frame)
             if binding is not None and binding.kind == "parameter":
                 projection = self._parameter_projection(binding, frame)
                 if projection is None:
@@ -20876,6 +23387,262 @@ class _StaticStringAnalyzer:
         )
         return candidates
 
+    @staticmethod
+    def _eval_projection_program_is_supported(
+        program: dict[str, Any], budget: EvalProjectionBudget,
+    ) -> bool:
+        """Admit a small adapter surface; existing analysis still evaluates it."""
+        stack: list[Any] = [program]
+        while stack:
+            node = stack.pop()
+            budget.charge()
+            if isinstance(node, list):
+                stack.extend(node)
+                continue
+            if not isinstance(node, dict):
+                continue
+            kind = node.get("type")
+            if kind is None:
+                continue
+            if kind not in {
+                "Program", "ExpressionStatement", "EmptyStatement", "VariableDeclaration",
+                "VariableDeclarator", "Identifier", "Literal", "CallExpression",
+                "MemberExpression", "ChainExpression", "AssignmentExpression",
+                "ArrowFunctionExpression",
+            }:
+                return False
+            if kind == "Literal" and (
+                node.get("regex") is not None or node.get("bigint") is not None
+                or type(node.get("value")) not in {str, int, float, bool, type(None)}
+            ):
+                return False
+            if kind == "VariableDeclaration" and node.get("kind") != "const":
+                return False
+            if kind == "VariableDeclarator" and (
+                not isinstance(node.get("id"), dict) or node["id"].get("type") != "Identifier"
+            ):
+                return False
+            if kind == "MemberExpression":
+                owner, prop = node.get("object"), node.get("property")
+                if not (
+                    isinstance(owner, dict) and owner.get("type") == "Identifier"
+                    and owner.get("name") in _ATOB_GLOBAL_HOSTS
+                    and isinstance(prop, dict)
+                    and (
+                        not node.get("computed") and prop.get("name") == "atob"
+                        or node.get("computed") and prop.get("type") == "Literal"
+                        and prop.get("value") == "atob"
+                    )
+                ):
+                    return False
+            if kind == "CallExpression":
+                callee = node.get("callee")
+                if not isinstance(callee, dict) or not (
+                    callee.get("type") == "Identifier" and callee.get("name") in {"atob", "fetch"}
+                    or callee.get("type") == "MemberExpression"
+                ):
+                    return False
+            if kind == "AssignmentExpression":
+                target = node.get("left")
+                if node.get("operator") != "=" or not isinstance(target, dict) or not (
+                    target.get("type") == "MemberExpression"
+                    or target.get("type") == "Identifier" and target.get("name") == "atob"
+                ):
+                    return False
+            if kind == "ArrowFunctionExpression":
+                parameters, body = node.get("params"), node.get("body")
+                if not (
+                    not node.get("async") and isinstance(parameters, list) and len(parameters) == 1
+                    and isinstance(parameters[0], dict) and parameters[0].get("type") == "Identifier"
+                    and isinstance(body, dict)
+                    and (
+                        body.get("type") == "Literal"
+                        or body.get("type") == "Identifier"
+                        and body.get("name") == parameters[0].get("name")
+                    )
+                ):
+                    return False
+            stack.extend(reversed(list(node.values())))
+        return True
+
+    def _eval_projection_entry_is_native(
+        self,
+        node: dict[str, Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+        resolution: _ResolvedEvalCall,
+        child: _StaticStringAnalyzer,
+        budget: EvalProjectionBudget,
+    ) -> bool:
+        """Prove the relevant inherited environment before using child globals."""
+        execution_scope = self._nearest_function_scope(scope)
+        entry_position = self._effect_position(node, at_end=True)
+        if (
+            not resolution.authenticated
+            or self._atob_global_property_before_frame(execution_scope, entry_position, frame)
+            != _AtobGlobalPropertyState("native")
+            or self._atob_unmodeled_effects_before(
+                execution_scope, entry_position, frame, allow_global_restore=False,
+                active=set(), budget=[0],
+            )
+        ):
+            return False
+        inherited_scope = scope if resolution.form == "direct" else self.root_scope
+        for inner in child.nodes:
+            budget.charge()
+            if inner.get("type") != "Identifier":
+                continue
+            owner = child.parents.get(id(inner))
+            if isinstance(owner, dict) and owner.get("type") == "MemberExpression" and (
+                owner.get("property") is inner and not owner.get("computed")
+            ):
+                continue
+            name = inner.get("name")
+            if not isinstance(name, str):
+                return False
+            inner_scope = child.node_scopes.get(id(inner), child.root_scope)
+            if child._lookup_binding(name, inner_scope) is not None:
+                continue
+            if name not in {"atob", "fetch", *_ATOB_GLOBAL_HOSTS} or (
+                self._lookup_binding(name, inherited_scope) is not None
+            ):
+                return False
+        return True
+
+    def _collect_eval_projection_snapshot(self, cache_key: object) -> EvalProjectionSnapshot | None:
+        if not self.eval_call_analysis_cache:
+            return None
+        context = self.context
+        if type(context) is not AnalysisContext or _static_analyzer_non_ambiguity_incomplete(self):
+            return None
+        budget = EvalProjectionBudget(_MAX_STATIC_ATOB_DEGRADED_REPLAY_TOTAL_WORK)
+        regions: list[EvalSourceRegionV1] = []
+        executions: list[EvalExecutionV1] = []
+        projections: list[EvalAtobProjectionV1] = []
+        try:
+            for node in self.nodes:
+                if node.get("type") != "CallExpression" or id(node) not in self.effect_reachable_node_ids:
+                    continue
+                cached = self.eval_call_analysis_cache.get(id(node))
+                if cached is None:
+                    continue
+                resolution, analysis = cached
+                argument = resolution.argument
+                if not resolution.authenticated or analysis.kind != "exact" or not isinstance(argument, dict):
+                    continue
+                # Initial adapter accepts a literal source argument, not an
+                # effectful source expression or eval.call/bind argument vector.
+                arguments = node.get("arguments")
+                if not (
+                    isinstance(arguments, list) and len(arguments) == 1 and arguments[0] is argument
+                    and argument.get("type") == "Literal" and type(argument.get("value")) is str
+                    and "atob" in argument["value"]
+                ):
+                    continue
+                scope = self.node_scopes.get(id(node), self.root_scope)
+                execution_scope = self._nearest_function_scope(scope)
+                frames: tuple[_AtobInvocationFrame | None, ...] = (
+                    (None,) if execution_scope is self.root_scope else tuple(
+                        frame for frame in self.rooted_atob_frames
+                        if frame.execution_scope is execution_scope
+                        and not frame.deferred_from_caller and self._frame_executes_node(frame, node)
+                    )
+                )
+                for frame in frames:
+                    budget.charge()
+                    if not self._atob_call_runtime_reachable(node, scope, frame):
+                        continue
+                    resolved = self._resolve(argument, scope, depth=0, budget=[0], resolving=set(), frame=frame)
+                    if resolved is None or resolved.decoded_source_spans is None or len(resolved.literal_keys) != 1:
+                        continue
+                    made = _make_eval_source_region(
+                        analysis=analysis, program_source=resolved.value,
+                        source_spans=resolved.decoded_source_spans, original_source=self.source_content,
+                        outer_literal_key=next(iter(resolved.literal_keys)), outer_call_node=node,
+                        outer_call_ast_range=self._node_range(node),
+                        outer_call_source_range=self._source_node_range(node),
+                        outer_ast_space=("utf16_code_unit" if self.source_offsets_are_utf16 else "unicode_code_point"),
+                        budget=budget,
+                    )
+                    if made is None:
+                        continue
+                    region, program, node_refs = made
+                    if not self._eval_projection_program_is_supported(program, budget):
+                        continue
+                    child_context = AnalysisContext(
+                        file_url=context.file_url, file_hash=self.file_hash,
+                        source_content=resolved.value,
+                    )
+                    child = _StaticStringAnalyzer(
+                        program, child_context, self.file_hash,
+                        atob_trace_work_limit=min(self.atob_trace_work_limit, budget.limit - budget.work),
+                        enable_degraded_replay=False,
+                    )
+                    _strings, inner_candidates = child.analyze()
+                    budget.charge(
+                        child.node_count + child.atob_binding_state_work + child.atob_attempt_work
+                        + child.atob_callable_attempt_work + child.atob_continuation_work,
+                    )
+                    if _static_analyzer_incomplete(child) or not self._eval_projection_entry_is_native(
+                        node, scope, frame, resolution, child, budget,
+                    ):
+                        continue
+                    execution = EvalExecutionV1(
+                        object(), region._identity, frame if frame is not None else self.root_scope,
+                        resolution.form,
+                        id(child.root_scope) in child.strict_execution_scope_ids or bool(
+                            resolution.form == "direct"
+                            and (id(execution_scope) in self.strict_execution_scope_ids or self._scope_has_class_strictness(scope))
+                        ),
+                    )
+                    by_range: dict[tuple[int, int], list[dict[str, Any]]] = {}
+                    for inner in child.nodes:
+                        if inner.get("type") == "CallExpression":
+                            by_range.setdefault(child._node_range(inner), []).append(inner)
+                    body = program.get("body") or []
+                    final_expression = body[-1].get("expression") if body and isinstance(body[-1], dict) else None
+                    region_projections: list[EvalAtobProjectionV1] = []
+                    for candidate in inner_candidates:
+                        budget.charge()
+                        calls = by_range.get(candidate.expression_range, ())
+                        if len(calls) != 1 or candidate.decoded_source_spans is None:
+                            continue
+                        call = calls[0]
+                        reference = node_refs.get(id(call))
+                        if reference is None:
+                            continue
+                        composed = _compose_eval_encoded_source_spans(
+                            region, candidate.encoded_value, candidate.decoded_source_spans,
+                            original_source_length=len(self.source_content), budget=budget,
+                        )
+                        if composed is None:
+                            continue
+                        spans, slices = composed
+                        result_nodes = (reference,) if candidate.result_expression_ranges == (candidate.expression_range,) else ()
+                        region_projections.append(EvalAtobProjectionV1(
+                            region, execution, reference, candidate.decoded_value, candidate.encoded_value,
+                            spans, slices, result_nodes,
+                            reference if final_expression is call and result_nodes else None,
+                            self.file_hash, region.outer_literal_key[0], region.outer_literal_key[1],
+                            min(span.source_start for span in spans), max(span.source_end for span in spans),
+                        ))
+                    if region_projections:
+                        regions.append(region)
+                        executions.append(execution)
+                        projections.extend(region_projections)
+        except EvalProjectionWorkLimit:
+            _record_public_incomplete(
+                context, phase="static_eval_projection", reason="eval_projection_work_limit",
+                limit=budget.limit,
+            )
+            return None
+        if not projections:
+            return None
+        return EvalProjectionSnapshot(
+            context, self.root, self.source_content, self.file_hash, cache_key,
+            tuple(regions), tuple(executions), tuple(projections), budget.work, budget.limit,
+        )
+
     def _collect_atob_candidates(self) -> list[StaticAtobCandidate]:
         if self.atob_callable_attempt_work_limit_hit:
             return []
@@ -20935,7 +23702,22 @@ class _StaticStringAnalyzer:
                     scope,
                     frame,
                 ):
-                    self._record_no_normal_completion_expression(node)
+                    target_name = (
+                        target_node.get("name") if isinstance(target_node, dict) else None
+                    )
+                    target_binding = (
+                        self._lookup_binding(target_name, scope)
+                        if isinstance(target_name, str)
+                        else None
+                    )
+                    # Keep the conservative candidate abstention, but do not turn
+                    # a captured binding's source-order state into a callsite-wide
+                    # barrier. Another invocation may see its initialized value.
+                    if (
+                        target_binding is not None
+                        and self._nearest_function_scope(target_binding.scope) is execution_scope
+                    ):
+                        self._record_no_normal_completion_expression(node)
                     continue
                 if not (
                     self._potential_atob_invocation(
@@ -20962,8 +23744,37 @@ class _StaticStringAnalyzer:
                 if self.atob_attempt_work > _MAX_STATIC_ATOB_ATTEMPT_WORK:
                     self.atob_attempt_work_limit_hit = True
                     return []
-                call_shape = self._atob_call_shape(node, frame=frame)
+                method_acquisitions: list[
+                    tuple[dict[str, Any], _Scope, _AtobInvocationFrame | None]
+                ] = []
+                cell_reads: list[
+                    tuple[_Binding, dict[str, Any], _Scope, _AtobInvocationFrame | None]
+                ] = []
+                self.atob_candidate_method_acquisitions = method_acquisitions
+                self.atob_candidate_cell_reads = cell_reads
+                vector_traces: list[_StaticAtobVectorTrace] = []
+                self.atob_candidate_vector_traces = vector_traces
+                try:
+                    call_shape = self._atob_call_shape(node, frame=frame)
+                finally:
+                    self.atob_candidate_method_acquisitions = None
+                    self.atob_candidate_cell_reads = None
+                    self.atob_candidate_vector_traces = None
                 if call_shape is None:
+                    callee = node.get("callee")
+                    if frame is None and execution_scope is self.root_scope and isinstance(callee, dict) and (
+                        (id(node), self._atob_frame_state_key(frame)) in self.invalid_atob_receiver_call_keys
+                        and self._atob_candidate_effect_authority_is_safe(
+                            callee, scope, frame, method_acquisitions, cell_reads,
+                        )
+                    ):
+                        # Correlated lexical paths may all reject the Web IDL
+                        # receiver even when flow joins retain an earlier valid
+                        # alternative. Only this authenticated root occurrence
+                        # owns a barrier; argument effects still run first.
+                        self._record_no_normal_completion_expression(
+                            node, phase="post_arguments", native_receiver_rejected=True,
+                        )
                     continue
                 if not self._atob_call_runtime_reachable(
                     node,
@@ -20988,16 +23799,23 @@ class _StaticStringAnalyzer:
                 ):
                     self.blocked_atob_expression_ranges.add((expression_start, expression_end))
                     continue
-                resolved = self._resolve(
-                    argument,
-                    argument_scope,
-                    depth=0,
-                    budget=[0],
-                    resolving=set(),
-                    frame=argument_frame,
-                    output_limit=_MAX_STATIC_VALUE_LENGTH + 1,
-                    output_limit_reason="atob",
-                )
+                input_cell_reads: list[
+                    tuple[_Binding, dict[str, Any], _Scope, _AtobInvocationFrame | None]
+                ] = []
+                self.atob_candidate_cell_reads = input_cell_reads
+                try:
+                    resolved = self._resolve(
+                        argument,
+                        argument_scope,
+                        depth=0,
+                        budget=[0],
+                        resolving=set(),
+                        frame=argument_frame,
+                        output_limit=_MAX_STATIC_VALUE_LENGTH + 1,
+                        output_limit_reason="atob",
+                    )
+                finally:
+                    self.atob_candidate_cell_reads = None
                 if resolved is None:
                     continue
                 decoded = decode_browser_atob(
@@ -21007,6 +23825,16 @@ class _StaticStringAnalyzer:
                 )
                 if decoded.status in {"input_limit", "output_limit"}:
                     self.atob_decode_limit_hit = True
+                    continue
+                if decoded.status == "invalid":
+                    # This call has reached the native intrinsic with a resolved
+                    # argument. Only a root call owns a source-wide barrier: one
+                    # helper invocation must not block another invocation's AST.
+                    if frame is None and execution_scope is self.root_scope:
+                        self._record_no_normal_completion_expression(
+                            node,
+                            phase="post_arguments",
+                        )
                     continue
                 if not decoded.resolved:
                     continue
@@ -21046,17 +23874,27 @@ class _StaticStringAnalyzer:
                 if candidate_key in seen_candidates:
                     continue
                 seen_candidates.add(candidate_key)
-                if len(candidates) >= _MAX_STATIC_ATOB_CANDIDATES:
+                if len(candidates) + len(self.effect_uncertain_atob_candidates) >= _MAX_STATIC_ATOB_CANDIDATES:
                     self.atob_candidate_cap_hit = True
                     return []
-                candidates.append(
+                input_authority_safe = self._atob_candidate_cells_are_safe(input_cell_reads)
+                effect_authority_safe = input_authority_safe and self._atob_candidate_effect_authority_is_safe(
+                    intrinsic_callee, scope, call_shape.capture_frame, method_acquisitions, cell_reads,
+                )
+                admitted = candidates if effect_authority_safe else self.effect_uncertain_atob_candidates
+                admitted.append(
                     StaticAtobCandidate(
                         decoded_value=decoded.value,
                         encoded_value=resolved.value,
                         line=line,
                         column=column,
                         expression_range=(expression_start, expression_end),
-                        result_expression_ranges=result_expression_ranges,
+                        # Endpoint flow tracks decoder authority more precisely than
+                        # opaque writes to arbitrary string cells. A native callee
+                        # cannot recover an input whose contents remain uncertain.
+                        result_expression_ranges=(
+                            result_expression_ranges if input_authority_safe else ()
+                        ),
                         source_start=source_start,
                         source_end=source_end,
                         composed=origin_node.get("type") != "Literal",
@@ -21067,6 +23905,8 @@ class _StaticStringAnalyzer:
                         ),
                     )
                 )
+                if effect_authority_safe:
+                    self._publish_vector_ownership_proof(admitted[-1], node, origin_node, vector_traces)
         candidates.sort(
             key=lambda candidate: (
                 candidate.expression_range,
@@ -21637,8 +24477,18 @@ class _StaticStringAnalyzer:
             return cached
         local_scope = self.node_scopes.get(id(node), scope)
         node_type = node.get("type")
+        if node_type == "ChainExpression":
+            return False
         result = False
         if node_type == "CallExpression":
+            eval_analysis = self.eval_call_analysis_cache.get(id(node))
+            if (
+                eval_analysis is not None
+                and eval_analysis[0].authenticated
+                and "normal" not in eval_analysis[1].completion_outcomes
+            ):
+                self.runtime_receiver_throw_cache[cache_key] = True
+                return True
             result = any(
                 self._runtime_expression_always_throws_receiver(
                     child,
@@ -21807,6 +24657,8 @@ class _StaticStringAnalyzer:
                     frame,
                     depth=depth + 1,
                 )
+                or not node.get("optional")
+                and self._syntax_nullish_value(node.get("object"), local_scope)
             )
         elif node_type in {"ArrayExpression", "ObjectExpression"}:
             child_key = "elements" if node_type == "ArrayExpression" else "properties"
@@ -22020,7 +24872,7 @@ class _StaticStringAnalyzer:
             if reflected_capture is not None
             else None
         )
-        if direct_captured_method is not None and direct_captured_method[3] == "apply":
+        if direct_captured_method is not None and direct_captured_method[3] in {"apply", "call"}:
             effective_arguments, intrinsic_callee, capture_frame, _ = direct_captured_method
             uses_implicit_receiver = False
             callable_node = intrinsic_callee
@@ -22078,14 +24930,34 @@ class _StaticStringAnalyzer:
             uses_implicit_receiver = False
             invocation_method = self._resolved_member_name(callee, scope)
             callable_node = callee.get("object")
+            borrowed_operation: _CallableMethod | None = None
+            if _is_callable_method(invocation_method) and self._resolve_raw_atob_object(
+                callable_node, scope, frame, depth=0, resolving=set(),
+            ) and self._callable_method_state_at(
+                invocation_method, callee, scope, frame, target_mode="effective", depth=0,
+            ) == "custom":
+                # A property name is not its function's identity: call may hold
+                # the native apply function (or vice versa) after an exact Set.
+                for operation in ("apply", "bind", "call"):
+                    if operation == invocation_method:
+                        continue
+                    if self._callable_method_state_at(
+                        invocation_method, callee, scope, frame, target_mode="effective",
+                        depth=0, native_method=operation,
+                    ) == "native":
+                        borrowed_operation = operation
+                        invocation_method = operation
+                        break
             explicit_receiver = arguments[0] if arguments else None
             has_explicit_receiver = bool(arguments)
             if not isinstance(callable_node, dict):
                 return None
+            if invocation_method == "bind":
+                return None
             if invocation_method == "apply":
                 if (
                     len(arguments) != 2
-                    or not self._callable_method_is_native(
+                    or borrowed_operation is None and not self._callable_method_is_native(
                         "apply",
                         callable_node,
                         node,
@@ -22112,7 +24984,7 @@ class _StaticStringAnalyzer:
                     resolving=set(),
                 )
             else:
-                if not self._callable_method_is_native(
+                if borrowed_operation is None and not self._callable_method_is_native(
                     "call",
                     callable_node,
                     callee,
@@ -22304,6 +25176,7 @@ class _StaticStringAnalyzer:
         barrier_node: Any = None,
         barrier_range: tuple[int, int] | None = None,
         argument_index: int | None = None,
+        native_receiver_rejected: bool = False,
     ) -> None:
         if node.get("type") not in {"CallExpression", "NewExpression"}:
             return
@@ -22322,6 +25195,7 @@ class _StaticStringAnalyzer:
                     phase=phase,
                     barrier_range=barrier_range,
                     argument_index=argument_index if phase == "argument" else None,
+                    native_receiver_rejected=native_receiver_rejected and phase == "post_arguments",
                 )
             )
 
@@ -22798,6 +25672,8 @@ class _StaticStringAnalyzer:
         }:
             return True
         if node_type == "MemberExpression":
+            if self._reflect_receiver_has_custom_callable(node, scope, frame):
+                return True
             projection = self._projected_aggregate_member(
                 node,
                 scope,
@@ -22914,6 +25790,62 @@ class _StaticStringAnalyzer:
         finally:
             resolving.remove(id(binding))
 
+    def _reflect_receiver_has_custom_callable(
+        self, node: dict[str, Any], scope: _Scope, frame: _AtobInvocationFrame | None,
+    ) -> bool:
+        """Prove a direct plain receiver's last unescaped Reflect.set write."""
+        owner = node.get("object")
+        method = self._resolved_member_name(node, scope)
+        if not isinstance(owner, dict) or owner.get("type") != "Identifier" or not _is_callable_method(method):
+            return False
+        name = owner.get("name")
+        binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+        if binding is None or not isinstance(binding.init, dict) or binding.init.get("type") != "ObjectExpression":
+            return False
+        if not self._binding_is_stable_at_frame(binding, node, scope, frame):
+            return False
+        self._ensure_object_owner_reference_index()
+        assert self.object_owner_identifier_uses is not None
+        selected: dict[str, Any] | None = None
+        execution_scope = self._nearest_function_scope(scope)
+        for reference in self.object_owner_identifier_uses.get(id(binding), ()):
+            if id(reference) not in self.effect_reachable_node_ids or self._range_start(reference) >= self._range_start(node):
+                continue
+            parent = self.parents.get(id(reference))
+            if not isinstance(parent, dict):
+                return False
+            if parent.get("type") == "VariableDeclarator" and parent.get("id") is reference:
+                continue
+            reference_scope = self.node_scopes.get(id(reference), scope)
+            if self._nearest_function_scope(reference_scope) is not execution_scope:
+                return False
+            if parent.get("type") == "MemberExpression" and parent.get("object") is reference:
+                if self._member_is_mutation_target(parent) or self._member_is_directly_invoked(parent):
+                    return False
+                continue
+            arguments = parent.get("arguments") or []
+            if parent.get("type") != "CallExpression" or len(arguments) != 4 or arguments[3] is not reference:
+                return False
+            if self._node_execution_is_conditional(parent, reference_scope) or not self._atob_reflect_set_separate_plain_receiver(
+                parent, reference_scope, frame,
+            ):
+                return False
+            assigned_method = self._literal_string(arguments[1])
+            if assigned_method != method:
+                continue
+            if self._callable_method_state_at(
+                method, reference, reference_scope, frame, target_mode="effective", depth=0,
+                require_writable_data=True,
+            ) == "ambiguous":
+                return False
+            assigned = arguments[2]
+            if not isinstance(assigned, dict) or assigned.get("type") not in {
+                "ArrowFunctionExpression", "FunctionExpression",
+            }:
+                return False
+            selected = assigned
+        return selected is not None
+
     def _reflect_apply_is_native(
         self,
         use_node: dict[str, Any],
@@ -22977,6 +25909,8 @@ class _StaticStringAnalyzer:
         if not isinstance(name, str):
             return False
         binding = self._lookup_binding(name, scope)
+        if self._atob_identifier_may_be_eval_shadowed(node, scope, frame, binding):
+            return False
         if binding is not None and binding.kind == "parameter":
             projection = self._parameter_projection(binding, frame)
             return bool(
@@ -23023,6 +25957,7 @@ class _StaticStringAnalyzer:
         depth: int,
         budget: list[int],
         resolving: set[tuple[str, int, int, int]],
+        native_method: _CallableMethod | None = None,
     ) -> tuple[_CallableMethodEffect, ...] | None:
         budget[0] += 1
         if depth > _MAX_STATIC_RESOLVE_DEPTH:
@@ -23031,7 +25966,7 @@ class _StaticStringAnalyzer:
         if budget[0] > _MAX_STATIC_RESOLVE_NODES:
             self.resolve_node_cap_hit = True
             return None
-        key = (method, id(execution_scope), id(frame), id(target_scope))
+        key = (f"{method}:{native_method}", id(execution_scope), id(frame), id(target_scope))
         if key in resolving:
             return None
         resolving.add(key)
@@ -23061,6 +25996,7 @@ class _StaticStringAnalyzer:
                     target_scope=target_scope,
                     eval_target=eval_target,
                     depth=depth + 1,
+                    native_method=native_method,
                 )
                 if effect is not None:
                     effects.append(effect)
@@ -23084,6 +26020,7 @@ class _StaticStringAnalyzer:
                         child,
                         target_scope=target_scope,
                         eval_target=eval_target,
+                        native_method=native_method,
                         active_frame_ids=active_frame_ids,
                         depth=depth + 1,
                         budget=budget,
@@ -23110,6 +26047,8 @@ class _StaticStringAnalyzer:
         target_mode: Literal["callable", "effective", "eval", "prototype", "reflect"],
         target_scope: _Scope | None = None,
         depth: int,
+        require_writable_data: bool = False,
+        native_method: _CallableMethod | None = None,
     ) -> _CallableMethodState:
         if depth > _MAX_STATIC_RESOLVE_DEPTH:
             self.resolve_depth_cap_hit = True
@@ -23121,8 +26060,10 @@ class _StaticStringAnalyzer:
             callee = use_node.get("callee")
             if isinstance(callee, dict) and callee.get("type") == "MemberExpression":
                 acquisition_node = callee
+        if self.atob_candidate_method_acquisitions is not None:
+            self.atob_candidate_method_acquisitions.append((acquisition_node, scope, frame))
         cache_key = (
-            f"{method}:{target_mode}",
+            f"{method}:{target_mode}:{require_writable_data}:{native_method}",
             id(acquisition_node),
             id(frame),
             id(target_scope),
@@ -23132,13 +26073,19 @@ class _StaticStringAnalyzer:
             return cached
 
         own_value: Literal["absent", "native", "custom"] = (
-            "native" if target_mode == "reflect" else "absent"
+            ("native" if native_method is None or native_method == method else "custom")
+            if target_mode == "reflect" else "absent"
         )
         own_writable = True
         own_configurable = True
-        prototype_value: Literal["native", "custom"] = "native"
+        own_extensible = True
+        prototype_value: Literal["native", "custom"] = (
+            "native" if native_method is None or native_method == method else "custom"
+        )
         prototype_writable = True
         prototype_configurable = True
+        prototype_extensible = True
+        prototype_present = True
         prototype_replaced = False
 
         contexts: list[tuple[_Scope, _EffectPosition, _AtobInvocationFrame | None]] = []
@@ -23174,6 +26121,7 @@ class _StaticStringAnalyzer:
                 depth=depth + 1,
                 budget=[0],
                 resolving=set(),
+                native_method=native_method,
             )
             if effects is None:
                 self.callable_method_state_cache[cache_key] = "ambiguous"
@@ -23206,33 +26154,60 @@ class _StaticStringAnalyzer:
                     prototype_replaced = value != "native"
                     continue
                 if effect_target in {"own", "reflect"}:
-                    if operation == "delete":
+                    if operation == "integrity":
+                        own_extensible = False
+                        if own_value != "absent":
+                            own_writable = own_writable and writable is not False
+                            own_configurable = own_configurable and configurable is not False
+                    elif operation == "delete":
                         if own_value != "absent" and own_configurable:
                             own_value = "absent"
                             own_writable = True
                             own_configurable = True
                     elif operation == "define":
-                        if own_value == "absent" or own_configurable:
-                            own_value = value
-                            own_writable = writable
-                            own_configurable = configurable
-                    elif own_value == "absent" or own_writable:
+                        if own_value == "absent" and own_extensible or own_value != "absent" and own_configurable:
+                            was_absent = own_value == "absent"
+                            if value != "unchanged":
+                                own_value = value
+                            elif was_absent:
+                                own_value = "custom"
+                            own_writable = writable if writable is not None else False if was_absent else own_writable
+                            own_configurable = configurable if configurable is not None else False if was_absent else own_configurable
+                    elif own_value == "absent" and own_extensible and prototype_writable and value != "unchanged":
                         own_value = value
                         own_writable = True
                         own_configurable = True
+                    elif own_value != "absent" and own_writable and value != "unchanged":
+                        # Set replaces the value without changing attributes.
+                        own_value = value
                     continue
-                if operation == "delete":
+                if operation == "integrity":
+                    prototype_extensible = False
+                    if prototype_present:
+                        prototype_writable = prototype_writable and writable is not False
+                        prototype_configurable = prototype_configurable and configurable is not False
+                elif operation == "delete":
                     if prototype_configurable:
                         prototype_value = "custom"
+                        prototype_present = False
+                        prototype_writable = True
+                        prototype_configurable = True
                 elif operation == "define":
-                    if prototype_configurable:
-                        prototype_value = value
-                        prototype_writable = writable
-                        prototype_configurable = configurable
-                elif prototype_writable:
+                    if prototype_present and prototype_configurable or not prototype_present and prototype_extensible:
+                        if value != "unchanged":
+                            prototype_value = value
+                        elif not prototype_present:
+                            prototype_value = "custom"
+                        prototype_writable = writable if writable is not None else False if not prototype_present else prototype_writable
+                        prototype_configurable = configurable if configurable is not None else False if not prototype_present else prototype_configurable
+                        prototype_present = True
+                elif not prototype_present and prototype_extensible and value != "unchanged":
                     prototype_value = value
+                    prototype_present = True
                     prototype_writable = True
                     prototype_configurable = True
+                elif prototype_present and prototype_writable and value != "unchanged":
+                    prototype_value = value
 
         result: _CallableMethodState
         if target_mode == "reflect":
@@ -23245,6 +26220,11 @@ class _StaticStringAnalyzer:
             result = "custom"
         else:
             result = prototype_value
+        if require_writable_data and (
+            (own_value != "absent" and not own_writable)
+            or (own_value == "absent" and (prototype_replaced or not prototype_writable))
+        ):
+            result = "ambiguous"
         self.callable_method_state_cache[cache_key] = result
         return result
 
@@ -23258,23 +26238,14 @@ class _StaticStringAnalyzer:
         target_scope: _Scope | None = None,
         eval_target: bool = False,
         depth: int,
-    ) -> (
-        tuple[
-            _CallableMethodTarget,
-            Literal["assign", "define", "delete", "replace"],
-            Literal["native", "custom", "ambiguous"],
-            bool,
-            bool,
-            bool,
-        ]
-        | None
-    ):
+        native_method: _CallableMethod | None = None,
+    ) -> _CallableMethodEffect | None:
         node_type = node.get("type")
         target_node: Any = None
-        operation: Literal["assign", "define", "delete", "replace"] = "assign"
+        operation: Literal["assign", "define", "delete", "replace", "integrity"] = "assign"
         value_node: Any = None
-        writable = True
-        configurable = True
+        writable: bool | None = True
+        configurable: bool | None = True
         dynamic = False
 
         if node_type == "AssignmentExpression":
@@ -23341,13 +26312,13 @@ class _StaticStringAnalyzer:
         target_kind, target_dynamic = target
         possible = dynamic or target_dynamic or self._node_execution_is_conditional(node, scope)
         if operation == "delete":
-            value: Literal["native", "custom", "ambiguous"] = "custom"
+            value: Literal["native", "custom", "ambiguous", "unchanged"] = "custom"
         elif value_node is None:
-            value = "custom"
+            value = "unchanged" if operation == "define" else "custom"
         else:
             value = self._callable_method_value_kind(
                 value_node,
-                method,
+                native_method or method,
                 scope,
                 frame,
                 depth=depth + 1,
@@ -23423,7 +26394,7 @@ class _StaticStringAnalyzer:
         frame: _AtobInvocationFrame | None,
         *,
         target_scope: _Scope | None = None,
-    ) -> tuple[Any, Literal["assign", "define", "replace"], Any, bool, bool, bool] | None:
+    ) -> tuple[Any, Literal["assign", "define", "replace", "integrity"], Any, bool | None, bool | None, bool] | None:
         global_method = self._global_object_method(node.get("callee"), scope, frame=frame)
         arguments = node.get("arguments")
         if global_method is None or not isinstance(arguments, list):
@@ -23462,7 +26433,10 @@ class _StaticStringAnalyzer:
             ):
                 return target, "replace", arguments[1], True, True, False
             return None
-        if len(arguments) < 2 or not isinstance(arguments[0], dict):
+        integrity_operation = (
+            owner_name == "Object" and operation_name in {"freeze", "seal", "preventExtensions"}
+        )
+        if len(arguments) < (1 if integrity_operation else 2) or not isinstance(arguments[0], dict):
             return None
         target_owner = arguments[0]
         if self._is_function_prototype(target_owner, scope, frame):
@@ -23481,7 +26455,25 @@ class _StaticStringAnalyzer:
         ):
             pass
         else:
-            return None
+            receiver = arguments[3] if (owner_name, operation_name) == ("Reflect", "set") and len(arguments) > 3 else None
+            if not isinstance(receiver, dict) or not (
+                self._is_function_prototype(receiver, scope, frame)
+                or method == "apply" and self._exact_callable_intrinsic_object(receiver, scope, frame) == "Reflect"
+                or targets_callable(receiver)
+                or self._resolve_raw_atob_object(receiver, scope, frame, depth=0, resolving=set())
+            ):
+                return None
+            target_owner = receiver
+
+        if integrity_operation:
+            return (
+                {
+                    "type": "MemberExpression", "computed": False,
+                    "object": target_owner, "property": {"type": "Identifier", "name": method},
+                },
+                "integrity", None, operation_name != "freeze",
+                operation_name == "preventExtensions", False,
+            )
 
         if (owner_name, operation_name) == ("Object", "defineProperties"):
             descriptors = self._exact_with_properties(arguments[1])
@@ -23500,12 +26492,12 @@ class _StaticStringAnalyzer:
             descriptor = self._exact_with_properties(descriptor_node)
             if descriptor is None or "get" in descriptor or "set" in descriptor:
                 return synthetic_target, "define", None, False, False, True
-            writable = self._literal_boolean(descriptor.get("writable"), default=False)
+            writable = self._literal_boolean(descriptor["writable"], default=False) if "writable" in descriptor else None
             configurable = self._literal_boolean(
-                descriptor.get("configurable"),
+                descriptor["configurable"],
                 default=False,
-            )
-            if writable is None or configurable is None:
+            ) if "configurable" in descriptor else None
+            if "writable" in descriptor and writable is None or "configurable" in descriptor and configurable is None:
                 return synthetic_target, "define", None, False, False, True
             return (
                 synthetic_target,
@@ -23526,6 +26518,8 @@ class _StaticStringAnalyzer:
             if property_name not in {None, method}:
                 return None
             if (owner_name, operation_name) == ("Reflect", "set"):
+                if self._atob_reflect_set_separate_plain_receiver(node, scope, frame):
+                    return None
                 return (
                     {
                         "type": "MemberExpression",
@@ -23537,7 +26531,7 @@ class _StaticStringAnalyzer:
                     arguments[2],
                     True,
                     True,
-                    property_name is None,
+                    property_name is None or len(arguments) > 3,
                 )
             descriptor = self._exact_with_properties(arguments[2])
             if descriptor is None or "get" in descriptor or "set" in descriptor:
@@ -23554,12 +26548,12 @@ class _StaticStringAnalyzer:
                     False,
                     True,
                 )
-            writable = self._literal_boolean(descriptor.get("writable"), default=False)
+            writable = self._literal_boolean(descriptor["writable"], default=False) if "writable" in descriptor else None
             configurable = self._literal_boolean(
-                descriptor.get("configurable"),
+                descriptor["configurable"],
                 default=False,
-            )
-            if writable is None or configurable is None:
+            ) if "configurable" in descriptor else None
+            if "writable" in descriptor and writable is None or "configurable" in descriptor and configurable is None:
                 return (
                     {
                         "type": "MemberExpression",
@@ -23706,20 +26700,21 @@ class _StaticStringAnalyzer:
                     resolving=resolving,
                 )
             name = self._resolved_member_name(node, scope)
-            if name != method:
+            if not _is_callable_method(name):
                 return "custom"
             owner = node.get("object")
             if self._is_function_prototype(owner, scope, frame):
                 return self._callable_method_state_at(
-                    method,
+                    name,
                     node,
                     scope,
                     frame,
                     target_mode="prototype",
                     depth=depth + 1,
+                    native_method=method if name != method else None,
                 )
             if (
-                method == "apply"
+                name == method == "apply"
                 and self._exact_callable_intrinsic_object(owner, scope, frame) == "Reflect"
             ):
                 return self._callable_method_state_at(
@@ -23738,12 +26733,13 @@ class _StaticStringAnalyzer:
                 resolving=set(),
             ):
                 return self._callable_method_state_at(
-                    method,
+                    name,
                     node,
                     scope,
                     frame,
                     target_mode="effective",
                     depth=depth + 1,
+                    native_method=method if name != method else None,
                 )
             return "custom"
         if node_type != "Identifier":
@@ -23830,6 +26826,12 @@ class _StaticStringAnalyzer:
                 return None
             if not isinstance(owner, dict):
                 return None
+            if self._is_function_prototype(owner, scope, frame):
+                if self._callable_method_state_at(
+                    method, node, scope, frame, target_mode="prototype", depth=depth + 1,
+                ) != "native":
+                    return None
+                return _CapturedAtobMethod(method, owner, frame, requires_callable_receiver=True)
             if not self._callable_method_is_native(
                 method,
                 owner,
@@ -23940,6 +26942,8 @@ class _StaticStringAnalyzer:
         ):
             return None
         method_arguments = [*arguments[1:], *supplied_arguments]
+        intrinsic_callee = receiver if captured.requires_callable_receiver else captured.intrinsic_callee
+        capture_frame = frame if captured.requires_callable_receiver else captured.capture_frame
         if captured.method == "apply":
             if len(method_arguments) < 2 or not isinstance(method_arguments[1], dict):
                 return None
@@ -23990,17 +26994,17 @@ class _StaticStringAnalyzer:
                 return None
             return (
                 effective_arguments,
-                captured.intrinsic_callee,
-                captured.capture_frame,
+                intrinsic_callee,
+                capture_frame,
                 captured.method,
             )
-        if invocation_method == "bind" and captured.method == "call":
+        if invocation_method in {"bind", "call"} and captured.method == "call":
             if not method_arguments:
                 return None
             return (
                 method_arguments[1:],
-                captured.intrinsic_callee,
-                captured.capture_frame,
+                intrinsic_callee,
+                capture_frame,
                 captured.method,
             )
         if invocation_method == "call" and captured.method == "bind":
@@ -24008,11 +27012,69 @@ class _StaticStringAnalyzer:
                 return None
             return (
                 method_arguments[1:],
-                captured.intrinsic_callee,
-                captured.capture_frame,
+                intrinsic_callee,
+                capture_frame,
                 captured.method,
             )
         return None
+
+    def _resolve_bound_native_bind_result(
+        self,
+        call: dict[str, Any],
+        supplied_arguments: list[Any],
+        scope: _Scope,
+        frame: _AtobInvocationFrame | None,
+        *,
+        depth: int,
+        budget: list[int],
+        resolving: set[int],
+    ) -> tuple[list[Any], dict[str, Any], _AtobInvocationFrame | None] | None:
+        """Resolve a saved native bind bound to atob, without executing JS."""
+        callee = call.get("callee")
+        arguments = call.get("arguments")
+        if (
+            not isinstance(callee, dict) or callee.get("type") != "Identifier"
+            or not isinstance(arguments, list) or not arguments
+            or any(not isinstance(arg, dict) or arg.get("type") == "SpreadElement" for arg in arguments)
+            or call.get("optional")
+        ):
+            return None
+        name = callee.get("name")
+        binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+        if (
+            binding is None or binding.kind not in {"const", "let", "var"}
+            or id(binding) in resolving
+            or not self._binding_is_stable_at_frame(binding, callee, scope, frame)
+        ):
+            return None
+        capture = binding.init
+        if not isinstance(capture, dict) or capture.get("type") != "CallExpression" or capture.get("optional"):
+            return None
+        capture_callee = capture.get("callee")
+        capture_arguments = capture.get("arguments")
+        if (
+            not isinstance(capture_callee, dict) or capture_callee.get("type") != "MemberExpression"
+            or self._resolved_member_name(capture_callee, binding.scope) != "bind"
+            or not isinstance(capture_arguments, list) or len(capture_arguments) != 1
+            or not isinstance(capture_arguments[0], dict)
+            or not self._resolve_raw_atob_object(
+                capture_arguments[0], binding.scope, frame, depth=depth + 1, resolving=set(),
+            )
+        ):
+            return None
+        captured = self._resolve_captured_atob_method(
+            capture_callee.get("object"), binding.scope, frame,
+            depth=depth + 1, budget=budget, resolving=resolving,
+        )
+        if (
+            captured is None or captured.method != "bind" or not captured.requires_callable_receiver
+            or self._callable_method_state_at(
+                "bind", capture_callee, binding.scope, frame, target_mode="prototype", depth=depth + 1,
+            ) != "native"
+            or self._atob_receiver_state(arguments[0], scope, frame, depth=depth + 1) != "valid"
+        ):
+            return None
+        return [*arguments[1:], *supplied_arguments], capture_arguments[0], frame
 
     def _resolve_atob_effective_call(
         self,
@@ -24073,7 +27135,10 @@ class _StaticStringAnalyzer:
             if not isinstance(name, str):
                 return None
             binding = self._lookup_binding(name, scope)
+            if self._atob_identifier_may_be_eval_shadowed(callable_node, scope, frame, binding):
+                return None
             if binding is not None:
+                self._record_atob_candidate_cell_read(binding, callable_node, scope, frame)
                 if binding.kind == "parameter":
                     projection = self._parameter_projection(binding, frame)
                     if projection is None:
@@ -24136,6 +27201,12 @@ class _StaticStringAnalyzer:
                     self.static_atob_origin_ambiguous = True
                 return None
         if node_type == "CallExpression":
+            bound_bind_result = self._resolve_bound_native_bind_result(
+                callable_node, supplied_arguments, scope, frame,
+                depth=depth + 1, budget=budget, resolving=resolving,
+            )
+            if bound_bind_result is not None:
+                return bound_bind_result
             captured_method = self._resolve_captured_method_callable(
                 callable_node,
                 supplied_arguments,
@@ -24703,7 +27774,8 @@ def _authenticated_ast_semantic_digest(
             digest.update(encoded)
         elif type(current) is int:
             digest.update(f"I{current};".encode("ascii"))
-        elif type(current) is float and math.isfinite(current):
+        elif type(current) is float and not math.isnan(current):
+            # repr is "inf"/"-inf" for the value of a number literal such as `1e999`.
             digest.update(f"F{repr(current)};".encode("ascii"))
         else:
             return _AuthorityFingerprint("", work, "invalid_structure")
@@ -24950,7 +28022,8 @@ def _authenticated_reparse_fast_fingerprint_impl(
             reason = charge(1 + len(current), 16 + 12 * len(current))
         elif type(current) is int:
             reason = charge(1, 16 + max(1, (abs(current).bit_length() + 7) // 8))
-        elif type(current) is float and math.isfinite(current):
+        elif type(current) is float and not math.isnan(current):
+            # +/-Infinity: the value of a number literal such as `1e999` (see `persistent_id`).
             reason = charge(1, 16)
         else:
             return _FastGraphFingerprint("", work, encoded_upper_bound, "invalid_structure")
@@ -25054,10 +28127,22 @@ def _authenticated_reparse_fast_inputs_match(
     expected_fingerprint: _FastGraphFingerprint,
     source_digest: str,
     source_byte_length: int,
+    grant: _GrantState | None = None,
 ) -> bool:
     if context.source_content != source:
         return False
-    post_fingerprint = _authenticated_reparse_validated_stream_fingerprint(raw_ast)
+    post_fingerprint = (
+        grant.memoized(
+            (
+                "validated_stream_fingerprint",
+                _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_WORK,
+                _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_BYTES,
+            ),
+            lambda: _authenticated_reparse_validated_stream_fingerprint(raw_ast),
+        )
+        if grant is not None and grant.graph is raw_ast
+        else _authenticated_reparse_validated_stream_fingerprint(raw_ast)
+    )
     if (
         post_fingerprint.reason is not None
         or post_fingerprint.digest != expected_fingerprint.digest
@@ -25141,6 +28226,7 @@ def _clear_authenticated_reparse_cache(
     for owner in (context, ir):
         owner.__dict__.pop(_AUTHENTICATED_REPARSE_CACHE_ATTRIBUTE, None)
         owner.__dict__.pop(_AUTHENTICATED_REPARSE_PROJECTION_CACHE_ATTRIBUTE, None)
+    context.__dict__.pop(_SEALED_BINDING_CACHE_ATTRIBUTE, None)
 
 
 def _authenticated_reparse_inputs_match(
@@ -25606,7 +28692,7 @@ def _static_source_binding_reason(
     if not isinstance(coordinates, dict) or coordinate_space is None:
         return "coordinate_length_mismatch"
     codepoint_length = len(source)
-    utf16_length = len(source.encode("utf-16-le")) // 2
+    utf16_length = len(source.encode("utf-16-le", "surrogatepass")) // 2
     coordinate_length = utf16_length if coordinate_space == "utf16_code_unit" else codepoint_length
     if (
         coordinates.get("unicode_code_point_length") != codepoint_length
@@ -25790,6 +28876,201 @@ def _static_source_binding_reason(
     )
 
 
+# Binding failures that only mean "the heavy authenticated-reparse proof ran out of budget". They
+# say nothing about whether the AST belongs to the source; every other reason is a real mismatch.
+_SOURCE_BINDING_BUDGET_REASONS = frozenset(
+    {
+        "ast_work_cap",
+        "ast_node_cap",
+        "authenticated_reparse_source_cap",
+        "authenticated_reparse_graph_work_cap",
+    }
+)
+
+
+def _parser_sealed_coordinate_space(
+    raw_ast: dict[str, Any],
+    *,
+    ir: IntermediateRepresentation,
+    context: AnalysisContext | None,
+    source_digest: str | None,
+) -> str | None:
+    """Return the AST coordinate space when the parser's own source seal binds it to the input.
+
+    O(1) apart from the source digest that ``public_static_analysis`` already computed: the Program
+    AST is the IR's own AST, it carries the parser-written coordinate metadata (consistent with the
+    current source's code-point and UTF-16 lengths) and the parser-written SHA-256 of exactly this
+    source (UTF-8, surrogatepass). This is the same seal ``ChunkAnalyzer._authenticated_ast`` uses.
+    It authenticates the AST/source pairing but not the advanced static facts, which therefore stay
+    unavailable (degraded analysis). Any missing or mismatched element returns None.
+    """
+    if (
+        context is None
+        or ir.raw_ast is not raw_ast
+        or raw_ast.get("type") != "Program"
+        or context.file_hash != ir.file_hash
+        or not isinstance(context.source_content, str)
+        or source_digest is None
+    ):
+        return None
+    sealed_digest = raw_ast.get(AST_SOURCE_SHA256_METADATA_KEY)
+    if (
+        not isinstance(sealed_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", sealed_digest) is None
+        or sealed_digest != source_digest
+    ):
+        return None
+    coordinate_space = authoritative_ast_source_coordinate_space(raw_ast)
+    coordinates = raw_ast.get(AST_SOURCE_COORDINATE_METADATA_KEY)
+    if coordinate_space is None or not isinstance(coordinates, dict):
+        return None
+    source = context.source_content
+    if (
+        coordinates.get("unicode_code_point_length") != len(source)
+        or coordinates.get("utf16_code_unit_length")
+        != len(source.encode("utf-16-le", errors="surrogatepass")) // 2
+    ):
+        return None
+    return coordinate_space
+
+
+_SEALED_BINDING_CACHE_ATTRIBUTE = "_public_static_sealed_binding_cache"
+
+
+def _sealed_binding_cache_key(
+    raw_ast: dict[str, Any],
+    *,
+    ir: IntermediateRepresentation,
+    context: AnalysisContext,
+    source_digest: str,
+) -> tuple[object, ...]:
+    """O(1) identity of a sealed-degraded binding (identities, both parser seals, budgets)."""
+    coordinates = raw_ast.get(AST_SOURCE_COORDINATE_METADATA_KEY)
+    coordinate_items = (
+        tuple(
+            sorted(
+                (str(key), tuple(value) if isinstance(value, list) else value)
+                for key, value in coordinates.items()
+            )
+        )
+        if isinstance(coordinates, dict)
+        else None
+    )
+    return (
+        id(raw_ast),
+        id(ir),
+        ir.file_url,
+        ir.file_hash,
+        ir.partial,
+        context.file_hash,
+        source_digest,
+        raw_ast.get(AST_SOURCE_SHA256_METADATA_KEY),
+        raw_ast.get(AST_STRUCTURAL_SHA256_METADATA_KEY),
+        coordinate_items,
+        _MAX_STATIC_AST_NODES,
+        _MAX_STATIC_AUTHORITY_WORK,
+        _MAX_AUTHENTICATED_REPARSE_SOURCE_BYTES,
+        _MAX_AUTHENTICATED_REPARSE_GRAPH_WORK,
+        _MAX_SEALED_STRUCTURE_WORK,
+        id(parse_js),
+    )
+
+
+def _sealed_binding_cache_hit(
+    raw_ast: dict[str, Any],
+    *,
+    ir: IntermediateRepresentation,
+    context: AnalysisContext,
+    source_digest: str,
+    grant: _GrantState | None = None,
+) -> PublicStaticAnalysis | None:
+    """Reuse a sealed-degraded analysis without repeating the capped authority walks.
+
+    The degraded result holds no AST-derived facts; the binding claim is re-checked against the
+    parser seal (O(1)) on every reuse. Any change of the AST/IR object, file hashes, partial flag,
+    source text, either seal, coordinate metadata or a budget constant recomputes the analysis.
+    AST content is revalidated exactly like the normal cache's fast hit: when the first computation
+    had a complete fast graph fingerprint, the current stream fingerprint must equal it (an in-place
+    AST edit then recomputes, and the structural-seal check rejects it). A capped fast fingerprint
+    carries no digest; unlike the normal cache, the reuse then does not recompute the full
+    structural digest per call (the first computation verified the structure once).
+    """
+    cached = context.__dict__.get(_SEALED_BINDING_CACHE_ATTRIBUTE)
+    if not (isinstance(cached, tuple) and len(cached) == 3):
+        return None
+    cached_key, analysis, fast_fingerprint = cached
+    if (
+        not isinstance(analysis, PublicStaticAnalysis)
+        or not analysis._sealed_binding
+        or not isinstance(fast_fingerprint, _FastGraphFingerprint)
+        or cached_key
+        != _sealed_binding_cache_key(raw_ast, ir=ir, context=context, source_digest=source_digest)
+        or _parser_sealed_coordinate_space(
+            raw_ast, ir=ir, context=context, source_digest=source_digest,
+        )
+        is None
+    ):
+        return None
+    if fast_fingerprint.reason is None:
+        current = (
+            grant.memoized(
+                (
+                    "validated_stream_fingerprint",
+                    _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_WORK,
+                    _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_BYTES,
+                ),
+                lambda: _authenticated_reparse_validated_stream_fingerprint(raw_ast),
+            )
+            if grant is not None and grant.graph is raw_ast
+            else _authenticated_reparse_validated_stream_fingerprint(raw_ast)
+        )
+        if (
+            current.reason is not None
+            or current.digest != fast_fingerprint.digest
+            or current.encoded_bytes != fast_fingerprint.encoded_bytes
+        ):
+            return None
+    return analysis
+
+
+def _sealed_structure_verified(
+    raw_ast: dict[str, Any],
+    *,
+    fingerprint: _AuthorityFingerprint | None,
+) -> bool | None:
+    """Compare the AST with the parser's structural seal (detects post-parse AST mutation).
+
+    Reuses a completed authority fingerprint; otherwise one linear digest under
+    ``_MAX_SEALED_STRUCTURE_WORK``. True = unchanged since parsing, False = mutated or no valid
+    seal (never bound), None = larger than the verification budget (source seal only).
+    """
+    sealed_structure = raw_ast.get(AST_STRUCTURAL_SHA256_METADATA_KEY)
+    if sealed_structure is not None and (
+        not isinstance(sealed_structure, str)
+        or re.fullmatch(r"[0-9a-f]{64}", sealed_structure) is None
+    ):
+        return False
+    if fingerprint is not None and fingerprint.reason is None:
+        # A complete digest within the parser's own budget: the parser must have sealed it.
+        return sealed_structure is not None and fingerprint.digest == sealed_structure
+    if sealed_structure is None:
+        # The parser omits the structural seal only when its digest budget is exceeded. That is
+        # the expected state of a large AST (unverifiable); on a smaller AST a missing seal means
+        # it was stripped (never bound).
+        if (
+            fingerprint is not None
+            and fingerprint.reason == "ast_work_cap"
+            and _MAX_STATIC_AUTHORITY_WORK >= MAX_AST_STRUCTURAL_DIGEST_WORK
+        ):
+            return None
+        probe = canonical_ast_structural_digest(raw_ast, max_work=MAX_AST_STRUCTURAL_DIGEST_WORK)
+        return None if probe.reason == "work_cap" else False
+    structural = canonical_ast_structural_digest(raw_ast, max_work=_MAX_SEALED_STRUCTURE_WORK)
+    if structural.reason == "work_cap":
+        return None
+    return structural.reason is None and structural.sha256 == sealed_structure
+
+
 def _static_full_authority_reason(
     ir: IntermediateRepresentation,
     raw_ast: dict[str, Any],
@@ -25837,8 +29118,10 @@ def _public_static_analysis_without_advanced_facts(
     source_binding_valid: bool,
     source_offsets_are_utf16: bool = False,
     degraded_atob_candidates: tuple[StaticAtobCandidate, ...] = (),
+    sealed_binding: bool = False,
 ) -> PublicStaticAnalysis:
     return PublicStaticAnalysis(
+        _sealed_binding=sealed_binding,
         source_binding_valid=source_binding_valid,
         authority_valid=False,
         candidates=(),
@@ -25903,6 +29186,7 @@ def _validated_public_static_analysis_fast_cache_hit(
     source: str,
     source_fingerprint: str,
     source_byte_length: int,
+    grant: _GrantState | None = None,
 ) -> PublicStaticAnalysis | None:
     cached = context.__dict__.get("_public_static_analysis_cache")
     if not (isinstance(cached, tuple) and len(cached) == 2):
@@ -25911,7 +29195,7 @@ def _validated_public_static_analysis_fast_cache_hit(
     if (
         not isinstance(analysis, PublicStaticAnalysis)
         or not isinstance(cached_key, tuple)
-        or len(cached_key) != 13
+        or len(cached_key) != 15
         or cached_key[:4]
         != (
             id(raw_ast),
@@ -25928,7 +29212,9 @@ def _validated_public_static_analysis_fast_cache_hit(
             _MAX_STATIC_ATOB_TRACE_WORK,
             _MAX_STATIC_ATOB_DEGRADED_REPLAY_WORK,
             _MAX_STATIC_ATOB_DEGRADED_REPLAY_TOTAL_WORK,
+            _MAX_STATIC_ATOB_VECTOR_OWNERSHIP_WORK,
             id(parse_js),
+            EVAL_PROJECTION_CONTRACT_VERSION,
         )
     ):
         return None
@@ -25973,9 +29259,38 @@ def _validated_public_static_analysis_fast_cache_hit(
         expected_fingerprint=expected_fingerprint,
         source_digest=source_fingerprint,
         source_byte_length=source_byte_length,
+        grant=grant,
     ):
         return None
+    if analysis._eval_projection_snapshot is not None and _registered_eval_snapshot(
+        analysis, ir, context,
+    ) is None:
+        return None
     return analysis
+
+
+def _observe_public_cache_inventory(context: AnalysisContext | None) -> None:
+    # Observe only an actual native context's backing dictionary. Optional
+    # bookkeeping must not invoke custom cache protocols or change outcomes.
+    if type(context) is not AnalysisContext:
+        return
+    try:
+        backing = object.__getattribute__(context, "__dict__")
+        if type(backing) is dict:
+            record_counter_observation(
+                "public_static_analysis.context_inventory",
+                entries=int("_public_static_analysis_cache" in backing),
+            )
+    except BaseException:
+        pass
+
+
+def _fast_snapshot_availability(
+    raw_ast: dict[str, Any],
+) -> tuple[_FastGraphFingerprint, bool]:
+    """The fast graph fingerprint and whether its detached snapshot was built (no snapshot kept)."""
+    fingerprint, snapshot = _authenticated_reparse_fast_snapshot(raw_ast)
+    return fingerprint, snapshot is not None
 
 
 def public_static_analysis(
@@ -25983,6 +29298,7 @@ def public_static_analysis(
     context: AnalysisContext | None = None,
 ) -> PublicStaticAnalysis:
     """Return bounded static-string facts, cached per AST/context for detector parity."""
+    _observe_public_cache_inventory(context)
     raw_ast = ir.raw_ast or {}
     source = context.source_content if context is not None else None
     source_payload = source.encode("utf-8", errors="surrogatepass") if source is not None else None
@@ -25998,6 +29314,7 @@ def public_static_analysis(
         else nullcontext()
     )
     with authority_lock:
+        grant = _GrantState(raw_ast, context)
         if (
             context is not None
             and source is not None
@@ -26011,15 +29328,38 @@ def public_static_analysis(
                 source=source,
                 source_fingerprint=source_fingerprint,
                 source_byte_length=source_byte_length,
+                grant=grant,
             )
             if cached_analysis is not None:
+                record_counter_observation(
+                    "public_static_analysis.cache", hits=1, misses=0, bypasses=0, reuses=1,
+                )
                 return cached_analysis
+            sealed_analysis = _sealed_binding_cache_hit(
+                raw_ast,
+                ir=ir,
+                context=context,
+                source_digest=source_fingerprint,
+                grant=grant,
+            )
+            if sealed_analysis is not None:
+                record_counter_observation(
+                    "public_static_analysis.cache", hits=1, misses=0, bypasses=0, reuses=1,
+                )
+                return sealed_analysis
         hints = _authenticated_reparse_hints(raw_ast, context) if context is not None else ()
         if context is not None:
-            fast_fingerprint, fast_snapshot = _authenticated_reparse_fast_snapshot(raw_ast)
+            fast_fingerprint, fast_snapshot_available = grant.memoized(
+                (
+                    "fast_snapshot",
+                    _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_WORK,
+                    _MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_BYTES,
+                ),
+                lambda: _fast_snapshot_availability(raw_ast),
+            )
         else:
             fast_fingerprint = _FastGraphFingerprint("", 0, 0, "invalid_structure")
-            fast_snapshot = None
+            fast_snapshot_available = False
         fast_key = (
             _authenticated_reparse_fast_key(
                 raw_ast,
@@ -26036,12 +29376,15 @@ def public_static_analysis(
             else None
         )
         fast_lookup_available = (
-            fast_key is not None and fast_fingerprint.reason is None and fast_snapshot is not None
+            fast_key is not None and fast_fingerprint.reason is None and fast_snapshot_available
         )
         authority_cache_key: object = ("fast", fast_key) if fast_lookup_available else None
         fingerprint: _AuthorityFingerprint | None = None
         if not fast_lookup_available:
-            fingerprint = _static_atob_cache_fingerprint(raw_ast)
+            fingerprint = grant.memoized(
+                ("atob_fingerprint", _MAX_STATIC_AUTHORITY_WORK),
+                lambda: _static_atob_cache_fingerprint(raw_ast),
+            )
             authority_cache_key = (
                 "full",
                 fingerprint.digest,
@@ -26062,20 +29405,25 @@ def public_static_analysis(
             _MAX_STATIC_ATOB_TRACE_WORK,
             _MAX_STATIC_ATOB_DEGRADED_REPLAY_WORK,
             _MAX_STATIC_ATOB_DEGRADED_REPLAY_TOTAL_WORK,
+            _MAX_STATIC_ATOB_VECTOR_OWNERSHIP_WORK,
             id(parse_js),
+            EVAL_PROJECTION_CONTRACT_VERSION,
         )
         if context is not None:
             cached = context.__dict__.get("_public_static_analysis_cache")
             if isinstance(cached, tuple) and len(cached) == 2:
                 cached_key, analysis = cached
-                if cached_key == cache_key and isinstance(analysis, PublicStaticAnalysis):
+                if cached_key == cache_key and isinstance(analysis, PublicStaticAnalysis) and (
+                    analysis._eval_projection_snapshot is None
+                    or _registered_eval_snapshot(analysis, ir, context) is not None
+                ):
                     if (
                         not fast_lookup_available
                         or fast_key is None
                         or source is None
                         or source_fingerprint is None
                         or source_byte_length is None
-                        or fast_snapshot is None
+                        or not fast_snapshot_available
                         or _authenticated_reparse_fast_inputs_match(
                             raw_ast,
                             context,
@@ -26085,18 +29433,26 @@ def public_static_analysis(
                             expected_fingerprint=fast_fingerprint,
                             source_digest=source_fingerprint,
                             source_byte_length=source_byte_length,
+                            grant=grant,
                         )
                     ):
+                        record_counter_observation(
+                            "public_static_analysis.cache", hits=1, misses=0, bypasses=0, reuses=1,
+                        )
                         return analysis
                     _clear_authenticated_reparse_cache(context, ir)
 
+        record_counter_observation(
+            "public_static_analysis.cache", hits=0, misses=int(context is not None),
+            bypasses=int(context is None), reuses=0,
+        )
         fast_hit = False
         source_binding_reason: str | None
         if context is not None and fast_lookup_available and fast_key is not None:
             assert source is not None
             assert source_fingerprint is not None
             assert source_byte_length is not None
-            assert fast_snapshot is not None
+            assert fast_snapshot_available
             fast_hit, source_binding_reason = _authenticated_reparse_fast_cached_reason(
                 context,
                 ir,
@@ -26111,11 +29467,15 @@ def public_static_analysis(
                 expected_fingerprint=fast_fingerprint,
                 source_digest=source_fingerprint,
                 source_byte_length=source_byte_length,
+                grant=grant,
             ):
                 _clear_authenticated_reparse_cache(context, ir)
                 source_binding_reason = "authenticated_reparse_input_changed"
         if not fast_hit:
-            fingerprint = fingerprint or _static_atob_cache_fingerprint(raw_ast)
+            fingerprint = fingerprint or grant.memoized(
+                ("atob_fingerprint", _MAX_STATIC_AUTHORITY_WORK),
+                lambda: _static_atob_cache_fingerprint(raw_ast),
+            )
             if fast_key is None and context is not None:
                 source_binding_reason = "authenticated_reparse_input_changed"
             else:
@@ -26136,21 +29496,56 @@ def public_static_analysis(
             "authenticated_reparse_source_cap": (_MAX_AUTHENTICATED_REPARSE_SOURCE_BYTES),
             "authenticated_reparse_graph_work_cap": (_MAX_AUTHENTICATED_REPARSE_GRAPH_WORK),
         }.get(source_binding_reason)
+        # A budget exhaustion of the heavy authenticated-reparse proof is not evidence that the AST
+        # is foreign to the source (00_WORKPLAN 2.1 P4 "never erase"). When the parser's own seal
+        # binds this AST to this exact source, keep the binding and drop only the advanced facts,
+        # like the partial-authority branch below; consumers keep surfacing every site.
+        sealed_coordinate_space = (
+            _parser_sealed_coordinate_space(
+                raw_ast,
+                ir=ir,
+                context=context,
+                source_digest=source_fingerprint,
+            )
+            if source_binding_reason in _SOURCE_BINDING_BUDGET_REASONS
+            else None
+        )
+        structure_verified: bool | None = None
+        if sealed_coordinate_space is not None:
+            structure_verified = _sealed_structure_verified(raw_ast, fingerprint=fingerprint)
+            if structure_verified is False:
+                # The AST no longer matches what the parser sealed: genuinely unbound.
+                sealed_coordinate_space = None
         _record_public_incomplete(
             context,
             phase="static_atob_authority",
             reason=source_binding_reason,
             limit=source_binding_limit,
+            coverage_preserved=sealed_coordinate_space is not None,
+            structure_verified=(
+                structure_verified is True if sealed_coordinate_space is not None else None
+            ),
         )
-        invalid = _public_static_analysis_without_advanced_facts(
-            source_binding_valid=False,
+        binding_result = _public_static_analysis_without_advanced_facts(
+            source_binding_valid=sealed_coordinate_space is not None,
+            source_offsets_are_utf16=sealed_coordinate_space == "utf16_code_unit",
+            sealed_binding=sealed_coordinate_space is not None,
         )
         if context is not None:
             context.__dict__["_public_static_analysis_cache"] = (
                 cache_key,
-                invalid,
+                binding_result,
             )
-        return invalid
+            if sealed_coordinate_space is not None and source_fingerprint is not None:
+                context.__dict__[_SEALED_BINDING_CACHE_ATTRIBUTE] = (
+                    _sealed_binding_cache_key(
+                        raw_ast, ir=ir, context=context, source_digest=source_fingerprint,
+                    ),
+                    binding_result,
+                    fast_fingerprint,
+                )
+            _observe_public_cache_inventory(context)
+        return binding_result
 
     source_offsets_are_utf16 = (
         authoritative_ast_source_coordinate_space(raw_ast) == "utf16_code_unit"
@@ -26172,26 +29567,85 @@ def public_static_analysis(
                 cache_key,
                 degraded,
             )
+            _observe_public_cache_inventory(context)
         return degraded
 
-    analyzer = _StaticStringAnalyzer(raw_ast, context, ir.file_hash) if raw_ast else None
-    if analyzer is None:
-        candidates: tuple[StaticStringCandidate, ...] = ()
-        atob_candidates: tuple[StaticAtobCandidate, ...] = ()
-    else:
-        candidates, atob_candidates = analyzer.analyze()
-        if _static_analyzer_incomplete(analyzer):
-            degraded = _public_static_analysis_without_advanced_facts(
-                source_binding_valid=True,
-                source_offsets_are_utf16=source_offsets_are_utf16,
-                degraded_atob_candidates=analyzer.degraded_atob_candidates,
+    # Only the neutral producer output may cross workers. Both current-source
+    # authority gates above, public matching below and all rule grants stay native.
+    effect_degraded_atob_candidates: tuple[StaticAtobCandidate, ...] = ()
+    eval_projection_snapshot: EvalProjectionSnapshot | None = None
+    vector_ownership_proofs: tuple[StaticAtobVectorOwnershipProof, ...] = ()
+    with static_facts_session(ir, context, hints) as fact_session:
+        facts = fact_session.facts if fact_session is not None else None
+        if facts is not None and (
+            any("atob" in key[2] for key in facts.eval_source_literal_keys)
+            or facts.atob_candidates and source is not None
+            and any(method in source for method in ("fill", "push", "shift"))
+        ):
+            # Persisted neutral facts cannot carry live caller/global proof or
+            # region identities. Rebuild only sources the nested adapter admits.
+            facts = None
+        if facts is None:
+            analyzer = _StaticStringAnalyzer(raw_ast, context, ir.file_hash) if raw_ast else None
+            if analyzer is None:
+                candidates: tuple[StaticStringCandidate, ...] = ()
+                atob_candidates: tuple[StaticAtobCandidate, ...] = ()
+            else:
+                try:
+                    candidates, atob_candidates = analyzer.analyze()
+                finally:
+                    record_counter_observation(
+                        "public_static_analysis.ast_nodes", work=analyzer.node_count,
+                        limit=_MAX_STATIC_AST_NODES, exhausted=int(analyzer.ast_node_cap_hit),
+                    )
+                if _static_analyzer_incomplete(analyzer):
+                    degraded = _public_static_analysis_without_advanced_facts(
+                        source_binding_valid=True,
+                        source_offsets_are_utf16=source_offsets_are_utf16,
+                        degraded_atob_candidates=analyzer.degraded_atob_candidates,
+                    )
+                    if context is not None:
+                        context.__dict__["_public_static_analysis_cache"] = (cache_key, degraded)
+                        _observe_public_cache_inventory(context)
+                    return degraded
+                eval_projection_snapshot = analyzer._collect_eval_projection_snapshot(cache_key)
+                effect_degraded_atob_candidates = tuple(analyzer.effect_uncertain_atob_candidates)
+                if not analyzer.vector_ownership_work_exhausted:
+                    vector_ownership_proofs = tuple(analyzer.vector_ownership_proofs)
+            facts = StaticAnalysisFacts(
+                candidates=tuple(candidates),
+                atob_candidates=tuple(atob_candidates),
+                blocked_atob_expression_ranges=(
+                    tuple(sorted(analyzer.blocked_atob_expression_ranges)) if analyzer is not None else ()
+                ),
+                no_normal_completion_expression_ranges=(
+                    tuple(sorted(analyzer.no_normal_completion_expression_ranges))
+                    if analyzer is not None else ()
+                ),
+                no_normal_completion_barriers=(
+                    tuple(sorted(analyzer.no_normal_completion_barriers, key=lambda barrier: (
+                        barrier.expression_range, barrier.phase,
+                        barrier.argument_index if barrier.argument_index is not None else -1,
+                        barrier.barrier_range or (-1, -1),
+                        barrier.native_receiver_rejected,
+                    ))) if analyzer is not None else ()
+                ),
+                caller_neutral_eval_expression_ranges=(
+                    tuple(sorted(analyzer.caller_neutral_eval_expression_ranges))
+                    if analyzer is not None else ()
+                ),
+                eval_source_literal_keys=(
+                    frozenset(analyzer.eval_source_literal_keys) if analyzer is not None else frozenset()
+                ),
+                source_offsets_are_utf16=analyzer.source_offsets_are_utf16 if analyzer is not None else False,
             )
-            if context is not None:
-                context.__dict__["_public_static_analysis_cache"] = (
-                    cache_key,
-                    degraded,
-                )
-            return degraded
+            if fact_session is not None and analyzer is not None and not (
+                analyzer.concat_provenance_cap_hit or analyzer.static_atob_projection_ambiguous
+                or analyzer.atob_call_graph_work_limit_hit or analyzer.direct_eval_incomplete_reasons
+                or analyzer.effect_uncertain_atob_candidates
+            ):
+                fact_session.publish(facts)
+    candidates, atob_candidates = facts.candidates, facts.atob_candidates
     exact_ranges: list[tuple[int, int]] = []
     suppressed_keys: set[_LiteralKey] = set()
     composed_direct_keys: set[_LiteralKey] = set()
@@ -26229,55 +29683,208 @@ def public_static_analysis(
         authority_valid=True,
         candidates=tuple(candidates),
         atob_candidates=tuple(atob_candidates),
-        _degraded_atob_candidates=(),
-        blocked_atob_expression_ranges=(
-            tuple(sorted(analyzer.blocked_atob_expression_ranges)) if analyzer is not None else ()
-        ),
+        _degraded_atob_candidates=effect_degraded_atob_candidates,
+        blocked_atob_expression_ranges=facts.blocked_atob_expression_ranges,
         _uncertain_atob_expression_ranges=(),
-        _no_normal_completion_expression_ranges=(
-            tuple(sorted(analyzer.no_normal_completion_expression_ranges))
-            if analyzer is not None
-            else ()
-        ),
-        _no_normal_completion_barriers=(
-            tuple(
-                sorted(
-                    analyzer.no_normal_completion_barriers,
-                    key=lambda barrier: (
-                        barrier.expression_range,
-                        barrier.phase,
-                        barrier.argument_index if barrier.argument_index is not None else -1,
-                        barrier.barrier_range or (-1, -1),
-                    ),
-                )
-            )
-            if analyzer is not None
-            else ()
-        ),
+        _no_normal_completion_expression_ranges=facts.no_normal_completion_expression_ranges,
+        _no_normal_completion_barriers=facts.no_normal_completion_barriers,
         exact_public_expression_ranges=tuple(sorted(set(exact_ranges))),
-        caller_neutral_eval_expression_ranges=(
-            tuple(sorted(analyzer.caller_neutral_eval_expression_ranges))
-            if analyzer is not None
-            else ()
-        ),
+        caller_neutral_eval_expression_ranges=facts.caller_neutral_eval_expression_ranges,
         suppressed_literal_keys=frozenset(suppressed_keys),
         composed_direct_literal_keys=frozenset(composed_direct_keys),
-        eval_source_literal_keys=frozenset(analyzer.eval_source_literal_keys)
-        if analyzer is not None
-        else frozenset(),
+        eval_source_literal_keys=facts.eval_source_literal_keys,
         contextual_literal_matches=tuple(contextual),
-        source_offsets_are_utf16=(
-            analyzer.source_offsets_are_utf16 if analyzer is not None else False
-        ),
+        source_offsets_are_utf16=facts.source_offsets_are_utf16,
+        _eval_projection_snapshot=eval_projection_snapshot,
     )
     if context is not None:
         context.__dict__["_public_static_analysis_cache"] = (cache_key, analysis)
+        _register_eval_snapshot(context, analysis, eval_projection_snapshot)
+        if vector_ownership_proofs and source is not None:
+            # At most the bounded candidate inventory is indexed once. Each
+            # proof retains its candidate strongly; lookups need no list scans.
+            candidates_by_identity = {id(candidate): candidate for candidate in analysis.atob_candidates}
+            proofs_by_candidate = MappingProxyType({
+                id(proof.candidate): proof for proof in vector_ownership_proofs
+                if candidates_by_identity.get(id(proof.candidate)) is proof.candidate
+            })
+            context.__dict__["_static_atob_vector_registration"] = _StaticAtobVectorRegistration(
+                context, source, raw_ast, ir.file_hash, cache_key, analysis, proofs_by_candidate,
+            )
+        else:
+            context.__dict__.pop("_static_atob_vector_registration", None)
+        _observe_public_cache_inventory(context)
     return analysis
+
+
+def static_atob_vector_ownership_proof(
+    ir: IntermediateRepresentation,
+    context: AnalysisContext,
+    candidate: StaticAtobCandidate,
+) -> StaticAtobVectorOwnershipProof | None:
+    """Return only the live trace registered on this authenticated analysis."""
+    if type(context) is not AnalysisContext or type(candidate) is not StaticAtobCandidate:
+        return None
+    analysis = public_static_analysis(ir, context)
+    registration = context.__dict__.get("_static_atob_vector_registration")
+    cache = context.__dict__.get("_public_static_analysis_cache")
+    if (
+        type(registration) is not _StaticAtobVectorRegistration
+        or registration.context is not context or registration.source is not context.source_content
+        or registration.raw_ast is not ir.raw_ast or registration.file_hash != ir.file_hash
+        or context.file_hash != ir.file_hash or registration.analysis is not analysis
+        or type(cache) is not tuple or len(cache) != 2 or cache[1] is not analysis
+        or cache[0] != registration.cache_key or not analysis.authority_valid
+    ):
+        return None
+    proof = registration.proofs_by_candidate.get(id(candidate))
+    return proof if proof is not None and proof.candidate is candidate else None
+
+
+def qualified_static_atob_projections(
+    ir: IntermediateRepresentation,
+    context: AnalysisContext,
+) -> tuple[StaticAtobCandidate | EvalAtobProjectionV1, ...]:
+    """Return outer and qualified nested facts after current-source revalidation."""
+    analysis = public_static_analysis(ir, context)
+    snapshot = _registered_eval_snapshot(analysis, ir, context)
+    return (*analysis.atob_candidates, *(snapshot.projections if snapshot is not None else ()))
+
+
+_FLAT_DIGEST_MAX_DEPTH = 4
+
+
+def _flat_scalar_encoding(value: object, chunks: list[bytes]) -> int | None:
+    """Encode an exact str/int/bool/None like ``canonical_ast_structural_digest``; else None."""
+    value_type = type(value)
+    if value_type is str and isinstance(value, str):
+        encoded = value.encode("utf-8", errors="surrogatepass")
+        chunks.append(b"S%d:" % len(encoded))
+        chunks.append(encoded)
+        return 1 + len(encoded) // 64
+    if value_type is int:
+        representation = repr(value)
+        chunks.append(b"Z" + representation.encode("ascii") + b";")
+        return 1 + len(representation) // 64
+    if value_type is bool:
+        chunks.append(b"B1;" if value else b"B0;")
+        return 1
+    if value is None:
+        chunks.append(b"N;")
+        return 1
+    return None
+
+
+def _flat_payload_encoding(
+    value: object,
+    chunks: list[bytes],
+    identities: set[int],
+    depth: int,
+) -> int | None:
+    """Append the ``canonical_ast_structural_digest`` byte encoding of one exact-builtin value.
+
+    Returns the work units the generic digest charges for it, or None when the generic walk must
+    handle the value itself (floats, subclasses, tuples, shared or deeper containers).
+    """
+    scalar_work = _flat_scalar_encoding(value, chunks)
+    if scalar_work is not None:
+        return scalar_work
+    if depth >= _FLAT_DIGEST_MAX_DEPTH or id(value) in identities:
+        return None
+    value_type = type(value)
+    if value_type is dict and isinstance(value, dict):
+        if not all(type(key) is str for key in value):
+            return None
+        if depth == 0 and AST_STRUCTURAL_SHA256_METADATA_KEY in value:
+            return None
+        identities.add(id(value))
+        keys = sorted(value)
+        chunks.append(b"D%d{" % len(keys))
+        work = 1
+        for key in keys:
+            encoded_key = key.encode("utf-8", errors="surrogatepass")
+            chunks.append(b"K%d:" % len(encoded_key))
+            chunks.append(encoded_key)
+            item = value[key]
+            item_work = _flat_scalar_encoding(item, chunks)
+            if item_work is None:
+                item_work = _flat_payload_encoding(item, chunks, identities, depth + 1)
+                if item_work is None:
+                    return None
+            work += 1 + len(encoded_key) // 64 + item_work
+        chunks.append(b"}")
+        return work
+    if value_type is list and isinstance(value, list):
+        identities.add(id(value))
+        chunks.append(b"L%d[" % len(value))
+        work = 1
+        for index, item in enumerate(value):
+            chunks.append(b"I%d;" % index)
+            item_work = _flat_scalar_encoding(item, chunks)
+            if item_work is None:
+                item_work = _flat_payload_encoding(item, chunks, identities, depth + 1)
+                if item_work is None:
+                    return None
+            work += item_work
+        chunks.append(b"]")
+        return work
+    return None
+
+
+def _exact_flat_structural_digest(
+    payload: dict[str, Any],
+    *,
+    max_work: int,
+) -> tuple[str, int] | None:
+    """Byte- and work-identical fast path of ``canonical_ast_structural_digest`` for IR payloads.
+
+    The generic digest's per-call setup dominates the ~10^5 tiny per-item payloads of a large IR.
+    This returns its exact ``(sha256, work)`` when the payload is a shallow tree of exact built-ins
+    within ``max_work``; otherwise None, and the caller runs the generic digest (which then yields
+    the exact cap/invalid result). An active AST count capture always takes the generic path so its
+    recording side effect is unchanged.
+    """
+    if current_ast_count_capture() is not None:
+        return None
+    chunks: list[bytes] = []
+    work = _flat_payload_encoding(payload, chunks, set(), 0)
+    if work is None or work > max_work:
+        return None
+    chunks.append(b"W%d;" % work)
+    return hashlib.sha256(b"".join(chunks)).hexdigest(), work
+
+
+def _shallow_call_argument(argument: object) -> object:
+    """Top-level identity of one call argument (type, exact range, literal value), no subtree walk."""
+    if not isinstance(argument, dict):
+        return {"python_type": type(argument).__name__}
+    node_range = argument.get("range")
+    value = argument.get("value") if argument.get("type") == "Literal" else None
+    return {
+        "type": argument.get("type"),
+        "range": (
+            list(node_range)
+            if isinstance(node_range, (list, tuple))
+            and len(node_range) == 2
+            and all(type(offset) is int for offset in node_range)
+            else None
+        ),
+        "value": value if value is None or type(value) in (str, int, bool) else repr(value),
+    }
 
 
 def _source_bound_ir_signatures(
     ir: IntermediateRepresentation,
+    *,
+    shallow_call_arguments: bool = False,
 ) -> _SourceBoundIRSignatures:
+    """Digest the detector-relevant IR fields under ``_MAX_SOURCE_BOUND_IR_WORK``.
+
+    ``shallow_call_arguments`` replaces each call's full argument-subtree digest (nested calls make
+    that super-linear on large bundles) by the arguments' top-level type/range/literal value. The view
+    always returns the items of the IR rebuilt from the bound AST, so the shallow form changes only
+    the agreement check, never the projected values.
+    """
     work = 0
     capped = False
 
@@ -26287,6 +29894,10 @@ def _source_bound_ir_signatures(
         if remaining <= 0:
             capped = True
             return None
+        flat = _exact_flat_structural_digest(payload, max_work=remaining)
+        if flat is not None:
+            work += flat[1]
+            return flat[0]
         result = canonical_ast_structural_digest(
             payload,
             max_work=remaining,
@@ -26323,6 +29934,11 @@ def _source_bound_ir_signatures(
     for call in ir.function_calls:
         arguments_digest = digest(
             {
+                "type": "IRFunctionCallArgumentShapes",
+                "arguments": [_shallow_call_argument(argument) for argument in call.arguments],
+            }
+            if shallow_call_arguments
+            else {
                 "type": "IRFunctionCallArguments",
                 "arguments": call.arguments,
             }
@@ -26414,6 +30030,11 @@ def _source_bound_ir_signatures(
     )
 
 
+def _source_bound_ir_signature_state(ir: IntermediateRepresentation) -> tuple[object, ...]:
+    """Everything ``_source_bound_ir_signatures`` reads from ``ir``: the graph its memo keys."""
+    return (ir.string_literals, ir.function_calls, ir.identifiers, ir.imports, ir.partial)
+
+
 def _empty_source_bound_ir_view() -> SourceBoundIRView:
     return SourceBoundIRView(
         direct_string_literals=(),
@@ -26436,7 +30057,44 @@ def source_bound_ir_view(
     raw_ast = ir.raw_ast
     if not analysis.source_binding_valid or not isinstance(raw_ast, dict):
         return None
-    original_signatures = _source_bound_ir_signatures(ir)
+    # A sealed binding (SHARED-01) only occurs past the authority budgets, i.e. on large bundles.
+    # Its view is computed once per context and reused by every consumer; reuse requires the same
+    # analysis object (which itself re-checks the parser seal) and the same IR containers.
+    sealed_token = _sealed_view_token(ir, raw_ast) if analysis._sealed_binding else None
+    if sealed_token is not None:
+        sealed_cached = context.__dict__.get(_SEALED_VIEW_CACHE_ATTRIBUTE)
+        if (
+            isinstance(sealed_cached, tuple)
+            and len(sealed_cached) == 3
+            and sealed_cached[0] == sealed_token
+            and sealed_cached[1] is analysis
+            and isinstance(sealed_cached[2], SourceBoundIRView)
+        ):
+            return sealed_cached[2]
+    # Large bundles exhaust the full argument-subtree digests; the shallow form is linear in the IR
+    # item count under the same budget (P4: the view must not silently empty a sealed binding).
+    shallow_key = (id(ir), id(raw_ast), ir.file_hash)
+    shallow = analysis._sealed_binding or (
+        context.__dict__.get("_source_bound_ir_shallow_signatures") == shallow_key
+    )
+    ir_grant = _GrantState(_source_bound_ir_signature_state(ir), context)
+    original_signatures = ir_grant.memoized(
+        ("source_bound_ir_signatures", shallow, _MAX_SOURCE_BOUND_IR_WORK),
+        lambda: _source_bound_ir_signatures(ir, shallow_call_arguments=shallow),
+    )
+    if (
+        not shallow
+        and original_signatures.fingerprint is None
+        and original_signatures.reason == "work_cap"
+        and ir.function_calls
+    ):
+        shallow = True
+        original_signatures = ir_grant.memoized(
+            ("source_bound_ir_signatures", True, _MAX_SOURCE_BOUND_IR_WORK),
+            lambda: _source_bound_ir_signatures(ir, shallow_call_arguments=True),
+        )
+        if original_signatures.fingerprint is not None:
+            context.__dict__["_source_bound_ir_shallow_signatures"] = shallow_key
     if original_signatures.fingerprint is None:
         if original_signatures.reason == "work_cap":
             _record_public_incomplete(
@@ -26446,7 +30104,10 @@ def source_bound_ir_view(
                 limit=_MAX_SOURCE_BOUND_IR_WORK,
                 work=original_signatures.work,
             )
-        return _empty_source_bound_ir_view()
+        empty_view = _empty_source_bound_ir_view()
+        if sealed_token is not None:
+            context.__dict__[_SEALED_VIEW_CACHE_ATTRIBUTE] = (sealed_token, analysis, empty_view)
+        return empty_view
     cached = context.__dict__.get("_source_bound_ir_view_cache")
     if (
         isinstance(cached, tuple)
@@ -26470,7 +30131,7 @@ def source_bound_ir_view(
         extract_imports=bool(ir.imports),
         build_call_graph=False,
     )
-    rebuilt_signatures = _source_bound_ir_signatures(rebuilt)
+    rebuilt_signatures = _source_bound_ir_signatures(rebuilt, shallow_call_arguments=shallow)
     if rebuilt_signatures.fingerprint is None:
         if rebuilt_signatures.reason == "work_cap":
             _record_public_incomplete(
@@ -26480,7 +30141,10 @@ def source_bound_ir_view(
                 limit=_MAX_SOURCE_BOUND_IR_WORK,
                 work=rebuilt_signatures.work,
             )
-        return _empty_source_bound_ir_view()
+        empty_view = _empty_source_bound_ir_view()
+        if sealed_token is not None:
+            context.__dict__[_SEALED_VIEW_CACHE_ATTRIBUTE] = (sealed_token, analysis, empty_view)
+        return empty_view
     original_literal_signatures = {
         signature for signature in original_signatures.string_literals if signature is not None
     }
@@ -26615,7 +30279,35 @@ def source_bound_ir_view(
         original_signatures.fingerprint,
         view,
     )
+    if sealed_token is not None:
+        context.__dict__[_SEALED_VIEW_CACHE_ATTRIBUTE] = (sealed_token, analysis, view)
     return view
+
+
+_SEALED_VIEW_CACHE_ATTRIBUTE = "_source_bound_ir_sealed_view_cache"
+
+
+def _sealed_view_token(
+    ir: IntermediateRepresentation,
+    raw_ast: dict[str, Any],
+) -> tuple[object, ...]:
+    """O(#identifier names) identity of the IR containers a sealed view was built from."""
+    return (
+        id(ir),
+        id(raw_ast),
+        ir.file_url,
+        ir.file_hash,
+        ir.partial,
+        id(ir.string_literals),
+        len(ir.string_literals),
+        id(ir.function_calls),
+        len(ir.function_calls),
+        id(ir.imports),
+        len(ir.imports),
+        id(ir.identifiers),
+        sum(len(identifiers) for identifiers in ir.identifiers.values()),
+        _MAX_SOURCE_BOUND_IR_WORK,
+    )
 
 
 def _static_atob_values_from_analysis(
@@ -26771,7 +30463,7 @@ class PublicConfigDetector(BaseRule):
             )
             for match in matches:
                 match_column = (
-                    len(candidate.value[: match.start].encode("utf-16-le")) // 2
+                    len(candidate.value[: match.start].encode("utf-16-le", "surrogatepass")) // 2
                     if analysis.source_offsets_are_utf16
                     else match.start
                 )
@@ -26820,7 +30512,7 @@ class PublicConfigDetector(BaseRule):
                 context=context,
             ):
                 match_column = (
-                    len((literal.value or "")[: match.start].encode("utf-16-le")) // 2
+                    len((literal.value or "")[: match.start].encode("utf-16-le", "surrogatepass")) // 2
                     if analysis.source_offsets_are_utf16
                     else match.start
                 )
@@ -26899,3 +30591,6 @@ class PublicConfigDetector(BaseRule):
             tags=["public-config", "client-visible", value_type],
             metadata=metadata,
         )
+
+
+register_static_fact_producer(globals())

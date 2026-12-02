@@ -861,3 +861,112 @@ def test_cap_truncation_fan_in_preserves_total_lower_bound_and_order() -> None:
 
     assert outputs[0] == outputs[1]
     assert [issue.model_dump(mode="python") for issue in inputs] == before
+
+
+def test_journal_finalization_matches_native_annotations_join_repair_and_summary(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    import bundleInspector.core.report_context as context_module
+    from bundleInspector.core.journal_report import finalize_journal_report
+    from bundleInspector.storage.analysis_finding_journal import (
+        AnalysisFindingJournal,
+        JournalFindings,
+    )
+    from bundleInspector.storage.models import (
+        Cluster,
+        Correlation,
+        EdgeType,
+        FindingSourceProtectionInterval,
+        JSAsset,
+    )
+
+    vendor, entropy, confirmed = _vendor_secret(), _contextless_entropy(), _contextless_entropy(confirmed=True)
+    download = Finding(
+        id="download", rule_id="endpoint", category=Category.ENDPOINT,
+        severity=Severity.MEDIUM, confidence=Confidence.HIGH, title="Download",
+        evidence=Evidence(file_url="https://app.example/app.js", file_hash="c" * 64, line=2,
+                          snippet='fetch("/fileDownload?fileName=private.pdf")'),
+        extracted_value="/fileDownload?fileName=private.pdf", value_type="api_endpoint",
+        source_protection_intervals=(FindingSourceProtectionInterval(
+            file_hash="c" * 64, codepoint_start=1, codepoint_end=4,
+        ),),
+    )
+    original = Report(
+        id="journal-report", job_id="journal-job", findings=[vendor, entropy, download, confirmed],
+        assets=[JSAsset(url="https://app.example/app.js", content_hash="c" * 64)],
+        correlations=[Correlation(
+            edge_type=EdgeType.CONFIG, source_finding_id=vendor.id, target_finding_id=download.id,
+            confidence=Confidence.MEDIUM, reasoning="Fixture relation",
+        )],
+        clusters=[Cluster(id="fixture", name="Fixture", finding_ids=[download.id])],
+        dashboard_join_context=DashboardAnalysisJoinContext(
+            context_id="dashboard-context-" + "a" * 32,
+            analysis_ref="dashboard-analysis-" + "b" * 32,
+            report_id="journal-report", job_id="journal-job",
+        ),
+    )
+    for finding in (vendor, entropy):
+        finding.dashboard_join_context = DashboardFindingJoinContext(
+            analysis_context_id=original.dashboard_join_context.context_id,
+            finding_ref="dashboard-finding-" + "c" * 32, finding_id=finding.id,
+        )
+    download.dashboard_join_context = DashboardFindingJoinContext(
+        analysis_context_id="dashboard-context-" + "f" * 32,
+        finding_ref="dashboard-finding-" + "d" * 32, finding_id="stale-download",
+    )
+    expected = original.model_copy(deep=True)
+    header = original.model_copy(deep=True, update={"findings": []})
+    journal = AnalysisFindingJournal(tmp_path / "rows", job_id="journal-job", cipher=AESGCM(bytes(range(32))))
+    source = JournalFindings(journal)
+    source.extend(original.findings)
+    original_blocks = source.blocks
+
+    def reset_draws():
+        suffixes = iter(("d", "d", "c", "e", "e", "f"))
+        drawn = []
+
+        def token_hex(length):
+            assert length == 16
+            suffix = next(suffixes) * 32
+            drawn.append(suffix)
+            return suffix
+
+        # Replace only this module's provider; journal generation entropy stays native.
+        monkeypatch.setattr(context_module, "secrets", SimpleNamespace(token_hex=token_hex))
+        return drawn
+
+    native_draws = reset_draws()
+    expected_result = finalize_report(expected)
+    expected.compute_summary()
+    streamed_draws = reset_draws()
+    result, finalized = finalize_journal_report(header, source)
+    rows = list(finalized)
+
+    assert result == expected_result
+    assert streamed_draws == native_draws == [value * 32 for value in ("d", "d", "c", "e", "e", "f")]
+    assert rows == expected.findings
+    assert rows[2].source_protection_intervals == download.source_protection_intervals
+    assert header.dashboard_join_context == expected.dashboard_join_context
+    assert header.model_dump() == expected.model_copy(update={"findings": []}).model_dump()
+    assert not header.findings and source.blocks == original_blocks
+    assert list(source) == original.findings
+
+    def unexpected_draw(_length):
+        raise AssertionError("idempotent finalization must preserve every join reference")
+
+    monkeypatch.setattr(context_module, "secrets", SimpleNamespace(token_hex=unexpected_draw))
+    first_header = header.model_dump()
+    again, replay = finalize_journal_report(header, finalized)
+    assert again == result and list(replay) == rows
+    assert header.model_dump() == first_header and not header.findings
+
+    # Presentation conversion strips both header and row authority without allocating it.
+    presentation = expected.model_copy(deep=True)
+    presentation_result = finalize_report(presentation, provision_join_context=False)
+    presentation.compute_summary()
+    stripped_result, stripped = finalize_journal_report(header, replay, provision_join_context=False)
+    assert stripped_result == presentation_result and list(stripped) == presentation.findings
+    assert header.dashboard_join_context is None
+    assert header.model_dump() == presentation.model_copy(update={"findings": []}).model_dump()

@@ -25,15 +25,20 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 ## ✨ Highlights
 
 - **Two modes** — `scan` a live site (crawl → render → download → analyze) or `analyze` local bundles with **zero network traffic**.
-- **Deep static extraction** — hidden REST / GraphQL / WebSocket endpoints (incl. server-side `.do`/`.jsp`/`.php`/`.aspx` paths), ~100 secret types, client-visible provider configuration classified separately from credentials, internal & staging domains, feature flags, debug endpoints, modern **DOM-XSS / code-injection sinks**, reachability-aware **confirmed/probable dataflow**, and evidence-backed **file-upload surfaces** — resolved through template literals, string concatenation, branches, constants, aliases, typed receivers, and practical call flows.
+- **Deep static extraction** — hidden REST / GraphQL / WebSocket endpoints (incl. server-side `.do`/`.jsp`/`.php`/`.aspx` paths), ~100 secret types, client-visible provider configuration classified separately from credentials, internal & staging domains, feature flags, debug endpoints, modern **DOM-XSS / code-injection sinks**, reachability-aware **confirmed/probable dataflow** (also between relatively imported ES modules), and evidence-backed **file-upload surfaces** — resolved through template literals, string concatenation, branches, constants, aliases, typed receivers, and practical call flows.
+- **Production bundle shapes** — requests inside webpack/JSONP chunk wrappers and AMD factories; Angular, Vue, AngularJS, jQuery, ky, RTK Query, socket.io and `EventSource` clients; axios through webpack interop; compiled React/Vue HTML sinks; Next.js build-manifest routes and webpack runtime chunk URLs. Every request site lands in one evidence lane: a proven request, a request published under an explicit assumption about code outside the file (`provenance-assumed`), an unverified request-site candidate with its method, or a literal clue. Analysis uncertainty moves a site to a weaker lane instead of removing it; the caps that can still drop sites are reported as coverage loss.
+- **Collection that follows the bundle** — `scan` also requests the chunks, workers and manifests that collected scripts load at run time, honors `SourceMap` response headers, probes `<script>.map` once per first-party script that declares no map (off in `ultra-safe`/`conservative`), and with headless enabled opens the client routes the bundles declare, under the same state-change guard.
 - **Precision before presentation** — context/role-aware secret checks, evidence-backed flags, and endpoint-owned config paths suppress structural and public-literal noise at detection time. A finding is one observed **occurrence**, not a vulnerability count; raw detector severity remains auditable while effective severity drives triage.
 - **Offensive recon built in** — seven enhancements: client-side access-control gating, **dormant/hidden endpoints**, replayable curl/fetch PoCs, IDOR + HTTP method-flip hints, reconstructed SPA route maps, GraphQL/WebSocket surface, and **runtime-observed endpoints** whose responses were seen during the crawl but were missed statically.
-- **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting, adaptive backoff, SSRF/scope guards, and secret masking also apply.
+- **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting, adaptive backoff, and SSRF/scope guards also apply. Reports retain original finding and credential values — review a report before uploading SARIF/JSON/HTML to a shared system.
 - **Bounded and regression-gated** — required Tree-sitter JS/TS/TSX backends, optional Acorn,
   content-hash dedup, resumable checkpoints, and opt-in remote-scan asset multiprocessing. The
   default and local `analyze` paths are serial. Terminal collection loss, deterministic caps,
   unrecoverable resume artifacts, and correlation truncation become explicit completeness issues
-  rather than clean zero-finding results.
+  rather than clean zero-finding results, and an additive coverage signal separates real coverage
+  loss from analysis notes. A worker asset that reaches its analysis deadline returns the rules it
+  completed and names the others; a checkpoint that cannot be stored is disclosed and the scan
+  continues.
 - **Reports that fit your workflow** — a self-contained, offline HTML **dashboard** (the default;
   global search, first-party focus, facets, drawer, correlation/dependency graphs, print and fuzz
   exports), plus JSON and **SARIF** for GitHub Code Scanning. The file opens directly through
@@ -131,27 +136,26 @@ documented in the [MCP operations guide](docs/USER_GUIDE.md#mcp-server) and the
 
 ## Verified Current State
 
-An honest snapshot of what is tested in this repo today — and what is not.
+This table summarizes the scope of the current test-suite, static-check and gate verification without repeating its counts.
 
 | Area | Status |
 |---|---|
-| **Runtime** | Python 3.10–3.13 (source). A final wheel / installed-stdio run and external CI remain separate release gates. |
-| **Detection** | Public corpus: 53 cases / 2,765 labels; visible frozen governance: 13 cases / 2,772 labels; both pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
-| **MCP** | The public three-tool surface and the default-off privileged projection are contract-tested. Real Claude Desktop, an installed Burp MCP, and a live target are **not assessed**. |
+| **Runtime** | Python 3.10–3.13 (source). The latest complete test-suite run, Ruff and mypy results, the wheel/sdist build and distribution checks, and what is not covered are listed with their date and method in the verification record. No installed-wheel validation in a fresh environment covers the current source. |
+| **Detection** | Public corpus: 53 cases / 2,815 labels; visible frozen governance: 13 cases / 2,772 labels; recorded baselines pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
+| **MCP** | Public schema **6**, privileged **`mcp-ai-analysis-9` / `passive-privileged.v9`**. The public three-tool surface and the default-off privileged projection are contract-tested. Real Claude Desktop, an installed Burp MCP, and a live target are **not assessed**. |
 | **Performance** | Deterministic p95 / RSS / semantic regression gates are committed as reproducibility baselines — **not** a before/after speedup claim. |
 
 Findings are scanner **evidence**, not exploit proof: `CONFIRMED` does not guarantee the target is
 vulnerable, and route/inventory findings stay `not_assessed` for reachability until a real request
 confirms them. Methodology, exact limits, and the corpus numbers live in the
-[Detection Coverage guide »](docs/USER_GUIDE.md#-detection-coverage) and
-[Frozen Detection Governance](docs/HELDOUT_GOVERNANCE.md).
+[Detection Coverage guide »](docs/USER_GUIDE.md#-detection-coverage).
 
 ## 🛡️ Safety First
 
 BundleInspector is a recon tool, not a DoS tool — and the defaults reflect that:
 
 - **Interactive clicking is OFF by default.** The crawler won't click buttons/tabs that could submit forms or trigger deletes.
-- **Exploration-induced state changes are blocked by default.** While route/click exploration is active, `POST`/`PUT`/`PATCH`/`DELETE` requests are intercepted, recorded as **blocked attempts**, and **not sent** unless an explicitly configured low-level collector callback approves them. A blocked attempt is not a dispatched or response-observed runtime request.
+- **Exploration-induced state changes are blocked by default.** While route/click exploration is active, every request whose method is not `GET` or `HEAD` (a browser CORS preflight passes) is intercepted, recorded as a **blocked attempt**, and **not sent** unless an explicitly configured low-level collector callback approves it. A blocked attempt is not a dispatched or response-observed runtime request. Session-ending targets (logout, session or account deletion) are never opened.
 - **Throttled & scoped.** Per-domain rate limiting (default `1 req/s`) with `429`/`5xx` backoff, SSRF protection, and strict scope patterns.
 
 Initial page-load requests are not covered by the exploration guard, and method-based interception
@@ -174,6 +178,8 @@ Presets in [`examples/scan-profiles/`](examples/scan-profiles/) trade coverage f
 | `deep` | broad | on + routes | high | SPA-heavy targets |
 | `fast` | shallow | off | low | reduced local normalization/source-map work |
 
+`ultra-safe` and `conservative` also turn off the blind chunk-directory and `<script>.map` probes.
+
 ```bash
 bundleInspector scan https://target.example.com --config examples/scan-profiles/conservative.yml
 ```
@@ -184,10 +190,13 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 |---|---|
 | `scan <urls…>` | Crawl + analyze one or more **live** targets |
 | `analyze <paths…>` | Analyze local files / dirs / globs — **no network** |
+| `render` | Render an authenticated stored report as JSON / HTML / SARIF |
+| `publish` | Recover report publication from an authenticated analysis checkpoint |
+| `bounded` | Run `scan` / `analyze` under an explicit OS command-tree memory boundary |
 | `convert <report>` | Convert a report between JSON ⇄ HTML |
 | `version` | Print the version |
 
-Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {severity}`, `--allow-private-ips`, `--chains`, and `--first-party-only`.
+Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--allow-private-ips`, `--chains`, and `--first-party-only`.
 Dashboard locale defaults to `en`. For `scan`/`analyze`, precedence is explicit CLI > `output.locale` > `en`; for `convert`, it is explicit CLI > embedded report locale > `en`. The offline selector can switch language after the HTML opens.
 Full reference → [CLI section of the User Guide »](docs/USER_GUIDE.md#-cli-reference)
 
@@ -195,23 +204,33 @@ Full reference → [CLI section of the User Guide »](docs/USER_GUIDE.md#-cli-re
 
 | Category | Examples |
 |---|---|
-| **Endpoints** | Provenance-aware `fetch`/`Request`/`axios`/XHR calls, REST · `/graphql` · WebSocket URLs, resolved from templates, URL objects, and constants |
-| **Secrets** | ~100 credential types (AWS, GCP, GitHub, Slack, JWT, private keys) + entropy analysis |
+| **Endpoints** | Provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` calls, including inside webpack chunk wrappers; Angular/Vue/AngularJS/jQuery/ky/RTK Query/socket.io request sites as unverified candidates with method; REST · `/graphql` · WebSocket URLs, resolved from templates, concatenation, URL objects, and constants; executable GraphQL documents that no reported operation covers (for example in a code-split chunk) as LOW `graphql_document` clues |
+| **Secrets** | ~100 credential types (AWS, GCP, GitHub, Slack, JWT, private keys) + entropy analysis; AWS documentation examples demoted to noise, AWS secret access keys typed and paired, provider tokens inside `atob`/`Buffer` base64 literals |
 | **Public config** | OAuth client IDs, publishable provider keys/SIDs, Firebase/Auth0 hosts, Sentry DSNs, and browser monitoring identifiers — INFO, not authenticators |
-| **Domains** | internal/staging hosts, `.internal`/`.local`, private IPs, S3/GCS/Azure buckets |
-| **Feature flags** | LaunchDarkly/Optimizely/Split keywords, `isFeatureEnabled`, admin/debug toggles |
+| **Domains** | internal/staging hosts, `.internal`/`.local`, `corp` and `-internal` host labels, hosts passed through constant arrays, private IPs, S3/GCS/Azure buckets |
+| **Feature flags** | LaunchDarkly/Optimizely/Split keywords and LaunchDarkly `variation()` reads, `featureFlags.*` conditions, `isFeatureEnabled`, admin/debug toggles, client-side role checks |
 | **Debug** | `/debug` `/actuator` `/console`, boundary-matched sensitive `console.*` data, `debugger`, dev-only branches |
-| **Sinks & flow** | Typed modern DOM/React/code/navigation sinks plus confirmed/probable source-to-sink paths |
+| **Sinks & flow** | Typed modern DOM/React/Vue/code/navigation sinks, including compiled React/Vue output, plus confirmed/probable source-to-sink paths, also from a source in one ES module to a sink in a module that imports it |
 | **Uploads** | File/blob-backed FormData or multipart, verified file inputs, client-only extension/MIME validation |
-| **Routes & runtime** | Reconstructed client routes, named chunks, response-observed runtime-only endpoints, and dormancy only from a complete runtime baseline |
+| **Routes & runtime** | Reconstructed client routes (including Next.js build-manifest keys), named chunks, webpack runtime chunk URLs, response-observed runtime-only endpoints, and dormancy only from a complete runtime baseline |
 
 Findings are risk-tiered **P0 → P3** (critical → informational) with impact/likelihood scoring.
+Fixed semantic rules raise evidence the score underrates: confirmed high-severity DOM-XSS flows
+are P1; state-changing or admin/internal request sites, internal hosts and debug endpoints are P2.
+`--fail-on` gates on effective severity and `--fail-on-tier` on the effective tier.
 Detector severity/risk is preserved as raw evidence; console gates, report filters, dashboard, SARIF,
 and MCP use a canonical effective priority that demotes noise and bounded low-confidence evidence
 without dropping findings.
+All outputs and new stored reports retain original selected values, including credentials, headers,
+query parameters and resolved body fields. Legacy `mask_secrets`, `secret_visible_chars` and custom
+field-mask options are accepted but have no masking effect; setting one adds a warning to the
+console and the report. Existing overwritten values need reanalysis to recover. HTML displays
+values as text; access grants and output-size limits remain.
+
 Reports also carry `complete`, `partial`, `failed`, or `cancelled` analysis completeness and
 machine-readable coverage-loss issues with typed terminal/cap/resume/graph reasons and exact or
-explicit lower-bound/unknown loss counters. See the
+explicit lower-bound/unknown loss counters. The console and dashboard add a coverage signal that
+separates issues that may have dropped findings from analysis notes. See the
 [Detection Coverage guide »](docs/USER_GUIDE.md#-detection-coverage).
 
 ## 📚 Documentation
@@ -219,11 +238,13 @@ explicit lower-bound/unknown loss counters. See the
 - **[User Guide](docs/USER_GUIDE.md)** — full CLI, configuration, detections, safety deep-dive, performance
 - **[Config Reference](docs/CONFIG_REFERENCE.md)** — every configuration field
 - **[Custom Rules](docs/CUSTOM_RULES.md)** — write your own regex / AST / semantic rules
-- **[Frozen Detection Governance](docs/HELDOUT_GOVERNANCE.md)** — release gate procedure and statistical limits
-- **[Implementation Status](docs/IMPLEMENTATION_CHECKLIST.md)** — current shipped capabilities, validation, and explicit limitations
 
 ## ⚖️ License & Disclaimer
 
 Released under the **MIT License** — see [LICENSE](LICENSE).
 
-> Only scan systems you **own** or are **explicitly authorized** to test. You are responsible for staying within a target's rules, rate limits, and automation policy. Test fixtures in this repo intentionally contain **fake** secret-like strings so detection and masking can be verified — they are not live credentials.
+> Only scan systems you **own** or are **explicitly authorized** to test. You are responsible for staying within a target's rules, rate limits, and automation policy. Test fixtures in this repo intentionally contain **fake** secret-like strings so detection and original-value preservation can be verified — they are not live credentials.
+
+<!-- evidence-meaning-governance-snapshot -->
+The public and frozen corpus checks of the current verification passed within their labeled scope.
+These results do not establish whole-application coverage or universal precision/recall.

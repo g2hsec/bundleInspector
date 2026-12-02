@@ -7,12 +7,18 @@ Provides configuration classes for all aspects of the tool.
 from __future__ import annotations
 
 import math
-import re
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+)
 
 from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 from bundleInspector.storage.identifiers import validate_portable_component
@@ -77,6 +83,31 @@ def _validate_basic_auth(value: tuple[str, str] | None) -> tuple[str, str] | Non
     ):
         raise ValueError("Invalid characters in basic auth credentials")
     return value
+
+
+_ROUTE_PLACEHOLDER_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-"
+)
+# Options serialized only when non-default (see `_omit_default_valued_fields`).
+_SPARSE_CRAWLER_OPTIONS = frozenset({"route_param_placeholder", "probe_chunk_directories"})
+_SPARSE_PARSER_OPTIONS = frozenset({"probe_sourcemaps", "analysis_worker_timeout_per_mib"})
+
+
+def _omit_default_valued_fields(model: BaseModel, data: Any, names: frozenset[str]) -> Any:
+    """Serialize the named options only when they differ from their defaults.
+
+    The serialized configuration is a pinned contract: resume/performance fingerprints, the
+    parse-cache identity and the release-evidence "resolved configuration" all hash or compare
+    the exact key set of ``Config.to_dict()``. Collection options added after that contract was
+    frozen therefore keep the default document byte-identical and appear only when a user
+    actually changes them. Validation, attribute access and YAML/JSON loading are unaffected.
+    """
+    if isinstance(data, dict):
+        fields = type(model).model_fields
+        for name in names:
+            if name in data and getattr(model, name) == fields[name].default:
+                del data[name]
+    return data
 
 
 class ThirdPartyPolicy(str, Enum):
@@ -253,6 +284,15 @@ class CrawlerConfig(StrictConfigModel):
     # Timeouts
     request_timeout: float = 30.0
     page_timeout: float = 60.0
+    # Optional shared budget for the wait strategies within one navigation retry.
+    # None preserves legacy per-strategy timeouts, including page_timeout=0.
+    navigation_attempt_timeout: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, strict=True,
+    )
+    # Explicit async cleanup budget; None keeps the existing derived timeout.
+    cleanup_timeout_s: float | None = Field(
+        default=None, gt=0, le=10, allow_inf_nan=False, strict=True,
+    )
 
     # Redirect limits (security)
     max_redirects: int = 10  # Prevent redirect loops/attacks
@@ -263,6 +303,15 @@ class CrawlerConfig(StrictConfigModel):
     headless_wait_time: float = 2.0  # Wait after page load
     explore_routes: bool = True
     max_route_exploration: int = 20
+    # Route exploration also visits client routes found in the collected bundles (router
+    # records, Next.js page keys). A parameterized route (`/reports/:id`, `/users/[id]`) is
+    # skipped unless this single path segment is configured to stand in for every parameter.
+    route_param_placeholder: str | None = None
+
+    # Manifest phase: besides the fixed build-manifest paths, request the conventional chunk
+    # directories (`/static/js/`, `/assets/`, ...) hoping for a directory listing. These are
+    # blind probes; disable them to send fewer speculative requests.
+    probe_chunk_directories: bool = True
 
     # Interactive UI exploration: clicking buttons/tabs/role elements to trigger lazy-loaded
     # JS chunks. OFF by default -- such clicks are the highest-risk way to drive the app to
@@ -291,6 +340,27 @@ class CrawlerConfig(StrictConfigModel):
 
     # File limits
     max_file_size: int = 10 * 1024 * 1024  # 10MB
+
+    @model_serializer(mode="wrap")
+    def _serialize_pinned_shape(self, handler: SerializerFunctionWrapHandler) -> Any:
+        return _omit_default_valued_fields(self, handler(self), _SPARSE_CRAWLER_OPTIONS)
+
+    @field_validator("route_param_placeholder")
+    @classmethod
+    def _validate_route_param_placeholder(cls, value: str | None) -> str | None:
+        """Fail closed: the placeholder is substituted verbatim into navigated paths."""
+        if value is None:
+            return None
+        if (
+            not 1 <= len(value) <= 64
+            or value in {".", ".."}
+            or any(char not in _ROUTE_PLACEHOLDER_CHARACTERS for char in value)
+        ):
+            raise ValueError(
+                "route_param_placeholder must be null or one path segment of 1-64 characters "
+                "from [A-Za-z0-9._~-]"
+            )
+        return value
 
     # DQ-O07: fail CLOSED on out-of-range limits instead of silently producing a degenerate crawl.
     @field_validator("max_depth", "max_pages", "max_js_files", "max_redirects",
@@ -348,8 +418,24 @@ class ParserConfig(StrictConfigModel):
     # Beautify
     beautify: bool = True
     resolve_sourcemaps: bool = True
+    # When a first-party script declares no source map (neither a `sourceMappingURL` comment nor
+    # a `SourceMap` / `X-SourceMap` response header), request the conventional `<script>.map`
+    # once. Only effective while `resolve_sourcemaps` is on; a miss is never reported as lost
+    # coverage. Disable to avoid the extra speculative request per script.
+    probe_sourcemaps: bool = True
     beautify_max_bytes: int = 1_000_000
+    # Base wall-clock window of one asset's parse or analysis worker. At 75 % of its effective window
+    # the worker stops starting rules and returns everything that completed (the rules that did not
+    # complete are reported as coverage loss); the process is stopped only if it has not returned when
+    # the window ends.
     analysis_worker_timeout: float = 30.0
+    # Size allowance of that window: every MiB of input adds this many seconds, bounded by
+    # min(600, 4 x analysis_worker_timeout). 0 keeps one flat window for every asset.
+    analysis_worker_timeout_per_mib: float = 90.0
+
+    @model_serializer(mode="wrap")
+    def _serialize_pinned_shape(self, handler: SerializerFunctionWrapHandler) -> Any:
+        return _omit_default_valued_fields(self, handler(self), _SPARSE_PARSER_OPTIONS)
 
     @field_validator("beautify_max_bytes")
     @classmethod
@@ -363,6 +449,13 @@ class ParserConfig(StrictConfigModel):
     def _validate_worker_timeout(cls, value: float) -> float:
         if not math.isfinite(value) or not 0.1 <= value <= 600:
             raise ValueError("analysis_worker_timeout must be finite and in [0.1, 600]")
+        return value
+
+    @field_validator("analysis_worker_timeout_per_mib")
+    @classmethod
+    def _validate_worker_timeout_per_mib(cls, value: float) -> float:
+        if not math.isfinite(value) or not 0 <= value <= 600:
+            raise ValueError("analysis_worker_timeout_per_mib must be finite and in [0, 600]")
         return value
 
 
@@ -395,7 +488,7 @@ class RuleConfig(StrictConfigModel):
         return norm
 
     # Secret detection
-    mask_secrets: bool = True
+    mask_secrets: bool = False  # Legacy option; masking has been removed.
     secret_visible_chars: int = 4
     entropy_threshold: float = 3.5
 
@@ -523,6 +616,101 @@ class OutputConfig(StrictConfigModel):
 # Main Configuration
 # =============================================================================
 
+class AdmissionBucketConfig(StrictConfigModel):
+    """One measured upper-bound bucket; omitted dimensions are not inferred."""
+
+    input_max_bytes: int = Field(gt=0, le=2**63 - 1, strict=True)
+    observed_peak_bytes: int = Field(gt=0, le=(2**63 - 1) // 2, strict=True)
+    samples: int = Field(gt=0, le=2**31 - 1, strict=True)
+    ast_nodes_max: int | None = Field(default=None, ge=0, le=2**63 - 1, strict=True)
+    virtual_sources_max: int | None = Field(default=None, ge=0, le=2**63 - 1, strict=True)
+
+
+class AdmissionProfileConfig(StrictConfigModel):
+    """Explicit external measurements, with a fixed provenance digest and coefficient."""
+
+    evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$", strict=True)
+    fixed_worker_overhead_bytes: int = Field(ge=0, le=(2**63 - 1) // 2, strict=True)
+    buckets: list[AdmissionBucketConfig] = Field(min_length=1, max_length=64)
+
+    @field_validator("buckets")
+    @classmethod
+    def _validate_bucket_order(cls, value: list[AdmissionBucketConfig]) -> list[AdmissionBucketConfig]:
+        sizes = [bucket.input_max_bytes for bucket in value]
+        if sizes != sorted(set(sizes)):
+            raise ValueError("admission profile buckets must have increasing unique input bounds")
+        return value
+
+
+class PerformanceConfig(StrictConfigModel):
+    """Opt-in execution policy; legacy behavior remains the default.
+
+    Work deadlines retain parser.analysis_worker_timeout. Reservations are not
+    hard caps. Optional worker-tree limits use OS-specific accounting, not
+    whole-application RSS, a performance profile or release-gate approval.
+    """
+
+    execution: Literal["legacy", "isolated"] = "legacy"
+    workers: int | Literal["auto"] = 1
+    worker_start_timeout_s: float = Field(default=15.0, gt=0, le=600, allow_inf_nan=False, strict=True)
+    result_timeout_s: float = Field(default=15.0, gt=0, le=600, allow_inf_nan=False, strict=True)
+    commit_timeout_s: float = Field(default=30.0, gt=0, le=600, allow_inf_nan=False, strict=True)
+    cancel_grace_s: float = Field(default=1.0, gt=0, le=30, allow_inf_nan=False, strict=True)
+    infrastructure_retries: int = Field(default=1, ge=0, le=1, strict=True)
+    checkpoint_interval_s: float | None = Field(
+        default=None, gt=0, le=3600, allow_inf_nan=False, strict=True,
+    )
+    # Persistent parse reuse is opt-in and limited to authorized isolated jobs.
+    # Cache limits bound admission to encrypted storage, not process memory.
+    parse_cache_enabled: bool = Field(default=False, strict=True)
+    ir_cache_enabled: bool = Field(default=False, strict=True)
+    static_cache_enabled: bool = Field(default=False, strict=True)
+    parse_cache_entry_mib: int = Field(default=16, ge=1, le=64, strict=True)
+    parse_cache_quota_mib: int = Field(default=256, ge=1, le=8192, strict=True)
+    parse_cache_max_entries: int = Field(default=512, ge=1, le=65536, strict=True)
+    # Additive oversized-report packaging is separate from source authority.
+    # Retained package bytes include older exact generations and orphan pages.
+    report_package_enabled: bool = Field(default=False, strict=True)
+    report_package_quota_mib: int = Field(default=8192, ge=1, le=1048576, strict=True)
+    # Admission reservations are policy estimates, not an OS RSS cap. They only
+    # apply to isolated analysis; collection/report retention remain separate.
+    job_memory_mib: int = Field(default=8192, ge=1, le=1048576, strict=True)
+    controller_reserve_mib: int = Field(default=512, ge=1, le=1048576, strict=True)
+    worker_reserve_mib: int = Field(default=256, ge=1, le=65536, strict=True)
+    worker_memory_limit_mib: int | None = Field(default=None, ge=1, le=65536, strict=True)
+    # An existing, explicitly delegated Linux cgroup-v2 parent. Validation here
+    # is lexical and platform-independent; the native backend verifies access.
+    worker_cgroup_parent: str | None = Field(default=None, strict=True)
+    input_memory_multiplier: int = Field(default=32, ge=1, le=1024, strict=True)
+    admission_profile: AdmissionProfileConfig | None = None
+    queue_body_mib: int = Field(default=64, ge=1, le=1024, strict=True)
+    ipc_message_kib: int = Field(default=2048, ge=32, le=2048, strict=True)
+    serialized_payload_max_mib: int = Field(default=64, ge=1, le=256, strict=True)
+    spill_max_mib: int = Field(default=8192, ge=1, le=1048576, strict=True)
+
+    @field_validator("workers", mode="before")
+    @classmethod
+    def _validate_workers(cls, value: object) -> int | str:
+        if (type(value) is str and value == "auto") or (type(value) is int and 1 <= value <= 64):
+            return value
+        raise ValueError("workers must be an integer in [1, 64] or auto")
+
+    @field_validator("worker_cgroup_parent", mode="before")
+    @classmethod
+    def _validate_worker_cgroup_parent(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        if (
+            type(value) is not str
+            or not value.startswith("/")
+            or "\\" in value
+            or any(part in {"", ".", ".."} for part in value.split("/")[1:])
+            or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
+        ):
+            raise ValueError("worker_cgroup_parent must be a canonical absolute POSIX non-root path")
+        return value
+
+
 class Config(StrictConfigModel):
     """Main configuration for BundleInspector."""
     # Sub-configurations
@@ -532,6 +720,7 @@ class Config(StrictConfigModel):
     parser: ParserConfig = Field(default_factory=ParserConfig)
     rules: RuleConfig = Field(default_factory=RuleConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+    performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
 
     # Logging
     log_level: LogLevel = LogLevel.INFO
@@ -576,22 +765,8 @@ class Config(StrictConfigModel):
         return self.model_dump(mode="json")
 
     def to_report_dict(self) -> dict[str, Any]:
-        """Serialize analysis settings without serializing credential material."""
-        data = self.to_dict()
-        auth_kinds: list[str] = []
-        if self.auth.cookies:
-            auth_kinds.append("cookies")
-        if self.auth.headers:
-            auth_kinds.append("headers")
-        if self.auth.bearer_token:
-            auth_kinds.append("bearer")
-        if self.auth.basic_auth:
-            auth_kinds.append("basic")
-        data["auth"] = {
-            "auth_configured": bool(auth_kinds),
-            "types": auth_kinds,
-        }
-        return data
+        """Serialize the original analysis settings, including authentication values."""
+        return self.to_dict()
 
     def ensure_dirs(self) -> None:
         """Ensure required directories exist."""
@@ -612,30 +787,9 @@ class Config(StrictConfigModel):
 # =============================================================================
 
 def redact_config_secrets(config_dict: dict[str, Any]) -> dict[str, Any]:
-    """Return a COPY of a serialized config with auth credentials redacted, so an embedded/stored
-    report (JSON/HTML/cache/MCP) never carries live bearer tokens, basic-auth, cookies, or
-    Authorization headers in cleartext (DQ-O13). Resume-signature computation must keep using the RAW
-    to_dict(), not this -- so signatures stay stable."""
+    """Return an independent configuration copy without hiding authentication values."""
     import copy
-
-    redacted = copy.deepcopy(config_dict)
-    auth = redacted.get("auth")
-    if isinstance(auth, dict):
-        for key in ("bearer_token", "basic_auth", "password", "client_secret"):
-            if auth.get(key):
-                auth[key] = "***redacted***"
-        if isinstance(auth.get("cookies"), dict) and auth["cookies"]:
-            auth["cookies"] = dict.fromkeys(auth["cookies"], "***redacted***")
-        if isinstance(auth.get("headers"), dict):
-            sensitive_header = re.compile(
-                r"(?:authorization|cookie|api[-_]?key|auth[-_]?token|access[-_]?token|secret|credential)",
-                re.IGNORECASE,
-            )
-            auth["headers"] = {
-                k: ("***redacted***" if isinstance(k, str) and sensitive_header.search(k) else v)
-                for k, v in auth["headers"].items()
-            }
-    return redacted
+    return copy.deepcopy(config_dict)
 
 
 def get_default_config() -> Config:

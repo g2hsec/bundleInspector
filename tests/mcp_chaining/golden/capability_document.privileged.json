@@ -1,119 +1,8 @@
 {
-  "schema_version": "mcp-ai-capabilities-2",
-  "server_name": "BundleInspector",
-  "protocol_baseline": "2025-11-25",
-  "envelope_schema_versions": {
-    "success": "mcp-ai-1",
-    "error": "mcp-ai-error-1",
-    "capabilities": "mcp-ai-capabilities-2",
-    "analysis": "mcp-ai-analysis-7"
+  "active_policy": {
+    "description": "Active target actions are disabled and separately configured; the default policy denies all target egress.",
+    "state": "disabled"
   },
-  "tiers": [
-    {
-      "tier": "public",
-      "state": "shipped"
-    },
-    {
-      "tier": "passive-privileged",
-      "state": "shipped"
-    },
-    {
-      "tier": "collaboration-privileged",
-      "state": "disabled_until_grant"
-    },
-    {
-      "tier": "active-privileged",
-      "state": "future"
-    }
-  ],
-  "tools": [
-    {
-      "name": "get_capabilities",
-      "tier": "public",
-      "state": "shipped",
-      "summary": "Negotiate capabilities: tiers, tools, resources, limits, schema versions."
-    },
-    {
-      "name": "list_authorized_analyses",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "List privileged analyses this grant authorizes, by opaque id."
-    },
-    {
-      "name": "get_analysis_manifest",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Pin an analysis: revisions, counts, feature availability, completeness."
-    },
-    {
-      "name": "query_findings",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Deterministically filter/sort/paginate finding summaries (no regex)."
-    },
-    {
-      "name": "get_finding_context",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "One finding summary plus typed availability links to its evidence."
-    },
-    {
-      "name": "get_completeness",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Report/stage completeness so reduced coverage is never a clean result."
-    },
-    {
-      "name": "plan_source_disclosure",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Atomically reserve bounded spans from opaque AEAD source anchors."
-    },
-    {
-      "name": "get_source_slice",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Fetch one reserved, credential-redacted UTF-8 source slice."
-    },
-    {
-      "name": "cancel_source_disclosure_plan",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Release a disclosure plan's uncommitted reservations."
-    },
-    {
-      "name": "get_provenance",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Collector/parser/sourcemap/load-context records (no absolute paths)."
-    },
-    {
-      "name": "get_correlation_neighborhood",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Bounded correlation-graph expansion around finding/correlation refs."
-    },
-    {
-      "name": "get_request_contract",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Credential-free reconstructed request contract for a replayable HTTP finding."
-    },
-    {
-      "name": "get_flow_path",
-      "tier": "passive-privileged",
-      "state": "shipped",
-      "summary": "Ordered credential-free source->sink data-flow path for a taint finding."
-    }
-  ],
-  "resources": [
-    {
-      "uri_template": "bundleinspector://capabilities",
-      "tier": "public",
-      "state": "shipped",
-      "mime_type": "application/json"
-    }
-  ],
   "analysis_modes": [
     {
       "mode": "remote",
@@ -124,9 +13,20 @@
       "state": "shipped"
     }
   ],
+  "envelope_schema_versions": {
+    "analysis": "mcp-ai-analysis-9",
+    "capabilities": "mcp-ai-capabilities-2",
+    "error": "mcp-ai-error-1",
+    "success": "mcp-ai-1"
+  },
   "limits": {
-    "page_items": {
-      "default": 50,
+    "combined_context_token_estimate": null,
+    "combined_read_payload_bytes": {
+      "default": 262144,
+      "hard_max": 262144
+    },
+    "completeness_issues": {
+      "default": 100,
       "hard_max": 100
     },
     "cursor_length_bytes_max": 4096,
@@ -135,66 +35,33 @@
       "default": 20,
       "hard_max": 20
     },
-    "source_lines_before_after_default": {
-      "before": 3,
-      "after": 3
-    },
-    "source_lines_before_after_max": {
-      "before": 50,
-      "after": 50
-    },
-    "source_slice_text_bytes": {
-      "default": 16384,
-      "hard_max": 16384
-    },
     "flow_depth": {
       "default": 8,
       "hard_max": 8
-    },
-    "flow_nodes": {
-      "default": 200,
-      "hard_max": 200
     },
     "flow_edges": {
       "default": 400,
       "hard_max": 400
     },
+    "flow_nodes": {
+      "default": 200,
+      "hard_max": 200
+    },
+    "normalized_source_lines_max": 1000000,
+    "page_items": {
+      "default": 50,
+      "hard_max": 100
+    },
+    "passive_server_execution_seconds_max": null,
     "provenance_records": {
       "default": 50,
       "hard_max": 200
     },
-    "completeness_issues": {
-      "default": 100,
-      "hard_max": 100
-    },
-    "combined_read_payload_bytes": {
-      "default": 262144,
-      "hard_max": 262144
-    },
-    "combined_context_token_estimate": null,
-    "passive_server_execution_seconds_max": null,
     "source_artifact_plaintext_bytes_max": 67108864,
     "source_authority_aggregate_scan_bytes_max": 67108864,
-    "normalized_source_lines_max": 1000000,
     "source_disclosure_candidates": {
       "default": 20,
       "hard_max": 20
-    },
-    "source_disclosure_unique_budget": {
-      "default": {
-        "percentage": 10,
-        "percentage_rounding": "floor",
-        "absolute_cap_bytes": 65536,
-        "combination": "minimum",
-        "never_full": true
-      },
-      "hard_max": {
-        "percentage": 10,
-        "percentage_rounding": "floor",
-        "absolute_cap_bytes": 65536,
-        "combination": "minimum",
-        "never_full": true
-      }
     },
     "source_disclosure_outstanding_plans": {
       "default": 1,
@@ -203,15 +70,148 @@
     "source_disclosure_plan_ttl_seconds": {
       "default": 30,
       "hard_max": 30
+    },
+    "source_disclosure_unique_budget": {
+      "default": {
+        "absolute_cap_bytes": 65536,
+        "combination": "minimum",
+        "never_full": true,
+        "percentage": 10,
+        "percentage_rounding": "floor"
+      },
+      "hard_max": {
+        "absolute_cap_bytes": 65536,
+        "combination": "minimum",
+        "never_full": true,
+        "percentage": 10,
+        "percentage_rounding": "floor"
+      }
+    },
+    "source_lines_before_after_default": {
+      "after": 3,
+      "before": 3
+    },
+    "source_lines_before_after_max": {
+      "after": 50,
+      "before": 50
+    },
+    "source_slice_text_bytes": {
+      "default": 16384,
+      "hard_max": 16384
     }
   },
+  "protocol_baseline": "2025-11-25",
+  "resources": [
+    {
+      "mime_type": "application/json",
+      "state": "shipped",
+      "tier": "public",
+      "uri_template": "bundleinspector://capabilities"
+    }
+  ],
+  "schema_version": "mcp-ai-capabilities-2",
+  "server_name": "BundleInspector",
   "task_support": {
+    "description": "MCP tasks are experimental in protocol 2025-11-25 and are never required for correctness or interoperability.",
     "state": "experimental",
-    "supported": false,
-    "description": "MCP tasks are experimental in protocol 2025-11-25 and are never required for correctness or interoperability."
+    "supported": false
   },
-  "active_policy": {
-    "state": "disabled",
-    "description": "Active target actions are disabled and separately configured; the default policy denies all target egress."
-  }
+  "tiers": [
+    {
+      "state": "shipped",
+      "tier": "public"
+    },
+    {
+      "state": "shipped",
+      "tier": "passive-privileged"
+    },
+    {
+      "state": "disabled_until_grant",
+      "tier": "collaboration-privileged"
+    },
+    {
+      "state": "future",
+      "tier": "active-privileged"
+    }
+  ],
+  "tools": [
+    {
+      "name": "get_capabilities",
+      "state": "shipped",
+      "summary": "Negotiate capabilities: tiers, tools, resources, limits, schema versions.",
+      "tier": "public"
+    },
+    {
+      "name": "list_authorized_analyses",
+      "state": "shipped",
+      "summary": "List privileged analyses this grant authorizes, by opaque id.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_analysis_manifest",
+      "state": "shipped",
+      "summary": "Pin an analysis: revisions, counts, feature availability, completeness.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "query_findings",
+      "state": "shipped",
+      "summary": "Deterministically filter/sort/paginate finding summaries (no regex).",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_finding_context",
+      "state": "shipped",
+      "summary": "One finding summary plus typed availability links to its evidence.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_completeness",
+      "state": "shipped",
+      "summary": "Report/stage completeness so reduced coverage is never a clean result.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "plan_source_disclosure",
+      "state": "shipped",
+      "summary": "Atomically reserve bounded spans from opaque AEAD source anchors.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_source_slice",
+      "state": "shipped",
+      "summary": "Fetch one reserved, original UTF-8 source slice.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "cancel_source_disclosure_plan",
+      "state": "shipped",
+      "summary": "Release a disclosure plan's uncommitted reservations.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_provenance",
+      "state": "shipped",
+      "summary": "Collector/parser/sourcemap/load-context records with bounded original fields.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_correlation_neighborhood",
+      "state": "shipped",
+      "summary": "Bounded correlation-graph expansion around finding/correlation refs.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_request_contract",
+      "state": "shipped",
+      "summary": "Original-value reconstructed request contract for a replayable HTTP finding.",
+      "tier": "passive-privileged"
+    },
+    {
+      "name": "get_flow_path",
+      "state": "shipped",
+      "summary": "Ordered source->sink data-flow path for a taint finding.",
+      "tier": "passive-privileged"
+    }
+  ]
 }

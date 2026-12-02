@@ -1,0 +1,1 @@
+function toInternalSelector(e){return e.replace(/framelocator\(([^)]+)\)/g,`$1.internal:control=enter-frame`).replace(/contentframe(\(\))?/g,`internal:control=enter-frame`)}window.__sel=toInternalSelector;

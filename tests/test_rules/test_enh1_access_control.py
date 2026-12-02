@@ -16,6 +16,7 @@ from bundleInspector.rules.access_control import classify_guard
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Category, Severity
+from tests.fixtures.wpa_lane_support import assert_assumed_contract, is_assumed
 
 
 def _endpoints(source: str, config: Config | None = None):
@@ -38,13 +39,38 @@ def _is_gated(f) -> bool:
     return "client_side_gated_endpoint" in f.tags and f.metadata.get("client_side_gated") is True
 
 
+_SEVERITY_ORDER = [Severity.INFO, Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL]
+
+
+def _gated_with_verified_guard(source, value, invocation, config=None):
+    # An unknown parameter getter can replace the transport before the call, so the
+    # handler alone is never an authenticated request. Its request syntax is published
+    # under the external-code assumption (confidence at most medium) and keeps the guard
+    # context; only the invoked handler is an authenticated request.
+    original = _endpoints(source, config)
+    requests = [row for row in original if row.value_type in {"api_endpoint", "websocket_url"}]
+    assert [row.extracted_value for row in requests] == [value]
+    for row in requests:
+        assert is_assumed(row)
+        assert_assumed_contract(row, source)
+    gating_enabled = (config or Config()).rules.client_side_gating_enabled
+    assert [_is_gated(row) for row in requests] == [gating_enabled]
+    assert all(not _is_gated(row) for row in original if row not in requests)
+    verified = _one(source + invocation, value, config)
+    assert not is_assumed(verified)
+    # The assumed request is never ranked above the authenticated one.
+    assert _SEVERITY_ORDER.index(requests[0].severity) <= _SEVERITY_ORDER.index(verified.severity)
+    return verified
+
+
 # --------------------------------------------------------------------------- positives
 
 
 def test_positive_if_role_gated_high():
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(user){ if(user.isAdmin){ fetch("/api/v1/admin/users"); } }',
         "/api/v1/admin/users",
+        "h({isAdmin:true});",
     )
     assert _is_gated(f)
     assert f.metadata["guard_kind"] == "role"
@@ -56,9 +82,10 @@ def test_positive_if_role_gated_high():
 def test_early_return_negative_guard_single_line():
     # Single-line: guarded region is everything after the if; offset-based containment
     # (line ranges collapse to empty here) must still catch it.
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(u){ if(!u.hasRole("admin")) return; axios.delete("/api/v1/users/42"); }',
         "/api/v1/users/42",
+        "h({hasRole(){return true}});",
     )
     assert _is_gated(f)
     assert f.metadata["guard_source"] == "early_return"
@@ -67,9 +94,10 @@ def test_early_return_negative_guard_single_line():
 
 
 def test_ternary_flag_gated_medium():
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(flags){ const r = flags.canDeleteUsers ? fetch("/api/v1/delete") : null; return r; }',
         "/api/v1/delete",
+        "h({canDeleteUsers:true});",
     )
     assert _is_gated(f)
     assert f.metadata["guard_source"] == "ternary"
@@ -78,9 +106,10 @@ def test_ternary_flag_gated_medium():
 
 
 def test_logical_and_permission_gated():
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(user){ user.permissions.canView && fetch("/api/v1/reports"); }',
         "/api/v1/reports",
+        "h({permissions:{canView:true}});",
     )
     assert _is_gated(f)
     assert f.metadata["guard_source"] == "logical"
@@ -89,9 +118,10 @@ def test_logical_and_permission_gated():
 
 
 def test_entitlement_gated_high():
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(ctx){ if(ctx.entitlements.exportData){ fetch("/api/v1/export"); } }',
         "/api/v1/export",
+        "h({entitlements:{exportData:true}});",
     )
     assert _is_gated(f)
     assert f.metadata["guard_kind"] == "entitlement"
@@ -99,9 +129,10 @@ def test_entitlement_gated_high():
 
 
 def test_websocket_gated():
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(u){ if(u.role==="admin"){ new WebSocket("wss://rt.acme.io/admin"); } }',
         "wss://rt.acme.io/admin",
+        "h({role:'admin'});",
     )
     assert _is_gated(f)
     assert f.metadata["guard_kind"] == "role"
@@ -109,8 +140,9 @@ def test_websocket_gated():
 
 def test_nested_guards_pick_innermost_authz():
     # inner `if(ready)` is not an authz guard -> the role guard is the gating one.
-    f = _one(
-        'function h(u,ready){ if(u.isAdmin){ if(ready){ fetch("/api/v1/x"); } } }', "/api/v1/x"
+    f = _gated_with_verified_guard(
+        'function h(u,ready){ if(u.isAdmin){ if(ready){ fetch("/api/v1/x"); } } }', "/api/v1/x",
+        "h({isAdmin:true},true);",
     )
     assert _is_gated(f)
     assert f.metadata["guard_kind"] == "role"
@@ -124,7 +156,7 @@ def test_multiline_positive_gated_and_scope_recorded():
         "  }\n"
         "}"
     )
-    f = _one(src, "/api/v1/admin/purge")
+    f = _gated_with_verified_guard(src, "/api/v1/admin/purge", "fetchUsers({hasPermission(){return true}});")
     assert _is_gated(f)
     assert f.metadata["guard_scope"] == "function:fetchUsers"
     assert f.metadata["guard_line"] == 2
@@ -253,9 +285,10 @@ def test_classify_guard_non_authz_returns_none(tokens):
 def test_config_disable_flag_suppresses_gating():
     cfg = Config()
     cfg.rules.client_side_gating_enabled = False
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(user){ if(user.isAdmin){ fetch("/api/v1/admin/users"); } }',
         "/api/v1/admin/users",
+        "h({isAdmin:true});",
         config=cfg,
     )
     assert not _is_gated(f)
@@ -265,9 +298,10 @@ def test_config_disable_flag_suppresses_gating():
 def test_config_target_severity_respected_for_generic_authorization():
     cfg = Config()
     cfg.rules.client_side_gating_severity = "low"
-    f = _one(
+    f = _gated_with_verified_guard(
         'function h(user){ if(user.canUseBeta){ fetch("/api/v1/beta"); } }',
         "/api/v1/beta",
+        "h({canUseBeta:true});",
         config=cfg,
     )
     assert _is_gated(f)
@@ -277,8 +311,8 @@ def test_config_target_severity_respected_for_generic_authorization():
 
 def test_additive_never_drops_endpoints_or_lowers_severity():
     # Same endpoints must be present with/without the guard; gating only enriches.
-    guarded = 'function h(u){ if(u.isAdmin){ fetch("/api/v1/thing"); } }'
-    plain = 'function h(u){ fetch("/api/v1/thing"); }'
+    guarded = 'function h(u){ if(u.isAdmin){ fetch("/api/v1/thing"); } }h({isAdmin:true});'
+    plain = 'function h(u){ fetch("/api/v1/thing"); }h({isAdmin:true});'
     gv = {f.extracted_value for f in _endpoints(guarded)}
     pv = {f.extracted_value for f in _endpoints(plain)}
     assert pv <= gv  # no endpoint lost by adding the guard

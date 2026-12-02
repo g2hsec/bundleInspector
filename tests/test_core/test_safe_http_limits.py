@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import time
+import zlib
 
+import httpx
 import pytest
 
 from bundleInspector.core import safe_http
@@ -38,6 +41,79 @@ class _StreamClient:
     def stream(self, _method: str, url: str, **_kwargs):
         self.calls.append(url)
         return self.responses[len(self.calls) - 1]
+
+
+class _WireStream(httpx.AsyncByteStream):
+    def __init__(self, content):
+        self.content = content
+        self.read = False
+        self.closed = False
+
+    async def __aiter__(self):
+        self.read = True
+        yield self.content[:7]
+        yield self.content[7:]
+
+    async def aclose(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize(('coding', 'compress'), [('gzip', gzip.compress), ('deflate', zlib.compress)])
+@pytest.mark.parametrize('limit', [4, 1024])
+@pytest.mark.asyncio
+async def test_bounded_response_decodes_once_and_preserves_wire_headers(coding, compress, limit):
+    source = b'1+1;'
+    encoded = compress(source)
+    stream = _WireStream(encoded)
+    headers = {'content-encoding': coding, 'content-length': str(len(encoded)),
+               'content-type': 'application/javascript; charset=utf-8', 'etag': '"wire-version"'}
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, headers=headers, stream=stream, request=request))
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await safe_http.get_with_safe_redirects(
+            client, 'https://example.com/asset.js', allow_private_ips=False,
+            follow_redirects=False, max_redirects=0, max_response_bytes=limit,
+        )
+    assert response.content == source
+    assert response.text == '1+1;'
+    assert b''.join(response.iter_bytes()) == source
+    assert response.headers == httpx.Headers(headers)
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_compressed_response_limit_counts_decoded_bytes():
+    source = b'a' * 4096
+    encoded = gzip.compress(source)
+    stream = _WireStream(encoded)
+    transport = httpx.MockTransport(lambda request: httpx.Response(
+        200, headers={'content-encoding': 'gzip', 'content-length': str(len(encoded))},
+        stream=stream, request=request,
+    ))
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(safe_http.ResponseTooLarge):
+            await safe_http.get_with_safe_redirects(
+                client, 'https://example.com/asset.js', allow_private_ips=False,
+                follow_redirects=False, max_redirects=0, max_response_bytes=128,
+            )
+    assert stream.closed
+
+
+@pytest.mark.asyncio
+async def test_compressed_redirect_body_stays_unread():
+    stream = _WireStream(b'not-valid-gzip')
+    transport = httpx.MockTransport(lambda request: httpx.Response(
+        302, headers={'content-encoding': 'gzip', 'location': '/destination'}, stream=stream, request=request,
+    ))
+    async with httpx.AsyncClient(transport=transport) as client:
+        response = await safe_http.get_with_safe_redirects(
+            client, 'https://example.com/asset.js', allow_private_ips=False,
+            follow_redirects=False, max_redirects=0, max_response_bytes=128,
+        )
+    assert response.status_code == 302
+    assert response.content == b''
+    assert response.headers['content-encoding'] == 'gzip'
+    assert not stream.read
+    assert stream.closed
 
 
 @pytest.mark.asyncio

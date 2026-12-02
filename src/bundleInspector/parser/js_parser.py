@@ -7,9 +7,12 @@ Parses JavaScript into AST with error tolerance.
 from __future__ import annotations
 
 import bisect
+import functools
 import json
 import re
-from collections.abc import Iterator
+import time
+from array import array
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,16 +29,143 @@ try:
 except ImportError:
     PYJSPARSER_AVAILABLE = False
 
+from bundleInspector.core.analysis_deadline import ANALYSIS_DEADLINE_REASON, current_deadline
+from bundleInspector.core.text_decode import loads_json_text
 from bundleInspector.parser import native_acorn, tree_sitter_backend
 from bundleInspector.parser.js_string_codec import (
     attach_ast_source_coordinate_metadata,
+    js_numeric_literal_value,
 )
 from bundleInspector.parser.lexical_context import (
     LexicalGoal,
+    code_context_offsets,
     is_line_terminator,
     line_comment_end,
 )
 from bundleInspector.parser.tree_sitter_backend import LanguageHint
+
+# ECMAScript line terminators exactly as esprima's scanner counts lines: CRLF is one break.
+_ESPRIMA_LINE_BREAK = re.compile(r"\r\n|\r|\n|\u2028|\u2029")
+# Per-parse line-start table, cached on the esprima Parser instance by `_exact_esprima_start_node`.
+_ESPRIMA_LINE_STARTS_ATTRIBUTE = "_bundleinspector_line_starts"
+# Marks the installed corrected `Parser.startNode`, whose `__wrapped__` is esprima's own method.
+_ESPRIMA_EXACT_START_MARK = "_bundleinspector_exact_start_node"
+
+
+def _esprima_line_starts(text: str) -> array[int]:
+    """Return the offset of every line start of ``text`` in esprima's line model (O(n), C speed)."""
+    line_starts = array("q", [0])
+    line_starts.extend(match.end() for match in _ESPRIMA_LINE_BREAK.finditer(text))
+    return line_starts
+
+
+def _exact_esprima_start_node(original: Callable[..., Any]) -> Callable[..., Any]:
+    """Return esprima's ``Parser.startNode`` with exact positions for multi-line first tokens.
+
+    esprima 4.0.x derives the start line/column of a node from the line state that its scanner
+    recorded on the node's first token, and the scanner records that state at the token's END. A
+    token that spans line terminators (template text with a raw or escaped line break, a string
+    with a line continuation) therefore gives every node it opens through ``startNode`` (call,
+    member, tagged-template, binary, logical, conditional and sequence expressions) a wrong start
+    line and column (often a negative column), while ``range`` and ``loc.end`` stay exact. The
+    source-coordinate binding rightly rejects such a loc/range disagreement, which made the
+    unhinted parse path drop every finding of a file containing e.g. a multi-line template used as
+    a call receiver or as the left operand of ``+``.
+
+    Single-line tokens keep esprima's own marker unchanged. For a multi-line token the start line
+    and column are recomputed from its exact start offset with the scanner's line model, using a
+    line-start table that is built once per parse and only when such a token opens a node.
+    """
+
+    @functools.wraps(original)
+    def start_node(self: Any, token: Any, *args: Any, **kwargs: Any) -> Any:
+        marker = original(self, token, *args, **kwargs)
+        start = token.start
+        if start < token.lineStart:
+            line_starts = getattr(self, _ESPRIMA_LINE_STARTS_ATTRIBUTE, None)
+            if line_starts is None:
+                # `scanner.source` is the parsed text plus a NUL sentinel, which is no terminator.
+                line_starts = _esprima_line_starts(self.scanner.source)
+                setattr(self, _ESPRIMA_LINE_STARTS_ATTRIBUTE, line_starts)
+            row = bisect.bisect_right(line_starts, start) - 1
+            marker.line = row + 1
+            marker.column = start - line_starts[row]
+        return marker
+
+    setattr(start_node, _ESPRIMA_EXACT_START_MARK, True)
+    return start_node
+
+
+def _install_exact_esprima_start_positions(parser_class: Any) -> None:
+    """Install `_exact_esprima_start_node` on esprima's ``Parser`` exactly once.
+
+    esprima is used only through this module. Re-importing the module re-wraps esprima's own method
+    rather than an already corrected one, so the correction never stacks.
+    """
+    current = getattr(parser_class, "startNode", None)
+    if current is None:
+        return
+    if getattr(current, _ESPRIMA_EXACT_START_MARK, False):
+        current = getattr(current, "__wrapped__", current)
+    parser_class.startNode = _exact_esprima_start_node(current)
+
+
+if ESPRIMA_AVAILABLE:
+    _install_exact_esprima_start_positions(esprima.parser.Parser)
+
+
+# Hints whose grammar (tree-sitter-javascript) rejects valid JavaScript that the unhinted chain
+# reads; a syntax-partial tree of one of them is re-read by the unhinted chain (FIX-RX3).
+_SYNTAX_FALLBACK_HINTS: frozenset[str] = frozenset({"javascript", "jsx"})
+# The hinted fallback's esprima token loop reads the clock once per this many tokens.
+_ESPRIMA_CUT_SAMPLE_MASK = 1023
+
+
+class _FallbackCut(BaseException):
+    """The hinted-syntax fallback reached its cut instant under an active work deadline.
+
+    A ``BaseException`` so that no ``except Exception`` on the way (esprima's attempt handling in
+    ``_parse_esprima_complete``) can turn it into an ordinary parse failure.
+    """
+
+
+def _check_fallback_cut(cut_ns: int | None) -> None:
+    if cut_ns is not None and time.monotonic_ns() >= cut_ns:
+        raise _FallbackCut
+
+
+def _cut_esprima_parse(
+    source: str,
+    options: dict[str, Any],
+    *,
+    module: bool,
+    cut_ns: int,
+) -> Any:
+    """``esprima.parseScript`` / ``esprima.parseModule`` whose token loop stops at ``cut_ns``.
+
+    The steps of ``esprima.parse`` for the options this module passes (no delegate, comments or
+    tokens; ``tolerant`` keeps its errors list), on esprima's own ``Parser``: the AST is the one
+    ``esprima.parseScript`` / ``parseModule`` returns. Only ``nextToken`` of this one parser
+    instance additionally checks the clock (every ``_ESPRIMA_CUT_SAMPLE_MASK + 1`` tokens).
+    """
+    parser_options = dict(options)
+    parser_options["sourceType"] = "module" if module else "script"
+    parser = esprima.parser.Parser(source, options=parser_options, delegate=None)
+    next_token = parser.nextToken
+    tokens = 0
+
+    def cut_next_token() -> Any:
+        nonlocal tokens
+        tokens += 1
+        if not tokens & _ESPRIMA_CUT_SAMPLE_MASK and time.monotonic_ns() >= cut_ns:
+            raise _FallbackCut
+        return next_token()
+
+    parser.nextToken = cut_next_token
+    ast = parser.parseModule() if module else parser.parseScript()
+    if parser.config.tolerant:
+        ast.errors = parser.errorHandler.errors
+    return ast
 
 
 @dataclass
@@ -119,15 +249,30 @@ class JSParser:
             ParseResult with AST and metadata
         """
         if language_hint is not None:
-            structural = tree_sitter_backend.parse_tree_sitter(
+            prepared = tree_sitter_backend.prepare_tree_sitter(
                 source,
                 language_hint=language_hint,
             )
+            structural: tree_sitter_backend.TreeSitterParseResult | None
+            if isinstance(prepared, tree_sitter_backend.TreeSitterPreparation):
+                fallback_record: dict[str, str] | None = None
+                if (
+                    language_hint in _SYNTAX_FALLBACK_HINTS
+                    and prepared.syntax_error
+                    and not prepared.truncated
+                ):
+                    fallback, fallback_record = self._hinted_syntax_fallback(
+                        source,
+                        language_hint,
+                        prepared,
+                    )
+                    if fallback is not None:
+                        return fallback
+                structural = prepared.convert(hinted_fallback=fallback_record)
+            else:
+                structural = prepared
             if structural is not None and structural.success:
-                return self._with_source_coordinate_metadata(
-                    self._tree_sitter_result(structural),
-                    source,
-                )
+                return self._tree_sitter_result(structural)
 
         # Optional native (acorn) fast path -- opt-in via BUNDLEINSPECTOR_NATIVE_PARSER.
         # Returns an ESTree AST equivalent to esprima's on parseable input (and a more
@@ -147,8 +292,30 @@ class JSParser:
                 source,
             )
 
+        early_structural: tree_sitter_backend.TreeSitterParseResult | None = None
+        early_structural_parsed = False
         if self._parser == "esprima":
-            legacy_result = self._parse_esprima(source)
+            complete_result, complete_error = self._parse_esprima_complete(source)
+            if complete_result is not None:
+                legacy_result = complete_result
+            else:
+                if language_hint is None:
+                    # Without a complete parse the legacy chain can only recover a syntax-lowered,
+                    # partial or failed result, and none of those wins over a clean structural
+                    # projection. Decide that case first so the recovery chain only runs when
+                    # its result can still be selected below.
+                    early_structural = tree_sitter_backend.parse_tree_sitter(
+                        source,
+                        language_hint=None,
+                    )
+                    early_structural_parsed = True
+                    if (
+                        early_structural is not None
+                        and early_structural.success
+                        and not early_structural.partial
+                    ):
+                        return self._tree_sitter_result(early_structural)
+                legacy_result = self._parse_esprima_recovery(source, complete_error)
         elif self._parser == "pyjsparser":
             legacy_result = self._parse_pyjsparser(source)
         else:
@@ -160,9 +327,13 @@ class JSParser:
         if language_hint is None and legacy_result.completeness == "complete":
             return self._with_source_coordinate_metadata(legacy_result, source)
 
-        structural = tree_sitter_backend.parse_tree_sitter(
-            source,
-            language_hint=language_hint,
+        structural = (
+            early_structural
+            if early_structural_parsed
+            else tree_sitter_backend.parse_tree_sitter(
+                source,
+                language_hint=language_hint,
+            )
         )
         if (
             structural is not None
@@ -173,10 +344,7 @@ class JSParser:
                 or not legacy_result.success
             )
         ):
-            return self._with_source_coordinate_metadata(
-                self._tree_sitter_result(structural),
-                source,
-            )
+            return self._tree_sitter_result(structural)
 
         if language_hint is not None:
             reason = tree_sitter_backend.tree_sitter_availability_reason()
@@ -219,7 +387,13 @@ class JSParser:
         self,
         result: tree_sitter_backend.TreeSitterParseResult,
     ) -> ParseResult:
-        """Adapt the standalone backend result without coupling it back to this module."""
+        """Adapt the standalone backend result without coupling it back to this module.
+
+        ``parse_tree_sitter`` already sealed the AST's source-coordinate metadata (Unicode code
+        point space) for this exact source, and this adapter does not modify the AST, so the
+        result needs no second seal: re-attaching would recompute the identical metadata,
+        structural digest and admission node count.
+        """
 
         if result.partial and not self.partial_on_error:
             return ParseResult(
@@ -243,8 +417,155 @@ class JSParser:
             truncation_reasons=result.truncation_reasons,
         )
 
-    def _parse_esprima(self, source: str) -> ParseResult:
-        """Parse using esprima."""
+    def _hinted_syntax_fallback(
+        self,
+        source: str,
+        language_hint: LanguageHint,
+        prepared: tree_sitter_backend.TreeSitterPreparation,
+    ) -> tuple[ParseResult | None, dict[str, str] | None]:
+        """The unhinted chain's result for a hinted JS/JSX tree with a syntax error (FIX-RX3).
+
+        tree-sitter-javascript rejects valid JavaScript that the unhinted chain reads: reserved words
+        as module export names (``export{x as new}``, ``import{new as y}``) and as JSX attribute
+        names (``<div class="x">``). The hinted parse of such a file was partial while remote
+        ``scan`` of the same bytes was complete. This runs the unhinted chain (what ``scan`` runs)
+        and returns its result when, and only when, that result is complete: ``(result, None)``.
+        Otherwise ``(None, record)``: ``record`` is None when the unhinted result is not complete
+        either (the honest hinted partial is kept unchanged) and a ``hinted_fallback`` record
+        when an active work deadline cut the attempt (``outcome: analysis_deadline``).
+
+        Bounds: the caller only gets here within the parse budget (the CST syntax scan was not
+        truncated); the attempt reuses the hinted JavaScript-grammar tree as the unhinted chain's
+        first candidate and never projects a tree whose result could not be complete; under an
+        active work deadline it stops at half of the time left before the soft instant, so the
+        hinted projection and the rules keep the rest of the window.
+        """
+        record = {"requested_language": language_hint, "reason": "hinted_syntax_error"}
+        cut_ns: int | None = None
+        deadline = current_deadline()
+        if deadline is not None:
+            now_ns = time.monotonic_ns()
+            if now_ns >= deadline.soft_ns:
+                return None, {
+                    **record,
+                    "outcome": ANALYSIS_DEADLINE_REASON,
+                    "backend": f"tree-sitter-{language_hint}",
+                }
+            cut_ns = now_ns + (deadline.soft_ns - now_ns) // 2
+        try:
+            result = self._complete_unhinted_parse(
+                source,
+                record,
+                cut_ns=cut_ns,
+                javascript=prepared,
+            )
+        except _FallbackCut:
+            return None, {
+                **record,
+                "outcome": ANALYSIS_DEADLINE_REASON,
+                "backend": f"tree-sitter-{language_hint}",
+            }
+        return result, None
+
+    def _complete_unhinted_parse(
+        self,
+        source: str,
+        record: dict[str, str],
+        *,
+        cut_ns: int | None,
+        javascript: tree_sitter_backend.TreeSitterPreparation,
+    ) -> ParseResult | None:
+        """``parse(source)`` without a hint when that result is complete, else None.
+
+        The steps of the unhinted chain in ``parse`` in the same order, up to the last step that can
+        still yield a complete result: native acorn, the complete esprima parse (or the configured
+        legacy parser), then the unhinted structural parse. The recovery steps after it never yield
+        a complete result and are not run. The returned AST is the chain's AST plus the
+        ``parse_completeness["hinted_fallback"]`` record (``outcome: unhinted_complete``, the
+        backend), recorded before the source-coordinate seal. Keep in step with ``parse``.
+        """
+
+        def fallback_record(parser_used: str) -> dict[str, str]:
+            return {**record, "outcome": "unhinted_complete", "backend": parser_used}
+
+        _check_fallback_cut(cut_ns)
+        native_ast = native_acorn.parse_source(source, temp_dir=self.temp_dir)
+        if native_ast is not None:
+            return self._recorded_complete_result(
+                ParseResult(
+                    success=True,
+                    ast=native_ast,
+                    errors=[],
+                    partial=False,
+                    parser_used="acorn",
+                    completeness="complete",
+                ),
+                source,
+                fallback_record("acorn"),
+            )
+        if self._parser == "esprima":
+            complete_result, _error = self._parse_esprima_complete(source, cut_ns=cut_ns)
+            if complete_result is not None:
+                return self._recorded_complete_result(
+                    complete_result,
+                    source,
+                    fallback_record(complete_result.parser_used),
+                )
+        else:
+            legacy_result = (
+                self._parse_pyjsparser(source)
+                if self._parser == "pyjsparser"
+                else self._parse_regex_fallback(source)
+            )
+            if legacy_result.completeness == "complete":
+                return self._recorded_complete_result(
+                    legacy_result,
+                    source,
+                    fallback_record(legacy_result.parser_used),
+                )
+        _check_fallback_cut(cut_ns)
+        prepared = tree_sitter_backend.prepare_tree_sitter(source, javascript=javascript)
+        if not isinstance(prepared, tree_sitter_backend.TreeSitterPreparation):
+            return None
+        if prepared.syntax_partial:
+            return None
+        _check_fallback_cut(cut_ns)
+        structural = prepared.convert(
+            hinted_fallback=fallback_record(f"tree-sitter-{prepared.language}"),
+        )
+        if not structural.success or structural.partial:
+            return None
+        return self._tree_sitter_result(structural)
+
+    def _recorded_complete_result(
+        self,
+        result: ParseResult,
+        source: str,
+        record: dict[str, str],
+    ) -> ParseResult:
+        """Record the hinted fallback on a complete legacy/native AST, then seal its coordinates."""
+        if isinstance(result.ast, dict):
+            existing = result.ast.get("parse_completeness")
+            completeness = dict(existing) if isinstance(existing, dict) else {"status": "complete"}
+            completeness["hinted_fallback"] = dict(record)
+            result.ast["parse_completeness"] = completeness
+        return self._with_source_coordinate_metadata(result, source)
+
+    def _parse_esprima_complete(
+        self,
+        source: str,
+        *,
+        cut_ns: int | None = None,
+    ) -> tuple[ParseResult | None, str]:
+        """Parse the whole source with esprima, as a script first and then as a module.
+
+        Returns ``(result, "")`` for a complete parse. When both goals fail (or the AST
+        conversion raises), returns ``(None, message)`` with the message of the error that ended
+        the attempt; ``_parse_esprima_recovery`` turns it into the legacy recovery result.
+        ``cut_ns`` (the hinted fallback under a work deadline) makes the token loop raise
+        ``_FallbackCut`` at that instant; without it the parse is ``esprima.parseScript`` /
+        ``esprima.parseModule`` unchanged.
+        """
         try:
             options = {
                 "tolerant": self.tolerant,
@@ -256,49 +577,88 @@ class JSParser:
 
             # Try as script first
             try:
-                ast = esprima.parseScript(source, options)
-                ast_dict = self._esprima_to_dict(ast)
-                return ParseResult(
-                    success=True,
-                    ast=ast_dict,
-                    errors=[],
-                    partial=False,
-                    parser_used="esprima",
+                ast = (
+                    esprima.parseScript(source, options)
+                    if cut_ns is None
+                    else _cut_esprima_parse(source, options, module=False, cut_ns=cut_ns)
                 )
-            except esprima.Error:
-                # Try as module
-                try:
-                    ast = esprima.parseModule(source, options)
-                    ast_dict = self._esprima_to_dict(ast)
-                    return ParseResult(
+                ast_dict = self._esprima_complete_ast(ast, source)
+                return (
+                    ParseResult(
                         success=True,
                         ast=ast_dict,
                         errors=[],
                         partial=False,
                         parser_used="esprima",
+                    ),
+                    "",
+                )
+            except esprima.Error:
+                # Try as module
+                try:
+                    ast = (
+                        esprima.parseModule(source, options)
+                        if cut_ns is None
+                        else _cut_esprima_parse(source, options, module=True, cut_ns=cut_ns)
+                    )
+                    ast_dict = self._esprima_complete_ast(ast, source)
+                    return (
+                        ParseResult(
+                            success=True,
+                            ast=ast_dict,
+                            errors=[],
+                            partial=False,
+                            parser_used="esprima",
+                        ),
+                        "",
                     )
                 except esprima.Error:
                     raise
 
         except Exception as e:
-            normalized = self._normalize_modern_syntax_for_esprima(source)
-            if normalized != source:
-                normalized_result = self._try_parse_esprima_source(
-                    normalized,
-                    parser_used="esprima-normalized",
-                )
-                if normalized_result is not None:
-                    return normalized_result
-            if self.tolerant and self.partial_on_error:
-                return self._partial_parse_esprima(source, str(e))
-            return ParseResult(
-                success=False,
-                ast=None,
-                errors=[str(e)],
-                partial=False,
-                parser_used="esprima",
-                completeness="failed",
+            return None, str(e)
+
+    def _esprima_complete_ast(self, ast: Any, source: str) -> Any:
+        """Convert a complete esprima parse of ``source`` into the dict AST.
+
+        esprima numbers the lines of a zero-length input from 0 (its scanner starts at line 0 when
+        the code is empty), while ESTree lines are 1-based, as every other backend and the
+        source-coordinate binding count them. The empty Program is the only node of such a parse,
+        so its location is the one position of the empty source.
+        """
+        ast_dict = self._esprima_to_dict(ast)
+        if not source and isinstance(ast_dict, dict) and isinstance(ast_dict.get("loc"), dict):
+            ast_dict["loc"] = {
+                "start": {"line": 1, "column": 0},
+                "end": {"line": 1, "column": 0},
+            }
+        return ast_dict
+
+    def _parse_esprima_recovery(self, source: str, error: str) -> ParseResult:
+        """Recover a legacy result after the complete esprima parse failed with ``error``.
+
+        Tries the syntax-lowered source, then (tolerant + partial_on_error) the blank-line chunk
+        recovery with its lexical fallback; otherwise reports the failure. Never returns a
+        ``complete`` result.
+        """
+        normalized = self._normalize_modern_syntax_for_esprima(source)
+        if normalized != source:
+            normalized_result = self._try_parse_esprima_source(
+                normalized,
+                parser_used="esprima-normalized",
             )
+            if normalized_result is not None:
+                return normalized_result
+        if self.tolerant and self.partial_on_error:
+            return self._partial_parse_esprima(source, error)
+        return ParseResult(
+            success=False,
+            ast=None,
+            errors=[error],
+            partial=False,
+            parser_used="esprima",
+            completeness="failed",
+        )
 
     def _try_parse_esprima_source(
         self,
@@ -530,32 +890,28 @@ class JSParser:
             if part_index % 2 == 0:
                 chunk_starts.add(running_offset)
             running_offset += len(part)
-        code_chunk_starts = self._code_context_offsets(source, chunk_starts)
+        code_chunk_starts = code_context_offsets(source, chunk_starts)
 
-        # Track char_offset AND line_offset INCREMENTALLY as we walk parts in order. Recomputing
-        # line_offset per chunk via re.findall(source[:char_offset]) re-scans a growing prefix ->
-        # O(n^2) over many blank-line chunks (a reachable ReDoS on the default partial-parse path).
-        # Accumulating each part's terminators once keeps the whole loop O(n) with identical offsets.
-        _term_re = re.compile(r"\r\n|\r|\n")
+        # Each chunk is parsed INDEPENDENTLY, so esprima's loc.line and range start at the chunk, not
+        # the original source. Translate them back to ABSOLUTE positions with ONE line-start table
+        # of the whole source in esprima's own line model (\r\n as one break; lone \r, \n, U+2028,
+        # U+2029 each as one) -- else a CR-only / \r\r-delimited source would mislabel every
+        # recovered node's line (DQ-P05). A chunk's line offset is the row of its start offset: a
+        # chunk starts right after a blank-line delimiter, so its first line starts at the chunk and
+        # columns need no shift (a chunk after a `\r\r` delimiter that splits a CRLF pair begins
+        # with that `\n`, so its first line holds no node). The table is built once in O(n) and
+        # each chunk costs one O(log n) lookup, so many blank-line chunks stay linear (a reachable
+        # ReDoS on the default partial-parse path when recounted per chunk).
+        line_starts = _esprima_line_starts(source)
         char_offset = 0
-        line_offset = 0
         for i, part in enumerate(parts):
-            if i % 2 == 1:
-                # Captured blank-line delimiter (2 chars for \n\n/\r\r, 4 for \r\n\r\n): advance the
-                # absolute offset and line count by its real width so loc.line/range stays exact.
+            # Odd parts are the captured blank-line delimiters (2 chars for \n\n/\r\r, 4 for
+            # \r\n\r\n); a chunk that starts inside a comment or literal is not code.
+            if i % 2 == 1 or char_offset not in code_chunk_starts:
                 char_offset += len(part)
-                line_offset += len(_term_re.findall(part))
                 continue
             chunk = part
-            # Each chunk is parsed INDEPENDENTLY, so esprima's loc.line and range start at the chunk,
-            # not the original source. Translate them back to ABSOLUTE positions using the running
-            # line_offset (line terminators before char_offset, counting \r\n as one and lone \r / \n
-            # each as one, the way esprima does) -- else a CR-only / \r\r-delimited source would
-            # mislabel every recovered node's line (DQ-P05).
-            if char_offset not in code_chunk_starts:
-                char_offset += len(chunk)
-                line_offset += len(_term_re.findall(chunk))
-                continue
+            line_offset = bisect.bisect_right(line_starts, char_offset) - 1
             try:
                 chunk_ast = esprima.parseScript(
                     chunk,
@@ -567,12 +923,25 @@ class JSParser:
             except Exception:
                 pass
             char_offset += len(chunk)
-            line_offset += len(_term_re.findall(chunk))
 
         if body:
+            # The recovered Program spans the whole source, like the structural backend's partial
+            # Program: its range and loc bind the recovered chunks to the exact input (source
+            # coordinate seal, binding authority), and the text outside every recovered statement
+            # stays inside the Program range.
+            end_row = len(line_starts) - 1
             return ParseResult(
                 success=True,
-                ast={"type": "Program", "body": body, "partial": True},
+                ast={
+                    "type": "Program",
+                    "body": body,
+                    "partial": True,
+                    "range": [0, len(source)],
+                    "loc": {
+                        "start": {"line": 1, "column": 0},
+                        "end": {"line": end_row + 1, "column": len(source) - line_starts[end_row]},
+                    },
+                },
                 errors=errors,
                 partial=True,
                 parser_used="esprima",
@@ -582,128 +951,6 @@ class JSParser:
 
         # Last resort: regex fallback
         return self._parse_regex_fallback(source)
-
-    def _code_context_offsets(self, source: str, offsets: set[int]) -> set[int]:
-        """Return requested offsets that begin in executable lexical code.
-
-        Partial chunks are never parsed when their first byte is inside a comment, string,
-        template raw segment, or regex literal. This prevents independent chunk parsing from
-        turning inert source text into executable AST nodes.
-        """
-        code_offsets: set[int] = set()
-        state = "code"
-        interpolation_depths: list[int] = []
-        lexical_goal = LexicalGoal()
-        index = 0
-        length = len(source)
-        while index <= length:
-            if index in offsets and state == "code":
-                code_offsets.add(index)
-            if index == length:
-                break
-            char = source[index]
-            next_char = source[index + 1] if index + 1 < length else ""
-
-            if state in {"single", "double"}:
-                if char == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                if char == ("'" if state == "single" else '"'):
-                    state = "code"
-                    lexical_goal.note_operand()
-                index += 1
-                continue
-            if state == "template":
-                if char == "\\" and index + 1 < length:
-                    index += 2
-                    continue
-                if char == "`":
-                    state = "code"
-                    lexical_goal.note_operand()
-                    index += 1
-                    continue
-                if char == "$" and next_char == "{":
-                    interpolation_depths.append(0)
-                    state = "code"
-                    lexical_goal.enter_template_expression()
-                    index += 2
-                    continue
-                index += 1
-                continue
-            if state == "line_comment":
-                if is_line_terminator(char):
-                    state = "code"
-                index += 1
-                continue
-            if state == "block_comment":
-                if char == "*" and next_char == "/":
-                    state = "code"
-                    index += 2
-                else:
-                    index += 1
-                continue
-
-            if char == "/" and next_char == "/":
-                state = "line_comment"
-                index += 2
-                continue
-            if char == "/" and next_char == "*":
-                state = "block_comment"
-                index += 2
-                continue
-            if char == "'":
-                state = "single"
-                index += 1
-                continue
-            if char == '"':
-                state = "double"
-                index += 1
-                continue
-            if char == "`":
-                state = "template"
-                index += 1
-                continue
-            if char == "/" and lexical_goal.can_start_regex(source, index):
-                index += 1
-                in_class = False
-                while index < length:
-                    current = source[index]
-                    if (
-                        current == "\\"
-                        and index + 1 < length
-                        and not is_line_terminator(source[index + 1])
-                    ):
-                        index += 2
-                        continue
-                    if is_line_terminator(current):
-                        lexical_goal.note_operand()
-                        break
-                    if current == "[":
-                        in_class = True
-                    elif current == "]":
-                        in_class = False
-                    elif current == "/" and not in_class:
-                        index += 1
-                        while index < length and source[index].isalpha():
-                            index += 1
-                        lexical_goal.note_operand()
-                        break
-                    index += 1
-                continue
-            if interpolation_depths:
-                if char == "{":
-                    interpolation_depths[-1] += 1
-                elif char == "}":
-                    if interpolation_depths[-1] == 0:
-                        interpolation_depths.pop()
-                        state = "template"
-                        lexical_goal.note_operand()
-                        index += 1
-                        continue
-                    interpolation_depths[-1] -= 1
-            lexical_goal.observe_code_char(source, index)
-            index += 1
-        return code_offsets
 
     def _offset_ast_positions(self, node: Any, line_offset: int, char_offset: int) -> None:
         """Translate a chunk-local AST's loc.line and range offsets to ABSOLUTE positions in the
@@ -794,10 +1041,15 @@ class JSParser:
             # persistence and checkpoint serialization.
             return None
         if isinstance(value, dict):
-            return {
+            sanitized = {
                 key: self._sanitize_esprima_data(item)
                 for key, item in value.items()
             }
+            if sanitized.get("type") == "Literal" and type(sanitized.get("value")) is int:
+                # esprima keeps hex/octal/binary literals as exact ints of any size; one beyond the
+                # double range would make later float()/repr() of the AST raise (JS: Infinity).
+                sanitized["value"] = js_numeric_literal_value(sanitized["value"])
+            return sanitized
         if isinstance(value, (list, tuple)):
             return [self._sanitize_esprima_data(item) for item in value]
         if isinstance(value, set):
@@ -843,8 +1095,8 @@ class JSParser:
         This doesn't produce a real AST but extracts useful data.
         Security: Limited to prevent memory exhaustion attacks.
         """
-        # Extract string literals with limits
-        strings = []
+        # Extract string literals with limits: (literal node, source start, source end).
+        strings: list[tuple[dict[str, Any], int, int]] = []
 
         # Precompute newline offsets ONCE so a literal's line/column is an O(log lines) bisect rather
         # than self._get_loc's per-literal source[:offset].split("\n") (O(offset)) -> which, called
@@ -854,11 +1106,15 @@ class JSParser:
             for match in re.finditer(r"\r\n|\r|\n|\u2028|\u2029", source)
         ]
 
-        def loc_for(offset: int) -> dict:
+        def position(offset: int) -> dict[str, int]:
             line = bisect.bisect_right(line_end_positions, offset - 1) + 1
             column = offset - (line_end_positions[line - 2] + 1) if line > 1 else offset
-            return {"start": {"line": line, "column": column},
-                    "end": {"line": line, "column": column}}
+            return {"line": line, "column": column}
+
+        def loc_for(start: int, end: int) -> dict[str, dict[str, int]]:
+            # Exact start AND end, so the pseudo-AST binds to its source like every parser output
+            # (a fresh object per node: no aliased coordinates across nodes).
+            return {"start": position(start), "end": position(end)}
 
         # Scan once in lexical source order, excluding comments and regex bodies. Keep independent
         # per-quote budgets so a flood of one quote type cannot starve another, while retained nodes
@@ -875,13 +1131,13 @@ class JSParser:
             if len(value) > self.MAX_STRING_LENGTH:
                 value = value[:self.MAX_STRING_LENGTH] + "..."
                 truncation_reasons.add(f"literal length cap {self.MAX_STRING_LENGTH}")
-            strings.append({
+            strings.append(({
                 "type": "Literal",
                 "value": value,
                 "raw": raw[:self.MAX_STRING_LENGTH],
-                "loc": loc_for(start),
+                "loc": loc_for(start, end),
                 "range": [start, end],
-            })
+            }, start, end))
             counts[quote] += 1
 
             # Preserve the established JSON-in-a-JS-string recovery without returning to
@@ -898,19 +1154,27 @@ class JSParser:
                     if len(nested) > self.MAX_STRING_LENGTH:
                         nested = nested[:self.MAX_STRING_LENGTH] + "..."
                         truncation_reasons.add(f"literal length cap {self.MAX_STRING_LENGTH}")
-                    strings.append({
+                    strings.append(({
                         "type": "Literal",
                         "value": nested,
                         "raw": json.dumps(nested_value)[:self.MAX_STRING_LENGTH],
-                        "loc": loc_for(start),
+                        "loc": loc_for(start, end),
                         "range": [start, end],
-                    })
+                    }, start, end))
                     counts['"'] += 1
 
-        # Create a pseudo-AST with extracted strings
+        # Create a pseudo-AST with extracted strings. Each pseudo-statement spans exactly its
+        # literal, and the Program spans the whole source like the other partial Programs, so the
+        # source-coordinate binding authenticates it with partial authority (`regex_fallback`)
+        # instead of discarding every extracted literal.
         body = [
-            {"type": "ExpressionStatement", "expression": s}
-            for s in strings
+            {
+                "type": "ExpressionStatement",
+                "expression": literal,
+                "loc": loc_for(start, end),
+                "range": [start, end],
+            }
+            for literal, start, end in strings
         ]
 
         errors = ["Used lexical fallback - structural AST unavailable"]
@@ -936,6 +1200,8 @@ class JSParser:
                 "partial": True,
                 "regex_fallback": True,
                 "parse_completeness": completeness,
+                "range": [0, len(source)],
+                "loc": loc_for(0, len(source)),
             },
             errors=errors,
             partial=True,
@@ -1068,7 +1334,9 @@ class JSParser:
         if not stripped or stripped[0] not in "[{":
             return
         try:
-            decoded = json.loads(stripped)
+            # `loads_json_text`: one number with more digits than Python converts no longer
+            # hides every string of the document.
+            decoded = loads_json_text(stripped)
         except (json.JSONDecodeError, ValueError, RecursionError):
             return
         stack = [decoded]

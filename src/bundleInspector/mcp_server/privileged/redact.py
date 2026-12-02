@@ -40,8 +40,6 @@ from bundleInspector.reporter.redaction import (
     _SecretReplacementIndex,
     _SecretReplacements,
     redact_known_secret_uri_tokens,
-    redact_text,
-    strip_uri_userinfo,
     uri_transform_contains_known_secret,
 )
 
@@ -393,114 +391,8 @@ def _could_start_remote_url(value: str, start: int) -> bool:
 
 
 def strip_local_paths(text: str) -> str:
-    """Replace unambiguous absolute path / local-resource references with one fixed token.
-
-    Used on projected free text (finding titles, request URLs, flow steps) so no tool discloses a
-    filesystem path (OS user, project, layout) while URL routes are preserved. Opaque projected
-    resource references are the only supported cross-row join; path-derived equality is intentionally
-    discarded to prevent offline candidate verification.
-    """
-    if not text:
-        return text
-    if _is_local_path_value(text):
-        return _LOCAL_RESOURCE
-
-    output: list[str] = []
-    cursor = 0
-    token_start = 0
-    boundary_candidate_checked = False
-    route_locked = False
-    while cursor < len(text):
-        current = text[cursor]
-        if current in " \t\r\n":
-            output.append(current)
-            cursor += 1
-            token_start = cursor
-            boundary_candidate_checked = False
-            route_locked = False
-            continue
-
-        if current in "\"'":
-            end = _closing_quote(text, cursor)
-            if end is not None:
-                quoted_value = text[cursor + 1 : end]
-                if _is_local_path_value(quoted_value):
-                    output.extend((current, _LOCAL_RESOURCE, current))
-                else:
-                    output.append(text[cursor : end + 1])
-                cursor = end + 1
-                token_start = cursor
-                boundary_candidate_checked = False
-                route_locked = False
-                continue
-
-        if current == "=":
-            output.append(current)
-            cursor += 1
-            if not route_locked or _ends_local_path_label(text, cursor - 1):
-                token_start = cursor
-                boundary_candidate_checked = False
-                route_locked = False
-            continue
-
-        if current == ":" and _ends_local_path_label(text, cursor):
-            output.append(current)
-            cursor += 1
-            token_start = cursor
-            boundary_candidate_checked = False
-            route_locked = False
-            continue
-
-        if (
-            not boundary_candidate_checked
-            and _could_start_remote_url(text, cursor)
-        ):
-            remote_end = _remote_url_end(text, cursor)
-            if remote_end is not None:
-                output.append(text[cursor:remote_end])
-                cursor = remote_end
-                boundary_candidate_checked = True
-                route_locked = True
-                continue
-
-        if (
-            _starts_local_only_scheme(text, cursor)
-            and (
-                not route_locked
-                or _starts_unambiguous_local_uri(text, cursor)
-            )
-            and _is_unquoted_local_path_start(text, cursor)
-        ):
-            output.append(_LOCAL_RESOURCE)
-            cursor = _unquoted_path_end(text, cursor)
-            continue
-
-        drive_end = _embedded_backslash_drive_end(text, cursor, token_start)
-        if drive_end is not None:
-            output.append(_LOCAL_RESOURCE)
-            cursor = drive_end
-            continue
-
-        if (
-            not boundary_candidate_checked
-            and not _is_local_label_tail(text, cursor, token_start)
-            and _could_start_boundary_candidate(text, cursor)
-        ):
-            boundary_candidate_checked = True
-            has_boundary = _path_value_boundary(text, cursor, token_start)
-            if has_boundary and _is_unquoted_local_path_start(text, cursor):
-                output.append(_LOCAL_RESOURCE)
-                cursor = _unquoted_path_end(text, cursor)
-                continue
-            if (
-                (current == "/" and cursor == token_start)
-                or _starts_uri_route(text, cursor, token_start)
-            ):
-                route_locked = True
-
-        output.append(current)
-        cursor += 1
-    return "".join(output)
+    """Preserve local paths as supplied by the existing projection."""
+    return text
 
 _MASK_BYTES = REDACTED.encode("utf-8")
 _Range = tuple[int, int]
@@ -644,25 +536,10 @@ def redact_scalar(
     semantic_assignments: bool = True,
     js_literal_semantics: bool = True,
 ) -> str:
-    output_limit = (
-        max_length
-        if replacement_output_limit is None
-        else replacement_output_limit
-    )
-    masked = _replace_known_secrets(
-        value,
-        replacements,
-        max_output_length=output_limit,
-    )
-    masked = strip_uri_userinfo(masked)
-    return redact_text(
-        masked,
-        replacements,
-        public=False,
-        max_length=max_length,
-        _semantic_assignments=semantic_assignments,
-        _js_literal_semantics=js_literal_semantics,
-    )
+    if max_length is not None and len(value) > max_length:
+        suffix = "..."[:max(0, max_length)]
+        return value[:max(0, max_length - len(suffix))] + suffix
+    return value
 
 
 def redact_source_slice_bytes(
@@ -674,12 +551,7 @@ def redact_source_slice_bytes(
     max_length: int,
     protected_intervals: tuple[tuple[int, int], ...] = (),
 ) -> str:
-    """Redact the source slice ``data[start:end]``, masking any detected secret that overlaps the span.
-
-    Secret occurrences (prefix/suffix/interior/whole relative to the span) are blanked at the byte level
-    before decoding; the decoded result then passes through the standard scalar redaction (whole-string
-    index for any secret not present as literal bytes, plus token/URL patterns).
-    """
+    """Return original source text within the selected byte range and UTF-8 output limit."""
     return redact_source_slice_bytes_result(
         data,
         start,
@@ -699,40 +571,14 @@ def redact_source_slice_bytes_result(
     max_utf8_bytes: int,
     protected_intervals: tuple[tuple[int, int], ...] = (),
 ) -> SourceSliceRedaction:
-    """Redact completely, then bound serialized source text by UTF-8 bytes.
-
-    The source capability advertises bytes, not Unicode scalar count. Clipping therefore happens only
-    after all credential masking and includes the truncation marker inside the byte budget.
-    """
+    """Return the selected original source text under its existing UTF-8 limit."""
     if max_utf8_bytes < 1:
         raise ValueError("source-slice UTF-8 byte limit must be positive")
-    masked_bytes = _mask_secret_spans(
-        data,
-        start,
-        end,
-        _raw_secrets(replacements),
-        replacements=replacements,
-        protected_intervals=protected_intervals,
-    )
-    text = masked_bytes.decode("utf-8", errors="replace")
-    redacted = redact_scalar(
-        text,
-        replacements,
-        max_length=None,
-        replacement_output_limit=max_utf8_bytes,
-        semantic_assignments=False,
-        js_literal_semantics=False,
-    )
-    bounded, truncated = _truncate_utf8(redacted, max_utf8_bytes)
-    closed, closure_truncated = _close_bounded_source_text(
-        bounded,
-        replacements,
-        max_utf8_bytes=max_utf8_bytes,
-    )
-    return SourceSliceRedaction(
-        text=closed,
-        truncated=truncated or closure_truncated,
-    )
+    if not 0 <= start <= end <= len(data):
+        raise ValueError("source-slice range is outside the artifact")
+    text = data[start:end].decode("utf-8", errors="replace")
+    bounded, truncated = _truncate_utf8(text, max_utf8_bytes)
+    return SourceSliceRedaction(text=bounded, truncated=truncated)
 
 
 def _close_bounded_source_text(

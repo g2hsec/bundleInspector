@@ -1,4 +1,4 @@
-"""Bounded process-local storage for immutable redacted MCP snapshots."""
+"""Bounded process-local storage for immutable MCP projection snapshots."""
 
 from __future__ import annotations
 

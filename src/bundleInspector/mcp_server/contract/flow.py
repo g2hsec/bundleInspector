@@ -1,7 +1,7 @@
 """Flow-path DTOs (doc 09 sec. 9.2 ``get_flow_path``; sub-increment 2f-4).
 
-An ordered, credential-free projection of a taint-flow finding's source→sink path: the source and sink
-endpoints (kind + line, never a raw value) and the ordered, redacted flow steps, plus the
+An ordered projection of a taint-flow finding's source→sink path: the source and sink
+endpoints (kind + line, never a raw value) and the ordered flow steps with original text, plus the
 confirmed/probable evidence state. Bounded by a step-depth budget with honest truncation.
 """
 
@@ -40,7 +40,7 @@ def _same_evidence_scope(left: EvidenceRef, right: EvidenceRef) -> bool:
 
 
 class FlowStep(ContractModel):
-    """One ordered step along the data-flow path (a redacted human-readable description)."""
+    """One ordered step along the data-flow path (an original human-readable description)."""
 
     order: StrictNonNegativeInt
     description: str
@@ -60,7 +60,7 @@ class FlowEndpoint(ContractModel):
 class FlowPathView(ContractModel):
     """An ordered source→sink flow path for one taint-flow finding (doc 09 sec. 9.2)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     evidence_ref: EvidenceRef
     finding_ref: str = Field(strict=True, min_length=1, max_length=160)

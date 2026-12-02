@@ -174,7 +174,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A bounded, credential-redacted UTF-8 slice with a keyed scoped digest (doc 09 sec. 5.3).",
+  "description": "A bounded, original UTF-8 slice with a keyed scoped digest (doc 09 sec. 5.3).",
   "properties": {
     "analysis_ref": {
       "$ref": "#/$defs/AnalysisRef"
@@ -250,8 +250,8 @@
       "type": "boolean"
     },
     "schema_version": {
-      "const": "mcp-ai-analysis-7",
-      "default": "mcp-ai-analysis-7",
+      "const": "mcp-ai-analysis-9",
+      "default": "mcp-ai-analysis-9",
       "title": "Schema Version",
       "type": "string"
     },
@@ -275,7 +275,7 @@
       "type": "integer"
     },
     "text": {
-      "description": "Credential-redacted source text. The schema maxLength caps characters at 16,384; runtime validation separately caps the UTF-8 encoding at 16 KiB (16,384 bytes).",
+      "description": "Original source text without masking. The schema maxLength caps characters at 16,384; runtime validation separately caps the UTF-8 encoding at 16 KiB (16,384 bytes).",
       "maxLength": 16384,
       "title": "Text",
       "type": "string"

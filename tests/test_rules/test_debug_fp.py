@@ -13,6 +13,26 @@ def _debug_findings(src):
     return list(DebugDetector().match(ir, ctx))
 
 
+def test_directives_are_read_from_real_comment_tokens():
+    source = (
+        "// unmatched ` in build note\r\n"
+        "//# sourceMappingURL=first.map\r\n"
+        "const re=/[`'\\/]/; /* unmatched ` */\n"
+        "const text=`example\n//# sourceMappingURL=decoy.map\n`;\n"
+        "const label='inline'; /*@ sourceURL=label.js */\n"
+        "const v=`value ${(1 /*# sourceMappingURL=nested.map */)}`;\n"
+        "/* documentation\n//# sourceMappingURL=also-decoy.map\n*/\n"
+        "// last note\u2028//# sourceMappingURL=last.map"
+    )
+    refs = [(r.extracted_value, r.line) for r in _debug_findings(source) if "source-reference" in r.tags]
+    assert refs == [("first.map", 2), ("label.js", 7), ("nested.map", 8), ("last.map", 13)]
+
+
+def test_jsx_prose_cannot_open_a_js_string_or_a_directive():
+    source = "const v=<span>don't\n//# sourceMappingURL=prose.map\n</span>;\n//# sourceMappingURL=ui.map"
+    assert [r.extracted_value for r in _debug_findings(source) if "source-reference" in r.tags] == ["ui.map"]
+
+
 def test_profile_route_not_flagged_as_profiler_endpoint():
     assert _debug_findings('var r = "/profile"; var s = "/user/profile";') == []
     # a genuine profiler/profiling route is STILL flagged

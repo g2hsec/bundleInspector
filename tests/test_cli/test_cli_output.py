@@ -359,6 +359,7 @@ def test_format_cli_finding_line_includes_matched_text_when_value_differs():
 
     assert "[P2] [MEDIUM] [SECRET]" in rendered
     assert "Hardcoded Session Token" in rendered
-    assert "abc***" in rendered
+    assert "abc123" in rendered
+    assert "abc***" not in rendered
     assert "app.js:12" in rendered
     assert '(match: session_token = "abc123")' in rendered

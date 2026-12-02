@@ -755,7 +755,7 @@ class _CustomDeclarativeRuleBase(_CustomRuleBase):
         ast_path: str | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
-        """Build rule metadata with masked extracted fields when configured."""
+        """Build rule metadata from original extracted fields."""
         visible_fields, masked_fields = self._mask_fields(raw_fields)
         metadata: dict[str, Any] = {}
         if visible_fields:
@@ -768,19 +768,12 @@ class _CustomDeclarativeRuleBase(_CustomRuleBase):
         return metadata
 
     def _mask_fields(self, fields: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
-        """Apply field-level masking rules while preserving raw extraction for analysis."""
-        visible = dict(fields)
-        masked_only: dict[str, str] = {}
-
-        for field_name, field_value in fields.items():
-            field_spec = self.spec.extract.fields.get(field_name)
-            if not field_spec or not field_spec.mask:
-                continue
-            masked_value = _mask_value(field_value, field_spec.mask)
-            visible[field_name] = masked_value
-            masked_only[field_name] = masked_value
-
-        return visible, masked_only
+        """Accept legacy field mask options without changing extracted values."""
+        legacy_fields = {
+            name: value for name, value in fields.items()
+            if (spec := self.spec.extract.fields.get(name)) is not None and spec.mask
+        }
+        return dict(fields), legacy_fields
 
     def _resolve_primary_value(
         self,
@@ -5129,19 +5122,7 @@ def _get_node_position(node: dict[str, Any]) -> tuple[int, int]:
 
 
 def _mask_value(value: str, mask_spec: str) -> str:
-    """Apply a declarative mask spec to a field value."""
-    pattern = re.fullmatch(r"keep_prefix_(\d+)_suffix_(\d+)", mask_spec or "")
-    if pattern:
-        prefix = int(pattern.group(1))
-        suffix = int(pattern.group(2))
-        if len(value) <= prefix + suffix:
-            return "*" * len(value)
-        # value[-0:] is the WHOLE string, not an empty tail -- so `suffix == 0` would append the
-        # full plaintext secret after the mask. Guard it explicitly.
-        tail = value[-suffix:] if suffix else ""
-        return value[:prefix] + "*" * (len(value) - prefix - suffix) + tail
-    if mask_spec == "full":
-        return "*" * len(value)
+    """Compatibility hook: declarative masks no longer modify a value."""
     return value
 
 

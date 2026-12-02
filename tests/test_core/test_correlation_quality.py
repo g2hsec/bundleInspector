@@ -50,7 +50,7 @@ def test_capped_correlation_graph_persists_explicit_truncation() -> None:
             "candidate_attempts": 4,
             "emitted": 3,
             "duplicate_dropped": 1,
-            "capped_passes": {"_add_same_file_edges": 1},
+            "capped_passes": {"_add_config_edges": 1},
             "truncated_candidates": 9,
             "truncated_candidates_lower_bound": 9,
             "truncated_candidates_unknown": 0,

@@ -1,0 +1,79 @@
+{
+  "schema_revision": "tool-comparison-manifest-v1",
+  "comparison_id": "synthetic-url-example",
+  "evidence_kind": "synthetic",
+  "lane": "B-URL",
+  "cohort_id": "synthetic-local-js",
+  "input_kind": "local-bytes",
+  "allowed_trace_sha256": null,
+  "oracle_manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "sample_protocol_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "label_population": "development_visible",
+  "independence_review_sha256": null,
+  "candidate": {
+    "tool": "bundleinspector",
+    "repository": "g2hsec/bundleInspector",
+    "revision": "synthetic-candidate",
+    "artifact_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+    "dependency_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "flags_manifest_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "mode": "static-candidates",
+    "credential_verification": "not_applicable",
+    "input_adapter": {
+      "revision": "synthetic-input-v1",
+      "implementation_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "synthetic_fixture_manifest_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "validation_receipt_sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    "output_adapter": {
+      "revision": "synthetic-output-v1",
+      "implementation_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "synthetic_fixture_manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "validation_receipt_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "run": {
+      "input_manifest_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "work_contract_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "environment_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "profile": "cold-application",
+      "budget": {"wall_time_ms": 30000, "process_tree_memory_bytes": 1073741824, "request_limit": 0}
+    },
+    "reported_metrics": [
+      "endpoint_precision", "endpoint_recall", "source_location_accuracy",
+      "request_method_accuracy", "request_parameter_accuracy", "wall_time", "process_tree_memory"
+    ]
+  },
+  "comparator": {
+    "tool": "linkfinder",
+    "repository": "GerbenJavado/LinkFinder",
+    "revision": "synthetic-comparator",
+    "artifact_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "dependency_manifest_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "flags_manifest_sha256": "5555555555555555555555555555555555555555555555555555555555555555",
+    "mode": "static-candidates",
+    "credential_verification": "not_applicable",
+    "input_adapter": {
+      "revision": "synthetic-input-v1",
+      "implementation_sha256": "6666666666666666666666666666666666666666666666666666666666666666",
+      "synthetic_fixture_manifest_sha256": "7777777777777777777777777777777777777777777777777777777777777777",
+      "validation_receipt_sha256": "8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    "output_adapter": {
+      "revision": "synthetic-output-v1",
+      "implementation_sha256": "9999999999999999999999999999999999999999999999999999999999999999",
+      "synthetic_fixture_manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "validation_receipt_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "run": {
+      "input_manifest_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "work_contract_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "environment_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "profile": "cold-application",
+      "budget": {"wall_time_ms": 30000, "process_tree_memory_bytes": 1073741824, "request_limit": 0}
+    },
+    "reported_metrics": [
+      "endpoint_precision", "endpoint_recall", "source_location_accuracy",
+      "request_method_accuracy", "request_parameter_accuracy", "wall_time", "process_tree_memory"
+    ]
+  }
+}

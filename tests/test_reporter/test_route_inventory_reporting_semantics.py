@@ -184,11 +184,11 @@ def test_route_identity_change_requires_public_projection_v4() -> None:
         limit=100,
     )
 
-    assert PUBLIC_PROJECTION_SCHEMA_VERSION == 4
-    assert page.schema_version == 4
+    assert PUBLIC_PROJECTION_SCHEMA_VERSION == 6
+    assert page.schema_version == 6
 
 
-def test_public_projection_preserves_route_identity_but_not_http_query_values() -> None:
+def test_public_projection_preserves_route_and_http_query_values() -> None:
     page = PublicReportProjector(b"k" * 32).project(
         _route_inventory_report(),
         limit=100,
@@ -197,17 +197,17 @@ def test_public_projection_preserves_route_identity_but_not_http_query_values() 
 
     assert by_title["Hash route"].masked_value == "#/admin"
     assert by_title["Query route"].masked_value == "/settings?tab=profile"
-    assert by_title["HTTP endpoint control"].masked_value == "/api/users"
+    assert by_title["HTTP endpoint control"].masked_value == "/api/users?teamId=1#result"
 
 
-def test_public_projection_still_removes_http_query_and_fragment() -> None:
+def test_public_projection_preserves_http_query_and_fragment() -> None:
     page = PublicReportProjector(b"k" * 32).project(
         _route_inventory_report(),
         limit=100,
     )
     by_title = {finding.title: finding for finding in page.findings}
 
-    assert by_title["HTTP endpoint control"].masked_value == "/api/users"
+    assert by_title["HTTP endpoint control"].masked_value == "/api/users?teamId=1#result"
 
 
 def test_public_projection_preserves_dynamic_route_loss_without_private_details() -> None:
@@ -229,7 +229,6 @@ def test_public_projection_preserves_dynamic_route_loss_without_private_details(
     ("rule_id", "value_type"),
     (
         ("route-detector", "client_route"),
-        ("chunk-analyzer", "chunk_route"),
     ),
 )
 def test_builtin_route_producers_use_the_stable_route_inventory_sarif_rule(

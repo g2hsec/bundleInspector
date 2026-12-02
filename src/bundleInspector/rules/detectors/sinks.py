@@ -17,10 +17,13 @@ from __future__ import annotations
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping
+from itertools import chain, islice
 from typing import Any
 
+from bundleInspector.parser.js_string_codec import AST_SOURCE_COORDINATE_METADATA_KEY
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.detectors.public_config import (
+    PublicStaticAnalysis,
     _static_atob_values_from_analysis,
     public_static_analysis,
 )
@@ -32,6 +35,11 @@ from bundleInspector.storage.models import (
 )
 
 _MAX_DOM_SINK_AST_NODES = 300_000
+# Nodes after the semantic cap keep the degraded direct-syntax tier instead of being erased. This
+# bound only stops pathological inputs; reaching it is disclosed.
+_MAX_DOM_SINK_DIRECT_SCAN_NODES = 3_000_000
+# Position and coordinate metadata are not AST nodes; walking them only burned node budget.
+_AST_WALK_SKIPPED_KEYS = frozenset({"loc", "range", AST_SOURCE_COORDINATE_METADATA_KEY})
 
 # AST node types that represent a runtime (non-static) value.
 _DYNAMIC_NODE_TYPES = frozenset(
@@ -70,6 +78,165 @@ _DANGEROUS_ATTRS = frozenset(
 )
 
 
+# Babel/TypeScript CommonJS interop wrappers around a required module value.
+_MODULE_INTEROP_HELPERS = frozenset(
+    {
+        "_interopRequireDefault",
+        "_interopRequireWildcard",
+        "__importDefault",
+        "__importStar",
+        "interopRequireDefault",
+        "interopRequireWildcard",
+    }
+)
+# webpack 4 hashed / short module ids ("q1tI", "17x9"); a named request ("./util", "react/x.js")
+# always carries a "." or is longer, and is a known module, not an opaque one.
+_OPAQUE_MODULE_STRING_ID_RE = re.compile(r"[A-Za-z0-9_$+/=-]{1,12}")
+
+
+def _opaque_module_id(node: Any) -> bool:
+    """A bundler module id that names no module path: an integer or a short hashed string id."""
+    if not isinstance(node, dict) or node.get("type") != "Literal":
+        return False
+    value = node.get("value")
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return value >= 0
+    return (
+        isinstance(value, str)
+        and "." not in value
+        and _OPAQUE_MODULE_STRING_ID_RE.fullmatch(value) is not None
+    )
+
+
+# JSX factories that accept React props (`dangerouslySetInnerHTML`) and virtual-node factories
+# that accept DOM props (`innerHTML`); `h` is both Preact's and Vue's hyperscript.
+_REACT_SHAPE_FACTORY_NAMES = frozenset(
+    {"_jsx", "_jsxDEV", "_jsxs", "createElement", "h", "jsx", "jsxDEV", "jsxs"}
+)
+_VUE_FACTORY_NAMES = frozenset(
+    {
+        "_createBlock",
+        "_createElementBlock",
+        "_createElementVNode",
+        "_createVNode",
+        "createBlock",
+        "createElementBlock",
+        "createElementVNode",
+        "createVNode",
+        "h",
+    }
+)
+_VUE_SOURCES = frozenset({"@vue/runtime-core", "@vue/runtime-dom", "vue"})
+# Free globals that are browser host objects, never bundler module values: a factory-named call
+# on them (`document.createElement(...)`) is a DOM API call, not a framework factory.
+_BROWSER_HOST_GLOBALS = frozenset(
+    {"document", "frames", "globalThis", "parent", "self", "top", "window"}
+)
+_VUE_FACTORY_EXPORTS = frozenset(
+    {"createBlock", "createElementBlock", "createElementVNode", "createVNode", "h"}
+)
+# Named exports that only Vue's runtime provides (helpers the Vue template compiler emits). An
+# import declaration that names one of them imports Vue's runtime, whatever its (often hashed,
+# relative) module path is; `h` alone is ambiguous (Preact, hyperscript, local helpers).
+_VUE_RUNTIME_HELPER_EXPORTS = frozenset(
+    {
+        "createBlock",
+        "createCommentVNode",
+        "createElementBlock",
+        "createElementVNode",
+        "createStaticVNode",
+        "createTextVNode",
+        "createVNode",
+        "guardReactiveProps",
+        "openBlock",
+        "popScopeId",
+        "pushScopeId",
+        "renderList",
+        "renderSlot",
+        "resolveComponent",
+        "resolveDirective",
+        "resolveDynamicComponent",
+        "toDisplayString",
+        "vModelCheckbox",
+        "vModelDynamic",
+        "vModelRadio",
+        "vModelSelect",
+        "vModelText",
+        "vShow",
+        "withCtx",
+        "withDirectives",
+        "withKeys",
+        "withModifiers",
+        "withScopeId",
+    }
+)
+
+
+def _vue_runtime_hyperscript_locals(declaration: Any) -> frozenset[str]:
+    """Local names bound to Vue's `h` by an import declaration that proves the Vue runtime.
+
+    `import {openBlock as o, createElementVNode as c, h as _h} from "./runtime-dom-3f1b2c.js"`:
+    the declaration also names a Vue-only runtime helper, so its `h` export is Vue's hyperscript.
+    An exact `vue` / `@vue/runtime-*` source is typed provenance and handled by the callers.
+    """
+    if not isinstance(declaration, dict) or declaration.get("type") != "ImportDeclaration":
+        return frozenset()
+    if declaration.get("importKind") == "type":
+        return frozenset()
+    imported_names: set[str] = set()
+    hyperscript_locals: set[str] = set()
+    for specifier in declaration.get("specifiers") or []:
+        if (
+            not isinstance(specifier, dict)
+            or specifier.get("type") != "ImportSpecifier"
+            or specifier.get("importKind") == "type"
+        ):
+            continue
+        imported_node = specifier.get("imported") or {}
+        local_node = specifier.get("local") or {}
+        imported = imported_node.get("name") if isinstance(imported_node, dict) else None
+        local = local_node.get("name") if isinstance(local_node, dict) else None
+        if not isinstance(imported, str) or not isinstance(local, str) or not local:
+            continue
+        imported_names.add(imported)
+        if imported == "h":
+            hyperscript_locals.add(local)
+    if not hyperscript_locals or not (imported_names & _VUE_RUNTIME_HELPER_EXPORTS):
+        return frozenset()
+    return frozenset(hyperscript_locals)
+
+
+def _unwrap_bundler_callee(callee: Any) -> Any:
+    """`(0, x.jsx)` / `(x.jsx)` -> `x.jsx`: bundlers call imported functions through a comma
+    sequence to drop the receiver; the callee identity is the last expression."""
+    current = callee
+    for _ in range(8):
+        if not isinstance(current, dict):
+            return current
+        current_type = current.get("type")
+        if current_type in {"ParenthesizedExpression", "ChainExpression"}:
+            current = current.get("expression")
+            continue
+        if current_type == "SequenceExpression":
+            expressions = current.get("expressions") or []
+            if expressions and all(
+                isinstance(prefix, dict) and prefix.get("type") == "Literal"
+                for prefix in expressions[:-1]
+            ):
+                current = expressions[-1]
+                continue
+        return current
+    return current
+
+
+def _is_dangerous_attr(name: str) -> bool:
+    """A (lowercased) attribute whose value executes or navigates: `_DANGEROUS_ATTRS` plus every
+    inline event-handler attribute (`on` + an event name, e.g. `onmouseover`)."""
+    return name in _DANGEROUS_ATTRS or (len(name) > 2 and name.startswith("on") and name[2:].isalpha())
+
+
 def _is_dynamic(node: Any) -> bool:
     """True if an argument/RHS node is a runtime value, not a static literal."""
     if not isinstance(node, dict):
@@ -81,6 +248,107 @@ def _is_dynamic(node: Any) -> bool:
         # `foo` is static; `foo${x}` is dynamic.
         return bool(node.get("expressions"))
     return node_type in _DYNAMIC_NODE_TYPES
+
+
+# Calls whose result is a string whatever their input: `String(x)`, decoders/encoders, and string
+# methods (`x.toString()`, `a.join("")`, `s.replace(...)`, `s.slice(1)`, `JSON.stringify(o)`, ...).
+_STRING_RESULT_FUNCTIONS = frozenset(
+    {
+        "String",
+        "atob",
+        "btoa",
+        "decodeURI",
+        "decodeURIComponent",
+        "encodeURI",
+        "encodeURIComponent",
+        "escape",
+        "unescape",
+    }
+)
+_STRING_RESULT_METHODS = frozenset(
+    {
+        "charAt",
+        "concat",
+        "join",
+        "normalize",
+        "padEnd",
+        "padStart",
+        "repeat",
+        "replace",
+        "replaceAll",
+        "slice",
+        "stringify",
+        "substr",
+        "substring",
+        "toFixed",
+        "toLocaleLowerCase",
+        "toLocaleString",
+        "toLocaleUpperCase",
+        "toLowerCase",
+        "toString",
+        "toUpperCase",
+        "trim",
+        "trimEnd",
+        "trimStart",
+    }
+)
+
+
+# Nodes of one function body searched for `return <string>` (`may_return_string`).
+_MAX_RETURN_SCAN_NODES = 20_000
+
+
+def _is_string_producing(node: Any, depth: int = 0) -> bool:
+    """Whether an expression evaluates to a string by its form alone: a string literal, a
+    template, a `+` concatenation with a string-producing operand, a string-returning call, or a
+    conditional/logical/sequence expression that can yield one. A bare identifier, a member read,
+    an unknown call, a function and `f.bind(...)` are not: they usually hold a function."""
+    if not isinstance(node, dict) or depth > 16:
+        return False
+    node_type = node.get("type")
+    if node_type == "Literal":
+        return isinstance(node.get("value"), str)
+    if node_type in {"TemplateLiteral", "TaggedTemplateExpression"}:
+        return True
+    if node_type in {"ParenthesizedExpression", "ChainExpression", "AwaitExpression"}:
+        return _is_string_producing(node.get("expression") or node.get("argument"), depth + 1)
+    if node_type == "SequenceExpression":
+        expressions = node.get("expressions") or []
+        return bool(expressions) and _is_string_producing(expressions[-1], depth + 1)
+    if node_type == "BinaryExpression":
+        return node.get("operator") == "+" and (
+            _is_string_producing(node.get("left"), depth + 1)
+            or _is_string_producing(node.get("right"), depth + 1)
+        )
+    if node_type == "ConditionalExpression":
+        return _is_string_producing(node.get("consequent"), depth + 1) or _is_string_producing(
+            node.get("alternate"), depth + 1
+        )
+    if node_type == "LogicalExpression":
+        return _is_string_producing(node.get("left"), depth + 1) or _is_string_producing(
+            node.get("right"), depth + 1
+        )
+    if node_type == "CallExpression":
+        callee = node.get("callee") or {}
+        if callee.get("type") == "Identifier":
+            return callee.get("name") in _STRING_RESULT_FUNCTIONS
+        if callee.get("type") == "MemberExpression" and not callee.get("computed"):
+            return (callee.get("property") or {}).get("name") in _STRING_RESULT_METHODS
+    return False
+
+
+# Import sources whose exports have a known identity: a binding imported from them is a React
+# factory only when it is one of React's factory exports (typed tier), never by its shape.
+_KNOWN_IDENTITY_IMPORT_SOURCES = frozenset(
+    {"react", "react/jsx-runtime", "react/jsx-dev-runtime", "react-dom", "react-dom/client"}
+)
+
+
+def _shape_identified_import_source(source: str) -> bool:
+    """Whether a binding imported from `source` is determined only by another module's code (a
+    bundler chunk, a package re-exporting a JSX runtime), so a React factory may be identified
+    by its call shape on it: anything except React's own entry points and Vue's runtime."""
+    return source not in _KNOWN_IDENTITY_IMPORT_SOURCES and source not in _VUE_SOURCES
 
 
 def _literal_str(node: Any) -> str:
@@ -169,6 +437,8 @@ class DomSinkDetector(BaseRule):
         "prependTo": 0,
     }
     _JQUERY_EXCLUSIVE_HTML_METHODS = {"html", "wrap", "appendTo", "prependTo"}
+    # jQuery-only code-execution method (`$.globalEval(code)` runs `code` as a global script).
+    _JQUERY_EXCLUSIVE_CODE_METHODS = {"globalEval"}
     # code-execution call sinks.
     _EVAL_NAMES = {"eval"}
     _TIMER_NAMES = {"setTimeout", "setInterval", "setImmediate", "execScript"}
@@ -225,97 +495,159 @@ class DomSinkDetector(BaseRule):
         raw_ast = ir.raw_ast or {}
         analysis = public_static_analysis(ir, context)
         if not analysis.source_binding_valid:
+            # The public verifier is the single source-binding authority. It already keeps a
+            # budget-capped binding valid (degraded, disclosed by its own coverage-preserving
+            # event) when the parser seals bind this AST to the current source, so an invalid
+            # verdict always means a binding it refused: stay silent.
             return
+        yield from self._match_tiers(ir, raw_ast, context, analysis)
+
+    def _match_tiers(
+        self,
+        ir: IntermediateRepresentation,
+        raw_ast: dict,
+        context: AnalysisContext,
+        analysis: PublicStaticAnalysis,
+    ) -> Iterator[RuleResult]:
         detector_semantic_authority = bool(
             context.file_hash == ir.file_hash
             and not raw_ast.get("partial")
             and not raw_ast.get("regex_fallback")
         )
+        walker = self._walk_nodes(raw_ast)
+        nodes = list(islice(walker, _MAX_DOM_SINK_AST_NODES))
+        overflow = next(walker, None)
+        if overflow is not None:
+            self._note_node_cap(context)
         if not detector_semantic_authority:
-            yield from self._match_direct_ast(raw_ast, context)
-            return
-        nodes = list(self._iter_bounded_nodes(raw_ast, context))
-        jquery_sites = self._jquery_html_call_sites(raw_ast, nodes)
-        typed_sites, constants = self._typed_call_sites(
-            raw_ast,
-            context,
-            nodes,
-            atob_values=_static_atob_values_from_analysis(analysis),
-        )
-        yield from self._match_calls(ir, jquery_sites, typed_sites)
-        yield from self._match_ast(
-            raw_ast,
-            jquery_sites,
-            typed_sites,
-            constants,
-            context,
-            nodes,
-        )
-
-    def _match_direct_ast(
-        self,
-        raw_ast: dict,
-        context: AnalysisContext,
-        nodes: list[dict] | None = None,
-    ) -> Iterator[RuleResult]:
-        """Emit raw, direct sink syntax without alias, composition, or decoded-key inference."""
-        node_stream: Iterator[dict] = (
-            self._iter_bounded_nodes(raw_ast, context) if nodes is None else iter(nodes)
-        )
-        for node in node_stream:
-            if node.get("type") != "AssignmentExpression" or node.get("operator") not in {
-                "=",
-                "+=",
-            }:
-                continue
-            left = node.get("left")
-            if not isinstance(left, dict) or left.get("type") != "MemberExpression":
-                continue
-            prop = left.get("property") or {}
-            if left.get("computed"):
-                prop_name = (
-                    prop.get("value")
-                    if prop.get("type") == "Literal" and isinstance(prop.get("value"), str)
-                    else ""
-                )
-            else:
-                prop_name = prop.get("name") if isinstance(prop.get("name"), str) else ""
-            if prop_name not in {"innerHTML", "outerHTML", "srcdoc"}:
-                continue
-            if not _is_dynamic(node.get("right")):
-                continue
-            loc = (node.get("loc") or {}).get("start", {})
-            is_srcdoc = prop_name == "srcdoc"
-            yield self._result(
-                f"{prop_name}=",
-                "dom_attr_sink" if is_srcdoc else "dom_html_sink",
-                Severity.HIGH,
-                Confidence.MEDIUM,
-                loc.get("line", 0),
-                loc.get("column", 0),
-                f"Direct {prop_name} assignment with a dynamic value",
-                metadata={"sink_attr": "srcdoc"} if is_srcdoc else None,
+            yield from self._match_direct_ast(nodes)
+        else:
+            typed_sites, constants = self._typed_call_sites(
+                raw_ast,
+                context,
+                nodes,
+                atob_values=_static_atob_values_from_analysis(analysis),
             )
+            yield from self._match_calls(ir, typed_sites)
+            yield from self._match_ast(
+                raw_ast,
+                typed_sites,
+                constants,
+                context,
+                nodes,
+            )
+        if overflow is not None:
+            # Never erase the part of a large AST beyond the semantic cap: the remainder of the
+            # same walk keeps the degraded direct-syntax tier (no alias/type inference).
+            yield from self._match_direct_remainder(chain((overflow,), walker), context)
+
+    def _match_direct_ast(self, nodes: list[dict]) -> Iterator[RuleResult]:
+        """Emit raw, direct sink syntax without alias, composition, or decoded-key inference."""
+        for node in nodes:
+            result = self._direct_sink_result(node)
+            if result is not None:
+                yield result
+
+    def _match_direct_remainder(
+        self,
+        node_stream: Iterator[dict],
+        context: AnalysisContext,
+    ) -> Iterator[RuleResult]:
+        """Direct sink syntax for the nodes after the semantic cap, bounded and disclosed."""
+        scanned = 0
+        complete = True
+        for node in node_stream:
+            if scanned >= _MAX_DOM_SINK_DIRECT_SCAN_NODES:
+                complete = False
+                break
+            scanned += 1
+            result = self._direct_sink_result(node)
+            if result is not None:
+                yield result
+        event = {
+            "component": self.id,
+            "reason": "ast_node_cap_direct_remainder",
+            "semantic_limit": _MAX_DOM_SINK_AST_NODES,
+            "remainder_scanned": scanned,
+            "remainder_limit": _MAX_DOM_SINK_DIRECT_SCAN_NODES,
+            "remainder_complete": complete,
+            "partial_results": True,
+        }
+        events = context.metadata.setdefault("analysis_incomplete", [])
+        if isinstance(events, list) and event not in events:
+            events.append(event)
+
+    def _direct_sink_result(self, node: dict) -> RuleResult | None:
+        if node.get("type") != "AssignmentExpression" or node.get("operator") not in {
+            "=",
+            "+=",
+        }:
+            return None
+        left = node.get("left")
+        if not isinstance(left, dict) or left.get("type") != "MemberExpression":
+            return None
+        prop = left.get("property") or {}
+        if left.get("computed"):
+            prop_name = (
+                prop.get("value")
+                if prop.get("type") == "Literal" and isinstance(prop.get("value"), str)
+                else ""
+            )
+        else:
+            prop_name = prop.get("name") if isinstance(prop.get("name"), str) else ""
+        if prop_name not in {"innerHTML", "outerHTML", "srcdoc"}:
+            return None
+        if not _is_dynamic(node.get("right")):
+            return None
+        loc = (node.get("loc") or {}).get("start", {})
+        is_srcdoc = prop_name == "srcdoc"
+        return self._result(
+            f"{prop_name}=",
+            "dom_attr_sink" if is_srcdoc else "dom_html_sink",
+            Severity.HIGH,
+            Confidence.MEDIUM,
+            loc.get("line", 0),
+            loc.get("column", 0),
+            f"Direct {prop_name} assignment with a dynamic value",
+            metadata={"sink_attr": "srcdoc"} if is_srcdoc else None,
+        )
 
     @classmethod
     def _iter_nodes(cls, raw_ast: dict) -> Iterator[dict]:
-        yield from cls._iter_bounded_nodes(raw_ast)
+        """The semantic node set: the first `_MAX_DOM_SINK_AST_NODES` nodes of the walk."""
+        yield from islice(cls._walk_nodes(raw_ast), _MAX_DOM_SINK_AST_NODES)
 
     @classmethod
-    def _iter_bounded_nodes(
-        cls,
-        raw_ast: dict,
-        context: AnalysisContext | None = None,
-    ) -> Iterator[dict]:
+    def _note_node_cap(cls, context: AnalysisContext) -> None:
+        event = {
+            "component": cls.id,
+            "reason": "ast_node_cap",
+            "processed": _MAX_DOM_SINK_AST_NODES,
+            "limit": _MAX_DOM_SINK_AST_NODES,
+            "partial_results": True,
+        }
+        events = context.metadata.setdefault(
+            "analysis_incomplete",
+            [],
+        )
+        if isinstance(events, list) and event not in events:
+            events.append(event)
+
+    @staticmethod
+    def _walk_nodes(raw_ast: dict) -> Iterator[dict]:
+        """Identity-bounded pre-order walk over AST dicts; consumers bound how much they take."""
         if not isinstance(raw_ast, dict):
             return
         seen: set[int] = set()
         iterators: list[Iterator[dict]] = [iter((raw_ast,))]
-        emitted = 0
 
         def children(node: dict) -> Iterator[dict]:
             # Preserve the historical LIFO traversal order without materializing all children.
-            for value in reversed(tuple(node.values())):
+            # Position and coordinate metadata are not AST nodes (three dicts per node), so they
+            # never count against a node budget.
+            for key, value in reversed(tuple(node.items())):
+                if key in _AST_WALK_SKIPPED_KEYS:
+                    continue
                 if isinstance(value, dict):
                     yield value
                 elif isinstance(value, list):
@@ -330,24 +662,7 @@ class DomSinkDetector(BaseRule):
             identity = id(node)
             if identity in seen:
                 continue
-            if emitted >= _MAX_DOM_SINK_AST_NODES:
-                if context is not None:
-                    event = {
-                        "component": cls.id,
-                        "reason": "ast_node_cap",
-                        "processed": _MAX_DOM_SINK_AST_NODES,
-                        "limit": _MAX_DOM_SINK_AST_NODES,
-                        "partial_results": True,
-                    }
-                    events = context.metadata.setdefault(
-                        "analysis_incomplete",
-                        [],
-                    )
-                    if isinstance(events, list) and event not in events:
-                        events.append(event)
-                return
             seen.add(identity)
-            emitted += 1
             yield node
             iterators.append(children(node))
 
@@ -372,61 +687,6 @@ class DomSinkDetector(BaseRule):
         return ""
 
     @classmethod
-    def _is_jquery_expr(cls, node: Any, bindings: set[str], depth: int = 0) -> bool:
-        if not isinstance(node, dict) or depth > 12:
-            return False
-        node_type = node.get("type")
-        if node_type == "Identifier":
-            name = cls._property_name(node)
-            return name in {"$", "jQuery"} or name.startswith("$") or name in bindings
-        if node_type == "CallExpression":
-            return cls._is_jquery_expr(node.get("callee"), bindings, depth + 1)
-        if node_type == "MemberExpression":
-            return cls._is_jquery_expr(node.get("object"), bindings, depth + 1)
-        return False
-
-    @classmethod
-    def _jquery_html_call_sites(
-        cls,
-        raw_ast: dict,
-        nodes: list[dict] | None = None,
-    ) -> set[tuple[int, int]]:
-        nodes = list(cls._iter_nodes(raw_ast)) if nodes is None else nodes
-        bindings: set[str] = set()
-        changed = True
-        while changed:
-            changed = False
-            for node in nodes:
-                if node.get("type") != "VariableDeclarator":
-                    continue
-                ident = node.get("id") or {}
-                name = cls._property_name(ident)
-                if (
-                    name
-                    and name not in bindings
-                    and cls._is_jquery_expr(node.get("init"), bindings)
-                ):
-                    bindings.add(name)
-                    changed = True
-        sites: set[tuple[int, int]] = set()
-        for node in nodes:
-            if node.get("type") != "CallExpression":
-                continue
-            callee = node.get("callee") or {}
-            if not isinstance(callee, dict) or callee.get("type") != "MemberExpression":
-                continue
-            name = cls._property_name(callee.get("property"))
-            if name not in cls._HTML_CALL_SINKS:
-                continue
-            if name not in cls._JQUERY_EXCLUSIVE_HTML_METHODS and not cls._is_jquery_expr(
-                callee.get("object"), bindings
-            ):
-                continue
-            loc = (node.get("loc") or {}).get("start", {})
-            sites.add((loc.get("line", 0), loc.get("column", 0)))
-        return sites
-
-    @classmethod
     def _typed_call_sites(
         cls,
         raw_ast: dict,
@@ -438,6 +698,7 @@ class DomSinkDetector(BaseRule):
         nodes = list(cls._iter_nodes(raw_ast)) if nodes is None else nodes
         atob_values = {} if atob_values is None else atob_values
         declarators: dict[tuple[int, str], list[dict]] = {}
+        jquery_origins: dict[tuple[int, str], list[dict]] = {}
         react_direct_bindings: set[tuple[int, str]] = set()
         react_namespace_bindings: set[tuple[int, str]] = set()
         react_direct_origins: dict[tuple[int, str], list[dict]] = {}
@@ -448,9 +709,18 @@ class DomSinkDetector(BaseRule):
         event_object_origins: dict[tuple[int, str], list[dict]] = {}
         parameter_defaults: list[tuple[int, int, dict]] = []
         conventional_event_parameters: list[tuple[int, int, dict]] = []
+        vue_factory_imports: set[tuple[int, str]] = set()
+        vue_namespace_imports: set[tuple[int, str]] = set()
+        vue_runtime_hyperscript_imports: set[tuple[int, str]] = set()
+        # ES import bindings (hoisted, read-only) whose value only another module determines
+        # (`_shape_identified_import_source`).
+        es_import_bindings: set[tuple[int, str]] = set()
         scope_names: dict[int, set[str]] = {0: set()}
         parents: dict[int, dict] = {}
         reassignment_nodes: list[dict] = []
+        parameter_bindings: set[tuple[int, str]] = set()
+        iteration_targets: list[dict] = []
+        dynamic_scopes: set[int] = set()
         lexical_scope_types = {
             "BlockStatement",
             "CatchClause",
@@ -596,7 +866,9 @@ class DomSinkDetector(BaseRule):
                 )
                 scope_names.setdefault(name_scope, set()).update(identifier_names(node.get("id")))
                 for parameter_index, param in enumerate(node.get("params") or []):
-                    scope_names[own_scope].update(identifier_names(param))
+                    names = identifier_names(param)
+                    scope_names[own_scope].update(names)
+                    parameter_bindings.update((own_scope, name) for name in names)
                     if has_explicit_default(param):
                         parameter_defaults.append((own_scope, parameter_index, param))
                     else:
@@ -608,6 +880,11 @@ class DomSinkDetector(BaseRule):
             elif node_type == "ImportDeclaration":
                 source = _literal_str(node.get("source")).lower()
                 scope_id = declaration_scope(node)
+                if source not in _VUE_SOURCES:
+                    vue_runtime_hyperscript_imports.update(
+                        (scope_id, local_name)
+                        for local_name in _vue_runtime_hyperscript_locals(node)
+                    )
                 for specifier in node.get("specifiers") or []:
                     if not isinstance(specifier, dict):
                         continue
@@ -619,7 +896,21 @@ class DomSinkDetector(BaseRule):
                     imported_node = specifier.get("imported") or {}
                     imported = cls._property_name(imported_node).lower()
                     binding = (scope_id, name)
+                    if _shape_identified_import_source(_literal_str(node.get("source"))):
+                        es_import_bindings.add(binding)
                     specifier_type = specifier.get("type")
+                    if _literal_str(node.get("source")) == "jquery" and (
+                        specifier_type == "ImportDefaultSpecifier" or imported == "default"
+                    ):
+                        jquery_origins.setdefault(binding, []).append(specifier)
+                    if source in _VUE_SOURCES:
+                        if (
+                            specifier_type in {"ImportDefaultSpecifier", "ImportNamespaceSpecifier"}
+                            or imported == "default"
+                        ):
+                            vue_namespace_imports.add(binding)
+                        elif cls._property_name(imported_node) in _VUE_FACTORY_EXPORTS:
+                            vue_factory_imports.add(binding)
                     if source in {
                         "react",
                         "react/jsx-runtime",
@@ -650,6 +941,19 @@ class DomSinkDetector(BaseRule):
                 scope_names.setdefault(id(node), set()).update(identifier_names(node.get("param")))
             elif node_type in {"AssignmentExpression", "UpdateExpression"}:
                 reassignment_nodes.append(node)
+            elif node_type in {"ForInStatement", "ForOfStatement"}:
+                target = node.get("left") or {}
+                if target.get("type") == "VariableDeclaration":
+                    iteration_targets.extend(
+                        decl["id"] for decl in target.get("declarations") or []
+                        if isinstance(decl.get("id"), dict)
+                    )
+                else:
+                    iteration_targets.append(target)
+            elif node_type == "WithStatement" or (
+                node_type == "CallExpression" and (node.get("callee") or {}).get("name") == "eval"
+            ):
+                dynamic_scopes.update(visible_scope_ids(node))
 
         def resolve_binding(name: str, node: Any) -> tuple[int, str] | None:
             for scope_id in visible_scope_ids(node):
@@ -671,6 +975,16 @@ class DomSinkDetector(BaseRule):
                 binding = resolved if resolved is not None else (0, name)
                 reassignments_by_binding.setdefault(binding, []).append(node)
         reassigned_bindings = set(reassignments_by_binding)
+        iteration_bindings = {
+            iteration_binding for target in iteration_targets for name in identifier_names(target)
+            if (iteration_binding := resolve_binding(name, target)) is not None
+        }
+        complete_inventory = not any(
+            isinstance(event, dict)
+            and event.get("component") == cls.id
+            and event.get("reason") == "ast_node_cap"
+            for event in context.metadata.get("analysis_incomplete") or ()
+        )
 
         def intrinsic_constant(node: Any) -> str | None:
             if not isinstance(node, dict):
@@ -1006,6 +1320,101 @@ class DomSinkDetector(BaseRule):
                 use_node,
                 depth=0,
                 seen=frozenset(),
+            )
+
+        def returns_callback(call: dict) -> bool:
+            """A synchronous factory whose only return value is a function literal."""
+            callee = call.get("callee") or {}
+            if callee.get("type") == "Identifier":
+                binding = resolve_binding(cls._property_name(callee), callee)
+                if (
+                    binding is None or binding[0] in dynamic_scopes or binding in reassigned_bindings
+                    or binding in iteration_bindings or binding in parameter_bindings
+                ):
+                    return False
+                declarations = declarators.get(binding, [])
+                functions = function_definitions.get(binding, [])
+                if len(declarations) + len(functions) != 1:
+                    return False
+                callee = (declarations[0].get("init") or {}) if declarations else functions[0]
+            if (
+                callee.get("type") not in {"FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"}
+                or callee.get("async")
+                or callee.get("generator")
+            ):
+                return False
+            body = callee.get("body") or {}
+            if body.get("type") == "BlockStatement":
+                statements = body.get("body") or []
+                if len(statements) != 1 or statements[0].get("type") != "ReturnStatement":
+                    return False
+                body = statements[0].get("argument") or {}
+            return body.get("type") in {"ArrowFunctionExpression", "FunctionExpression"}
+
+        function_types = {"FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"}
+
+        returns_string_by_function: dict[int, bool] = {}
+
+        def function_returns_string(function: dict) -> bool:
+            """Whether one of the function's own `return`s (or its expression body) yields a
+            string by its form; nested functions are not its returns. Bounded walk, computed
+            once per function however many timer sites call it."""
+            known = returns_string_by_function.get(id(function))
+            if known is None:
+                known = scan_function_returns_string(function)
+                returns_string_by_function[id(function)] = known
+            return known
+
+        def scan_function_returns_string(function: dict) -> bool:
+            body = function.get("body")
+            if isinstance(body, dict) and body.get("type") != "BlockStatement":
+                return _is_string_producing(body)
+            stack: list[Any] = [body]
+            visited = 0
+            while stack and visited < _MAX_RETURN_SCAN_NODES:
+                current = stack.pop()
+                visited += 1
+                if isinstance(current, list):
+                    stack.extend(current)
+                    continue
+                if not isinstance(current, dict) or current.get("type") in function_types:
+                    continue
+                if current.get("type") == "ReturnStatement" and _is_string_producing(
+                    current.get("argument")
+                ):
+                    return True
+                stack.extend(
+                    value
+                    for key, value in current.items()
+                    if key not in {"loc", "range"} and isinstance(value, (dict, list))
+                )
+            return False
+
+        def may_return_string(call: dict) -> bool:
+            """A call to an in-file function that returns a string in at least one of its
+            definitions or reassigned values; a callee not defined in this file proves nothing."""
+            callee = call.get("callee") or {}
+            candidates: list[Any] = []
+            if callee.get("type") in function_types:
+                candidates.append(callee)
+            elif callee.get("type") == "Identifier":
+                binding = resolve_binding(cls._property_name(callee), callee)
+                if binding is None:
+                    return False
+                candidates.extend(function_definitions.get(binding, ()))
+                candidates.extend(
+                    declaration.get("init") for declaration in declarators.get(binding, ())
+                )
+                candidates.extend(
+                    assignment.get("right")
+                    for assignment in reassignments_by_binding.get(binding, ())
+                    if assignment.get("type") == "AssignmentExpression"
+                )
+            return any(
+                isinstance(candidate, dict)
+                and candidate.get("type") in function_types
+                and function_returns_string(candidate)
+                for candidate in candidates
             )
 
         def selected_value_event(
@@ -1873,6 +2282,43 @@ class DomSinkDetector(BaseRule):
 
         dom_origins: dict[tuple[int, str], list[dict]] = {}
         range_origins: dict[tuple[int, str], list[dict]] = {}
+
+        def jquery_expr(node: Any, depth: int = 0) -> bool:
+            if not isinstance(node, dict) or depth > 12:
+                return False
+            kind = node.get("type")
+            if kind == "Identifier":
+                name = cls._property_name(node)
+                binding = resolve_binding(name, node)
+                if binding is not None:
+                    return binding in jquery_origins and binding_active_at(binding, node, jquery_origins)
+                return (name.startswith("$") or name == "jQuery") and global_binding_active(name, node)
+            if kind == "CallExpression":
+                callee = node.get("callee") or {}
+                if callee.get("name") == "require" and unshadowed("require", callee):
+                    args = node.get("arguments") or []
+                    return len(args) == 1 and _literal_str(args[0]) == "jquery"
+                if callee.get("type") == "MemberExpression":
+                    prop = callee.get("property") or {}
+                    if callee.get("computed") and prop.get("type") != "Literal":
+                        return False
+                    method = cls._property_name(prop)
+                    if method in {"get", "toArray"}:
+                        return False
+                    if method in {"$", "jQuery"} and jquery_expr(callee, depth + 1):
+                        return True
+                    return jquery_expr(callee.get("object"), depth + 1)
+                return jquery_expr(callee, depth + 1)
+            if kind == "MemberExpression":
+                owner = node.get("object") or {}
+                prop = node.get("property") or {}
+                return (
+                    owner.get("name") in cls._GLOBAL_HOSTS
+                    and (not node.get("computed") or prop.get("type") == "Literal")
+                    and cls._property_name(prop) in {"$", "jQuery"}
+                    and global_binding_active(owner["name"], owner)
+                )
+            return False
 
         global_host_aliases: dict[tuple[int, str], dict] = {}
         for _depth in range(max_call_alias_depth + 1):
@@ -3008,8 +3454,63 @@ class DomSinkDetector(BaseRule):
                 )
             return False
 
+        def dom_cache_binding(node: dict) -> tuple[int, str] | None:
+            """A local cell starts empty and its only write preserves or creates a DOM element."""
+            target = node.get("left") or {}
+            if node.get("type") != "AssignmentExpression" or target.get("type") != "Identifier":
+                return None
+            value = node.get("right") or {}
+            name = cls._property_name(target)
+            if node.get("operator") == "=":
+                previous = value.get("left") or {}
+                if (
+                    value.get("type") != "LogicalExpression" or value.get("operator") not in {"||", "??"}
+                    or previous.get("type") != "Identifier" or previous.get("name") != name
+                ):
+                    return None
+                value = value.get("right") or {}
+            elif node.get("operator") not in {"||=", "??="}:
+                return None
+            factory = value.get("callee") or {}
+            prop = factory.get("property") or {}
+            if not (
+                value.get("type") == "CallExpression" and factory.get("type") == "MemberExpression"
+                and (not factory.get("computed") or prop.get("type") == "Literal")
+                and cls._property_name(prop) == "createElement" and global_document(factory.get("object"))
+            ):
+                return None
+            binding = resolve_binding(name, target)
+            if (
+                binding is None or binding[0] in dynamic_scopes or binding in parameter_bindings
+                or binding in iteration_bindings or binding in function_definitions
+            ):
+                return None
+            definitions = declarators.get(binding, ())
+            writes = reassignments_by_binding.get(binding, ())
+            if len(definitions) != 1 or len(writes) != 1 or writes[0] is not node:
+                return None
+            declaration = definitions[0]
+            kind = parents.get(id(declaration), {}).get("kind")
+            if (
+                (declaration.get("id") or {}).get("type") != "Identifier" or kind == "const"
+                or (kind == "var" and binding[0] == 0 and raw_ast.get("sourceType") != "module")
+            ):
+                return None
+            init = declaration.get("init")
+            if init is None or (init.get("type") == "Literal" and init.get("raw") == "null"):
+                return binding
+            return None
+
+        cached_dom_writes: set[int] = set()
+        if complete_inventory:
+            for node in reassignment_nodes:
+                cache_binding = dom_cache_binding(node)
+                if cache_binding is not None:
+                    cached_dom_writes.add(id(node))
+                    dom_origins.setdefault(cache_binding, []).append(node)
+
         def dom_assignment_expr(node: Any) -> bool:
-            if dom_expr(node):
+            if id(node) in cached_dom_writes or dom_expr(node):
                 return True
             if isinstance(node, dict) and node.get("type") == "Identifier":
                 name = cls._property_name(node)
@@ -3259,6 +3760,8 @@ class DomSinkDetector(BaseRule):
                         or changed
                     )
             for binding, origin, value in origin_candidates:
+                if jquery_expr(value):
+                    changed = add_origin(jquery_origins, binding, origin) or changed
                 if dom_expr(value):
                     changed = (
                         add_origin(
@@ -3326,6 +3829,14 @@ class DomSinkDetector(BaseRule):
             callee = node.get("callee") or {}
             name = cls._callee_name(callee)
             site = (name.lower(), loc.get("line", 0), loc.get("column", 0))
+            if name in cls._TIMER_NAMES and name != "execScript" and (args := node.get("arguments")):
+                first = args[0]
+                if first.get("type") == "CallExpression" and complete_inventory and returns_callback(first):
+                    continue
+                if (first.get("type") == "Identifier" and constants.get(id(first))) or (
+                    first.get("type") == "CallExpression" and may_return_string(first)
+                ):
+                    typed_sites.add(("__timer_string__", site[1], site[2]))
             if callee.get("type") == "Identifier":
                 if name in cls._TIMER_NAMES | cls._EVAL_NAMES and unshadowed(name, callee):
                     typed_sites.add(site)
@@ -3354,7 +3865,14 @@ class DomSinkDetector(BaseRule):
                 typed_sites.add(site)
             elif name == "createContextualFragment" and range_expr(receiver):
                 typed_sites.add(site)
-            elif name in {"attr", "prop"} and cls._is_jquery_expr(receiver, set()):
+            elif (
+                name in cls._JQUERY_EXCLUSIVE_HTML_METHODS
+                or name in cls._JQUERY_EXCLUSIVE_CODE_METHODS
+                or (
+                    (name in cls._HTML_CALL_SINKS or name in {"attr", "prop"})
+                    and jquery_expr(receiver)
+                )
+            ):
                 typed_sites.add(site)
             receiver_name = (
                 cls._property_name(receiver)
@@ -3392,6 +3910,229 @@ class DomSinkDetector(BaseRule):
                 and dom_expr(node["arguments"][0])
             ):
                 typed_sites.add(site)
+
+        # ---- compiled framework factories without import provenance (TNT-01 / TNT-02) ----
+        # A bundler module-registry value (`var r = n(85893)`, `a = n.n(r)`, an unwritten free
+        # global) carries no in-file evidence about what it is, so a factory-named call on it is
+        # identified by its call shape. Any in-file evidence of another value -- a parameter, a
+        # local function/class/object, an import from another module, a reassigned or killed
+        # typed binding -- decides the call as NOT a framework factory.
+        def is_loader_identifier(candidate: Any) -> bool:
+            if not isinstance(candidate, dict) or candidate.get("type") != "Identifier":
+                return False
+            loader_name = cls._property_name(candidate)
+            if loader_name.startswith(("__webpack_require__", "__nested_webpack_require_")):
+                return True
+            loader_binding = resolve_binding(loader_name, candidate)
+            return loader_binding is not None and loader_binding in parameter_bindings
+
+        def opaque_dependency(
+            candidate: Any,
+            depth: int = 0,
+        ) -> tuple[str, tuple[int, str] | None] | None:
+            if not isinstance(candidate, dict) or depth > 8:
+                return None
+            candidate_type = candidate.get("type")
+            if candidate_type in {
+                "ParenthesizedExpression",
+                "ChainExpression",
+                "SequenceExpression",
+            }:
+                unwrapped = _unwrap_bundler_callee(candidate)
+                return (
+                    opaque_dependency(unwrapped, depth + 1) if unwrapped is not candidate else None
+                )
+            if candidate_type == "MemberExpression":
+                return opaque_dependency(candidate.get("object"), depth + 1)
+            if candidate_type == "Identifier":
+                candidate_name = cls._property_name(candidate)
+                if not candidate_name:
+                    return None
+                candidate_binding = resolve_binding(candidate_name, candidate)
+                if candidate_binding is None:
+                    return (
+                        ("seed", None)
+                        if candidate_name not in _BROWSER_HOST_GLOBALS
+                        and not reassignments_by_binding.get((0, candidate_name))
+                        else None
+                    )
+                return "alias", candidate_binding
+            if candidate_type != "CallExpression":
+                return None
+            factory = candidate.get("callee") or {}
+            call_arguments = candidate.get("arguments") or []
+            first = call_arguments[0] if call_arguments else None
+            if factory.get("type") == "Identifier":
+                if is_loader_identifier(factory):
+                    return (
+                        ("seed", None)
+                        if len(call_arguments) == 1 and _opaque_module_id(first)
+                        else None
+                    )
+                if cls._property_name(factory) in _MODULE_INTEROP_HELPERS and len(call_arguments) == 1:
+                    return opaque_dependency(first, depth + 1)
+                return None
+            if factory.get("type") != "MemberExpression" or not isinstance(first, dict):
+                return None
+            helper = cls._property_name(factory.get("property"))
+            if helper in {"n", "t"} and is_loader_identifier(factory.get("object")):
+                return ("seed", None) if _opaque_module_id(first) else opaque_dependency(first, depth + 1)
+            if helper in _MODULE_INTEROP_HELPERS:
+                return opaque_dependency(first, depth + 1)
+            return None
+
+        opaque_bindings: set[tuple[int, str]] = set()
+        opaque_dependents: dict[tuple[int, str], list[tuple[int, str]]] = {}
+        opaque_worklist: list[tuple[int, str]] = []
+        for opaque_candidate, definitions in declarators.items():
+            if (
+                len(definitions) != 1
+                or reassignments_by_binding.get(opaque_candidate)
+                or opaque_candidate in parameter_bindings
+                or opaque_candidate in function_definitions
+                or opaque_candidate[0] in dynamic_scopes
+            ):
+                continue
+            dependency = opaque_dependency(definitions[0].get("init"))
+            if dependency is None:
+                continue
+            if dependency[0] == "seed":
+                opaque_bindings.add(opaque_candidate)
+                opaque_worklist.append(opaque_candidate)
+            elif dependency[1] is not None:
+                opaque_dependents.setdefault(dependency[1], []).append(opaque_candidate)
+        while opaque_worklist:
+            for dependent in opaque_dependents.pop(opaque_worklist.pop(), ()):
+                if dependent not in opaque_bindings:
+                    opaque_bindings.add(dependent)
+                    opaque_worklist.append(dependent)
+
+        def opaque_root(candidate: Any) -> bool:
+            if not isinstance(candidate, dict) or candidate.get("type") != "Identifier":
+                return False
+            root_name = cls._property_name(candidate)
+            root_binding = resolve_binding(root_name, candidate)
+            if root_binding is None:
+                return (
+                    bool(root_name)
+                    and root_name not in _BROWSER_HOST_GLOBALS
+                    and global_binding_active(root_name, candidate)
+                )
+            return root_binding in opaque_bindings
+
+        def root_identifier(candidate: Any) -> dict | None:
+            current = candidate
+            for _depth in range(16):
+                current = _unwrap_bundler_callee(current)
+                if not isinstance(current, dict):
+                    return None
+                if current.get("type") == "Identifier":
+                    return current
+                if current.get("type") == "MemberExpression":
+                    current = current.get("object")
+                elif current.get("type") == "CallExpression":
+                    current = current.get("callee")
+                else:
+                    return None
+            return None
+
+        def static_string_array(candidate: Any) -> frozenset[str] | None:
+            if isinstance(candidate, dict) and candidate.get("type") == "Identifier":
+                array_binding = resolve_binding(cls._property_name(candidate), candidate)
+                if array_binding is None:
+                    return None
+                definitions = declarators.get(array_binding, ())
+                if len(definitions) != 1 or reassignments_by_binding.get(array_binding):
+                    return None
+                candidate = definitions[0].get("init")
+            if not isinstance(candidate, dict) or candidate.get("type") != "ArrayExpression":
+                return None
+            elements = candidate.get("elements") or []
+            strings = [_literal_str(element) for element in elements]
+            if not elements or not all(strings):
+                return None
+            return frozenset(strings)
+
+        for node in nodes:
+            if node.get("type") != "CallExpression":
+                continue
+            loc = (node.get("loc") or {}).get("start", {})
+            line, column = loc.get("line", 0), loc.get("column", 0)
+            factory_args = node.get("arguments") or []
+            inner = _unwrap_bundler_callee(node.get("callee"))
+            factory_name = (
+                cls._property_name(inner)
+                if isinstance(inner, dict) and inner.get("type") == "Identifier"
+                else cls._property_name(inner.get("property"))
+                if isinstance(inner, dict)
+                and inner.get("type") == "MemberExpression"
+                and (not inner.get("computed") or (inner.get("property") or {}).get("type") == "Literal")
+                else ""
+            )
+            root = root_identifier(inner)
+            root_binding = (
+                resolve_binding(cls._property_name(root), root) if isinstance(root, dict) else None
+            )
+            shape_root = opaque_root(root)
+            typed_react = ("__react_factory__", line, column) in typed_sites
+            if factory_name in _REACT_SHAPE_FACTORY_NAMES and not typed_react:
+                react_typed_root = root_binding is not None and (
+                    root_binding in react_direct_bindings or root_binding in react_namespace_bindings
+                )
+                # An ES import from any other module (a Vite/Rollup vendor chunk such as
+                # `import {j as e} from "./vendor-abc123.js"`) is, like a module-registry value,
+                # determined only by that module: `dangerouslySetInnerHTML` is React's own prop,
+                # so a factory-named call on it is identified by its shape.
+                external_import_root = (
+                    root_binding is not None
+                    and root_binding in es_import_bindings
+                    and not reassignments_by_binding.get(root_binding)
+                )
+                typed_sites.add(
+                    (
+                        "__react_shape_factory__"
+                        if (shape_root or external_import_root) and not react_typed_root
+                        else "__factory_decided__",
+                        line,
+                        column,
+                    )
+                )
+            # An import binding is immutable, so a factory import of Vue's runtime identifies the
+            # call under any local alias (`import {h as _h} from "vue"`).
+            imported_callee = (
+                isinstance(inner, dict)
+                and inner.get("type") == "Identifier"
+                and root_binding is not None
+            )
+            vue_factory_import = imported_callee and root_binding in vue_factory_imports
+            vue_runtime_hyperscript = (
+                imported_callee and root_binding in vue_runtime_hyperscript_imports
+            )
+            if factory_name in _VUE_FACTORY_NAMES or vue_factory_import or vue_runtime_hyperscript:
+                vue_import = vue_factory_import or (
+                    factory_name in _VUE_FACTORY_NAMES
+                    and isinstance(inner, dict)
+                    and root_binding is not None
+                    and inner.get("type") == "MemberExpression"
+                    and root is inner.get("object")
+                    and root_binding in vue_namespace_imports
+                )
+                typed_sites.add(
+                    (
+                        "__vue_factory__"
+                        if vue_import
+                        else "__vue_shape_factory__"
+                        if shape_root or vue_runtime_hyperscript
+                        else "__factory_decided__",
+                        line,
+                        column,
+                    )
+                )
+            if len(factory_args) >= 5 and "innerHTML" in (static_string_array(factory_args[4]) or ()):
+                # Vue 3 compiled `v-html`: `_createElementVNode(tag, {innerHTML: x}, null, 8,
+                # ["innerHTML"])` -- the dynamic-props list is compiler output, whatever the
+                # (often renamed) factory binding is.
+                typed_sites.add(("__vue_shape_factory__", line, column))
         return typed_sites, constants
 
     # ---------------------------------------------------------------- call-based sinks
@@ -3399,7 +4140,6 @@ class DomSinkDetector(BaseRule):
     def _match_calls(
         self,
         ir: IntermediateRepresentation,
-        jquery_sites: set[tuple[int, int]],
         typed_sites: set[tuple[str, int, int]],
     ) -> Iterator[RuleResult]:
         for call in ir.function_calls:
@@ -3466,7 +4206,7 @@ class DomSinkDetector(BaseRule):
 
             # jQuery / DOM HTML-injection methods
             if name in self._HTML_CALL_SINKS:
-                if (call.line, call.column) not in jquery_sites:
+                if not typed_site:
                     continue
                 idx = self._HTML_CALL_SINKS[name]
                 if len(args) > idx and _is_dynamic(args[idx]):
@@ -3487,6 +4227,20 @@ class DomSinkDetector(BaseRule):
                     )
                 continue
 
+            # jQuery.globalEval(code) -> code execution
+            if name in self._JQUERY_EXCLUSIVE_CODE_METHODS:
+                if typed_site and args and _is_dynamic(args[0]):
+                    yield self._result(
+                        "$.globalEval()",
+                        "code_eval_sink",
+                        Severity.HIGH,
+                        Confidence.MEDIUM,
+                        call.line,
+                        call.column,
+                        "jQuery.globalEval() with a dynamic argument (code-injection sink)",
+                    )
+                continue
+
             # eval(code) -> code execution
             if name in self._EVAL_NAMES and (full == name or full.endswith(f".{name}")):
                 if typed_site and args and _is_dynamic(args[0]):
@@ -3504,25 +4258,18 @@ class DomSinkDetector(BaseRule):
             # setTimeout/setInterval("code string", ...) -> code execution
             if name in self._TIMER_NAMES:
                 if typed_site and args and (_is_dynamic(args[0]) or _literal_str(args[0])):
-                    # Only a STRING (or dynamic) first arg is a code sink; a function ref is safe.
+                    # Only a STRING first arg is a code sink; a function is the ordinary use. A
+                    # timer's first argument therefore counts only when its form produces a string,
+                    # or it is an identifier bound to a known string constant, or a call of an
+                    # in-file function that can return a string: functions, arrows, identifiers,
+                    # member references (`setTimeout(obj.callback, t)`), calls of unknown functions
+                    # and `f.bind(...)` usually hold a function. A string reaching such a position
+                    # from a source is still reported by the taint flow detector.
                     first = args[0]
                     if (
                         name != "execScript"
-                        and isinstance(first, dict)
-                        and first.get("type")
-                        in (
-                            "FunctionExpression",
-                            "ArrowFunctionExpression",
-                            "Identifier",
-                        )
-                        and not _literal_str(first)
-                    ):
-                        continue
-                    if (
-                        name != "execScript"
-                        and isinstance(first, dict)
-                        and first.get("type") == "CallExpression"
-                        and self._callee_name(first.get("callee")) == "bind"
+                        and not _is_string_producing(first)
+                        and ("__timer_string__", call.line, call.column) not in typed_sites
                     ):
                         continue
                     yield self._result(
@@ -3539,7 +4286,7 @@ class DomSinkDetector(BaseRule):
             # setAttribute(name, value) with a dangerous attribute + dynamic value
             if name == "setAttribute" and typed_site and len(args) >= 2:
                 attr = _literal_str(args[0]).lower()
-                if attr in _DANGEROUS_ATTRS and _is_dynamic(args[1]):
+                if _is_dangerous_attr(attr) and _is_dynamic(args[1]):
                     src = _expr_source(args[1])
                     yield self._result(
                         f"setAttribute({attr})",
@@ -3557,7 +4304,10 @@ class DomSinkDetector(BaseRule):
             # This is the `$img.attr("src", uploaded.path)` upload -> <img src> stored-XSS pattern.
             if name in ("attr", "prop") and typed_site and len(args) >= 2:
                 attr = _literal_str(args[0]).lower()
-                if attr in _DANGEROUS_ATTRS and _is_dynamic(args[1]):
+                # `.attr()` writes the content attribute (inline handlers compile); `.prop()` writes
+                # the IDL property, where a string event handler is not compiled.
+                dangerous = _is_dangerous_attr(attr) if name == "attr" else attr in _DANGEROUS_ATTRS
+                if dangerous and _is_dynamic(args[1]):
                     src = _expr_source(args[1])
                     yield self._result(
                         f".{name}({attr})",
@@ -3578,12 +4328,13 @@ class DomSinkDetector(BaseRule):
     def _ast_sink_context(
         cls,
         raw_ast: dict,
-        jquery_sites: set[tuple[int, int]],
         typed_sites: set[tuple[str, int, int]],
         constants: dict[int, str],
         nodes: list[dict] | None = None,
-    ) -> tuple[set[int], set[int]]:
-        """Return HTML expressions consumed by a sink and React-owned dangerous prop nodes."""
+    ) -> tuple[set[int], dict[int, str], dict[int, tuple[str, str]]]:
+        """Return HTML expressions consumed by a sink, React `dangerouslySetInnerHTML` prop nodes
+        with their evidence ("typed" | "factory_shape" | "lexical_shape"), and Vue `innerHTML`
+        prop nodes with (sink label, evidence)."""
         nodes = list(cls._iter_nodes(raw_ast)) if nodes is None else nodes
         bindings: dict[str, dict] = {}
         ambiguous: set[str] = set()
@@ -3637,10 +4388,31 @@ class DomSinkDetector(BaseRule):
                 return constants.get(id(prop), cls._property_name(prop))
             return cls._property_name(prop)
 
+        def static_key(prop: dict) -> str:
+            key = prop.get("key") or {}
+            if prop.get("computed") and key.get("type") != "Literal":
+                return ""
+            return cls._property_name(key)
+
         consumed: set[int] = set()
-        react_props: set[int] = set()
+        react_props: dict[int, str] = {}
+        vue_props: dict[int, tuple[str, str]] = {}
+        # Object literals that reach a call (or are returned) without a decided factory: the
+        # lexical React fallback only considers these, never an unconsumed object.
+        lexical_objects: list[dict] = []
         for node in nodes:
             node_type = node.get("type")
+            if node_type == "ReturnStatement" or (
+                node_type == "ArrowFunctionExpression"
+                and isinstance(node.get("body"), dict)
+                and (node.get("body") or {}).get("type") == "ObjectExpression"
+            ):
+                returned = resolve(
+                    node.get("argument") if node_type == "ReturnStatement" else node.get("body")
+                )
+                if isinstance(returned, dict) and returned.get("type") == "ObjectExpression":
+                    lexical_objects.append(returned)
+                continue
             if node_type == "AssignmentExpression":
                 left = node.get("left") or {}
                 loc = (node.get("loc") or {}).get("start", {})
@@ -3673,10 +4445,7 @@ class DomSinkDetector(BaseRule):
                 loc.get("column", 0),
             ) in typed_sites
             arg_index: int | None = None
-            if (
-                name in cls._HTML_CALL_SINKS
-                and (loc.get("line", 0), loc.get("column", 0)) in jquery_sites
-            ):
+            if name in cls._HTML_CALL_SINKS and typed_site:
                 arg_index = cls._HTML_CALL_SINKS[name]
             elif name in {"write", "writeln"}:
                 obj = callee.get("object") if isinstance(callee, dict) else None
@@ -3691,28 +4460,103 @@ class DomSinkDetector(BaseRule):
                 if isinstance(value, dict):
                     consumed.add(id(value))
 
-            if len(args) < 2 or not react_site:
+            position = (loc.get("line", 0), loc.get("column", 0))
+            react_shape_site = ("__react_shape_factory__", *position) in typed_sites
+            vue_site = ("__vue_factory__", *position) in typed_sites
+            vue_shape_site = ("__vue_shape_factory__", *position) in typed_sites
+            decided = (
+                react_site
+                or react_shape_site
+                or vue_site
+                or vue_shape_site
+                or ("__factory_decided__", *position) in typed_sites
+            )
+            react_evidence = (
+                "typed" if react_site else "factory_shape" if react_shape_site else None
+            )
+            vue_evidence = "typed" if vue_site else "factory_shape" if vue_shape_site else None
+            props = resolve(args[1]) if len(args) >= 2 else None
+            if (
+                (react_evidence is not None or vue_evidence is not None)
+                and isinstance(props, dict)
+                and props.get("type") == "ObjectExpression"
+            ):
+                for prop in props.get("properties") or []:
+                    if not isinstance(prop, dict) or prop.get("type") != "Property":
+                        continue
+                    if (
+                        react_evidence is not None
+                        and cls._property_name(prop.get("key")) == "dangerouslySetInnerHTML"
+                    ):
+                        if react_props.get(id(prop)) != "typed":
+                            react_props[id(prop)] = react_evidence
+                        html_node = object_property(prop.get("value"), "__html")
+                        html_node = resolve(html_node)
+                        if isinstance(html_node, dict):
+                            consumed.add(id(html_node))
+                    elif vue_evidence is not None and static_key(prop) == "innerHTML":
+                        vue_props[id(prop)] = ("vnode innerHTML", vue_evidence)
+                        vnode_html = resolve(prop.get("value"))
+                        if isinstance(vnode_html, dict):
+                            consumed.add(id(vnode_html))
+            for argument in args:
+                candidate = resolve(argument)
+                if not isinstance(candidate, dict) or candidate.get("type") != "ObjectExpression":
+                    continue
+                for prop in candidate.get("properties") or []:
+                    # Vue 2 render data: `_c("div", {domProps: {innerHTML: _vm._s(x)}})`.
+                    if (
+                        not isinstance(prop, dict)
+                        or prop.get("type") != "Property"
+                        or static_key(prop) != "domProps"
+                    ):
+                        continue
+                    dom_props = resolve(prop.get("value"))
+                    if not isinstance(dom_props, dict) or dom_props.get("type") != "ObjectExpression":
+                        continue
+                    for dom_prop in dom_props.get("properties") or []:
+                        if (
+                            isinstance(dom_prop, dict)
+                            and dom_prop.get("type") == "Property"
+                            and static_key(dom_prop) == "innerHTML"
+                        ):
+                            vue_props[id(dom_prop)] = ("domProps.innerHTML", "render_data_shape")
+                            dom_html = resolve(dom_prop.get("value"))
+                            if isinstance(dom_html, dict):
+                                consumed.add(id(dom_html))
+                if not decided:
+                    lexical_objects.append(candidate)
+
+        # Lexical React fallback: `dangerouslySetInnerHTML` props of a consumed object literal
+        # (directly, or spread into one) whose consumer is not a decided factory call.
+        seen_objects: set[int] = set()
+        while lexical_objects:
+            candidate = lexical_objects.pop()
+            if id(candidate) in seen_objects:
                 continue
-            props = resolve(args[1])
-            if not isinstance(props, dict) or props.get("type") != "ObjectExpression":
-                continue
-            for prop in props.get("properties") or []:
+            seen_objects.add(id(candidate))
+            for prop in candidate.get("properties") or []:
+                if not isinstance(prop, dict):
+                    continue
+                if prop.get("type") == "SpreadElement":
+                    spread = resolve(prop.get("argument"))
+                    if isinstance(spread, dict) and spread.get("type") == "ObjectExpression":
+                        lexical_objects.append(spread)
+                    continue
                 if (
-                    isinstance(prop, dict)
-                    and prop.get("type") == "Property"
-                    and cls._property_name(prop.get("key")) == "dangerouslySetInnerHTML"
+                    prop.get("type") == "Property"
+                    and id(prop) not in react_props
+                    and static_key(prop) == "dangerouslySetInnerHTML"
                 ):
-                    react_props.add(id(prop))
-                    html_node = object_property(prop.get("value"), "__html")
-                    html_node = resolve(html_node)
+                    react_props[id(prop)] = "lexical_shape"
+                    html_node = resolve(object_property(prop.get("value"), "__html"))
                     if isinstance(html_node, dict):
                         consumed.add(id(html_node))
-        return consumed, react_props
+        return consumed, react_props, vue_props
 
     def _match_ast(
         self,
         raw_ast: dict,
-        jquery_sites: set[tuple[int, int]],
         typed_sites: set[tuple[str, int, int]],
         constants: dict[int, str],
         context: AnalysisContext,
@@ -3723,9 +4567,8 @@ class DomSinkDetector(BaseRule):
         a dangerous HTML attribute (`<img src="${x}">`, `onerror="${x}"` -- DOM/stored-XSS)."""
         if not isinstance(raw_ast, dict):
             return
-        consumed_html, react_props = self._ast_sink_context(
+        consumed_html, react_props, vue_props = self._ast_sink_context(
             raw_ast,
-            jquery_sites,
             typed_sites,
             constants,
             nodes,
@@ -3860,7 +4703,10 @@ class DomSinkDetector(BaseRule):
                 key_name = key.get("name") or (
                     key.get("value") if isinstance(key.get("value"), str) else ""
                 )
-                if key_name == "dangerouslySetInnerHTML" and id(node) in react_props:
+                react_evidence = (
+                    react_props.get(id(node)) if key_name == "dangerouslySetInnerHTML" else None
+                )
+                if react_evidence is not None:
                     val = node.get("value", {})
                     html_node = val
                     if isinstance(val, dict) and val.get("type") == "ObjectExpression":
@@ -3875,15 +4721,62 @@ class DomSinkDetector(BaseRule):
                                 break
                     if _is_dynamic(html_node):
                         loc = (node.get("loc") or {}).get("start", {})
-                        yield self._result(
-                            "dangerouslySetInnerHTML",
-                            "dom_html_sink",
-                            Severity.HIGH,
-                            Confidence.MEDIUM,
-                            loc.get("line", 0),
-                            loc.get("column", 0),
-                            "React dangerouslySetInnerHTML={{__html: <dynamic>}} (HTML injection / DOM-XSS sink)",
-                        )
+                        if react_evidence == "typed":
+                            yield self._result(
+                                "dangerouslySetInnerHTML",
+                                "dom_html_sink",
+                                Severity.HIGH,
+                                Confidence.MEDIUM,
+                                loc.get("line", 0),
+                                loc.get("column", 0),
+                                "React dangerouslySetInnerHTML={{__html: <dynamic>}} (HTML injection / DOM-XSS sink)",
+                            )
+                        elif react_evidence == "factory_shape":
+                            yield self._result(
+                                "dangerouslySetInnerHTML",
+                                "dom_html_sink",
+                                Severity.HIGH,
+                                Confidence.MEDIUM,
+                                loc.get("line", 0),
+                                loc.get("column", 0),
+                                "Compiled JSX factory call (e.g. `(0, r.jsx)(...)` on a bundler module "
+                                "value) with dangerouslySetInnerHTML={{__html: <dynamic>}} "
+                                "(HTML injection / DOM-XSS sink)",
+                                metadata={"sink_evidence": "factory_shape"},
+                            )
+                        else:
+                            yield self._result(
+                                "dangerouslySetInnerHTML",
+                                "dom_html_sink",
+                                Severity.MEDIUM,
+                                Confidence.LOW,
+                                loc.get("line", 0),
+                                loc.get("column", 0),
+                                "Object literal with React's dangerouslySetInnerHTML={{__html: "
+                                "<dynamic>}} passed on to code whose JSX factory could not be "
+                                "identified (possible HTML injection / DOM-XSS sink)",
+                                metadata={"sink_evidence": "lexical_shape"},
+                            )
+                vue_entry = vue_props.get(id(node))
+                if vue_entry is not None and _is_dynamic(node.get("value")):
+                    vue_label, vue_evidence = vue_entry
+                    loc = (node.get("loc") or {}).get("start", {})
+                    yield self._result(
+                        vue_label,
+                        "dom_html_sink",
+                        Severity.HIGH,
+                        Confidence.MEDIUM,
+                        loc.get("line", 0),
+                        loc.get("column", 0),
+                        (
+                            "Vue 2 render data domProps.innerHTML = <dynamic> (compiled v-html; "
+                            "HTML injection / DOM-XSS sink)"
+                            if vue_label == "domProps.innerHTML"
+                            else "Vue virtual-node innerHTML prop = <dynamic> (compiled v-html / "
+                            "render function; HTML injection / DOM-XSS sink)"
+                        ),
+                        metadata=None if vue_evidence == "typed" else {"sink_evidence": vue_evidence},
+                    )
 
             elif node_type == "TemplateLiteral" and id(node) in consumed_html:
                 quasis = node.get("quasis") or []

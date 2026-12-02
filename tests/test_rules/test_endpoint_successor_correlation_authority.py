@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TypeAlias
 
 import pytest
@@ -14,6 +14,7 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -273,15 +274,52 @@ _CASES = (
 )
 
 
-def _budget_event() -> dict[str, object]:
+# Keep the unmodified ambient-property fixtures as negative authority controls.
+# Saving the native callee isolates successor correlation from global getters.
+_ORIGINAL_CASES = _CASES
+
+
+def _saved_native_case(case: _Case) -> _Case:
+    return replace(
+        case,
+        source="const observedFetch=fetch;" + case.source.replace("fetch(", "observedFetch("),
+    )
+
+
+_CASES = tuple(_saved_native_case(case) for case in _ORIGINAL_CASES)
+
+
+def _event(reason: str, limit: int = 0) -> dict[str, object]:
     return {
         "component": "endpoint_detector",
         "rule_id": "endpoint-detector",
         "phase": "http_provenance",
-        "reason": "provenance_budget_exhausted",
+        "reason": reason,
         "partial_results": True,
-        "limit": _PATH_LIMIT,
+        "limit": limit,
+        "coverage_preserved": True,
     }
+
+
+def _expected_events(case: _Case, *, original: bool = False) -> tuple[dict[str, object], ...]:
+    events = [_event("ambient_property_read_unresolved")]
+    if original and case.case_id in {
+        "ct-residual-nested-conditional-helper",
+        "ct-residual-nested-logical-helper",
+        "ct-derived-transitive-helper-free-read-cycle",
+        "ct-control-transitive-cycle-parameter-local-shadows",
+    }:
+        events.extend((
+            _event("escaped_callback_graph_unresolved"),
+            _event("exposed_array_state_unresolved"),
+        ))
+    if case.case_id == "ct-control-uninvoked-nested-body-no-dependency":
+        events.append(_event("member_update_semantics_unresolved"))
+    if case.budget_event:
+        events.append(_event("provenance_budget_exhausted", _PATH_LIMIT))
+    if not original and case.expected_endpoints == ((_DYNAMIC, "low"),):
+        events.append(_event("implicit_coercion_unresolved"))
+    return tuple(events)
 
 
 def _scanner_snapshot(
@@ -299,7 +337,7 @@ def _scanner_snapshot(
     )
     findings = [
         finding
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     rows: list[_EndpointRow] = []
@@ -336,6 +374,16 @@ for (const scenario of payload.scenarios) {
   for (const [name, value] of Object.entries(scenario.globals)) {
     sandbox[name] = value === "__callable__" ? (() => undefined) : value;
   }
+  if (payload.getterReplacesFetch) {
+    const names = new Set(Array.from(payload.source.matchAll(/globalThis\.(\w+)/g), m => m[1]));
+    for (const name of names) {
+      const value = sandbox[name];
+      Object.defineProperty(sandbox, name, {get() {
+        sandbox.fetch = () => Promise.resolve();
+        return value;
+      }});
+    }
+  }
   sandbox.globalThis = sandbox;
   sandbox.window = sandbox;
   sandbox.self = sandbox;
@@ -346,9 +394,12 @@ process.stdout.write(JSON.stringify(traces));
 """
 
 
-def _runtime_traces(case: _Case) -> tuple[tuple[str, ...], ...]:
+def _runtime_traces(
+    case: _Case, *, getter_replaces_fetch: bool = False,
+) -> tuple[tuple[str, ...], ...]:
     payload = {
         "source": case.source,
+        "getterReplacesFetch": getter_replaces_fetch,
         "scenarios": [{"globals": dict(scenario.globals)} for scenario in case.scenarios],
     }
     completed = subprocess.run(
@@ -369,12 +420,13 @@ def _runtime_traces(case: _Case) -> tuple[tuple[str, ...], ...]:
 
 @pytest.mark.parametrize("case", [pytest.param(case, id=case.case_id) for case in _CASES])
 def test_successor_correlation_semantics(case: _Case) -> None:
-    assert _runtime_traces(case) == tuple(scenario.requests for scenario in case.scenarios)
+    expected_traces = tuple(scenario.requests for scenario in case.scenarios)
+    assert _runtime_traces(case) == expected_traces
+    assert _runtime_traces(case, getter_replaces_fetch=True) == expected_traces
 
     endpoints, events = _scanner_snapshot(case.source)
     assert endpoints == tuple(sorted(case.expected_endpoints))
-    expected_events = (_budget_event(),) if case.budget_event else ()
-    assert events == expected_events
+    assert events == _expected_events(case)
 
     serialized_events = json.dumps(
         events,
@@ -382,7 +434,8 @@ def test_successor_correlation_semantics(case: _Case) -> None:
         separators=(",", ":"),
         sort_keys=True,
     )
-    assert len(serialized_events.encode("utf-8")) < 256
+    assert len(serialized_events.encode("utf-8")) < 1_024
+    assert all(len(json.dumps(event).encode("utf-8")) < 256 for event in events)
     assert _ENCODED not in serialized_events
     assert _DECODED not in serialized_events
     assert case.case_id not in serialized_events
@@ -413,3 +466,10 @@ def test_successor_correlation_repeat_and_reverse_determinism() -> None:
     reverse = {case.case_id: _scanner_snapshot(case.source) for case in reversed(_CASES)}
     assert repeated == forward
     assert reverse == forward
+
+
+@pytest.mark.parametrize("case", [pytest.param(case, id=case.case_id) for case in _ORIGINAL_CASES])
+def test_original_ambient_getter_can_replace_transport(case: _Case) -> None:
+    assert _runtime_traces(case) == tuple(scenario.requests for scenario in case.scenarios)
+    assert _runtime_traces(case, getter_replaces_fetch=True) == tuple(() for _ in case.scenarios)
+    assert _scanner_snapshot(case.source) == ((), _expected_events(case, original=True))

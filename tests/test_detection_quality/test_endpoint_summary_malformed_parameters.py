@@ -130,7 +130,9 @@ _CONTROL_CASES = (
     _Case(
         "control-destructuring-parameter-unmapped",
         'function destructuring_parameter([cb]){void "destructure";arguments[0]=()=>{}}',
-        _EMPTY_SUMMARY,
+        # Parameter iteration can invoke arbitrary code before the unmapped
+        # arguments write. It has no definite named write, but remains partial.
+        ((), (), True, True),
     ),
 )
 

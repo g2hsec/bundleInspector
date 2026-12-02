@@ -5,6 +5,8 @@ from pathlib import Path
 
 import yaml
 
+from bundleInspector.reporter.public_view import PUBLIC_PROJECTION_SCHEMA_VERSION
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "quality.yml"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -87,10 +89,10 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
         'assert "wheel-report-1" not in stderr',
         'assert "WHEEL_PRIVATE_" not in stderr',
         "assert tree_hash(cache_path) == before",
-        'assert listed_payload["schema_version"] == 3',
-        'assert listed_payload["jobs"][0]["schema_version"] == 3',
-        'assert status_payload["schema_version"] == 3',
-        'assert report_payload["schema_version"] == 3',
+        f'assert listed_payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}',
+        f'assert listed_payload["jobs"][0]["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}',
+        f'assert status_payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}',
+        f'assert report_payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}',
         "scripts/smoke_installed_privileged_mcp.py",
         "--entrypoint",
         "await asyncio.wait_for(smoke(), timeout=30)",
@@ -320,15 +322,16 @@ def test_quality_workflow_preserves_governance_runs_and_browser_dependencies() -
     assert "asyncio.wait_for(smoke(), timeout=30)" in windows_wheel_smoke
     for installed_smoke in (wheel_smoke, windows_wheel_smoke):
         assert 'assert listed.structuredContent == listed_payload' in installed_smoke
-        assert 'assert listed_payload["schema_version"] == 3' in installed_smoke
-        assert 'assert listed_payload["jobs"][0]["schema_version"] == 3' in installed_smoke
+        assert f'assert listed_payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}' in installed_smoke
+        assert f'assert listed_payload["jobs"][0]["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}' in installed_smoke
         assert '"get_job_status"' in installed_smoke
         assert 'assert status.structuredContent == status_payload' in installed_smoke
-        assert 'assert status_payload["schema_version"] == 3' in installed_smoke
+        assert f'assert status_payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}' in installed_smoke
         assert '"get_report_page"' in installed_smoke
         assert 'assert report.structuredContent == report_payload' in installed_smoke
-        assert 'assert report_payload["schema_version"] == 3' in installed_smoke
+        assert f'assert report_payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}' in installed_smoke
         assert 'assert payload == status_payload' in installed_smoke
+        assert f'assert payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}' in installed_smoke
         assert "scripts/smoke_installed_privileged_mcp.py" in installed_smoke
         assert "--entrypoint" in installed_smoke
     dashboard_job = workflow["jobs"]["dashboard-browser"]
@@ -401,7 +404,7 @@ def test_distribution_metadata_keeps_runtime_and_artifact_contracts() -> None:
         '"Programming Language :: Python :: 3.11"',
         '"Programming Language :: Python :: 3.12"',
         '"Programming Language :: Python :: 3.13"',
-        'bundleInspector = "bundleInspector.cli:main"',
+        'bundleInspector = "bundleInspector.entrypoint:main"',
         'bundleInspector-mcp = "bundleInspector.mcp_server.server:main"',
         'mcp = [\n    "jsonschema>=4.20,<5",\n    "mcp>=1.28.1,<2"',
         '"PyYAML>=6.0,<7"',

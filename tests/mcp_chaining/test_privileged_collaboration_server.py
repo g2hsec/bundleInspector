@@ -90,7 +90,7 @@ def _report(
             snippet='fetch("/api/account")',
         ),
         extracted_value="/api/account",
-        value_type="endpoint",
+        value_type="api_endpoint",
         risk_tier=RiskTier.P1,
         metadata=(
             {
@@ -127,7 +127,7 @@ def _report(
                     snippet='fetch("/api/profile")',
                 ),
                 extracted_value="/api/profile",
-                value_type="endpoint",
+                value_type="api_endpoint",
                 risk_tier=RiskTier.P2,
             )
         )

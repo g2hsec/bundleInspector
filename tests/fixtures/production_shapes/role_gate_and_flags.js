@@ -1,0 +1,1 @@
+function Ae(){var e=Ot();return"admin"===e.role||e.isSuperuser?(0,r.jsx)(AdminPanel,{}):(0,r.jsx)(Navigate,{to:"/login"})}var ff=ldClient.variation("enable-new-billing",!1);if(window.localStorage.getItem("debug_mode")==="1"){window.__DEV_TOOLS__=!0}var showBeta=e.featureFlags&&e.featureFlags.betaPayments;console.log("auth token",localStorage.getItem("token"));

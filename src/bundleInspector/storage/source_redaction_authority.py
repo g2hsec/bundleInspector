@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import ValidationError
 
@@ -42,6 +42,7 @@ from bundleInspector.storage.models import (
     Category,
     Finding,
     FindingSourceProtectionInterval,
+    JSAsset,
     Report,
     SourceProtectedInterval,
     SourceRedactionAuthority,
@@ -55,6 +56,17 @@ from bundleInspector.storage.normalized_source import (
     NormalizedSourceLineIndexError,
     normalized_utf8_line_starts,
 )
+from bundleInspector.storage.report_source_reader import ReportSourceReader
+from bundleInspector.storage.source_reference import SourceUnavailable
+
+if TYPE_CHECKING:
+    from bundleInspector.reporter.journal_input import CapturedJournalReport
+    from bundleInspector.reporter.redaction import (
+        _FinalizedSpooledReport,
+        _OwnedStorageSnapshot,
+        _SpooledSanitizedReport,
+    )
+    from bundleInspector.storage.report_record_spool import ReportRecordSpool
 
 __all__ = [
     "MAX_SOURCE_AUTHORITY_SCAN_BYTES",
@@ -119,6 +131,21 @@ class _AssetFacts:
     normalized_sizes: Mapping[str, int]
     normalized_content: Mapping[str, bytes]
     evidence_targets: Mapping[tuple[str, str], tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class _CommittedAuthorityInputs:
+    """Bounded proof inputs, without retaining projected asset/finding models."""
+
+    id: str
+    job_id: str
+    asset_count: int
+    secret_count: int
+    subject_material: bytes = field(repr=False)
+    asset_material: bytes = field(repr=False)
+    facts: _AssetFacts
+    secret_finding_ids: tuple[str, ...] = ()
+    protected_targets: tuple[tuple[str, int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -715,45 +742,46 @@ def _finding_has_canonical_mask_state(finding: Finding) -> bool:
     return _has_sealed_finding_mask_state(finding)
 
 
-def _subject_work_is_admitted(
-    report: Report,
-    secrets: Sequence[Finding],
-) -> bool:
-    scalar_total = 0
-    byte_total = 0
-    values: list[str | None] = [report.id, report.job_id]
-    for finding in secrets:
-        evidence = finding.evidence
-        values.extend(
-            (
-                finding.id,
-                finding.rule_id,
-                finding.value_type,
-                evidence.file_url,
-                evidence.file_hash,
-                evidence.original_file_url,
-            )
-        )
-    try:
-        for value in values:
-            if value is None:
-                continue
-            if not isinstance(value, str):
-                return False
-            scalar_size = len(value)
-            if scalar_size > _MAX_SOURCE_AUTHORITY_SUBJECT_SCALARS - scalar_total:
-                return False
-            scalar_total += scalar_size
-            encoded_size = len(value.encode("utf-8"))
-            if encoded_size > _MAX_SOURCE_AUTHORITY_SUBJECT_BYTES - byte_total:
-                return False
-            byte_total += encoded_size
-    except UnicodeEncodeError:
-        return False
-    for finding in secrets:
-        if not isinstance(finding.extracted_value, str) or len(finding.extracted_value) > 65_536:
+class _SubjectWorkBudget:
+    """Admit subject metadata without retaining its source findings."""
+
+    def __init__(self, report_id: str, job_id: str) -> None:
+        self.scalar_total = 0
+        self.byte_total = 0
+        self.valid = self._values((report_id, job_id))
+
+    def _values(self, values: Sequence[str | None]) -> bool:
+        try:
+            for value in values:
+                if value is None:
+                    continue
+                if not isinstance(value, str):
+                    return False
+                scalar_size = len(value)
+                if scalar_size > _MAX_SOURCE_AUTHORITY_SUBJECT_SCALARS - self.scalar_total:
+                    return False
+                self.scalar_total += scalar_size
+                encoded_size = len(value.encode("utf-8"))
+                if encoded_size > _MAX_SOURCE_AUTHORITY_SUBJECT_BYTES - self.byte_total:
+                    return False
+                self.byte_total += encoded_size
+        except UnicodeEncodeError:
+            return False
+        return True
+
+    def admit(self, finding: Finding) -> bool:
+        if not self.valid:
             return False
         evidence = finding.evidence
+        self.valid = self._values((
+            finding.id, finding.rule_id, finding.value_type, evidence.file_url,
+            evidence.file_hash, evidence.original_file_url,
+        ))
+        if not self.valid:
+            return False
+        if not isinstance(finding.extracted_value, str) or len(finding.extracted_value) > 65_536:
+            self.valid = False
+            return False
         for coordinate, minimum, maximum in (
             (evidence.original_line, 0, _MAX_SOURCE_AUTHORITY_LINES),
             (evidence.original_column, 0, MAX_SOURCE_AUTHORITY_SCAN_BYTES),
@@ -763,8 +791,17 @@ def _subject_work_is_admitted(
                 or not isinstance(coordinate, int)
                 or not minimum <= coordinate <= maximum
             ):
+                self.valid = False
                 return False
-    return True
+        return True
+
+
+def _subject_work_is_admitted(
+    report: Report,
+    secrets: Sequence[Finding],
+) -> bool:
+    budget = _SubjectWorkBudget(report.id, report.job_id)
+    return budget.valid and all(budget.admit(finding) for finding in secrets)
 
 
 def _proof_mode(finding: Finding) -> _ProofMode | None:
@@ -835,6 +872,150 @@ def _metadata_bool_record(finding: Finding, name: str) -> dict[str, object]:
     }
 
 
+def _subject_record_entry(
+    finding: Finding,
+    *,
+    use_v2: bool,
+) -> tuple[bytes, dict[str, object]] | None:
+    provenance = None
+    if use_v2:
+        for name in ("virtual_source", "static_composed", "source_assignment_match"):
+            if name in finding.metadata and not isinstance(finding.metadata[name], bool):
+                return None
+        provenance = _v2_subject_provenance_record(finding)
+        if provenance is None:
+            return None
+    evidence = finding.evidence
+    record: dict[str, object] = {
+        "finding_id": finding.id,
+        "rule_id": finding.rule_id,
+        "value_type": finding.value_type,
+        "file_url": evidence.file_url,
+        "file_hash": evidence.file_hash,
+        "line": evidence.line,
+        "column": evidence.column,
+        "end_line": evidence.end_line,
+        "end_column": evidence.end_column,
+        "original_file_url": evidence.original_file_url,
+        "original_line": evidence.original_line,
+        "original_column": evidence.original_column,
+    }
+    if not use_v2:
+        record["proof_mode"] = _proof_mode(finding) or "invalid"
+    record.update({
+        "virtual_source": _metadata_bool_record(finding, "virtual_source"),
+        "static_composed": _metadata_bool_record(finding, "static_composed"),
+        "source_assignment_match": _metadata_bool_record(finding, "source_assignment_match"),
+        "resolved_match_start_present": "resolved_match_start" in finding.metadata,
+        "resolved_match_start": finding.metadata.get("resolved_match_start"),
+        "resolved_match_end_present": "resolved_match_end" in finding.metadata,
+        "resolved_match_end": finding.metadata.get("resolved_match_end"),
+    })
+    if use_v2:
+        record["decoded_source_provenance"] = provenance
+    try:
+        return _canonical_json(record), record
+    except (TypeError, UnicodeError, ValueError):
+        return None
+
+
+def _subject_record_bytes(finding: Finding, *, use_v2: bool) -> bytes | None:
+    entry = _subject_record_entry(finding, use_v2=use_v2)
+    return None if entry is None else entry[0]
+
+
+def _asset_record_entry(asset: JSAsset) -> tuple[bytes, dict[str, object]] | None:
+    record: dict[str, object] = {
+        "asset_id": asset.id,
+        "url": asset.url,
+        "content_hash": asset.content_hash,
+        "normalized_hash": asset.normalized_hash or asset.content_hash,
+        "content_size": asset.size,
+        "source": asset.source.value,
+        "provenance": [
+            {
+                "url": item.url,
+                "initiator": item.initiator,
+                "load_context": item.load_context,
+                "method": item.method.value,
+            }
+            for item in asset.provenance
+        ],
+    }
+    try:
+        return _canonical_json(record), record
+    except (TypeError, UnicodeError, ValueError):
+        return None
+
+
+def _asset_record_bytes(asset: JSAsset) -> bytes | None:
+    entry = _asset_record_entry(asset)
+    return None if entry is None else entry[0]
+
+
+def _canonical_record_envelope(
+    report_id: str,
+    job_id: str,
+    kind: Literal["subjects", "assets"],
+    *,
+    use_v2: bool,
+) -> dict[str, object]:
+    envelope: dict[str, object] = {"report_id": report_id, "job_id": job_id, kind: []}
+    if use_v2 and kind == "subjects":
+        envelope["version"] = 2
+    return envelope
+
+
+def _canonical_record_material(
+    report_id: str,
+    job_id: str,
+    kind: Literal["subjects", "assets"],
+    encoded_records: Sequence[bytes],
+    *,
+    use_v2: bool = False,
+) -> bytes | None:
+    """Join trusted canonical rows with the existing byte-sorted JSON envelope."""
+    if kind not in ("subjects", "assets"):
+        return None
+    envelope = _canonical_record_envelope(report_id, job_id, kind, use_v2=use_v2)
+    limit = (
+        _MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES
+        if kind == "subjects" else _MAX_SOURCE_AUTHORITY_ASSET_CANONICAL_BYTES
+    )
+    try:
+        size = len(_canonical_json(envelope))
+        ordered: list[bytes] = []
+        for encoded in encoded_records:
+            if type(encoded) is not bytes:
+                return None
+            addition = len(encoded) + bool(ordered)
+            if addition > limit - size:
+                return None
+            size += addition
+            ordered.append(encoded)
+        if size > limit:
+            return None
+        ordered.sort()
+        parts: list[bytes] = [b"{"]
+        for ordinal, name in enumerate(sorted(envelope)):
+            if ordinal:
+                parts.append(b",")
+            parts.extend((_canonical_json(name), b":"))
+            if name == kind:
+                parts.append(b"[")
+                for record_ordinal, encoded in enumerate(ordered):
+                    if record_ordinal:
+                        parts.append(b",")
+                    parts.append(encoded)
+                parts.append(b"]")
+            else:
+                parts.append(_canonical_json(envelope[name]))
+        parts.append(b"}")
+        return b"".join(parts)
+    except (TypeError, UnicodeError, ValueError):
+        return None
+
+
 def _subject_records(
     report: Report,
     secrets: Sequence[Finding] | None = None,
@@ -851,36 +1032,10 @@ def _subject_records(
     )
     records_size = 0
     for finding in secrets:
-        evidence = finding.evidence
-        record = {
-            "finding_id": finding.id,
-            "rule_id": finding.rule_id,
-            "value_type": finding.value_type,
-            "file_url": evidence.file_url,
-            "file_hash": evidence.file_hash,
-            "line": evidence.line,
-            "column": evidence.column,
-            "end_line": evidence.end_line,
-            "end_column": evidence.end_column,
-            "original_file_url": evidence.original_file_url,
-            "original_line": evidence.original_line,
-            "original_column": evidence.original_column,
-            "proof_mode": _proof_mode(finding) or "invalid",
-            "virtual_source": _metadata_bool_record(finding, "virtual_source"),
-            "static_composed": _metadata_bool_record(finding, "static_composed"),
-            "source_assignment_match": _metadata_bool_record(
-                finding,
-                "source_assignment_match",
-            ),
-            "resolved_match_start_present": "resolved_match_start" in finding.metadata,
-            "resolved_match_start": finding.metadata.get("resolved_match_start"),
-            "resolved_match_end_present": "resolved_match_end" in finding.metadata,
-            "resolved_match_end": finding.metadata.get("resolved_match_end"),
-        }
-        try:
-            encoded = _canonical_json(record)
-        except (TypeError, UnicodeError, ValueError):
+        entry = _subject_record_entry(finding, use_v2=False)
+        if entry is None:
             return None
+        encoded, record = entry
         candidate_size = (
             empty_envelope_size + records_size + len(encoded) + (1 if encoded_records else 0)
         )
@@ -899,27 +1054,10 @@ def _asset_records(report: Report) -> list[dict[str, object]] | None:
     )
     records_size = 0
     for asset in report.assets:
-        record = {
-            "asset_id": asset.id,
-            "url": asset.url,
-            "content_hash": asset.content_hash,
-            "normalized_hash": asset.normalized_hash or asset.content_hash,
-            "content_size": asset.size,
-            "source": asset.source.value,
-            "provenance": [
-                {
-                    "url": item.url,
-                    "initiator": item.initiator,
-                    "load_context": item.load_context,
-                    "method": item.method.value,
-                }
-                for item in asset.provenance
-            ],
-        }
-        try:
-            encoded = _canonical_json(record)
-        except (TypeError, UnicodeError, ValueError):
+        entry = _asset_record_entry(asset)
+        if entry is None:
             return None
+        encoded, record = entry
         candidate_size = (
             empty_envelope_size + records_size + len(encoded) + (1 if encoded_records else 0)
         )
@@ -937,17 +1075,7 @@ def _subject_material(
     *,
     admitted: bool = False,
 ) -> bytes | None:
-    records = _subject_records(report, secrets, admitted=admitted)
-    if records is None:
-        return None
-    value = {"report_id": report.id, "job_id": report.job_id, "subjects": records}
-    try:
-        encoded = _canonical_json(value)
-    except (TypeError, UnicodeError, ValueError):
-        return None
-    if len(encoded) > _MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES:
-        return None
-    return encoded
+    return _subject_material_for_version(report, secrets, admitted=admitted, use_v2=False)
 
 
 def _v2_subject_material(
@@ -956,58 +1084,30 @@ def _v2_subject_material(
     *,
     admitted: bool = False,
 ) -> bytes | None:
+    return _subject_material_for_version(report, secrets, admitted=admitted, use_v2=True)
+
+
+def _subject_material_for_version(
+    report: Report,
+    secrets: Sequence[Finding] | None,
+    *,
+    admitted: bool,
+    use_v2: bool,
+) -> bytes | None:
     if secrets is None:
         secrets = _secret_findings(report)
     if secrets is None or (not admitted and not _subject_work_is_admitted(report, secrets)):
         return None
-    encoded_records: list[tuple[bytes, dict[str, object]]] = []
+    encoded_records: list[bytes] = []
     empty_envelope_size = len(
-        _canonical_json(
-            {
-                "version": 2,
-                "report_id": report.id,
-                "job_id": report.job_id,
-                "subjects": [],
-            }
-        )
+        _canonical_json(_canonical_record_envelope(
+            report.id, report.job_id, "subjects", use_v2=use_v2,
+        ))
     )
     records_size = 0
     for finding in secrets:
-        for name in ("virtual_source", "static_composed", "source_assignment_match"):
-            if name in finding.metadata and not isinstance(finding.metadata[name], bool):
-                return None
-        provenance = _v2_subject_provenance_record(finding)
-        if provenance is None:
-            return None
-        evidence = finding.evidence
-        record: dict[str, object] = {
-            "finding_id": finding.id,
-            "rule_id": finding.rule_id,
-            "value_type": finding.value_type,
-            "file_url": evidence.file_url,
-            "file_hash": evidence.file_hash,
-            "line": evidence.line,
-            "column": evidence.column,
-            "end_line": evidence.end_line,
-            "end_column": evidence.end_column,
-            "original_file_url": evidence.original_file_url,
-            "original_line": evidence.original_line,
-            "original_column": evidence.original_column,
-            "virtual_source": _metadata_bool_record(finding, "virtual_source"),
-            "static_composed": _metadata_bool_record(finding, "static_composed"),
-            "source_assignment_match": _metadata_bool_record(
-                finding,
-                "source_assignment_match",
-            ),
-            "resolved_match_start_present": ("resolved_match_start" in finding.metadata),
-            "resolved_match_start": finding.metadata.get("resolved_match_start"),
-            "resolved_match_end_present": "resolved_match_end" in finding.metadata,
-            "resolved_match_end": finding.metadata.get("resolved_match_end"),
-            "decoded_source_provenance": provenance,
-        }
-        try:
-            encoded_record = _canonical_json(record)
-        except (TypeError, UnicodeError, ValueError):
+        encoded_record = _subject_record_bytes(finding, use_v2=use_v2)
+        if encoded_record is None:
             return None
         candidate_size = (
             empty_envelope_size + records_size + len(encoded_record) + (1 if encoded_records else 0)
@@ -1015,19 +1115,10 @@ def _v2_subject_material(
         if candidate_size > _MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES:
             return None
         records_size += len(encoded_record) + (1 if encoded_records else 0)
-        encoded_records.append((encoded_record, record))
-    encoded_records.sort(key=lambda item: item[0])
-    value = {
-        "version": 2,
-        "report_id": report.id,
-        "job_id": report.job_id,
-        "subjects": [record for _encoded, record in encoded_records],
-    }
-    try:
-        encoded = _canonical_json(value)
-    except (TypeError, UnicodeError, ValueError):
-        return None
-    return encoded if len(encoded) <= _MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES else None
+        encoded_records.append(encoded_record)
+    return _canonical_record_material(
+        report.id, report.job_id, "subjects", encoded_records, use_v2=use_v2,
+    )
 
 
 def _subject_commitment_from_material(material: bytes, master_key: bytes) -> str:
@@ -1045,21 +1136,21 @@ def _subject_commitment(report: Report, master_key: bytes) -> str | None:
 def _asset_material(report: Report, *, admitted: bool = False) -> bytes | None:
     if not admitted and _asset_facts(report, require_content=False) is None:
         return None
-    records = _asset_records(report)
-    if records is None:
-        return None
-    value = {
-        "report_id": report.id,
-        "job_id": report.job_id,
-        "assets": records,
-    }
-    try:
-        encoded = _canonical_json(value)
-    except (TypeError, UnicodeError, ValueError):
-        return None
-    if len(encoded) > _MAX_SOURCE_AUTHORITY_ASSET_CANONICAL_BYTES:
-        return None
-    return encoded
+    encoded_records: list[bytes] = []
+    empty_envelope_size = len(_canonical_json(_canonical_record_envelope(
+        report.id, report.job_id, "assets", use_v2=False,
+    )))
+    records_size = 0
+    for asset in report.assets:
+        encoded = _asset_record_bytes(asset)
+        if encoded is None:
+            return None
+        addition = len(encoded) + bool(encoded_records)
+        if addition > _MAX_SOURCE_AUTHORITY_ASSET_CANONICAL_BYTES - empty_envelope_size - records_size:
+            return None
+        records_size += addition
+        encoded_records.append(encoded)
+    return _canonical_record_material(report.id, report.job_id, "assets", encoded_records)
 
 
 def _asset_commitment_from_material(material: bytes, master_key: bytes) -> str:
@@ -1207,39 +1298,46 @@ def _v2_authority_authentication(
     )
 
 
-def _asset_facts(report: Report, *, require_content: bool) -> _AssetFacts | None:
-    if len(report.assets) > _MAX_SOURCE_AUTHORITY_ASSETS:
-        return None
-    original_to_normalized: dict[str, str] = {}
-    normalized_sizes: dict[str, int] = {}
-    normalized_content: dict[str, bytes] = {}
-    evidence_targets: dict[tuple[str, str], list[str]] = {}
-    declared_total = 0
-    verification_total = 0
-    provenance_records = 0
-    provenance_scalars = 0
-    provenance_bytes = 0
+class _AssetFactsBuilder:
+    """Accumulate admitted asset metadata, never asset models or source bodies."""
 
-    def admit_provenance_value(value: object) -> bool:
-        nonlocal provenance_scalars, provenance_bytes
+    def __init__(self, report_id: str, job_id: str) -> None:
+        self.original_to_normalized: dict[str, str] = {}
+        self.normalized_sizes: dict[str, int] = {}
+        self.evidence_targets: dict[tuple[str, str], list[str]] = {}
+        self.asset_count = 0
+        self.declared_total = 0
+        self.provenance_records = 0
+        self.provenance_scalars = 0
+        self.provenance_bytes = 0
+        self.valid = all(self._admit_provenance_value(value) for value in (report_id, job_id))
+
+    def _admit_provenance_value(self, value: object) -> bool:
         if not isinstance(value, str):
             return False
         scalar_size = len(value)
-        if scalar_size > _MAX_SOURCE_AUTHORITY_PROVENANCE_SCALARS - provenance_scalars:
+        if scalar_size > _MAX_SOURCE_AUTHORITY_PROVENANCE_SCALARS - self.provenance_scalars:
             return False
         try:
             encoded_size = len(value.encode("utf-8"))
         except UnicodeEncodeError:
             return False
-        if encoded_size > _MAX_SOURCE_AUTHORITY_PROVENANCE_BYTES - provenance_bytes:
+        if encoded_size > _MAX_SOURCE_AUTHORITY_PROVENANCE_BYTES - self.provenance_bytes:
             return False
-        provenance_scalars += scalar_size
-        provenance_bytes += encoded_size
+        self.provenance_scalars += scalar_size
+        self.provenance_bytes += encoded_size
         return True
 
-    if not all(admit_provenance_value(value) for value in (report.id, report.job_id)):
-        return None
-    for asset in report.assets:
+    def add(self, asset: JSAsset) -> bool:
+        if not self.valid:
+            return False
+        self.valid = self._admit_asset(asset)
+        return self.valid
+
+    def _admit_asset(self, asset: JSAsset) -> bool:
+        if self.asset_count >= _MAX_SOURCE_AUTHORITY_ASSETS:
+            return False
+        self.asset_count += 1
         normalized_hash = asset.normalized_hash or asset.content_hash
         if (
             not _is_sha256(asset.content_hash)
@@ -1248,52 +1346,95 @@ def _asset_facts(report: Report, *, require_content: bool) -> _AssetFacts | None
             or not isinstance(asset.size, int)
             or not 0 <= asset.size <= MAX_SOURCE_AUTHORITY_SCAN_BYTES
         ):
-            return None
-        if len(asset.provenance) > _MAX_SOURCE_AUTHORITY_PROVENANCE_RECORDS - provenance_records:
-            return None
-        provenance_records += len(asset.provenance)
+            return False
+        if len(asset.provenance) > _MAX_SOURCE_AUTHORITY_PROVENANCE_RECORDS - self.provenance_records:
+            return False
+        self.provenance_records += len(asset.provenance)
         if not all(
-            admit_provenance_value(value) for value in (asset.id, asset.url, asset.source.value)
+            self._admit_provenance_value(value) for value in (asset.id, asset.url, asset.source.value)
         ):
-            return None
+            return False
         for item in asset.provenance:
             if not all(
-                admit_provenance_value(value)
+                self._admit_provenance_value(value)
                 for value in (item.url, item.initiator, item.load_context, item.method.value)
             ):
-                return None
-        previous_hash = original_to_normalized.setdefault(asset.content_hash, normalized_hash)
+                return False
+        previous_hash = self.original_to_normalized.setdefault(asset.content_hash, normalized_hash)
         if not hmac.compare_digest(previous_hash, normalized_hash):
-            return None
-        evidence_targets.setdefault((asset.url, asset.content_hash), []).append(normalized_hash)
-        previous_size = normalized_sizes.get(normalized_hash)
+            return False
+        self.evidence_targets.setdefault((asset.url, asset.content_hash), []).append(normalized_hash)
+        previous_size = self.normalized_sizes.get(normalized_hash)
         if previous_size is None:
-            if asset.size > MAX_SOURCE_AUTHORITY_SCAN_BYTES - declared_total:
-                return None
-            declared_total += asset.size
-            normalized_sizes[normalized_hash] = asset.size
+            if asset.size > MAX_SOURCE_AUTHORITY_SCAN_BYTES - self.declared_total:
+                return False
+            self.declared_total += asset.size
+            self.normalized_sizes[normalized_hash] = asset.size
         elif previous_size != asset.size:
+            return False
+        return True
+
+    def finish(self) -> _AssetFacts | None:
+        if not self.valid:
+            return None
+        return _AssetFacts(
+            original_to_normalized=self.original_to_normalized,
+            normalized_sizes=self.normalized_sizes,
+            normalized_content={},
+            evidence_targets={key: tuple(value) for key, value in self.evidence_targets.items()},
+        )
+
+
+def _asset_facts(
+    report: Report,
+    *,
+    require_content: bool,
+    source_reader: ReportSourceReader | None = None,
+) -> _AssetFacts | None:
+    if source_reader is not None and (
+        type(source_reader) is not ReportSourceReader or not source_reader.matches_report(report)
+    ):
+        return None
+    if len(report.assets) > _MAX_SOURCE_AUTHORITY_ASSETS:
+        return None
+    builder = _AssetFactsBuilder(report.id, report.job_id)
+    if not builder.valid:
+        return None
+    normalized_content: dict[str, bytes] = {}
+    verification_total = 0
+    for asset_index, asset in enumerate(report.assets):
+        if not builder.add(asset):
             return None
         if require_content:
+            normalized_hash = asset.normalized_hash or asset.content_hash
             if asset.size > MAX_SOURCE_AUTHORITY_SCAN_BYTES - verification_total:
                 return None
             verification_total += asset.size
-            content = asset.content
+            content = (
+                asset.content if source_reader is None
+                else source_reader.content_for_asset(asset_index)
+            )
             if (
                 not isinstance(content, bytes)
                 or len(content) != asset.size
                 or hashlib.sha256(content).hexdigest() != normalized_hash
             ):
                 return None
-            previous_content = normalized_content.setdefault(normalized_hash, content)
+            previous_content = (
+                normalized_content.setdefault(normalized_hash, content)
+                if source_reader is None else source_reader[normalized_hash]
+            )
             if previous_content != content:
                 return None
-
+            del content, previous_content
+    facts = builder.finish()
+    if facts is None:
+        return None
     return _AssetFacts(
-        original_to_normalized=original_to_normalized,
-        normalized_sizes=normalized_sizes,
-        normalized_content=normalized_content,
-        evidence_targets={key: tuple(value) for key, value in evidence_targets.items()},
+        original_to_normalized=facts.original_to_normalized,
+        normalized_sizes=facts.normalized_sizes,
+        normalized_content=normalized_content if source_reader is None else source_reader,
+        evidence_targets=facts.evidence_targets,
     )
 
 
@@ -1768,15 +1909,11 @@ def _prepared_source_protected_intervals(
     handoffs = _source_protection_handoffs(report)
     if handoffs is None:
         return None
-    coordinates_by_hash: dict[str, set[int]] = {}
     targets: list[tuple[str, int, int]] = []
     for finding, interval in handoffs:
         content_hash = _evidence_target(facts, finding)
         if content_hash is None or content_hash not in normalized_content:
             return None
-        coordinates = coordinates_by_hash.setdefault(content_hash, set())
-        coordinates.add(interval.codepoint_start)
-        coordinates.add(interval.codepoint_end)
         targets.append(
             (
                 content_hash,
@@ -1784,6 +1921,21 @@ def _prepared_source_protected_intervals(
                 interval.codepoint_end,
             )
         )
+    return _prepared_source_protected_targets(targets, facts, normalized_content)
+
+
+def _prepared_source_protected_targets(
+    targets: Sequence[tuple[str, int, int]],
+    facts: _AssetFacts,
+    normalized_content: Mapping[str, bytes],
+) -> tuple[_PreparedProtectedInterval, ...] | None:
+    coordinates_by_hash: dict[str, set[int]] = {}
+    for content_hash, codepoint_start, codepoint_end in targets:
+        if content_hash not in normalized_content:
+            return None
+        coordinates = coordinates_by_hash.setdefault(content_hash, set())
+        coordinates.add(codepoint_start)
+        coordinates.add(codepoint_end)
 
     offsets_by_hash: dict[str, Mapping[int, int]] = {}
     for content_hash, coordinates in coordinates_by_hash.items():
@@ -2014,6 +2166,58 @@ def _prepared_v2_identity_recipe(
     )
 
 
+def _v2_secret_is_admitted(finding: Finding) -> bool:
+    canonical = _finding_has_canonical_mask_state(finding)
+    if not canonical and (not finding.extracted_value or len(finding.extracted_value) > 65_536):
+        return False
+    for name in ("virtual_source", "static_composed", "source_assignment_match"):
+        if name in finding.metadata and not isinstance(finding.metadata[name], bool):
+            return False
+    if finding.metadata.get("virtual_source") is True:
+        return False
+    present, provenance = _decoded_provenance(finding)
+    if present:
+        evidence = finding.evidence
+        if (
+            provenance is None
+            or not _is_sha256(provenance.file_hash)
+            or not hmac.compare_digest(provenance.file_hash, evidence.file_hash)
+            or (
+                not canonical
+                and provenance.value_end - provenance.value_start != len(finding.extracted_value)
+            )
+            or isinstance(evidence.line, bool)
+            or not isinstance(evidence.line, int)
+            or not 1 <= evidence.line <= _MAX_SOURCE_AUTHORITY_LINES
+            or isinstance(evidence.column, bool)
+            or not isinstance(evidence.column, int)
+            or not 0 <= evidence.column <= MAX_SOURCE_AUTHORITY_SCAN_BYTES
+            or (evidence.end_line is None) != (evidence.end_column is None)
+            or (
+                evidence.end_line is not None
+                and (
+                    isinstance(evidence.end_line, bool)
+                    or not isinstance(evidence.end_line, int)
+                    or not 1 <= evidence.end_line <= _MAX_SOURCE_AUTHORITY_LINES
+                    or isinstance(evidence.end_column, bool)
+                    or not isinstance(evidence.end_column, int)
+                    or not 0 <= evidence.end_column <= MAX_SOURCE_AUTHORITY_SCAN_BYTES
+                )
+            )
+        ):
+            return False
+    elif (
+        finding.metadata.get("static_composed") is True
+        or _proof_premises(
+            finding,
+            raw_scalar_length=(None if canonical else len(finding.extracted_value)),
+        )
+        is None
+    ):
+        return False
+    return True
+
+
 def _v2_authority_admission(
     report: Report,
 ) -> tuple[tuple[Finding, ...], _AssetFacts] | None:
@@ -2042,62 +2246,8 @@ def _v2_authority_admission(
         or any(not finding.id for finding in secrets)
     ):
         return None
-    for finding in secrets:
-        canonical = _finding_has_canonical_mask_state(finding)
-        if not canonical and (not finding.extracted_value or len(finding.extracted_value) > 65_536):
-            return None
-        for name in ("virtual_source", "static_composed", "source_assignment_match"):
-            if name in finding.metadata and not isinstance(
-                finding.metadata[name],
-                bool,
-            ):
-                return None
-        if finding.metadata.get("virtual_source") is True:
-            return None
-        present, provenance = _decoded_provenance(finding)
-        if present:
-            evidence = finding.evidence
-            if (
-                provenance is None
-                or not _is_sha256(provenance.file_hash)
-                or not hmac.compare_digest(
-                    provenance.file_hash,
-                    evidence.file_hash,
-                )
-                or (
-                    not canonical
-                    and provenance.value_end - provenance.value_start
-                    != len(finding.extracted_value)
-                )
-                or isinstance(evidence.line, bool)
-                or not isinstance(evidence.line, int)
-                or not 1 <= evidence.line <= _MAX_SOURCE_AUTHORITY_LINES
-                or isinstance(evidence.column, bool)
-                or not isinstance(evidence.column, int)
-                or not 0 <= evidence.column <= MAX_SOURCE_AUTHORITY_SCAN_BYTES
-                or (evidence.end_line is None) != (evidence.end_column is None)
-                or (
-                    evidence.end_line is not None
-                    and (
-                        isinstance(evidence.end_line, bool)
-                        or not isinstance(evidence.end_line, int)
-                        or not 1 <= evidence.end_line <= _MAX_SOURCE_AUTHORITY_LINES
-                        or isinstance(evidence.end_column, bool)
-                        or not isinstance(evidence.end_column, int)
-                        or not 0 <= evidence.end_column <= MAX_SOURCE_AUTHORITY_SCAN_BYTES
-                    )
-                )
-            ):
-                return None
-        elif (
-            finding.metadata.get("static_composed") is True
-            or _proof_premises(
-                finding,
-                raw_scalar_length=(None if canonical else len(finding.extracted_value)),
-            )
-            is None
-        ):
-            return None
+    if any(not _v2_secret_is_admitted(finding) for finding in secrets):
+        return None
     facts = _asset_facts(report, require_content=False)
     protected_findings = tuple(finding for finding, _interval in handoffs)
     if facts is None or any(
@@ -2119,31 +2269,44 @@ def _snapshot_source_redaction_authority_v2(
 
 def _prepare_admitted_source_redaction_authority_v2(
     report: Report,
-    committed: Report,
+    committed: Report | _CommittedAuthorityInputs,
     admission: tuple[tuple[Finding, ...], _AssetFacts],
-    committed_admission: tuple[tuple[Finding, ...], _AssetFacts],
+    committed_admission: tuple[tuple[Finding, ...], _AssetFacts] | None,
     existing_authority: SourceRedactionAuthorityV2 | None,
+    source_reader: ReportSourceReader | None = None,
 ) -> _PreparedSourceRedactionAuthorityV2 | None:
     """Prepare bounded authenticated decode recipes without retaining source text."""
 
     secrets, _declared_facts = admission
-    committed_secrets, committed_facts = committed_admission
+    if isinstance(committed, _CommittedAuthorityInputs):
+        committed_secrets: tuple[Finding, ...] = ()
+        committed_facts = committed.facts
+        committed_asset_count = committed.asset_count
+        committed_secret_count = committed.secret_count
+    else:
+        if committed_admission is None:
+            return None
+        committed_secrets, committed_facts = committed_admission
+        committed_asset_count = len(committed.assets)
+        committed_secret_count = len(committed_secrets)
     canonical = tuple(_finding_has_canonical_mask_state(finding) for finding in secrets)
     if (
         committed.id != report.id
         or committed.job_id != report.job_id
-        or len(committed.assets) != len(report.assets)
-        or len(committed_secrets) != len(secrets)
+        or committed_asset_count != len(report.assets)
+        or committed_secret_count != len(secrets)
     ):
         return None
     proof_subject_material = _v2_subject_material(report, secrets, admitted=True)
-    subject_material = _v2_subject_material(
-        committed,
-        committed_secrets,
-        admitted=True,
+    subject_material = (
+        committed.subject_material if isinstance(committed, _CommittedAuthorityInputs)
+        else _v2_subject_material(committed, committed_secrets, admitted=True)
     )
     proof_asset_material = _asset_material(report, admitted=True)
-    asset_material = _asset_material(committed, admitted=True)
+    asset_material = (
+        committed.asset_material if isinstance(committed, _CommittedAuthorityInputs)
+        else _asset_material(committed, admitted=True)
+    )
     if (
         proof_subject_material is None
         or subject_material is None
@@ -2153,10 +2316,16 @@ def _prepare_admitted_source_redaction_authority_v2(
         or not hmac.compare_digest(proof_asset_material, asset_material)
     ):
         return None
-    secret_finding_ids = tuple(sorted(finding.id for finding in committed_secrets))
+    secret_finding_ids = (
+        committed.secret_finding_ids if isinstance(committed, _CommittedAuthorityInputs)
+        else tuple(sorted(finding.id for finding in committed_secrets))
+    )
     asset_sizes = tuple(sorted(committed_facts.normalized_sizes.items()))
     proof_handoffs = _source_protection_handoffs(report)
-    committed_handoffs = _source_protection_handoffs(committed)
+    committed_handoffs = (
+        committed.protected_targets if isinstance(committed, _CommittedAuthorityInputs)
+        else _source_protection_handoffs(committed)
+    )
     if proof_handoffs is None or committed_handoffs is None:
         return None
     if all(canonical) and existing_authority is not None and not proof_handoffs:
@@ -2169,12 +2338,15 @@ def _prepare_admitted_source_redaction_authority_v2(
             subject_material=subject_material,
             asset_material=asset_material,
             asset_sizes=asset_sizes,
-            secret_count=len(committed_secrets),
+            secret_count=committed_secret_count,
             secret_finding_ids=secret_finding_ids,
             reuse_existing=True,
             existing_authority=snapshot,
         )
-    source_facts = _asset_facts(report, require_content=True)
+    source_facts = _asset_facts(
+        report, require_content=True,
+        **({"source_reader": source_reader} if source_reader is not None else {}),
+    )
     if source_facts is None:
         return None
     proof_protected_intervals = _prepared_source_protected_intervals(
@@ -2182,10 +2354,13 @@ def _prepare_admitted_source_redaction_authority_v2(
         source_facts,
         source_facts.normalized_content,
     )
-    committed_protected_intervals = _prepared_source_protected_intervals(
-        committed,
-        committed_facts,
-        source_facts.normalized_content,
+    committed_protected_intervals = (
+        _prepared_source_protected_targets(
+            committed.protected_targets, committed_facts, source_facts.normalized_content,
+        ) if isinstance(committed, _CommittedAuthorityInputs)
+        else _prepared_source_protected_intervals(
+            committed, committed_facts, source_facts.normalized_content,
+        )
     )
     if (
         proof_protected_intervals is None
@@ -2314,7 +2489,7 @@ def _prepare_admitted_source_redaction_authority_v2(
         subject_material=subject_material,
         asset_material=asset_material,
         asset_sizes=asset_sizes,
-        secret_count=len(committed_secrets),
+        secret_count=committed_secret_count,
         secret_finding_ids=secret_finding_ids,
         reuse_existing=False,
         recipes=tuple(recipes),
@@ -2356,26 +2531,43 @@ def _authority_admission(
 
 def _prepare_admitted_source_redaction_authority(
     report: Report,
-    committed: Report,
+    committed: Report | _CommittedAuthorityInputs,
     admission: tuple[tuple[Finding, ...], _AssetFacts],
-    committed_admission: tuple[tuple[Finding, ...], _AssetFacts],
+    committed_admission: tuple[tuple[Finding, ...], _AssetFacts] | None,
     existing_authority: SourceRedactionAuthority | None,
+    source_reader: ReportSourceReader | None = None,
 ) -> PreparedSourceRedactionAuthority | None:
     """Perform the bounded key-independent proof pass before persistent state changes."""
     secrets, _declared_facts = admission
-    committed_secrets, committed_facts = committed_admission
+    if isinstance(committed, _CommittedAuthorityInputs):
+        committed_secrets: tuple[Finding, ...] = ()
+        committed_facts = committed.facts
+        committed_asset_count = committed.asset_count
+        committed_secret_count = committed.secret_count
+    else:
+        if committed_admission is None:
+            return None
+        committed_secrets, committed_facts = committed_admission
+        committed_asset_count = len(committed.assets)
+        committed_secret_count = len(committed_secrets)
     canonical = tuple(_finding_has_canonical_mask_state(finding) for finding in secrets)
     if (
         committed.id != report.id
         or committed.job_id != report.job_id
-        or len(committed.assets) != len(report.assets)
-        or len(committed_secrets) != len(secrets)
+        or committed_asset_count != len(report.assets)
+        or committed_secret_count != len(secrets)
     ):
         return None
     proof_subject_material = _subject_material(report, secrets, admitted=True)
-    subject_material = _subject_material(committed, committed_secrets, admitted=True)
+    subject_material = (
+        committed.subject_material if isinstance(committed, _CommittedAuthorityInputs)
+        else _subject_material(committed, committed_secrets, admitted=True)
+    )
     proof_asset_material = _asset_material(report, admitted=True)
-    asset_material = _asset_material(committed, admitted=True)
+    asset_material = (
+        committed.asset_material if isinstance(committed, _CommittedAuthorityInputs)
+        else _asset_material(committed, admitted=True)
+    )
     if (
         proof_subject_material is None
         or subject_material is None
@@ -2402,7 +2594,7 @@ def _prepare_admitted_source_redaction_authority(
             subject_material=subject_material,
             asset_material=asset_material,
             asset_sizes=asset_sizes,
-            secret_count=len(committed_secrets),
+            secret_count=committed_secret_count,
             reuse_existing=True,
             existing_authority=existing_snapshot,
         )
@@ -2432,7 +2624,10 @@ def _prepare_admitted_source_redaction_authority(
     if not pairs or not raw_values:
         return None
     scanner = _pattern_scanner(raw_values, tuple(value for value, _mask in pairs))
-    facts = _asset_facts(report, require_content=True)
+    facts = _asset_facts(
+        report, require_content=True,
+        **({"source_reader": source_reader} if source_reader is not None else {}),
+    )
     if scanner is None or facts is None:
         return None
 
@@ -2582,7 +2777,7 @@ def _prepare_admitted_source_redaction_authority(
         subject_material=subject_material,
         asset_material=asset_material,
         asset_sizes=asset_sizes,
-        secret_count=len(committed_secrets),
+        secret_count=committed_secret_count,
         reuse_existing=False,
         witnesses=tuple(prepared_witnesses),
         raw_pattern_count=len(raw_values),
@@ -2597,19 +2792,24 @@ def _prepare_from_sanitized_report(
     sanitized: Report,
     admission: tuple[tuple[Finding, ...], _AssetFacts],
     existing_authority: SourceRedactionAuthority | None,
+    source_reader: ReportSourceReader | None = None,
 ) -> PreparedSourceRedactionAuthority | None:
     if sanitized.source_redaction_authority is not None:
         return None
     committed_admission = _authority_admission(sanitized)
     if committed_admission is None:
         return None
-    return _prepare_admitted_source_redaction_authority(
-        report,
-        sanitized,
-        admission,
-        committed_admission,
-        existing_authority,
-    )
+    try:
+        return _prepare_admitted_source_redaction_authority(
+            report,
+            sanitized,
+            admission,
+            committed_admission,
+            existing_authority,
+            source_reader,
+        )
+    except SourceUnavailable:
+        return None
 
 
 def _prepare_v2_from_sanitized_report(
@@ -2617,19 +2817,24 @@ def _prepare_v2_from_sanitized_report(
     sanitized: Report,
     admission: tuple[tuple[Finding, ...], _AssetFacts],
     existing_authority: SourceRedactionAuthorityV2 | None,
+    source_reader: ReportSourceReader | None = None,
 ) -> _PreparedSourceRedactionAuthorityV2 | None:
     if sanitized.source_redaction_authority is not None:
         return None
     committed_admission = _v2_authority_admission(sanitized)
     if committed_admission is None:
         return None
-    return _prepare_admitted_source_redaction_authority_v2(
-        report,
-        sanitized,
-        admission,
-        committed_admission,
-        existing_authority,
-    )
+    try:
+        return _prepare_admitted_source_redaction_authority_v2(
+            report,
+            sanitized,
+            admission,
+            committed_admission,
+            existing_authority,
+            source_reader,
+        )
+    except SourceUnavailable:
+        return None
 
 
 def _source_authority_reuse_candidate(
@@ -2669,79 +2874,339 @@ def _source_authority_v2_reuse_candidate(
 
 def prepare_sanitized_source_redaction_authority(
     report: Report,
+    *,
+    recordwise_redaction: bool = False,
+    source_reader: ReportSourceReader | None = None,
 ) -> tuple[
     Report,
     PreparedSourceRedactionAuthority | _PreparedSourceRedactionAuthorityV2 | None,
 ]:
-    """Sanitize and prepare authority from one caller-owned private snapshot."""
-    secrets = _secret_findings(report)
-    if secrets is not None and _report_requires_v2(report, secrets):
-        admission_v2 = _v2_authority_admission(report)
-        existing_authority_v2 = (
-            _source_authority_v2_reuse_candidate(report, admission_v2)
-            if admission_v2 is not None
-            else None
+    """Prepare authority, releasing any stored source cached by the private reader."""
+    try:
+        return _prepare_sanitized_source_redaction_authority(
+            report, recordwise_redaction=recordwise_redaction, source_reader=source_reader,
         )
-        sanitized_v2 = sanitize_report_copy(report)
-        if admission_v2 is None:
-            return sanitized_v2, None
-        return sanitized_v2, _prepare_v2_from_sanitized_report(
-            report,
-            sanitized_v2,
-            admission_v2,
-            existing_authority_v2,
-        )
+    finally:
+        if type(source_reader) is ReportSourceReader:
+            source_reader.clear_cache()
 
-    admission = _authority_admission(report)
-    existing_authority = (
-        _source_authority_reuse_candidate(report, admission) if admission is not None else None
+
+_NATIVE_AUTHORITY_PREPARATION = prepare_sanitized_source_redaction_authority
+
+
+def _supports_owned_storage_preparation(preparer: object) -> bool:
+    """Keep customized preparation/sanitization on its existing copying path."""
+    from bundleInspector.reporter import redaction
+
+    return (
+        preparer is _NATIVE_AUTHORITY_PREPARATION
+        and prepare_sanitized_source_redaction_authority is _NATIVE_AUTHORITY_PREPARATION
+        and sanitize_report_copy is redaction._NATIVE_REPORT_SANITIZER
+        and redaction.sanitize_report_copy is redaction._NATIVE_REPORT_SANITIZER
     )
-    sanitized = sanitize_report_copy(report)
-    if admission is None:
-        return sanitized, None
-    return sanitized, _prepare_from_sanitized_report(
-        report,
-        sanitized,
-        admission,
-        existing_authority,
+
+
+def _prepare_owned_storage_authority(
+    owned_snapshot: _OwnedStorageSnapshot,
+    *,
+    source_reader: ReportSourceReader | None = None,
+) -> tuple[
+    Report,
+    PreparedSourceRedactionAuthority | _PreparedSourceRedactionAuthorityV2 | None,
+]:
+    """Consume only a newly captured native storage snapshot, never a Report flag."""
+    from bundleInspector.reporter.redaction import _OwnedStorageSnapshot
+
+    if type(owned_snapshot) is not _OwnedStorageSnapshot:
+        raise ValueError("invalid owned storage snapshot")
+    report = owned_snapshot.report
+    try:
+        return _prepare_sanitized_source_redaction_authority(
+            report, recordwise_redaction=True, source_reader=source_reader,
+            _owned_snapshot=owned_snapshot,
+        )
+    finally:
+        if type(source_reader) is ReportSourceReader:
+            source_reader.clear_cache()
+
+
+def _consume_finalized_authority_records(
+    projected: _SpooledSanitizedReport | _FinalizedSpooledReport,
+    kind: Literal["assets", "findings"],
+    consume: Callable[[Any], None],
+) -> int:
+    """Finish each replay even after semantic rejection, and close it on failure."""
+    from bundleInspector.reporter.redaction import _UnsafeModelProjection
+
+    expected = projected.count(kind)
+    records = iter(projected.iter_records(kind))
+    observed = 0
+    try:
+        for record in records:
+            if observed >= expected:
+                raise _UnsafeModelProjection("spooled report record count changed")
+            observed += 1
+            consume(record)
+            del record
+        if observed != expected:
+            raise _UnsafeModelProjection("spooled report record count changed")
+    finally:
+        close = getattr(records, "close", None)
+        if callable(close):
+            close()
+    return observed
+
+
+def _committed_spooled_authority_inputs(
+    projected: _SpooledSanitizedReport | _FinalizedSpooledReport,
+    *,
+    use_v2: bool,
+) -> _CommittedAuthorityInputs | None:
+    """Reduce finalized records to admitted material without retaining their graphs.
+
+    Material is bounded by the existing 4/8 MiB canonical limits; fact strings
+    retain the existing provenance budget. One decoded record may still be large.
+    Assets and then findings must be fully replayed before a semantic rejection
+    can return, matching the prior complete-list decoding/error boundary.
+    """
+    from bundleInspector.reporter.redaction import (
+        _FinalizedSpooledReport,
+        _SpooledSanitizedReport,
+        _UnsafeModelProjection,
     )
+
+    if type(projected) not in (_SpooledSanitizedReport, _FinalizedSpooledReport):
+        raise _UnsafeModelProjection("invalid spooled authority projection")
+    projected.validate_completed()
+    header = projected.header
+    valid = header.source_redaction_authority is None
+    facts_builder = _AssetFactsBuilder(header.id, header.job_id)
+    asset_records: list[bytes] = []
+    empty_asset_material = _canonical_record_material(header.id, header.job_id, "assets", ())
+    asset_records_size = 0
+    if empty_asset_material is None:
+        valid = False
+
+    def consume_asset(asset: JSAsset) -> None:
+        nonlocal valid, asset_records_size
+        if not valid:
+            return
+        if not facts_builder.add(asset):
+            valid = False
+            asset_records.clear()
+            return
+        encoded = _asset_record_bytes(asset)
+        if encoded is None or empty_asset_material is None:
+            valid = False
+            asset_records.clear()
+            return
+        candidate_size = (
+            len(empty_asset_material) + asset_records_size + len(encoded)
+            + (1 if asset_records else 0)
+        )
+        if candidate_size > _MAX_SOURCE_AUTHORITY_ASSET_CANONICAL_BYTES:
+            valid = False
+            asset_records.clear()
+            return
+        asset_records_size += len(encoded) + (1 if asset_records else 0)
+        asset_records.append(encoded)
+
+    asset_count = _consume_finalized_authority_records(projected, "assets", consume_asset)
+    facts = facts_builder.finish()
+    if asset_count > _MAX_SOURCE_AUTHORITY_ASSETS or facts is None:
+        valid = False
+    asset_material = (
+        _canonical_record_material(header.id, header.job_id, "assets", asset_records)
+        if valid else None
+    )
+    asset_records.clear()
+    if asset_material is None:
+        valid = False
+
+    subject_work = _SubjectWorkBudget(header.id, header.job_id)
+    if not subject_work.valid:
+        valid = False
+    subject_records: list[bytes] = []
+    subject_records_size = 0
+    empty_subject_material = _canonical_record_material(
+        header.id, header.job_id, "subjects", (), use_v2=use_v2,
+    )
+    if empty_subject_material is None:
+        valid = False
+    secret_count = 0
+    secret_ids: set[str] = set()
+    protected_targets: list[tuple[str, int, int]] = []
+
+    def consume_finding(finding: Finding) -> None:
+        nonlocal valid, secret_count, subject_records_size
+        if not valid:
+            return
+        is_secret = finding.category is Category.SECRET
+        intervals = finding.source_protection_intervals if use_v2 else ()
+        if type(intervals) is not tuple:
+            valid = False
+            return
+        if facts is None:
+            valid = False
+            return
+        target = _evidence_target(facts, finding) if is_secret or intervals else None
+        if (is_secret or intervals) and target is None:
+            valid = False
+            return
+        for interval in tuple.__iter__(intervals):
+            if (
+                type(interval) is not FindingSourceProtectionInterval
+                or len(protected_targets) >= _MAX_V2_PROTECTED_INTERVALS
+                or not hmac.compare_digest(interval.file_hash, finding.evidence.file_hash)
+                or interval.codepoint_end > MAX_SOURCE_AUTHORITY_SCAN_BYTES
+            ):
+                valid = False
+                return
+            # The same unique URL/original-hash join admitted by V2 is retained,
+            # rather than a Finding or interval model from the decoded record.
+            if target is None:
+                valid = False
+                return
+            protected_targets.append((target, interval.codepoint_start, interval.codepoint_end))
+        if not is_secret:
+            return
+        secret_count += 1
+        if secret_count > _MAX_SOURCE_AUTHORITY_SUBJECTS or not subject_work.admit(finding):
+            valid = False
+            return
+        if use_v2:
+            if not finding.id or finding.id in secret_ids or not _v2_secret_is_admitted(finding):
+                valid = False
+                return
+            secret_ids.add(finding.id)
+        elif (
+            not finding.extracted_value
+            or len(finding.extracted_value) > 65_536
+            or _proof_premises(
+                finding,
+                raw_scalar_length=(
+                    None if _finding_has_canonical_mask_state(finding)
+                    else len(finding.extracted_value)
+                ),
+            )
+            is None
+        ):
+            valid = False
+            return
+        encoded = _subject_record_bytes(finding, use_v2=use_v2)
+        if encoded is None or empty_subject_material is None:
+            valid = False
+            subject_records.clear()
+            return
+        candidate_size = (
+            len(empty_subject_material) + subject_records_size + len(encoded)
+            + (1 if subject_records else 0)
+        )
+        if candidate_size > _MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES:
+            valid = False
+            subject_records.clear()
+            return
+        subject_records_size += len(encoded) + (1 if subject_records else 0)
+        subject_records.append(encoded)
+
+    finding_count = _consume_finalized_authority_records(projected, "findings", consume_finding)
+    if (
+        finding_count > _MAX_SOURCE_AUTHORITY_FINDINGS
+        or not valid
+        or facts is None
+        or asset_material is None
+        or (not secret_count and (not use_v2 or not protected_targets))
+    ):
+        return None
+    subject_material = _canonical_record_material(
+        header.id, header.job_id, "subjects", subject_records, use_v2=use_v2,
+    )
+    if subject_material is None:
+        return None
+    return _CommittedAuthorityInputs(
+        id=header.id,
+        job_id=header.job_id,
+        asset_count=asset_count,
+        secret_count=secret_count,
+        subject_material=subject_material,
+        asset_material=asset_material,
+        facts=facts,
+        secret_finding_ids=tuple(sorted(secret_ids)),
+        protected_targets=tuple(protected_targets),
+    )
+
+
+def _prepare_spooled_storage_authority(
+    owned_snapshot: _OwnedStorageSnapshot,
+    spool: ReportRecordSpool,
+    *,
+    source_reader: ReportSourceReader | None = None,
+) -> tuple[
+    _SpooledSanitizedReport,
+    PreparedSourceRedactionAuthority | _PreparedSourceRedactionAuthorityV2 | None,
+]:
+    """Preserve the existing owned spool path without generating masking material."""
+    from bundleInspector.reporter.redaction import _sanitize_owned_storage_spool
+    try:
+        return _sanitize_owned_storage_spool(owned_snapshot, spool, source_reader=source_reader), None
+    finally:
+        if type(source_reader) is ReportSourceReader:
+            source_reader.clear_cache()
+
+
+def _prepare_journal_storage_authority(
+    source: CapturedJournalReport,
+    sanitize: Callable[[], _FinalizedSpooledReport],
+    *,
+    source_reader: ReportSourceReader | None = None,
+) -> tuple[
+    _FinalizedSpooledReport,
+    PreparedSourceRedactionAuthority | _PreparedSourceRedactionAuthorityV2 | None,
+]:
+    """Validate captured journal ownership and finish its unmasked projection."""
+    from bundleInspector.reporter.journal_input import CapturedFindingRows, CapturedJournalReport
+    from bundleInspector.reporter.redaction import _FinalizedSpooledReport, _UnsafeModelProjection
+    if type(source) is not CapturedJournalReport:
+        raise _UnsafeModelProjection("journal preparation requires a native captured report")
+    if type(source.header) is not Report or type(source.header.findings) is not list or source.header.findings:
+        raise _UnsafeModelProjection("journal preparation requires an empty-findings header")
+    if type(source.findings) is not CapturedFindingRows:
+        raise _UnsafeModelProjection("journal preparation requires native captured finding rows")
+    try:
+        projected = sanitize()
+        if type(projected) is not _FinalizedSpooledReport:
+            raise _UnsafeModelProjection("journal preparation requires a finalized projection")
+        projected.validate_completed()
+        return projected, None
+    finally:
+        if type(source_reader) is ReportSourceReader:
+            source_reader.clear_cache()
+
+
+def _prepare_sanitized_source_redaction_authority(
+    report: Report,
+    *,
+    recordwise_redaction: bool = False,
+    source_reader: ReportSourceReader | None = None,
+    _owned_snapshot: _OwnedStorageSnapshot | None = None,
+) -> tuple[
+    Report,
+    PreparedSourceRedactionAuthority | _PreparedSourceRedactionAuthorityV2 | None,
+]:
+    """Keep snapshot validation and report preparation; no masking authority is needed."""
+    if _owned_snapshot is not None:
+        from bundleInspector.reporter.redaction import _sanitize_owned_storage_snapshot
+        return _sanitize_owned_storage_snapshot(_owned_snapshot, source_reader=source_reader), None
+    return sanitize_report_copy(
+        report, recordwise_redaction=recordwise_redaction, source_reader=source_reader,
+    ), None
 
 
 def prepare_source_redaction_authority(
     report: Report,
 ) -> PreparedSourceRedactionAuthority | _PreparedSourceRedactionAuthorityV2 | None:
-    """Prepare immutable authority material for internal focused verification."""
-    secrets = _secret_findings(report)
-    if secrets is not None and _report_requires_v2(report, secrets):
-        admission_v2 = _v2_authority_admission(report)
-        if admission_v2 is None:
-            return None
-        existing_authority_v2 = _source_authority_v2_reuse_candidate(
-            report,
-            admission_v2,
-        )
-        sanitized_v2 = sanitize_report_copy(report)
-        return _prepare_v2_from_sanitized_report(
-            report,
-            sanitized_v2,
-            admission_v2,
-            existing_authority_v2,
-        )
-
-    admission = _authority_admission(report)
-    if admission is None:
-        return None
-    existing_authority = _source_authority_reuse_candidate(
-        report,
-        admission,
-    )
-    sanitized = sanitize_report_copy(report)
-    return _prepare_from_sanitized_report(
-        report,
-        sanitized,
-        admission,
-        existing_authority,
-    )
+    """New reports retain original values and do not need masking authority."""
+    return None
 
 
 def _sign_prepared_source_redaction_authority_v2(
@@ -3019,7 +3484,7 @@ def decode_report_with_source_redaction_authority(
         authenticated
         and report_head_key is not None
         and type(profile) is int
-        and profile == _REDACTION_PROFILE_VERSION
+        and profile in {2, _REDACTION_PROFILE_VERSION}
     )
     claimed = decoded.pop("source_redaction_authority", None)
     report = Report.model_validate(decoded)
@@ -3222,25 +3687,10 @@ async def recover_source_redaction_context(
     report_head_key: bytes,
     read_content: SourceContentReader,
 ) -> RecoveredSourceRedactionContext | None:
-    """Recover a matcher plus authenticated source intervals for one request."""
-
-    if type(report.source_redaction_authority) is SourceRedactionAuthorityV2:
-        return await _recover_source_redaction_context_v2(
-            report,
-            report_head_key,
-            read_content,
-        )
-    replacements = await recover_source_redaction_index(
-        report,
-        report_head_key,
-        read_content,
-    )
-    if replacements is None:
-        return None
-    empty_intervals: dict[str, tuple[tuple[int, int], ...]] = {}
+    """Compatibility context: source disclosure no longer applies secret replacements."""
     return RecoveredSourceRedactionContext(
-        replacements=replacements,
-        protected_intervals_by_content_hash=MappingProxyType(empty_intervals),
+        replacements=_SecretReplacementIndex(()),
+        protected_intervals_by_content_hash=MappingProxyType({}),
     )
 
 
@@ -3249,73 +3699,4 @@ async def recover_source_redaction_index(
     report_head_key: bytes,
     read_content: SourceContentReader,
 ) -> _SecretReplacementIndex | None:
-    """Recover the request-local matcher through a bounded exact-job content reader."""
-    if type(report.source_redaction_authority) is SourceRedactionAuthorityV2:
-        context = await _recover_source_redaction_context_v2(
-            report,
-            report_head_key,
-            read_content,
-        )
-        return context.replacements if context is not None else None
-    if not validate_source_redaction_authority(report, report_head_key):
-        return None
-    authority = report.source_redaction_authority
-    if type(authority) is not SourceRedactionAuthority:
-        return None
-    recovered: list[str] = []
-    loaded: dict[str, bytes] = {}
-    total = 0
-    for witness in authority.witnesses:
-        content = loaded.get(witness.content_hash)
-        if content is None:
-            if witness.content_size > MAX_SOURCE_AUTHORITY_SCAN_BYTES - total:
-                return None
-            try:
-                content = await read_content(witness.content_hash, witness.content_size)
-                if (
-                    type(content) is not bytes
-                    or len(content) != witness.content_size
-                    or hashlib.sha256(content).hexdigest() != witness.content_hash
-                ):
-                    return None
-                content.decode("utf-8", errors="strict")
-            except Exception:
-                return None
-            loaded[witness.content_hash] = content
-            total += len(content)
-        raw = content[witness.byte_start : witness.byte_end]
-        if not raw or not hmac.compare_digest(
-            _pattern_digest(
-                report_head_key,
-                content_hash=witness.content_hash,
-                content_size=witness.content_size,
-                byte_start=witness.byte_start,
-                byte_end=witness.byte_end,
-                raw=raw,
-            ),
-            witness.pattern_digest,
-        ):
-            return None
-        try:
-            recovered.append(raw.decode("utf-8", errors="strict"))
-        except UnicodeDecodeError:
-            return None
-    if len(set(recovered)) != authority.raw_pattern_count:
-        return None
-    try:
-        index = build_semantic_secret_index((value, REDACTED) for value in recovered)
-    except SecretPatternBudgetExceeded:
-        return None
-    if not isinstance(index, _SecretReplacementIndex):
-        return None
-    try:
-        raw_pattern_bytes = sum(len(value.encode("utf-8")) for value in set(recovered))
-    except UnicodeEncodeError:
-        return None
-    if (
-        len(index.pairs) != authority.expanded_pattern_count
-        or index.pattern_bytes != authority.expanded_pattern_bytes
-        or raw_pattern_bytes != authority.raw_pattern_bytes
-    ):
-        return None
-    return index
+    return _SecretReplacementIndex(())

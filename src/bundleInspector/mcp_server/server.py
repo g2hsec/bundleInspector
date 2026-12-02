@@ -44,7 +44,7 @@ def create_server(service: MCPService | None = None) -> Any:
         cursor: str | None = None,
         report_id: str | None = None,
     ) -> dict[str, Any]:
-        """Read one allowlisted, redacted, revision-bound report page."""
+        """Read one allowlisted, revision-bound report page with original values."""
         return await service.get_report_page(
             job_id,
             report_id=report_id,

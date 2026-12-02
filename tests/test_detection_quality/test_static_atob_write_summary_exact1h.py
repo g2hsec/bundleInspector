@@ -11,6 +11,11 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
+from tests.test_detection_quality.atob_summary_support import (
+    opaque_callback_source,
+    source_owned_atob_facts,
+)
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -171,6 +176,7 @@ _CAP_CASES = (
                 "reason": "callable_summary_budget_exhausted",
                 "partial_results": True,
                 "limit": 64,
+                "coverage_preserved": True,
             }
         ],
     ),
@@ -186,6 +192,7 @@ _CAP_CASES = (
                 "reason": "callable_summary_budget_exhausted",
                 "partial_results": True,
                 "limit": 64,
+                "coverage_preserved": True,
             }
         ],
     ),
@@ -193,14 +200,7 @@ _CAP_CASES = (
 
 
 def _opaque_callback(body: str) -> str:
-    return (
-        "let intrinsic=atob;"
-        "const decode=value=>intrinsic(value);"
-        f"function mutate(){{{body}}}"
-        "globalThis.run(mutate);"
-        "window.atob=value=>value;"
-        f'fetch(decode("{_ENCODED}"));'
-    )
+    return opaque_callback_source(body)
 
 
 def _snapshot(
@@ -216,14 +216,14 @@ def _snapshot(
         file_hash="fixture-hash",
         source_content=source,
     )
-    atob_candidates = public_static_analysis(ir, context).atob_candidates
-    public_ownership = (
+    atob_candidates = source_owned_atob_facts(public_static_analysis(ir, context))
+    source_ownership = (
         len(atob_candidates),
         sum(candidate.decoded_value == _DECODED for candidate in atob_candidates),
     )
     endpoints = [
         (finding.extracted_value, finding.confidence.value)
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     incomplete_events = [
@@ -231,7 +231,7 @@ def _snapshot(
         for event in context.metadata.get("analysis_incomplete", [])
         if isinstance(event, dict) and event.get("reason") == "callable_summary_budget_exhausted"
     ]
-    return public_ownership, endpoints, incomplete_events
+    return source_ownership, endpoints, incomplete_events
 
 
 @pytest.mark.parametrize(
@@ -239,9 +239,9 @@ def _snapshot(
     [pytest.param(_opaque_callback(body), id=case_id) for case_id, body in _PRESERVE_CASES],
 )
 def test_exact1h_preserves_unmodified_capture(source: str) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(source)
+    source_ownership, endpoints, incomplete_events = _snapshot(source)
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DECODED, "high")]
     assert incomplete_events == []
 
@@ -251,9 +251,9 @@ def test_exact1h_preserves_unmodified_capture(source: str) -> None:
     [pytest.param(_opaque_callback(body), id=case_id) for case_id, body in _REACHABLE_CASES],
 )
 def test_exact1h_retains_reachable_capture_write(source: str) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(source)
+    source_ownership, endpoints, incomplete_events = _snapshot(source)
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DYNAMIC, "low")]
     assert incomplete_events == []
 
@@ -275,9 +275,9 @@ def test_exact1h_callable_summary_loop_cap(
     expected_endpoint: tuple[str, str],
     expected_events: list[dict[str, object]],
 ) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(source)
+    source_ownership, endpoints, incomplete_events = _snapshot(source)
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [expected_endpoint]
     assert incomplete_events == expected_events
 

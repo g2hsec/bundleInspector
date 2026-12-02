@@ -15,6 +15,7 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Category, Finding
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
@@ -172,9 +173,9 @@ _CASES = (
         ),
         (_DECODED,),
         None,
-        1,
-        (_DECODED,),
         0,
+        (_DECODED,),
+        1,
     ),
     _JoinCase(
         "prototype-custom-before-capture",
@@ -185,9 +186,9 @@ _CASES = (
         ),
         (_DECODED,),
         None,
-        1,
-        (_DECODED,),
         0,
+        (_DECODED,),
+        1,
     ),
     _JoinCase(
         "native-capture-before-own-mutation",
@@ -211,9 +212,9 @@ _CASES = (
         ),
         (_DECODED,),
         None,
-        1,
-        (_DECODED,),
         0,
+        (_DECODED,),
+        1,
     ),
     _JoinCase(
         "caught-before-atob",
@@ -224,9 +225,9 @@ _CASES = (
         ),
         (_DECODED,),
         None,
-        1,
-        (_DECODED,),
         0,
+        (_DECODED,),
+        1,
     ),
     _JoinCase(
         "same-try-atob-is-dead",
@@ -238,7 +239,7 @@ _CASES = (
         ("caught",),
         None,
         0,
-        (),
+        ("caught",),
         1,
     ),
     _JoinCase(
@@ -263,9 +264,9 @@ _CASES = (
         ),
         (_DECODED,),
         None,
-        1,
-        (_DECODED,),
         0,
+        (_DECODED,),
+        1,
     ),
     _JoinCase(
         "argument-side-effect-precedes-throw",
@@ -291,11 +292,44 @@ _CASES = (
         ),
         (_DECODED,),
         None,
-        1,
-        (_DECODED,),
-        1,
+        0,
+        ("${dynamic}",),
+        2,
     ),
 )
+
+
+def _expected_events(case: _JoinCase) -> tuple[dict[str, object], ...]:
+    if case.name in {
+        "direct-receiver", "parenthesized-direct-receiver", "direct-method-call-receiver",
+        "captured-method-call-receiver", "bound-array-receiver",
+    }:
+        return ()
+    # Endpoint execution and public decoded-origin authority are separate proofs.
+    # The latter still abstains on custom method writes and caught detached calls;
+    # their original encoded occurrence must survive even if an endpoint is exact.
+    events: list[dict[str, object]] = [{
+        "component": "public_config_detector", "rule_id": "public-config-detector",
+        "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+        "partial_results": True, "limit": 256,
+    }]
+    if case.name == "argument-side-effect-precedes-throw":
+        events.append({
+            "component": "endpoint_detector", "rule_id": "endpoint-detector",
+            "phase": "http_provenance", "reason": "ambient_property_write_unresolved",
+            "partial_results": True, "limit": 0,
+            "coverage_preserved": True,
+        })
+    if case.name == "mixed-invocation-frames":
+        events.extend(({
+            "component": "public_config_detector", "rule_id": "public-config-detector",
+            "phase": "static_atob_execution", "reason": "static_atob_origin_ambiguous",
+            "partial_results": True, "limit": 256,
+        }, {
+            "component": "semantic_evidence", "phase": "occurrence_classification",
+            "reason": "call_context_ambiguous", "partial_results": True,
+        }))
+    return tuple(events)
 
 
 def _run_node(case: _JoinCase) -> dict[str, object]:
@@ -342,7 +376,7 @@ def _scanner_snapshot(
     engine.register_defaults()
     if reverse_rule_order:
         engine.rules.reverse()
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
     endpoints = tuple(
         finding.extracted_value for finding in findings if finding.value_type == "api_endpoint"
     )
@@ -364,7 +398,7 @@ def test_detached_array_join_node_authority(case: _JoinCase) -> None:
 
 @pytest.mark.parametrize("reverse_rule_order", [False, True], ids=["forward", "reverse"])
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.name)
-def test_detached_array_join_scanner_matches_runtime(
+def test_detached_array_join_scanner_preserves_evidence_and_reports_abstention(
     case: _JoinCase,
     reverse_rule_order: bool,
 ) -> None:
@@ -376,4 +410,4 @@ def test_detached_array_join_scanner_matches_runtime(
     assert candidates == (_DECODED,) * case.candidate_count
     assert endpoints == case.endpoints
     assert potentials == (_ENCODED,) * case.potential_count
-    assert events == ()
+    assert events == _expected_events(case)

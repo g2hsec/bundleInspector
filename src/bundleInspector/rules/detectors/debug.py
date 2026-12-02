@@ -9,7 +9,9 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
+from bundleInspector.normalizer.sourcemap import iter_source_directives
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.storage.models import (
     Category,
@@ -45,7 +47,14 @@ class DebugDetector(BaseRule):
         # `/_` marks an underscore-prefixed (often internal) path, but framework BUILD ASSETS
         # (/_next/, /_nuxt/) are public artifacts in every Next.js/Nuxt bundle -- exclude them so a
         # scan of any such app isn't flooded with MEDIUM "hidden endpoint" false positives.
-        (r"^/_(?!(?:next|nuxt)[/-])", "hidden_endpoint", Severity.MEDIUM),
+        # The exact Next.js special page identifiers (/_app, /_document, /_error, /_not-found) are
+        # framework page-module names that appear in every Next build manifest and client router;
+        # Next refuses to serve them as URLs, so they are neither hidden nor reachable endpoints.
+        (
+            r"^/_(?!(?:next|nuxt)(?:[/-]|$))(?!(?:app|document|error|not-found)/?$)",
+            "hidden_endpoint",
+            Severity.MEDIUM,
+        ),
         (r"^/test(?:/|$)", "test_endpoint", Severity.MEDIUM),
         (r"^/dev(?:/|$)", "dev_endpoint", Severity.MEDIUM),
         (r"^/health(?:/|$)", "health_endpoint", Severity.LOW),
@@ -96,14 +105,7 @@ class DebugDetector(BaseRule):
         (r"\bDEVELOPMENT\s*[=:]\s*true", "dev_enabled"),
     ]
 
-    # `//# sourceMappingURL=...` (or legacy `//@`, or `/* ... */`) points at the source map, which
-    # reconstructs the ORIGINAL (pre-minification) source -- comments, dev endpoints, sometimes
-    # secrets. Anchored to the start of a (beautified) line so it can't match the directive text
-    # embedded inside a bundled tooling string literal.
-    SOURCE_MAP_DIRECTIVE = re.compile(
-        r"^[ \t]*(?://|/\*)[#@]\s*(sourceMappingURL|sourceURL)\s*=\s*(\S+?)(?:\s*\*/)?[ \t]*\r?$",
-        re.IGNORECASE | re.MULTILINE,
-    )
+    _LINE_BREAK = re.compile(r"\r\n|[\r\n\u2028\u2029]")
 
     def match(
         self,
@@ -132,16 +134,24 @@ class DebugDetector(BaseRule):
     def _check_debug_endpoints(self, literal: StringLiteral) -> Iterator[RuleResult]:
         """Check for debug endpoints in strings."""
         value = literal.value
+        # Bare method names such as "trace" and "dump" are not path evidence.
+        # Relative request targets remain visible to the request-site detector.
+        if not value.startswith(("/", "http://", "https://")):
+            return
+        try:
+            path = urlsplit(value).path
+        except ValueError:
+            return
 
         for pattern, endpoint_type, severity in self.DEBUG_ENDPOINTS:
-            if re.search(pattern, value, re.IGNORECASE):
+            if re.search(pattern, path, re.IGNORECASE):
                 yield RuleResult(
                     rule_id=self.id,
                     category=self.category,
                     severity=severity,
                     confidence=Confidence.HIGH,
-                    title=f"Debug Endpoint: {endpoint_type.replace('_', ' ').title()}",
-                    description=f"Found debug/diagnostic endpoint: {value}",
+                    title=f"Debug Path Clue: {endpoint_type.replace('_', ' ').title()}",
+                    description=f"Debug/diagnostic-looking path: {value}. Request use and availability are unverified.",
                     extracted_value=value,
                     value_type=endpoint_type,
                     line=literal.line,
@@ -216,7 +226,7 @@ class DebugDetector(BaseRule):
             yield RuleResult(
                 rule_id=self.id,
                 category=self.category,
-                severity=Severity.LOW,
+                severity=Severity.INFO,
                 confidence=Confidence.HIGH,
                 title="Debugger Statement",
                 description="Found debugger statement in code",
@@ -299,54 +309,32 @@ class DebugDetector(BaseRule):
                 tags=["debug", "development"],
             )
 
-    @staticmethod
-    def _mask_strings(source: str) -> str:
-        chars = list(source)
-        quote = None
-        escaped = False
-        for i, ch in enumerate(source):
-            if quote is not None:
-                if ch == "\n" and quote != "`":
-                    quote = None
-                    escaped = False
-                    continue
-                if not escaped and ch == quote:
-                    chars[i] = " "
-                    quote = None
-                    continue
-                escaped = not escaped and ch == "\\"
-                if ch != "\n":
-                    chars[i] = " "
-                continue
-            if ch in ("'", '"', "`"):
-                quote = ch
-                chars[i] = " "
-                escaped = False
-        return "".join(chars)
-
     def _check_source_map(
         self,
         context: AnalysisContext,
     ) -> Iterator[RuleResult]:
         """Check for `//# sourceMappingURL=` disclosure directives in source."""
         source = context.source_content or ""
-        for match in self.SOURCE_MAP_DIRECTIVE.finditer(self._mask_strings(source)):
-            line = context.source_content[: match.start()].count("\n") + 1
-            directive, target = match.group(1), match.group(2)
+        line, line_start, scanned = 1, 0, 0
+        for offset, directive, target in iter_source_directives(source):
+            for separator in self._LINE_BREAK.finditer(source, scanned, offset):
+                line += 1
+                line_start = separator.end()
+            scanned = offset
             yield RuleResult(
                 rule_id=self.id,
                 category=self.category,
                 severity=Severity.LOW,
                 confidence=Confidence.HIGH,
-                title="Source Map Disclosure",
+                title="Source Map Reference" if directive.lower() == "sourcemappingurl" else "Source Name Reference",
                 description=(
-                    f"{directive} directive exposes the source map ({target}), which "
-                    f"reconstructs the original pre-minification source."
+                    f"{directive} directive references {target}. "
+                    "Resource availability and source disclosure are unverified."
                 ),
                 extracted_value=target,
-                value_type="source_map_reference",
+                value_type="source_map_reference" if directive.lower() == "sourcemappingurl" else "source_name_reference",
                 line=line,
-                column=0,
+                column=offset - line_start,
                 ast_node_type="Line",
-                tags=["debug", "source-map", "disclosure"],
+                tags=["debug", "source-reference"],
             )

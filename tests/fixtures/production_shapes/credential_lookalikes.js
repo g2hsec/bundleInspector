@@ -1,0 +1,13 @@
+var chunkHashes={217:"a1b2c3d4e5f60718",399:"9f8e7d6c5b4a3928",512:"0a1b2c3d4e5f6a7b"};
+var integrity="sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC";
+var img="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+var cfg={apiKey:"YOUR_API_KEY",secret:"<your-secret-here>",token:"xxxxxxxxxxxxxxxxxxxx",password:"password"};
+var ex="AKIAIOSFODNN7EXAMPLE";
+var uuid="3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+var cls="css-1q2w3e4r5t6y7u8i9o0p";var i18n={"auth.password.placeholder":"Enter your password","auth.token.expired":"Your session token has expired"};
+var sha="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+var buildId="7d9c2b4e1a3f5c6b8d0e2f4a6c8b0d1e3f5a7c9b";
+var gaId="G-ABC123XYZ9";
+var svgPath="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15l-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z";
+var lorem="Lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor";
+var nonce=Math.random().toString(36).slice(2);var tokenKey="access_token";var pwField="password";

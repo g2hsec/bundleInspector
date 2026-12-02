@@ -5,19 +5,33 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import random
 import stat
 import tempfile
 import threading
-from collections.abc import Callable, Iterable, Iterator
+import time
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import TYPE_CHECKING, BinaryIO, Literal, cast
+
+if TYPE_CHECKING:
+    from bundleInspector.core.windows_platform_types import WindowsCRT, WindowsCTypes
 
 _LOCK_SHARD_COUNT = 64
 _LOCK_FILE_PREFIX = ".bundleinspector-lock-"
 _MOVEFILE_REPLACE_EXISTING = 0x00000001
 _MOVEFILE_WRITE_THROUGH = 0x00000008
+# MoveFileExW last-error codes a scanner, indexer or backup agent causes while it briefly holds
+# the destination or the prepared temporary file open without delete sharing. Every other error
+# is final on the first attempt.
+_ERROR_ACCESS_DENIED = 5
+_ERROR_SHARING_VIOLATION = 32
+_TRANSIENT_REPLACE_ERRORS = frozenset({_ERROR_ACCESS_DENIED, _ERROR_SHARING_VIOLATION})
+# Pause before each retry of a serialized replacement (seconds, before jitter): at most seven
+# retries and about 1.1 s in total, so a held file cannot stall the path lock for long.
+_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.5)
 
 
 class _PathLockState(threading.local):
@@ -113,10 +127,71 @@ class AtomicFileTransaction:
         self._validate_child(path)
         return _read_existing_regular_bytes_bounded(path, max_bytes=max_bytes)
 
+    def iter_bytes(self, path: Path, *, max_bytes: int) -> Generator[bytes, None, None]:
+        """Read a safe child in bounded chunks; exhaust inside the transaction.
+
+        The final identity and size checks must succeed before a consumer uses
+        the content as a validated snapshot. Closing the iterator releases its
+        handle without claiming that validation completed.
+        """
+        self._validate_child(path)
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        with _open_existing_regular_handle(path) as handle:
+            size = 0
+            while chunk := handle.read(min(64 * 1024, max_bytes - size + 1)):
+                size += len(chunk)
+                if size > max_bytes:
+                    _verify_regular_identity(path, handle.fileno())
+                    raise AtomicReadLimitError(path, max_bytes=max_bytes)
+                yield chunk
+            _verify_regular_identity(path, handle.fileno())
+
     def write_bytes(self, path: Path, payload: bytes) -> None:
         """Atomically replace one safe regular child while the transaction lock is held."""
         self._validate_child(path)
         _write_payload_locked(path, payload)
+
+    def write_chunks(self, path: Path, chunks: Iterable[bytes]) -> None:
+        """Replace one child from bounded chunks under the existing transaction lock."""
+        self._validate_child(path)
+
+        def write(handle: BinaryIO) -> None:
+            for chunk in chunks:
+                if type(chunk) is not bytes:
+                    raise TypeError("atomic byte chunks must be bytes")
+                for offset in range(0, len(chunk), 64 * 1024):
+                    handle.write(chunk[offset:offset + 64 * 1024])
+
+        _replace_with_writer(path, write)
+
+    def matches_chunks(self, path: Path, chunks: Iterable[bytes], *, max_bytes: int) -> bool:
+        """Compare exact bytes without allocating a whole post-commit readback."""
+        self._validate_child(path)
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a non-negative integer")
+        with _open_existing_regular_handle(path) as handle:
+            size = 0
+            matches = True
+            for chunk in chunks:
+                if type(chunk) is not bytes:
+                    raise TypeError("atomic byte chunks must be bytes")
+                for offset in range(0, len(chunk), 64 * 1024):
+                    expected = chunk[offset:offset + 64 * 1024]
+                    observed = handle.read(min(len(expected), max_bytes - size + 1))
+                    size += len(observed)
+                    if size > max_bytes:
+                        _verify_regular_identity(path, handle.fileno())
+                        raise AtomicReadLimitError(path, max_bytes=max_bytes)
+                    matches = matches and observed == expected
+            while remainder := handle.read(min(64 * 1024, max_bytes - size + 1)):
+                matches = False
+                size += len(remainder)
+                if size > max_bytes:
+                    _verify_regular_identity(path, handle.fileno())
+                    raise AtomicReadLimitError(path, max_bytes=max_bytes)
+            _verify_regular_identity(path, handle.fileno())
+            return matches
 
     def unlink(self, path: Path) -> bool:
         """Delete one safe regular child while the transaction lock is held."""
@@ -159,30 +234,61 @@ def _call_windows_move_file_ex(
     import ctypes
     from ctypes import wintypes
 
-    move_file_ex = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+    move_file_ex = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True).MoveFileExW
     move_file_ex.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
     move_file_ex.restype = wintypes.BOOL
     succeeded = bool(move_file_ex(source, destination, flags))
-    return succeeded, 0 if succeeded else ctypes.get_last_error()
+    return succeeded, 0 if succeeded else cast("WindowsCTypes", ctypes).get_last_error()
 
 
 def _windows_os_error(error_code: int, path: Path) -> OSError:
     import ctypes
 
-    error = ctypes.WinError(error_code)
+    error = cast("WindowsCTypes", ctypes).WinError(error_code)
     error.filename = str(path)
     return error
 
 
+def _replace_retry_pause(
+    base_delay: float,
+    *,
+    jitter: Callable[[], float] = random.random,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Sleep ``base_delay`` scaled by a jitter factor in [0.5, 1.5) between replace attempts."""
+    sleep(base_delay * (0.5 + jitter()))
+
+
 def _windows_replace(source: str | Path, destination: Path) -> None:
+    """Replace ``destination`` with ``source`` through one MoveFileExW rename.
+
+    A failed MoveFileExW leaves both names unchanged, so a serialized writer (one that holds the
+    cooperative path lock, which excludes every other cooperating writer and reader) retries a
+    transient access-denied / sharing-violation error a bounded number of times, re-validating
+    the destination before each attempt. Without the lock the refusal can be a competing
+    publisher and is returned on the first attempt, as before. A persistent error raises the
+    last attempt's error unchanged.
+    """
     flags = _MOVEFILE_REPLACE_EXISTING | _MOVEFILE_WRITE_THROUGH
-    succeeded, error_code = _call_windows_move_file_ex(
-        os.fspath(source),
-        os.fspath(destination),
-        flags,
-    )
-    if not succeeded:
-        raise _windows_os_error(error_code, destination)
+    serialized = _PATH_LOCK_STATE.active_path is not None
+    retry_delays = iter(_REPLACE_RETRY_DELAYS if serialized else ())
+    while True:
+        succeeded, error_code = _call_windows_move_file_ex(
+            os.fspath(source),
+            os.fspath(destination),
+            flags,
+        )
+        if succeeded:
+            return
+        delay = next(retry_delays, None) if error_code in _TRANSIENT_REPLACE_ERRORS else None
+        if delay is None:
+            raise _windows_os_error(error_code, destination)
+        _replace_retry_pause(delay)
+        try:
+            existing = os.lstat(destination)
+        except FileNotFoundError:
+            continue
+        _validate_regular_stat(existing, destination, kind="persistent file")
 
 
 def _replace_path(source: str | Path, destination: Path) -> None:
@@ -192,8 +298,10 @@ def _replace_path(source: str | Path, destination: Path) -> None:
     os.replace(source, destination)
 
 
-def _windows_file_lock(handle: BinaryIO, *, unlock: bool = False) -> None:
-    """Acquire or release a blocking one-byte Windows file lock."""
+def _windows_file_lock(
+    handle: BinaryIO, *, unlock: bool = False, blocking: bool = True,
+) -> None:
+    """Acquire or release a one-byte Windows file lock, blocking by default."""
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -207,9 +315,9 @@ def _windows_file_lock(handle: BinaryIO, *, unlock: bool = False) -> None:
             ("hEvent", wintypes.HANDLE),
         ]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True)
     overlapped = Overlapped()
-    os_handle = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))
+    os_handle = wintypes.HANDLE(cast("WindowsCRT", msvcrt).get_osfhandle(handle.fileno()))
     if unlock:
         operation = kernel32.UnlockFileEx
         operation.argtypes = [
@@ -232,19 +340,20 @@ def _windows_file_lock(handle: BinaryIO, *, unlock: bool = False) -> None:
             ctypes.POINTER(Overlapped),
         ]
         operation.restype = wintypes.BOOL
-        succeeded = operation(os_handle, 0x00000002, 0, 1, 0, ctypes.byref(overlapped))
+        flags = 0x00000002 | (0 if blocking else 0x00000001)
+        succeeded = operation(os_handle, flags, 0, 1, 0, ctypes.byref(overlapped))
     if not succeeded:
-        error = ctypes.get_last_error()
-        raise OSError(error, ctypes.FormatError(error))
+        error = cast("WindowsCTypes", ctypes).get_last_error()
+        raise OSError(error, cast("WindowsCTypes", ctypes).FormatError(error))
 
 
-def _lock_file(handle: BinaryIO) -> None:
+def _lock_file(handle: BinaryIO, *, blocking: bool = True) -> None:
     if os.name == "nt":
-        _windows_file_lock(handle)
+        _windows_file_lock(handle, blocking=blocking)
         return
 
     fcntl = import_module("fcntl")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
 
 
 def _unlock_file(handle: BinaryIO) -> None:
@@ -420,11 +529,25 @@ def _read_existing_regular_bytes(path: Path) -> bytes:
         return payload
 
 
+def _read_up_to(handle: BinaryIO, limit: int, expected_size: int) -> bytes:
+    """Return exactly what ``handle.read(limit)`` returns without reserving ``limit`` first.
+
+    A buffered ``read(n)`` allocates ``n`` bytes before reading, so asking for a whole
+    bound reserved it for every file, however small. The first read asks for the
+    expected size plus the byte that shows where the file ends; only a file found longer
+    than expected (it grew after its size was taken) is read further, to the same bound.
+    """
+    payload = handle.read(min(limit, max(expected_size, 0) + 1))
+    if expected_size < len(payload) < limit:
+        payload += handle.read(limit - len(payload))
+    return payload
+
+
 def _read_existing_regular_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
     if max_bytes < 0:
         raise ValueError("max_bytes must be non-negative")
     with _open_existing_regular_handle(path) as handle:
-        payload = handle.read(max_bytes + 1)
+        payload = _read_up_to(handle, max_bytes + 1, os.fstat(handle.fileno()).st_size)
         _verify_regular_identity(path, handle.fileno())
         if len(payload) > max_bytes:
             raise AtomicReadLimitError(path, max_bytes=max_bytes)
@@ -446,7 +569,7 @@ def _touch_open_file(handle: BinaryIO) -> None:
             ("dwHighDateTime", wintypes.DWORD),
         ]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True)
     now = FileTime()
     kernel32.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(FileTime)]
     kernel32.GetSystemTimeAsFileTime.restype = None
@@ -458,10 +581,10 @@ def _touch_open_file(handle: BinaryIO) -> None:
     ]
     kernel32.SetFileTime.restype = wintypes.BOOL
     kernel32.GetSystemTimeAsFileTime(ctypes.byref(now))
-    os_handle = wintypes.HANDLE(msvcrt.get_osfhandle(handle.fileno()))
+    os_handle = wintypes.HANDLE(cast("WindowsCRT", msvcrt).get_osfhandle(handle.fileno()))
     if not kernel32.SetFileTime(os_handle, None, ctypes.byref(now), ctypes.byref(now)):
-        error = ctypes.get_last_error()
-        raise OSError(error, ctypes.FormatError(error))
+        error = cast("WindowsCTypes", ctypes).get_last_error()
+        raise OSError(error, cast("WindowsCTypes", ctypes).FormatError(error))
 
 
 def _set_private_mode(file_descriptor: int, path: Path) -> None:
@@ -516,10 +639,12 @@ def ensure_safe_directory(path: Path) -> Path:
     return path.resolve(strict=True)
 
 
-def _open_lock_with_fallback(path: Path, *, read_only_fallback: bool) -> BinaryIO:
+def _open_lock_with_fallback(
+    path: Path, *, read_only_fallback: bool, existing_only: bool = False,
+) -> BinaryIO:
     """Open a still-exclusively-locked local-cache sidecar, with no unlocked fallback."""
     try:
-        return _open_lock_handle(path, writable=True, create=True)
+        return _open_lock_handle(path, writable=True, create=not existing_only)
     except OSError as exc:
         if not read_only_fallback or not _read_only_lock_fallback_allowed(exc):
             raise
@@ -529,8 +654,10 @@ def _open_lock_with_fallback(path: Path, *, read_only_fallback: bool) -> BinaryI
 
 
 @contextmanager
-def _path_lock(path: Path, *, read_only_fallback: bool = False) -> Iterator[None]:
-    """Serialize cooperating operations for *path* across threads and processes."""
+def _path_lock(
+    path: Path, *, read_only_fallback: bool = False, existing_only: bool = False,
+) -> Iterator[None]:
+    """Serialize cooperating operations, optionally requiring pre-existing lock state."""
     lock_path = _lock_path(path)
     active_path = _PATH_LOCK_STATE.active_path
     if active_path is not None:
@@ -539,17 +666,22 @@ def _path_lock(path: Path, *, read_only_fallback: bool = False) -> Iterator[None
         )
     _PATH_LOCK_STATE.active_path = lock_path
     try:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            if not read_only_fallback or not _read_only_lock_fallback_allowed(exc):
-                raise
-            lock_handle = _open_lock_handle(lock_path, writable=False, create=False)
-        else:
+        if existing_only:
             lock_handle = _open_lock_with_fallback(
-                lock_path,
-                read_only_fallback=read_only_fallback,
+                lock_path, read_only_fallback=read_only_fallback, existing_only=True,
             )
+        else:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                if not read_only_fallback or not _read_only_lock_fallback_allowed(exc):
+                    raise
+                lock_handle = _open_lock_handle(lock_path, writable=False, create=False)
+            else:
+                lock_handle = _open_lock_with_fallback(
+                    lock_path,
+                    read_only_fallback=read_only_fallback,
+                )
         with lock_handle:
             _lock_file(lock_handle)
             try:
@@ -572,9 +704,12 @@ def atomic_file_transaction(
     read_only_fallback: bool = False,
     include_parent_directory: bool = False,
     additional_directories: Iterable[Path] = (),
+    existing_only: bool = False,
 ) -> Iterator[AtomicFileTransaction]:
-    """Serialize bounded operations in explicitly allowlisted directories under one lock."""
-    with _path_lock(lock_path, read_only_fallback=read_only_fallback):
+    """Serialize bounded operations, optionally without provisioning parent/lock paths."""
+    with _path_lock(
+        lock_path, read_only_fallback=read_only_fallback, existing_only=existing_only,
+    ):
         yield AtomicFileTransaction(
             lock_path,
             include_parent_directory=include_parent_directory,
@@ -593,7 +728,9 @@ def _replace_with_writer(path: Path, writer: Callable[[BinaryIO], None]) -> None
             pass
         else:
             _validate_regular_stat(existing, path, kind="persistent file")
-        fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        # The destination may already be close to a path/component length limit.
+        # A unique sibling only needs the destination's directory, not its name.
+        fd, tmp_name = tempfile.mkstemp(prefix=".bi-", suffix=".tmp", dir=path.parent)
         with os.fdopen(fd, "wb") as handle:
             writer(handle)
             handle.flush()
@@ -699,21 +836,57 @@ def atomic_publish_text(path: Path, payload: str) -> None:
     atomic_publish_bytes(path, payload.encode("utf-8"))
 
 
-def atomic_read_bytes(path: Path) -> bytes:
+def atomic_publish_text_chunks(
+    path: Path,
+    chunks: Iterable[str],
+    *,
+    on_prepared: Callable[[], None] | None = None,
+) -> None:
+    """Publish an incremental UTF-8 output using the existing atomic boundary.
+
+    Only a bounded encoding/write buffer is owned here. A producer may still
+    own its input or a large text chunk. Failed iteration/encoding never replaces
+    the previous output. The optional callback separates preparation from the
+    existing flush, replace and post-commit verification operations.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(handle: BinaryIO) -> None:
+        buffer = bytearray()
+        for chunk in chunks:
+            if type(chunk) is not str:
+                raise TypeError("output chunks must be strings")
+            for offset in range(0, len(chunk), 4096):
+                part = chunk[offset:offset + 4096].encode("utf-8")
+                if len(buffer) + len(part) > 64 * 1024:
+                    handle.write(buffer)
+                    buffer.clear()
+                buffer.extend(part)
+        if buffer:
+            handle.write(buffer)
+        if on_prepared is not None:
+            on_prepared()
+
+    _replace_with_writer(path, write)
+
+
+def atomic_read_bytes(path: Path, *, existing_only: bool = False) -> bytes:
     """Read *path* without racing a cooperating Windows replacement."""
-    with _path_lock(path, read_only_fallback=True):
+    with _path_lock(path, read_only_fallback=True, existing_only=existing_only):
         return _read_existing_regular_bytes(path)
 
 
-def atomic_read_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
+def atomic_read_bytes_bounded(
+    path: Path, *, max_bytes: int, existing_only: bool = False,
+) -> bytes:
     """Read at most ``max_bytes + 1`` bytes under the path lock and fail if oversized."""
-    with _path_lock(path, read_only_fallback=True):
+    with _path_lock(path, read_only_fallback=True, existing_only=existing_only):
         return _read_existing_regular_bytes_bounded(path, max_bytes=max_bytes)
 
 
-def atomic_read_text(path: Path) -> str:
+def atomic_read_text(path: Path, *, existing_only: bool = False) -> str:
     """Read a UTF-8 file without racing a cooperating replacement."""
-    return atomic_read_bytes(path).decode("utf-8")
+    return atomic_read_bytes(path, existing_only=existing_only).decode("utf-8")
 
 
 def atomic_update_bytes(

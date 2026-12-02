@@ -1,7 +1,7 @@
 {
   "canonicalizer_version": 2,
   "case_count": 53,
-  "corpus_fingerprint": "bae85387600aeaac23aab72b511c91221131dbe96cf09768477147940f4ed019",
+  "corpus_fingerprint": "8baa048881f8cab030a9380030c3007ac8accd7c23e76fe713523e88d213495e",
   "gate_profile_fingerprint": "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a",
   "graph_observations": {
     "modern-tsx-multidetector-positive": {
@@ -10,7 +10,7 @@
       "edge_types": {
         "same_file": 45
       },
-      "semantic_sha256": "fb8c9723a1bb77bbd6fa8490e2836c09027fabedbf3c0afc2674f0879a285957"
+      "semantic_sha256": "40394beb2908c3e4d41d1e5174d93b696f9c4f2e8f125a67a21c291a8a13ac6a"
     }
   },
   "invariants": {
@@ -21,7 +21,7 @@
     "invariance_failure_count": 0,
     "parser_failure_count": 0
   },
-  "label_count": 2793,
+  "label_count": 2815,
   "metrics": {
     "config": {
       "f1": 1.0,
@@ -235,17 +235,17 @@
     },
     "contract/method": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9854402759980766,
+      "f1_wilson_lower": 0.9855498128932358,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 0,
-      "positive_case_count": 7,
+      "positive_case_count": 8,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9854402759980766,
+      "precision_wilson_lower": 0.9855498128932358,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9854402759980766,
+      "recall_wilson_lower": 0.9855498128932358,
       "tn": 0,
-      "tp": 260
+      "tp": 262
     },
     "contract/query_params": {
       "f1": 1.0,
@@ -291,31 +291,31 @@
     },
     "endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9927634536510613,
+      "f1_wilson_lower": 0.9930514277476791,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 6,
-      "positive_case_count": 11,
+      "positive_case_count": 13,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9927634536510613,
+      "precision_wilson_lower": 0.9930514277476791,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9927634536510613,
-      "tn": 1259,
-      "tp": 527
+      "recall_wilson_lower": 0.9930514277476791,
+      "tn": 1569,
+      "tp": 549
     },
     "endpoint/api_endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9762640620723141,
+      "f1_wilson_lower": 0.9765538048284949,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 2,
-      "positive_case_count": 5,
+      "positive_case_count": 6,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9762640620723141,
+      "precision_wilson_lower": 0.9765538048284949,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9762640620723141,
+      "recall_wilson_lower": 0.9765538048284949,
       "tn": 505,
-      "tp": 158
+      "tp": 160
     },
     "endpoint/client_route": {
       "f1": 1.0,
@@ -361,17 +361,17 @@
     },
     "location": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.998626501045106,
+      "f1_wilson_lower": 0.9986372206891332,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 0,
-      "positive_case_count": 35,
+      "positive_case_count": 37,
       "precision": 1.0,
-      "precision_wilson_lower": 0.998626501045106,
+      "precision_wilson_lower": 0.9986372206891332,
       "recall": 1.0,
-      "recall_wilson_lower": 0.998626501045106,
+      "recall_wilson_lower": 0.9986372206891332,
       "tn": 0,
-      "tp": 2793
+      "tp": 2815
     },
     "secret": {
       "f1": 1.0,
@@ -486,7 +486,7 @@
       "tp": 50
     }
   },
-  "prediction_count": 2793,
+  "prediction_count": 2815,
   "profile": "bundleinspector-detection-release-v1",
   "required_gate_keys": [
     "config",

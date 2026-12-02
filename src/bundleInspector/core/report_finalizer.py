@@ -9,9 +9,10 @@ dashboard describe the same findings without changing detector output or droppin
 from __future__ import annotations
 
 import re
+import warnings
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from bundleInspector.core.completeness_limits import (
     HEADLESS_RUNTIME_OBSERVATION_LIMIT_CODE,
@@ -21,17 +22,19 @@ from bundleInspector.core.completeness_limits import (
     MAX_HEADLESS_RUNTIME_REQUEST_OBSERVATIONS,
     MAX_HEADLESS_RUNTIME_WEBSOCKET_OBSERVATIONS,
 )
+from bundleInspector.core.completeness_semantics import IMPLIED_RELATION_PASSES
 from bundleInspector.core.correlation_quality import ensure_correlation_quality_marker
 from bundleInspector.core.download_surface import annotate_download_surfaces
 from bundleInspector.core.fp_annotate import annotate_false_positives
 from bundleInspector.core.report_context import (
     dashboard_join_references,
     provision_dashboard_join_context,
+    supports_streamed_join_provisioning,
 )
 from bundleInspector.core.triage import apply_effective_triage
 from bundleInspector.core.vendor import classify_vendor_file
 from bundleInspector.correlator.graph import CorrelationGraph
-from bundleInspector.storage.models import CompletenessIssue, CompletenessStatus, Report
+from bundleInspector.storage.models import CompletenessIssue, CompletenessStatus, Finding, Report
 
 if TYPE_CHECKING:
     from bundleInspector.core.canonical_decision_adapter_dual_run import (
@@ -92,32 +95,180 @@ _SAFE_TERMINAL_CODES = frozenset({
 })
 _EXTERNAL_CAP_CODE = re.compile(r"^collector_cap_external_[0-9a-f]{64}$")
 
+# OUT-01: raw-value retention is a deliberate product decision (2026-11-20); the legacy masking
+# options stay accepted for configuration compatibility but must never be silently ignored.
+LEGACY_MASKING_WARNING_PREFIX = "Legacy masking options are no longer supported"
+_DEFAULT_SECRET_VISIBLE_CHARS = 4
+
+
+def _has_legacy_field_mask(finding: Finding) -> bool:
+    metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
+    masked_fields = metadata.get("masked_fields")
+    return isinstance(masked_fields, dict) and bool(masked_fields)
+
+
+def legacy_masking_options(
+    report: Report,
+    findings: Iterable[Finding] | None = None,
+) -> tuple[str, ...]:
+    """Return the ignored legacy masking options that apply to ``report``.
+
+    Configuration options come from the report's embedded ``rules`` settings, so every scan mode
+    and every stored-report render derives the same answer. Custom-rule field masks
+    (``extract.fields.<name>.mask``) are evidenced by the ``masked_fields`` metadata that the custom
+    rule engine attaches to the findings it produced; ``findings`` defaults to ``report.findings``
+    and is scanned only when the report was produced with a custom rules file.
+    """
+    config = report.config if isinstance(report.config, dict) else {}
+    rules = config.get("rules")
+    if not isinstance(rules, dict):
+        return ()
+    options: list[str] = []
+    if rules.get("mask_secrets") is True:
+        options.append("rules.mask_secrets=true")
+    visible_chars = rules.get("secret_visible_chars")
+    if (
+        isinstance(visible_chars, int)
+        and not isinstance(visible_chars, bool)
+        and visible_chars != _DEFAULT_SECRET_VISIBLE_CHARS
+    ):
+        options.append(f"rules.secret_visible_chars={visible_chars}")
+    if rules.get("custom_rules_file"):
+        rows = report.findings if findings is None else findings
+        masked = sum(1 for finding in rows if _has_legacy_field_mask(finding))
+        if masked:
+            options.append(f"custom-rule extract.fields.*.mask on {masked} finding(s)")
+    return tuple(options)
+
+
+def legacy_masking_warning(options: Iterable[str]) -> str:
+    """Render the single report/console warning for ignored legacy masking options."""
+    return (
+        f"{LEGACY_MASKING_WARNING_PREFIX} and were ignored ({', '.join(options)}): reports contain "
+        "original values; do not upload SARIF/JSON/HTML to shared systems without review"
+    )
+
+
+def apply_legacy_masking_warning(
+    report: Report,
+    findings: Iterable[Finding] | None = None,
+) -> str | None:
+    """Idempotently keep exactly one current legacy-masking entry in ``report.warnings``.
+
+    Returns the warning text when any legacy masking option applies, else ``None``. A stale entry
+    from an earlier finalization is replaced, so re-finalizing never duplicates the warning.
+    """
+    options = legacy_masking_options(report, findings)
+    warning = legacy_masking_warning(options) if options else None
+    retained = [
+        entry for entry in report.warnings
+        if not (isinstance(entry, str) and entry.startswith(LEGACY_MASKING_WARNING_PREFIX))
+    ]
+    if warning is not None:
+        retained.append(warning)
+    if retained != report.warnings:
+        report.warnings = retained
+    return warning
+
+
+class LegacyMaskingOptionWarning(UserWarning):
+    """A reporter was constructed with a legacy masking option, which has no effect (OUT-01)."""
+
+
+def reporter_legacy_masking_options(
+    reporter: str, mask_secrets: object, secret_visible_chars: object,
+) -> tuple[str, ...]:
+    """Return the ignored legacy masking arguments of one direct reporter construction.
+
+    A truthy ``mask_secrets`` requests masking; any ``secret_visible_chars`` other than the integer
+    default (including a non-integer value) is a masking setting too. Both are ignored by every
+    reporter, so neither may pass silently (the configuration path is covered by
+    :func:`legacy_masking_options`).
+    """
+    arguments: list[str] = []
+    if mask_secrets:
+        arguments.append(f"mask_secrets={mask_secrets!r}")
+    if not (
+        type(secret_visible_chars) is int
+        and secret_visible_chars == _DEFAULT_SECRET_VISIBLE_CHARS
+    ):
+        arguments.append(f"secret_visible_chars={secret_visible_chars!r}")
+    return (f"{reporter}({', '.join(arguments)})",) if arguments else ()
+
+
+def warn_reporter_legacy_masking_options(
+    reporter: str, mask_secrets: object, secret_visible_chars: object, *, stacklevel: int = 3,
+) -> None:
+    """Emit one :class:`LegacyMaskingOptionWarning` for ignored reporter masking arguments.
+
+    The text is the OUT-01 report/console warning. Reporter output and the reporter's attributes
+    stay unchanged; ``stacklevel`` defaults to the caller of the reporter's ``__init__``.
+    """
+    options = reporter_legacy_masking_options(reporter, mask_secrets, secret_visible_chars)
+    if options:
+        warnings.warn(
+            legacy_masking_warning(options), LegacyMaskingOptionWarning, stacklevel=stacklevel,
+        )
+
+
+# CMP-02: caps of IMPLIED_RELATION_PASSES (see core.completeness_semantics) are not lost
+# correlation coverage. The graph telemetry still records them exactly; only the completeness
+# projection below excludes them.
+_TRUNCATION_COUNTERS = (
+    "truncated_candidates",
+    "truncated_candidates_lower_bound",
+    "truncated_candidates_unknown",
+)
+
+
+def _graph_counter(source: object, name: str) -> int:
+    value = source.get(name, 0) if isinstance(source, dict) else 0
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
 
 def correlation_graph_completeness_issue(
     graph: CorrelationGraph,
 ) -> CompletenessIssue | None:
-    """Project deterministic correlation-cap telemetry into one canonical issue."""
-    capped_passes = graph.telemetry.get("capped_passes", {})
+    """Project deterministic correlation-cap telemetry into one canonical issue.
+
+    Caps of :data:`IMPLIED_RELATION_PASSES` are excluded: they never produce the issue on their own
+    and their exact per-pass truncation counts are subtracted from the reported totals.
+    """
+    telemetry = graph.telemetry
+    capped_passes = telemetry.get("capped_passes", {})
     if not isinstance(capped_passes, dict) or not capped_passes:
         return None
+    reported = {
+        name: count for name, count in capped_passes.items()
+        if name not in IMPLIED_RELATION_PASSES
+    }
+    if not reported:
+        return None
+    totals = {name: int(telemetry.get(name, 0)) for name in _TRUNCATION_COUNTERS}
+    if len(reported) != len(capped_passes):
+        passes = telemetry.get("passes", {})
+        for implied in sorted(IMPLIED_RELATION_PASSES.intersection(capped_passes)):
+            stats = passes.get(implied) if isinstance(passes, dict) else None
+            deltas = {name: _graph_counter(stats, name) for name in _TRUNCATION_COUNTERS}
+            # Subtract only self-consistent per-pass counts that fit inside the totals; missing or
+            # inconsistent stats leave the full (over-reported, never under-reported) totals.
+            if (
+                deltas["truncated_candidates"] + deltas["truncated_candidates_unknown"]
+                == deltas["truncated_candidates_lower_bound"]
+                and all(deltas[name] <= totals[name] for name in _TRUNCATION_COUNTERS)
+            ):
+                for name in _TRUNCATION_COUNTERS:
+                    totals[name] -= deltas[name]
     return CompletenessIssue(
         code="correlation_graph_truncated",
         stage="correlate",
         message="Correlation analysis reached one or more deterministic graph caps",
-        affected_count=int(
-            graph.telemetry.get("truncated_candidates_lower_bound", 0)
-        ),
+        affected_count=totals["truncated_candidates_lower_bound"],
         details={
-            "capped_passes": dict(sorted(capped_passes.items())),
-            "truncated_candidates": int(
-                graph.telemetry.get("truncated_candidates", 0)
-            ),
-            "truncated_candidates_lower_bound": int(
-                graph.telemetry.get("truncated_candidates_lower_bound", 0)
-            ),
-            "truncated_candidates_unknown": int(
-                graph.telemetry.get("truncated_candidates_unknown", 0)
-            ),
+            "capped_passes": dict(sorted(reported.items())),
+            "truncated_candidates": totals["truncated_candidates"],
+            "truncated_candidates_lower_bound": totals["truncated_candidates_lower_bound"],
+            "truncated_candidates_unknown": totals["truncated_candidates_unknown"],
         },
     )
 _CAP_CODE_VERSION_KEY = "_collector_cap_code_version"
@@ -493,6 +644,48 @@ def normalize_report_completeness(report: Report) -> None:
     )
 
 
+def _annotate_vendor_finding(finding: Finding) -> int:
+    metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
+    for key in _CLASSIFIER_METADATA_KEYS:
+        metadata.pop(key, None)
+    finding.metadata = metadata
+    try:
+        vendor = classify_vendor_file(finding.evidence.file_url or "")
+    except Exception:
+        vendor = None
+    if vendor:
+        metadata["third_party_file"] = vendor
+        return 1
+    return 0
+
+
+@dataclass(slots=True)
+class _FindingAnnotationRow:
+    # These existing heuristics consume only a findings iterable. This bounded
+    # adapter avoids constructing report state or join context for each row.
+    findings: tuple[Finding, ...]
+
+
+def _finalize_finding_annotations(finding: Finding) -> tuple[int, int, int, int]:
+    vendor_count = _annotate_vendor_finding(finding)
+    row = cast(Report, _FindingAnnotationRow((finding,)))
+    return (
+        vendor_count,
+        annotate_false_positives(row),
+        annotate_download_surfaces(row),
+        int(apply_effective_triage(finding)),
+    )
+
+
+def _mark_report_finalized(report: Report, *, canonical: bool) -> None:
+    config = report.config if isinstance(report.config, dict) else {}
+    config[FINALIZATION_CONFIG_KEY] = {
+        "state": "canonical" if canonical else "presentation_only",
+        "revision": FINALIZATION_REVISION,
+    }
+    report.config = config
+
+
 def finalize_report(
     report: Report,
     *,
@@ -510,19 +703,10 @@ def finalize_report(
     """
     ensure_correlation_quality_marker(report)
     normalize_report_completeness(report)
+    apply_legacy_masking_warning(report)
     vendor_findings = 0
     for finding in report.findings:
-        metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
-        for key in _CLASSIFIER_METADATA_KEYS:
-            metadata.pop(key, None)
-        finding.metadata = metadata
-        try:
-            vendor = classify_vendor_file(finding.evidence.file_url or "")
-        except Exception:
-            vendor = None
-        if vendor:
-            metadata["third_party_file"] = vendor
-            vendor_findings += 1
+        vendor_findings += _annotate_vendor_finding(finding)
 
     likely_false_positives = annotate_false_positives(report)
     download_count = annotate_download_surfaces(report)
@@ -537,12 +721,7 @@ def finalize_report(
         for finding in report.findings:
             finding.dashboard_join_context = None
     canonical = dashboard_join_references(report) is not None
-    config = report.config if isinstance(report.config, dict) else {}
-    config[FINALIZATION_CONFIG_KEY] = {
-        "state": "canonical" if canonical else "presentation_only",
-        "revision": FINALIZATION_REVISION,
-    }
-    report.config = config
+    _mark_report_finalized(report, canonical=canonical)
     dual_run_result = None
     if canonical_decision_dual_run is not None:
         from bundleInspector.core.canonical_decision_adapter_dual_run import (
@@ -616,3 +795,26 @@ def mark_report_presentation_only(
     if report.completeness.status is CompletenessStatus.COMPLETE:
         report.completeness.status = CompletenessStatus.PARTIAL
     return result
+
+
+_JOURNAL_FINALIZATION_HOOKS = {
+    name: globals()[name]
+    for name in (
+        "ensure_correlation_quality_marker", "normalize_report_completeness",
+        "normalize_report_completeness_issues", "normalize_collector_terminal_issues",
+        "_annotate_vendor_finding", "_finalize_finding_annotations", "_mark_report_finalized",
+        "classify_vendor_file", "annotate_false_positives", "annotate_download_surfaces",
+        "apply_effective_triage", "provision_dashboard_join_context", "dashboard_join_references",
+        "finalize_report", "finalize_report_for_output", "supports_streamed_join_provisioning",
+    )
+}
+_NATIVE_COMPUTE_SUMMARY = Report.compute_summary
+
+
+def supports_journal_report_finalization() -> bool:
+    """Use streamed finalization only while its shared native hooks remain unchanged."""
+    return (
+        all(globals().get(name) is expected for name, expected in _JOURNAL_FINALIZATION_HOOKS.items())
+        and Report.compute_summary is _NATIVE_COMPUTE_SUMMARY
+        and supports_streamed_join_provisioning()
+    )

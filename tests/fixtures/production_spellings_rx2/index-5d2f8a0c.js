@@ -1,0 +1,1 @@
+import{default as h}from"./http-9f8e7d6c.js";export{default as Settings}from"./Settings-3e7a9c1b.js";export{default}from"./App-1a2b3c4d.js";export*as"icons-v2"from"./icons-4b5a6c7d.js";const l=h.create({baseURL:"/api/v2"});function s(n){return fetch("/api/v2/session/refresh",{method:"POST",credentials:"include",body:n})}export{s as refreshSession,l as "client-v2"};

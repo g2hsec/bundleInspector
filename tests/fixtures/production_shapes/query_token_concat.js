@@ -1,0 +1,1 @@
+function t(){return sessionStorage.getItem("ws_ticket")}var ws=new WebSocket("wss://push.northwind-shop.com/live?token="+t());function reset(pw){return fetch("/api/v1/account/reset?password="+encodeURIComponent(pw)+"&confirm=1",{method:"POST"})}window.__reset=reset;

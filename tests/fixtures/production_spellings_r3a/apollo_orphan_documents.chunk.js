@@ -1,0 +1,1 @@
+"use strict";(self.webpackChunkstorefront=self.webpackChunkstorefront||[]).push([[413],{3302:(e,t,n)=>{var r=n(8822),o=n(4087);let i;const s=(0,r.Ps)(i||(i=(0,o.Z)(["query OrphanReport { report { id } }"])));t.ORPHAN=s}}]);

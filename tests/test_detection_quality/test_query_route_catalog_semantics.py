@@ -130,7 +130,7 @@ def test_hash_and_query_route_controls_remain_supported() -> None:
     }
 
 
-def test_credential_query_route_retains_secret_and_all_projections_mask_value() -> None:
+def test_credential_query_route_retains_secret_and_all_projections_keep_value() -> None:
     findings = _analyze(
         f"""
         const ROUTES = {{
@@ -176,5 +176,4 @@ def test_credential_query_route_retains_secret_and_all_projections_mask_value() 
     dashboard_payload = DashboardReporter().generate(report)
 
     for payload in (dashboard_payload, public_payload, privileged_payload):
-        assert _STRIPE_SECRET not in payload
-        assert "/oauth/callback?client_secret=" in payload
+        assert raw_route in payload

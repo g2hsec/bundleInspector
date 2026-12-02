@@ -64,7 +64,7 @@ SCENARIO_GATES = {
         1,
         38_511,
         1_000.0,
-        "18edcb95a243c1ad3b8c79b09dbdd341a61720d17c86687813edf15d6cb20888",
+        "6137159d66ea6a67b350b3941e0faa96db677c15cb2c143cb9ce0c2c7e1e54ce",
         "902e13393b07af9c9864fedf71b063a65fca2b646c223530637a2a47374d4e08",
         "101ab6d34bd5636ec2106efd15f75d3299f29ec43eed5876e1853496df79d6ac",
         "3467b5201c8ccf3ba097d60a5b3fc7fd9df07c880a96f4e6e23d8c341e816a1c",
@@ -78,7 +78,7 @@ SCENARIO_GATES = {
         1,
         105_279,
         2_500.0,
-        "4996b83880d5f280c50c73f9a3ea17ea701403faa69cc406c28d503ceb2a87a8",
+        "04dcccf825b54c07763103424278a8af5606072a619debf59f5afbe3285998bb",
         "52f437d2850b94c4084d2e20d0c076c866eefb569d0b0744b45c4eb262eede20",
         "86e9d628a9c80b8e3bf251facbf5c30bc6dd7c4eb5f3d4bb4983265a69502f15",
         "57db5864ff6797f9d1121989a119c0f48a5ae8a31c5b4dbda43329aebc09d98b",
@@ -92,7 +92,7 @@ SCENARIO_GATES = {
         1,
         272_379,
         8_000.0,
-        "9ce8b3b65c1d552b3450c74dcddfea50fe1a07b89a08ff85c18356e4b0838f5c",
+        "6826052229ff285299784d4dfef2c6f72e8d76462708f8af6dd48f1412faf546",
         "e5695d73629eccbc569a8c88f5b0ab75db3532e6d2fbbda1ca16c73d8cdbd703",
         "d237ce25b2669c3320a6ed676c20b09ebf6c64bddc738782fd2a797a30931d69",
         "aa67d3d6b92d63d9dbc26d2f45a22d4493e4962744e01b70f5c0f4db37705b35",
@@ -211,7 +211,9 @@ def _make_finding(
             ast_node_type="Literal",
         ),
         extracted_value=extracted_value,
-        value_type="benchmark",
+        # The fixed fixture exercises secret/request co-occurrence. An arbitrary
+        # endpoint-category string no longer establishes request evidence.
+        value_type="api_endpoint" if category == Category.ENDPOINT else "benchmark",
         metadata=metadata or {},
     )
 

@@ -13,6 +13,12 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
+from tests.test_detection_quality.atob_summary_support import (
+    assert_callback_oracles,
+    opaque_callback_source,
+    source_owned_atob_facts,
+)
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -586,19 +592,34 @@ _REACHABLE_CASES = (
     ),
 )
 
+# The finite graph call key preserves deeper aggregates; depth 33 is no longer
+# an analysis limit. The call, step, path and loop work bounds remain active.
+_PRESERVE_CASES += (_Case("exact1i-heap-g01-key-depth-33-clean", _linked_clean(33)),)
+_REACHABLE_CASES += (_Case("exact1i-heap-g02-key-depth-33-write", _linked_write(33)),)
+
+# These unchanged inputs rely on host-modifiable prototype/iterator semantics.
+# Runtime counterexamples below pin the six ambient assumptions. Two clean
+# generator cases remain explicit unsupported-iterator abstentions.
+_ABSTAIN_CASE_IDS = {
+    "exact1i-spread-p06-symbol-iterator-getter-typeerror-skips-suffix",
+    "exact1i-spread-p07-array-noniterable-skips-later-call",
+    "exact1i-spread-p09-array-custom-generator-yields-clean",
+    "exact1i-wrap-p02-call-spread-noniterable-skips-callee",
+    "exact1i-wrap-p05-call-custom-generator-spread-clean",
+    "exact1i-forof-p05-noniterable-abrupt-skips-body",
+    "exact1i-coercion-p01-callable-relational-loop-is-zero-trip",
+    "exact1i-coercion-p02-callable-relational-if-is-false",
+}
+_UNKNOWN_LOOP_CASE_IDS = {
+    "exact1i-coercion-p01-callable-relational-loop-is-zero-trip",
+    "exact1i-forof-r02-opaque-second-iteration-write",
+    "exact1i-forof-r03-opaque-write-at-work-limit",
+    "exact1i-forin-r02-opaque-second-iteration-write",
+    "exact1i-forin-r03-opaque-write-at-work-limit",
+    "exact1i-coercion-r02-write-before-zero-trip-loop",
+}
+
 _CAP_CASES = (
-    _CapCase(
-        "exact1i-heap-g01-key-depth-33-clean",
-        _linked_clean(33),
-        False,
-        32,
-    ),
-    _CapCase(
-        "exact1i-heap-g02-key-depth-33-write",
-        _linked_write(33),
-        True,
-        32,
-    ),
     _CapCase(
         "exact1i-forof-g01-exact-work-over-limit-clean",
         f"for(const x of {_array_literal(65)}){{void x}}",
@@ -653,14 +674,7 @@ _CAP_CASES = (
 
 
 def _opaque_callback(body: str) -> str:
-    return (
-        "let intrinsic=atob;"
-        "const decode=value=>intrinsic(value);"
-        f"function mutate(){{{body}}}"
-        "globalThis.run(mutate);"
-        "window.atob=value=>value;"
-        f'fetch(decode("{_ENCODED}"));'
-    )
+    return opaque_callback_source(body)
 
 
 def _event(limit: int) -> dict[str, object]:
@@ -671,6 +685,7 @@ def _event(limit: int) -> dict[str, object]:
         "reason": "callable_summary_budget_exhausted",
         "partial_results": True,
         "limit": limit,
+        "coverage_preserved": True,
     }
 
 
@@ -687,14 +702,14 @@ def _snapshot(
         file_hash="fixture-hash",
         source_content=source,
     )
-    atob_candidates = public_static_analysis(ir, context).atob_candidates
-    public_ownership = (
+    atob_candidates = source_owned_atob_facts(public_static_analysis(ir, context))
+    source_ownership = (
         len(atob_candidates),
         sum(candidate.decoded_value == _DECODED for candidate in atob_candidates),
     )
     endpoints = [
         (finding.extracted_value, finding.confidence.value)
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     incomplete_events = [
@@ -702,7 +717,7 @@ def _snapshot(
         for event in context.metadata.get("analysis_incomplete", [])
         if isinstance(event, dict) and event.get("reason") == "callable_summary_budget_exhausted"
     ]
-    return public_ownership, endpoints, incomplete_events
+    return source_ownership, endpoints, incomplete_events
 
 
 @pytest.mark.parametrize(
@@ -710,11 +725,12 @@ def _snapshot(
     [pytest.param(case, id=case.case_id) for case in _PRESERVE_CASES],
 )
 def test_exact1i_preserves_unmodified_capture(case: _Case) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case.body))
+    source_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case.body))
 
-    assert public_ownership == (1, 1)
-    assert endpoints == [(_DECODED, "high")]
-    assert incomplete_events == []
+    assert source_ownership == (1, 1)
+    assert endpoints == ([(_DYNAMIC, "low")] if case.case_id in _ABSTAIN_CASE_IDS
+                         else [(_DECODED, "high")])
+    assert incomplete_events == ([_event(64)] if case.case_id in _UNKNOWN_LOOP_CASE_IDS else [])
 
 
 @pytest.mark.parametrize(
@@ -722,11 +738,11 @@ def test_exact1i_preserves_unmodified_capture(case: _Case) -> None:
     [pytest.param(case, id=case.case_id) for case in _REACHABLE_CASES],
 )
 def test_exact1i_retains_reachable_capture_write(case: _Case) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case.body))
+    source_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case.body))
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DYNAMIC, "low")]
-    assert incomplete_events == []
+    assert incomplete_events == ([_event(64)] if case.case_id in _UNKNOWN_LOOP_CASE_IDS else [])
 
 
 @pytest.mark.parametrize(
@@ -734,23 +750,27 @@ def test_exact1i_retains_reachable_capture_write(case: _Case) -> None:
     [pytest.param(case, id=case.case_id) for case in _CAP_CASES],
 )
 def test_exact1i_fails_closed_at_semantic_work_caps(case: _CapCase) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case.body))
+    source_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case.body))
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DYNAMIC, "low")]
     assert incomplete_events == [_event(case.limit)]
 
 
 def test_exact1i_oracle_shape_identity_and_node_contract() -> None:
-    assert len(_PRESERVE_CASES) == 47
-    assert len(_REACHABLE_CASES) == 66
-    assert len(_CAP_CASES) == 10
+    assert len(_PRESERVE_CASES) == 48
+    assert len(_REACHABLE_CASES) == 67
+    assert len(_CAP_CASES) == 8
 
     semantic = [
         *((case.case_id, case.body, case.node_setup, False) for case in _PRESERVE_CASES),
         *((case.case_id, case.body, case.node_setup, True) for case in _REACHABLE_CASES),
         *((case.case_id, case.body, case.node_setup, case.node_write) for case in _CAP_CASES),
     ]
+    assert_callback_oracles([
+        (_opaque_callback(body), "globalThis.run=callback=>{try{callback()}catch{}};" + setup, writes)
+        for _, body, setup, writes in semantic
+    ])
     case_ids = [case_id for case_id, _body, _setup, _node_write in semantic]
     source_hashes = [
         hashlib.sha256(_opaque_callback(body).encode("utf-8")).hexdigest()
@@ -785,3 +805,21 @@ def test_exact1i_cap_determinism_and_privacy() -> None:
     assert _ENCODED not in serialized
     assert _DECODED not in serialized
     assert "intrinsic" not in serialized
+
+
+def test_ambient_prototypes_invalidate_unmodified_capture_assumptions() -> None:
+    affected = [case for case in _PRESERVE_CASES if case.case_id in _ABSTAIN_CASE_IDS
+                and "generator" not in case.case_id]
+    assert len(affected) == 6
+    cases = []
+    for case in affected:
+        mutation = (
+            "Function.prototype.valueOf=()=>0;"
+            if "coercion" in case.case_id
+            else "Object.prototype[Symbol.iterator]=function*(){yield 0};"
+        )
+        if "symbol-iterator" in case.case_id:
+            mutation += "globalThis.Symbol={iterator:'other'};"
+        cases.append((_opaque_callback(case.body),
+                      "globalThis.run=callback=>{" + mutation + "try{callback()}catch{}};", True))
+    assert_callback_oracles(cases)

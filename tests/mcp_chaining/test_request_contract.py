@@ -45,9 +45,6 @@ EMBEDDED_NAME_SECRET = "SUPERSECRET123456"
 EMBEDDED_HEADER_NAME = f"X-{EMBEDDED_NAME_SECRET}-Trace"
 EMBEDDED_QUERY_NAME = f"trace_{EMBEDDED_NAME_SECRET}_id"
 EMBEDDED_BODY_NAME = f"body_{EMBEDDED_NAME_SECRET}_field"
-MASKED_HEADER_NAME = "X-[MASKED]-Trace"
-MASKED_QUERY_NAME = "trace_[MASKED]_id"
-MASKED_BODY_NAME = "body_[MASKED]_field"
 STRUCTURAL_CREDENTIAL_VALUE = "structural-api-key-canary"
 
 
@@ -125,10 +122,11 @@ def _report(names_flood: int = 0) -> Report:
 def _detected_note_union_report() -> Report:
     encoded = "L2FwaS9hZG1pbi1leHBvcnQ="
     source = (
+        "const nativeFetch=fetch;\n"
         f'const endpoint=atob("{encoded}");\n'
         "const a=[endpoint];\n"
         "let useArray=true;\n"
-        "function send(){fetch(useArray?a[0]:endpoint);}\n"
+        "function send(){nativeFetch(useArray?a[0]:endpoint);}\n"
         "globalThis.outer?(globalThis.inner?(a[0]=globalThis.safe):0):0;\n"
         "send();"
     )
@@ -207,19 +205,19 @@ def _set_embedded_structural_names(report: Report) -> None:
 # --- projection --------------------------------------------------------------------------------
 
 
-def test_contract_never_emits_raw_body_or_auth_value_and_redacts_secrets() -> None:
+def test_contract_preserves_body_auth_and_secret_values() -> None:
     projector = _pj()
     report = _report()
     view = projector.request_contract(report, report.findings[0], raw_analysis_key=RAW_KEY)
     assert view is not None
     encoded = json.dumps(view.model_dump(mode="json"))
-    # the resolved literal body is never read/emitted
-    assert RAW_BODY_LEAK not in encoded
-    # detected secrets in headers/params are re-redacted
-    assert HEADER_SECRET not in encoded and QUERY_SECRET not in encoded
+    # The available body literal and credential values are included.
+    assert RAW_BODY_LEAK in encoded
+    # Typed credential roles do not replace the original values.
+    assert HEADER_SECRET in encoded and QUERY_SECRET in encoded
     # url template placeholders are preserved
     assert "${userId}" in view.url_template
-    # body is shape-only
+    # Body shape remains available alongside the original preview.
     assert view.body.kind == "json"
     assert {f.name for f in view.body.fields} == {"name", "role"}
     # auth carries scheme/location but no value
@@ -239,7 +237,7 @@ def test_missing_content_type_remains_null() -> None:
     assert view.model_dump(mode="json")["content_type"] is None
 
 
-def test_arbitrary_content_type_uses_semantic_credential_redaction() -> None:
+def test_arbitrary_content_type_preserves_original_credential_text() -> None:
     report = _report()
     endpoint = report.findings[0]
     canary = "BI_CONTENT_TYPE_TOKEN_CANARY_91f7c2a4"
@@ -251,12 +249,12 @@ def test_arbitrary_content_type_uses_semantic_credential_redaction() -> None:
 
     assert view is not None
     assert view.content_type is not None
-    assert canary not in view.content_type
-    assert 'access_token="***redacted***"' in view.content_type
-    assert "paginationToken=ordinary-page" in view.content_type
+    assert canary in view.content_type
+    assert view.content_type == endpoint.metadata["request_contract"]["content_type"][:97] + "..."
+    assert "paginationToken=ordinar" in view.content_type
 
 
-def test_semantic_credential_fields_suppress_short_values_and_preserve_typed_slots() -> None:
+def test_semantic_credential_fields_preserve_values_and_typed_slots() -> None:
     report = _report()
     endpoint = report.findings[0]
     contract = endpoint.metadata["request_contract"]
@@ -295,17 +293,16 @@ def test_semantic_credential_fields_suppress_short_values_and_preserve_typed_slo
     assert by_name["X-Api-Key"].required is True
     assert by_name["token"].credential_slot == "token"
     assert by_name["sig"].credential_slot == "signature"
-    assert all(by_name[name].value is None for name in short_values)
+    assert all(by_name[name].value == value for name, value in short_values.items())
     assert by_name["X-Custom"].value == "ordinary-safe-value"
     assert by_name["filter"].value == "active"
 
     encoded = json.dumps(view.model_dump(mode="json"))
-    assert all(value not in encoded for value in short_values.values())
-    assert "token=<CREDENTIAL:token>" in view.url_template
-    assert "sig=<CREDENTIAL:signature>" in view.url_template
+    assert all(value in encoded for value in short_values.values())
+    assert view.url_template == contract["url"]
 
 
-def test_structural_field_names_preserve_slots_and_mask_exact_secret_names() -> None:
+def test_structural_field_names_and_credential_slots_preserve_originals() -> None:
     report = _report()
     endpoint = report.findings[0]
     credential_value = "short-api-key-canary"
@@ -324,16 +321,16 @@ def test_structural_field_names_preserve_slots_and_mask_exact_secret_names() -> 
     assert view is not None
     by_name = {field.name: field for field in view.headers}
     assert by_name["X-Api-Key"].credential_slot == "api_key"
-    assert by_name["X-Api-Key"].value is None
+    assert by_name["X-Api-Key"].value == credential_value
     assert by_name["X-Api-Key"].required is True
     assert by_name["X-Custom"].value == "ordinary-safe-value"
-    assert by_name["[MASKED]"].value == "ordinary-field-value"
+    assert by_name[HEADER_SECRET].value == "ordinary-field-value"
     encoded = json.dumps(view.model_dump(mode="json"))
-    assert credential_value not in encoded
-    assert HEADER_SECRET not in encoded
+    assert credential_value in encoded
+    assert HEADER_SECRET in encoded
 
 
-def test_structural_field_names_mask_embedded_strong_secrets_in_every_location() -> None:
+def test_structural_field_names_preserve_embedded_secrets_in_every_location() -> None:
     report = _report()
     _set_embedded_structural_names(report)
 
@@ -348,21 +345,21 @@ def test_structural_field_names_mask_embedded_strong_secrets_in_every_location()
     query_by_name = {field.name: field for field in view.query_params}
     body_by_name = {field.name: field for field in view.body.fields}
     assert header_by_name["X-Api-Key"].credential_slot == "api_key"
-    assert header_by_name["X-Api-Key"].value is None
+    assert header_by_name["X-Api-Key"].value == STRUCTURAL_CREDENTIAL_VALUE
     assert header_by_name["X-Custom"].value == "ordinary-safe-value"
-    assert header_by_name[MASKED_HEADER_NAME].value == "ordinary-header-value"
-    assert query_by_name[MASKED_QUERY_NAME].value == "ordinary-query-value"
-    assert body_by_name[MASKED_BODY_NAME].value_type == "string"
+    assert header_by_name[EMBEDDED_HEADER_NAME].value == "ordinary-header-value"
+    assert query_by_name[EMBEDDED_QUERY_NAME].value == "ordinary-query-value"
+    assert body_by_name[EMBEDDED_BODY_NAME].value_type == "string"
 
     encoded = json.dumps(view.model_dump(mode="json"))
-    assert EMBEDDED_NAME_SECRET not in encoded
-    assert STRUCTURAL_CREDENTIAL_VALUE not in encoded
-    assert EMBEDDED_HEADER_NAME not in encoded
-    assert EMBEDDED_QUERY_NAME not in encoded
-    assert EMBEDDED_BODY_NAME not in encoded
+    assert EMBEDDED_NAME_SECRET in encoded
+    assert STRUCTURAL_CREDENTIAL_VALUE in encoded
+    assert EMBEDDED_HEADER_NAME in encoded
+    assert EMBEDDED_QUERY_NAME in encoded
+    assert EMBEDDED_BODY_NAME in encoded
 
 
-def test_field_selector_matches_masked_embedded_structural_names() -> None:
+def test_field_selector_matches_original_structural_names() -> None:
     report = _report()
     _set_embedded_structural_names(report)
 
@@ -373,9 +370,9 @@ def test_field_selector_matches_masked_embedded_structural_names() -> None:
         field_selector=frozenset(
             {
                 "X-Api-Key",
-                MASKED_HEADER_NAME,
-                MASKED_QUERY_NAME,
-                MASKED_BODY_NAME,
+                EMBEDDED_HEADER_NAME,
+                EMBEDDED_QUERY_NAME,
+                EMBEDDED_BODY_NAME,
             }
         ),
     )
@@ -383,12 +380,12 @@ def test_field_selector_matches_masked_embedded_structural_names() -> None:
     assert view is not None
     assert {field.name for field in view.headers} == {
         "X-Api-Key",
-        MASKED_HEADER_NAME,
+        EMBEDDED_HEADER_NAME,
     }
-    assert {field.name for field in view.query_params} == {MASKED_QUERY_NAME}
-    assert {field.name for field in view.body.fields} == {MASKED_BODY_NAME}
-    assert next(field for field in view.headers if field.name == "X-Api-Key").value is None
-    assert STRUCTURAL_CREDENTIAL_VALUE not in json.dumps(view.model_dump(mode="json"))
+    assert {field.name for field in view.query_params} == {EMBEDDED_QUERY_NAME}
+    assert {field.name for field in view.body.fields} == {EMBEDDED_BODY_NAME}
+    assert next(field for field in view.headers if field.name == "X-Api-Key").value == STRUCTURAL_CREDENTIAL_VALUE
+    assert STRUCTURAL_CREDENTIAL_VALUE in json.dumps(view.model_dump(mode="json"))
 
 
 def test_field_selector_filters_names() -> None:
@@ -427,7 +424,7 @@ def test_field_selector_recovers_late_names_before_projection_caps() -> None:
     assert view is not None
     assert {field.name for field in view.headers} == {"H249", "X-Custom"}
     assert {field.name for field in view.query_params} == {"filter", "apikey"}
-    assert next(field for field in view.query_params if field.name == "apikey").value is None
+    assert next(field for field in view.query_params if field.name == "apikey").value == QUERY_SECRET
     assert view.names_truncated is False
 
     raw_contract["body"]["shape"] = {f"field-{index:03}": "string" for index in range(150)}
@@ -735,7 +732,7 @@ async def test_service_returns_contract_and_context_unavailable() -> None:
         analysis_id, projector.finding_id("finding-ep", RAW_KEY)
     )
     assert view.method == "POST"
-    assert RAW_BODY_LEAK not in json.dumps(view.model_dump(mode="json"))
+    assert RAW_BODY_LEAK in json.dumps(view.model_dump(mode="json"))
     # a finding without a request contract is CONTEXT_UNAVAILABLE, not a leak
     with pytest.raises(ContextUnavailable):
         await service.get_request_contract(
@@ -766,7 +763,7 @@ async def test_served_request_contract_and_context_unavailable() -> None:
             {"analysis_id": analysis_id, "finding_id": projector.finding_id("finding-ep", RAW_KEY)},
         )
         payload = json.dumps(success_data(ok))
-        assert RAW_BODY_LEAK not in payload and HEADER_SECRET not in payload
+        assert RAW_BODY_LEAK in payload and HEADER_SECRET in payload
         missing = await client.call_tool(
             "get_request_contract",
             {
@@ -777,7 +774,7 @@ async def test_served_request_contract_and_context_unavailable() -> None:
         assert error_envelope(missing).error.code.value == "CONTEXT_UNAVAILABLE"
 
 
-async def test_served_request_contract_masks_embedded_structural_secrets() -> None:
+async def test_served_request_contract_preserves_embedded_structural_secrets() -> None:
     memory = pytest.importorskip("mcp.shared.memory")
     from bundleInspector.mcp_server.privileged.server import create_privileged_server
 
@@ -795,13 +792,13 @@ async def test_served_request_contract_masks_embedded_structural_secrets() -> No
         )
 
     payload = json.dumps(success_data(result))
-    assert EMBEDDED_NAME_SECRET not in payload
-    assert STRUCTURAL_CREDENTIAL_VALUE not in payload
-    assert EMBEDDED_HEADER_NAME not in payload
-    assert EMBEDDED_QUERY_NAME not in payload
-    assert EMBEDDED_BODY_NAME not in payload
-    assert MASKED_HEADER_NAME in payload
-    assert MASKED_QUERY_NAME in payload
-    assert MASKED_BODY_NAME in payload
+    assert EMBEDDED_NAME_SECRET in payload
+    assert STRUCTURAL_CREDENTIAL_VALUE in payload
+    assert EMBEDDED_HEADER_NAME in payload
+    assert EMBEDDED_QUERY_NAME in payload
+    assert EMBEDDED_BODY_NAME in payload
+    assert EMBEDDED_HEADER_NAME in payload
+    assert EMBEDDED_QUERY_NAME in payload
+    assert EMBEDDED_BODY_NAME in payload
     assert "X-Api-Key" in payload
     assert "X-Custom" in payload

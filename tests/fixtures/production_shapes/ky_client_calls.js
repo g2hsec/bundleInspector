@@ -1,0 +1,1 @@
+!function(){"use strict";async function r(e){return ky.post("/api/v2/users/register",{json:{email:e}}).json()}async function m(){return ky.get("/api/v2/users/me").json()}async function p(e){return ky.put("/api/v2/users/me/preferences",{json:e}).json()}window.__account={register:r,me:m,prefs:p}}();

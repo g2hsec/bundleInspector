@@ -158,6 +158,118 @@
       "title": "EvidenceRef",
       "type": "object"
     },
+    "FindingMeaning": {
+      "additionalProperties": false,
+      "description": "Describe evidence separately from review priority and execution authority.",
+      "properties": {
+        "basis": {
+          "enum": [
+            "text",
+            "syntax",
+            "static_flow",
+            "runtime",
+            "unknown"
+          ],
+          "title": "Basis",
+          "type": "string"
+        },
+        "execution": {
+          "enum": [
+            "not_applicable",
+            "unverified",
+            "observed"
+          ],
+          "title": "Execution",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "string_clue",
+            "route_definition",
+            "request_site",
+            "runtime_request",
+            "data_flow",
+            "credential_candidate",
+            "configuration",
+            "module_reference",
+            "resource_reference",
+            "code_usage",
+            "unclassified"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "limitations": {
+          "default": [],
+          "items": {
+            "enum": [
+              "runtime_execution_unverified",
+              "runtime_route_availability_unverified",
+              "credential_validity_unverified",
+              "exploitability_unverified",
+              "resource_availability_unverified",
+              "request_details_incomplete",
+              "semantic_classification_unavailable",
+              "request_target_unresolved",
+              "conditional_projection_unverified"
+            ],
+            "type": "string"
+          },
+          "maxItems": 9,
+          "title": "Limitations",
+          "type": "array"
+        },
+        "schema_version": {
+          "const": 1,
+          "default": 1,
+          "title": "Schema Version",
+          "type": "integer"
+        },
+        "security_impact": {
+          "enum": [
+            "not_assessed",
+            "unverified"
+          ],
+          "title": "Security Impact",
+          "type": "string"
+        },
+        "source_context_basis": {
+          "default": "none",
+          "enum": [
+            "none",
+            "syntax",
+            "conditional_table_projection"
+          ],
+          "title": "Source Context Basis",
+          "type": "string"
+        },
+        "source_context_roles": {
+          "default": [],
+          "items": {
+            "enum": [
+              "csrf",
+              "session",
+              "authentication",
+              "password",
+              "api_key",
+              "private_key"
+            ],
+            "type": "string"
+          },
+          "maxItems": 6,
+          "title": "Source Context Roles",
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "basis",
+        "execution",
+        "security_impact"
+      ],
+      "title": "FindingMeaning",
+      "type": "object"
+    },
     "FindingSummary": {
       "additionalProperties": false,
       "description": "Bounded finding summary returned by ``query_findings`` (doc 09 sec. 9.2 MCP-AI-011).",
@@ -206,6 +318,12 @@
         "evidence_ref": {
           "$ref": "#/$defs/EvidenceRef"
         },
+        "extracted_value": {
+          "default": "",
+          "maxLength": 2048,
+          "title": "Extracted Value",
+          "type": "string"
+        },
         "finding_id": {
           "maxLength": 160,
           "minLength": 1,
@@ -222,6 +340,9 @@
           "default": false,
           "title": "Likely False Positive",
           "type": "boolean"
+        },
+        "meaning": {
+          "$ref": "#/$defs/FindingMeaning"
         },
         "raw_risk_score_permille": {
           "anyOf": [
@@ -297,8 +418,8 @@
           "default": null
         },
         "schema_version": {
-          "const": "mcp-ai-analysis-7",
-          "default": "mcp-ai-analysis-7",
+          "const": "mcp-ai-analysis-9",
+          "default": "mcp-ai-analysis-9",
           "title": "Schema Version",
           "type": "string"
         },
@@ -328,6 +449,11 @@
           "title": "Title",
           "type": "string"
         },
+        "value_truncated": {
+          "default": false,
+          "title": "Value Truncated",
+          "type": "boolean"
+        },
         "value_type": {
           "anyOf": [
             {
@@ -348,6 +474,7 @@
         "severity",
         "confidence",
         "title",
+        "meaning",
         "tags_total",
         "tags_truncated"
       ],
@@ -435,8 +562,8 @@
       "type": "integer"
     },
     "schema_version": {
-      "const": "mcp-ai-analysis-7",
-      "default": "mcp-ai-analysis-7",
+      "const": "mcp-ai-analysis-9",
+      "default": "mcp-ai-analysis-9",
       "title": "Schema Version",
       "type": "string"
     },

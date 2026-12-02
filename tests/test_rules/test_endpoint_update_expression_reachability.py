@@ -6,7 +6,7 @@ import hashlib
 import json
 import subprocess
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 import pytest
@@ -15,6 +15,7 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 _NODE_WORKER = r"""
 const fs = require("node:fs");
@@ -46,6 +47,7 @@ class _Case:
     source: str
     runtime_calls: tuple[str, ...]
     scanner_calls: frozenset[str]
+    incomplete_reasons: tuple[str, ...] = ()
 
 
 _CASES = (
@@ -142,7 +144,7 @@ _CASES = (
     _Case(
         "tdz-postfix",
         "tdz",
-        "conservative",
+        "exact",
         """
         try {
           i++;
@@ -156,7 +158,6 @@ _CASES = (
         ("/api/tdz-postfix-caught", "/api/tdz-postfix-after"),
         frozenset(
             {
-                "/api/tdz-postfix-normal-uncertain",
                 "/api/tdz-postfix-caught",
                 "/api/tdz-postfix-after",
             }
@@ -165,7 +166,7 @@ _CASES = (
     _Case(
         "tdz-prefix",
         "tdz",
-        "conservative",
+        "exact",
         """
         try {
           ++i;
@@ -179,7 +180,6 @@ _CASES = (
         ("/api/tdz-prefix-caught", "/api/tdz-prefix-after"),
         frozenset(
             {
-                "/api/tdz-prefix-normal-uncertain",
                 "/api/tdz-prefix-caught",
                 "/api/tdz-prefix-after",
             }
@@ -188,7 +188,7 @@ _CASES = (
     _Case(
         "declared-uninitialized",
         "uninitialized",
-        "conservative",
+        "exact",
         """
         let i;
         try {
@@ -203,7 +203,6 @@ _CASES = (
         frozenset(
             {
                 "/api/uninitialized-normal",
-                "/api/uninitialized-throw-uncertain",
                 "/api/uninitialized-after",
             }
         ),
@@ -230,11 +229,12 @@ _CASES = (
                 "/api/unknown-number-after",
             }
         ),
+        ("ambient_property_read_unresolved", "member_update_semantics_unresolved"),
     ),
     _Case(
         "coercive-string",
         "coercive",
-        "conservative",
+        "exact",
         """
         let i = "0";
         try {
@@ -249,7 +249,6 @@ _CASES = (
         frozenset(
             {
                 "/api/coercive-string-normal",
-                "/api/coercive-string-throw-uncertain",
                 "/api/coercive-string-after",
             }
         ),
@@ -276,7 +275,16 @@ _CASES = (
                 "/api/coercive-symbol-after",
             }
         ),
+        ("member_update_semantics_unresolved",),
     ),
+)
+
+
+_AMBIENT_UPDATE_CASES = tuple(case for case in _CASES if case.policy == "conservative")
+_CASES = tuple(
+    replace(case, source="const send=fetch;" + case.source.replace("fetch(", "send("))
+    if case.policy == "conservative" else case
+    for case in _CASES
 )
 
 
@@ -306,7 +314,7 @@ def _scan(case: _Case) -> _ScanObservation:
     )
     endpoints = frozenset(
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     )
     raw_events = context.metadata.get("analysis_incomplete", [])
@@ -357,7 +365,7 @@ def test_update_expression_case_identity() -> None:
         "unknown": 1,
         "coercive": 2,
     }
-    assert Counter(case.policy for case in _CASES) == {"exact": 4, "conservative": 6}
+    assert Counter(case.policy for case in _CASES) == {"exact": 8, "conservative": 2}
     assert all(case.source.isascii() for case in _CASES)
 
 
@@ -368,7 +376,7 @@ def test_public_endpoint_update_reachability_against_node(case: _Case) -> None:
 
     assert runtime.completion == "normal"
     assert runtime.calls == case.runtime_calls
-    assert scan.incomplete_events == ()
+    assert tuple(json.loads(event)["reason"] for event in scan.incomplete_events) == case.incomplete_reasons
     if case.policy == "exact":
         assert scan.endpoints == frozenset(runtime.calls)
     else:
@@ -383,3 +391,17 @@ def test_public_endpoint_update_order_and_repeat_invariance() -> None:
 
     assert forward == repeated
     assert forward == reverse
+
+
+@pytest.mark.parametrize("case", _AMBIENT_UPDATE_CASES, ids=lambda case: case.case_id)
+def test_original_update_inputs_cannot_authenticate_later_global_fetch(case: _Case) -> None:
+    observed = _scan(case)
+    assert observed.endpoints == frozenset()
+    assert tuple(json.loads(event)["reason"] for event in observed.incomplete_events) == case.incomplete_reasons
+    assert _run_node(case).calls == case.runtime_calls
+    effect = (
+        'Object.defineProperty(globalThis,"start",{get(){globalThis.fetch=()=>{};return 0}});'
+        if case.case_id == "unknown-runtime-number" else
+        'const nativeSymbol=Symbol;globalThis.Symbol=function(v){globalThis.fetch=()=>{};return nativeSymbol(v)};'
+    )
+    assert _run_node(replace(case, source=effect + case.source)).calls == ()

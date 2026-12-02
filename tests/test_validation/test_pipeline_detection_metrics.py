@@ -39,17 +39,15 @@ from bundleInspector.validation import pipeline_metrics as pipeline_module
 from bundleInspector.validation.metrics import load_manifest
 from bundleInspector.validation.pipeline_metrics import (
     EXPECTED_ALL_FINDING_COUNT,
-    EXPECTED_CAP_AFFECTED,
-    EXPECTED_CAP_PASSES,
     EXPECTED_CASE_COUNT,
     EXPECTED_CORPUS_FINGERPRINT,
     EXPECTED_DIRECT_SEMANTIC_SHA256,
     EXPECTED_LABEL_COUNT,
     EXPECTED_MANIFEST_DISCOVERY_COUNT,
     EXPECTED_MANIFEST_ONLY_DISCOVERY_COUNT,
-    EXPECTED_REMOTE_CAP_AFFECTED,
     EXPECTED_REMOTE_REQUEST_COUNT,
     EXPECTED_REMOTE_RUNTIME_CAP_PASSES,
+    EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN,
     EXPECTED_SHARD_BYTES,
     EXPECTED_SHARD_FINDINGS,
     EXPECTED_STATIC_DISCOVERY_COUNT,
@@ -82,7 +80,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert len(cases) == EXPECTED_CASE_COUNT
     assert sum(len(case.labels) for case in cases) == EXPECTED_LABEL_COUNT
     assert tuple(shard.source_bytes for shard in shards) == EXPECTED_SHARD_BYTES
-    assert [len(shard.cases) for shard in shards] == [13, 13, 15, 12]
+    assert [len(shard.cases) for shard in shards] == [12, 14, 12, 15]
     assert sorted(case.case_id for shard in shards for case in shard.cases) == sorted(
         case.case_id for case in cases
     )
@@ -93,7 +91,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "4010c4ceac095c9d3e1e7db108eda434481c3884931273242877f8af3003bc11"
+        == "d014f5e0d532d4a82ac5a0d8572f321a9d625af72ec09b4f9ebdbfc6ad01888c"
     )
 
 
@@ -114,25 +112,20 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
         "mutation_kind": "computed_member_assignment",
         "line": 502,
     }
-    probable_events = (
-        {
+    def endpoint_event(reason: str, limit: int = 0) -> dict[str, object]:
+        return {
             "component": "endpoint_detector",
             "rule_id": "endpoint-detector",
             "phase": "http_provenance",
-            "reason": "provenance_budget_exhausted",
+            "reason": reason,
             "partial_results": True,
-            "limit": 64,
-        },
-        {
-            "component": "endpoint_detector",
-            "rule_id": "endpoint-detector",
-            "phase": "http_provenance",
-            "reason": "provenance_budget_exhausted",
-            "partial_results": True,
-            "limit": 32,
-        },
-    )
+            "limit": limit,
+            "coverage_preserved": True,
+        }
 
+    member_event = endpoint_event("member_update_semantics_unresolved")
+    ambient_event = endpoint_event("ambient_property_read_unresolved")
+    implicit_event = endpoint_event("implicit_coercion_unresolved")
     findings = pipeline_module._direct_findings(dynamic_case)
 
     assert not {
@@ -142,8 +135,34 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
         and finding.extracted_value.startswith("/catalog/dynamic/")
     }
     assert pipeline_module.EXPECTED_CASE_ANALYSIS_INCOMPLETE == {
-        "route-category-negative": (expected_event,),
-        "flow-probable-positive": probable_events,
+        "endpoint-category-negative": (
+            {
+                "component": "public_config_detector",
+                "rule_id": "public-config-detector",
+                "phase": "static_atob_authority",
+                "reason": "static_atob_effect_authority_unresolved",
+                "partial_results": True,
+                "limit": 256,
+            },
+            implicit_event,
+        ),
+        "route-category-negative": (member_event, expected_event),
+        "flow-category-negative": (member_event,),
+        "dom-sink-category-negative": (member_event,),
+        "flag-sdk-positive": (ambient_event,),
+        "flag-prose-negative": (ambient_event,),
+        "flag-generic-method-negative": (ambient_event,),
+        "upload-formdata-positive": (ambient_event,),
+        "route-browser-router-positive": (endpoint_event("exposed_array_state_unresolved"),),
+        "modern-tsx-multidetector-positive": (ambient_event, member_event),
+        "minified-multidetector-positive": (ambient_event, member_event),
+        "dom-sink-safe-attribute-negative": (ambient_event,),
+        "typed-web-flow-positive": (ambient_event, member_event),
+        "typed-web-flow-shadow-negative": (
+            endpoint_event("escaped_callback_graph_unresolved"),
+            member_event,
+            ambient_event,
+        ),
     }
     shard = pipeline_module.PipelineShard(
         index=0,
@@ -152,6 +171,16 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
     )
     analysis_issues = pipeline_module._expected_analysis_issues(shard)
     assert analysis_issues == [
+        {
+            "code": "rule_analysis_incomplete",
+            "stage": "analyze",
+            "message": (
+                "Rule analysis was incomplete (endpoint_detector: member_update_semantics_unresolved)"
+            ),
+            "retryable": False,
+            "affected_count": 1,
+            "details": member_event,
+        },
         {
             "code": "rule_analysis_incomplete",
             "stage": "analyze",
@@ -168,21 +197,13 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
         cases=(probable_case,),
         source_bytes=probable_case.asset.stat().st_size,
     )
-    assert pipeline_module._expected_analysis_issues(probable_shard) == [
-        {
-            "code": "rule_analysis_incomplete",
-            "stage": "analyze",
-            "message": (
-                "Rule analysis was incomplete "
-                "(endpoint_detector: provenance_budget_exhausted)"
-            ),
-            "retryable": False,
-            "affected_count": 2,
-            "details": probable_events[1],
-        }
-    ]
-    cap_report = _report_with_cap_projection(0, remote=False)
-    cap_issue = pipeline_module._expected_cap_issue(0, remote=False)
+    assert probable_case.must_not_be_partial
+    assert "expected-incomplete" not in probable_case.tags
+    assert pipeline_module._expected_analysis_issues(probable_shard) == []
+    assert len(pipeline_module._direct_findings(probable_case)) == 250
+    cap_report = _report_with_cap_projection(0, remote=True)
+    cap_issue = pipeline_module._expected_cap_issue(0, remote=True)
+    assert cap_issue is not None
     cap_failures = pipeline_module._Failures()
     assert (
         pipeline_module._verify_correlation_cap_contract(
@@ -334,15 +355,19 @@ def _report_with_cap_projection(
     reverse_mapping_order: bool = False,
 ) -> Report:
     issue = pipeline_module._expected_cap_issue(shard_index, remote=remote)
-    details = issue["details"]
+    details = issue["details"] if issue is not None else {}
     assert isinstance(details, dict)
-    exact = int(details["truncated_candidates"])
-    unknown = int(details["truncated_candidates_unknown"]) + quality_unknown_delta
+    exact = int(details.get("truncated_candidates", 0))
+    unknown = int(details.get("truncated_candidates_unknown", 0)) + quality_unknown_delta
     lower_bound = exact + unknown
+    truncated = issue is not None or lower_bound > 0
     quality_items = [
         ("revision", "correlation-quality-v1"),
-        ("state", "truncated"),
-        ("reason_code", "correlation_graph_truncated"),
+        ("state", "truncated" if truncated else "complete"),
+        (
+            "reason_code",
+            "correlation_graph_truncated" if truncated else "correlation_analysis_complete",
+        ),
         ("candidate_attempts", 9),
         ("emitted", 7),
         ("duplicate_dropped", 2),
@@ -355,48 +380,139 @@ def _report_with_cap_projection(
     return Report(
         config={"correlation_quality": dict(quality_items)},
         completeness={
-            "status": "partial",
-            "issues": [issue],
+            "status": "partial" if issue is not None else "complete",
+            "issues": [issue] if issue is not None else [],
         },
     )
 
 
-def test_remote_cap_oracle_is_a_closed_extension_of_local_exact_loss() -> None:
-    expected_remote_unknown = (4, 2, 4, 2)
-
-    assert EXPECTED_CAP_AFFECTED == (206_775, 26_936, 42_878, 84_831)
-    assert EXPECTED_CAP_PASSES == (8, 7, 6, 6)
-    assert EXPECTED_REMOTE_RUNTIME_CAP_PASSES == (1, 1, 1, 1)
-    assert (
-        tuple(
-            remote - exact
-            for remote, exact in zip(
-                EXPECTED_REMOTE_CAP_AFFECTED,
-                EXPECTED_CAP_AFFECTED,
-                strict=True,
-            )
-        )
-        == expected_remote_unknown
+def test_analysis_issue_aggregation_preserves_budget_details_and_occurrence_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = load_manifest(CORPUS_ROOT)[0]
+    events = tuple(
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "provenance_budget_exhausted",
+            "partial_results": True,
+            "limit": limit,
+            "coverage_preserved": True,
+        }
+        for limit in (64, 32)
     )
+    monkeypatch.setattr(
+        pipeline_module, "EXPECTED_CASE_ANALYSIS_INCOMPLETE", {case.case_id: events},
+    )
+    shard = pipeline_module.PipelineShard(index=0, cases=(case,), source_bytes=0)
 
-    for shard_index, unknown in enumerate(expected_remote_unknown):
-        local = pipeline_module._expected_cap_issue(shard_index, remote=False)
+    assert pipeline_module._expected_analysis_issues(shard) == [
+        {
+            "code": "rule_analysis_incomplete",
+            "stage": "analyze",
+            "message": (
+                "Rule analysis was incomplete "
+                "(endpoint_detector: provenance_budget_exhausted)"
+            ),
+            "retryable": False,
+            "affected_count": 2,
+            "details": events[1],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_failure"),
+    [
+        ("reverse", False), ("mapping_order", False),
+        ("missing", True), ("duplicate", True), ("affected_count", True),
+        ("details", True), ("message", True), ("code", True),
+        ("stage", True), ("retryable", True), ("budget", True), ("status", True),
+    ],
+)
+def test_report_issue_comparison_preserves_exact_multiset(
+    mutation: str,
+    expected_failure: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    analysis_issue = {
+        "code": "rule_analysis_incomplete",
+        "stage": "analyze",
+        "message": "Rule analysis was incomplete (endpoint_detector: provenance_budget_exhausted)",
+        "retryable": False,
+        "affected_count": 2,
+        "details": {"reason": "provenance_budget_exhausted", "limit": 32},
+    }
+    cap_report = _report_with_cap_projection(0, remote=True)
+    issues = [analysis_issue, pipeline_module._expected_cap_issue(0, remote=True)]
+    issues = json.loads(json.dumps(issues))
+    status = "partial"
+    if mutation == "reverse":
+        issues.reverse()
+    elif mutation == "mapping_order":
+        issues = [dict(reversed(tuple(issue.items()))) for issue in issues]
+    elif mutation == "missing":
+        issues.pop(0)
+    elif mutation == "duplicate":
+        issues.append(issues[0])
+    elif mutation == "details":
+        issues[0]["details"]["limit"] = 64
+    elif mutation == "budget":
+        issues[1]["details"]["truncated_candidates"] += 1
+    elif mutation == "status":
+        status = "complete"
+    else:
+        issues[0][mutation] = {
+            "affected_count": 1, "message": "different", "code": "different",
+            "stage": "different", "retryable": True,
+        }[mutation]
+    report = Report(
+        config=cap_report.config,
+        completeness={"status": status, "issues": issues},
+    )
+    for field in (
+        "EXPECTED_SHARD_FINDINGS", "EXPECTED_SHARD_ADJUDICATED",
+        "EXPECTED_SHARD_UNADJUDICATED",
+    ):
+        monkeypatch.setattr(pipeline_module, field, (0, 0, 0, 0))
+    monkeypatch.setattr(pipeline_module, "_expected_analysis_issues", lambda shard: [analysis_issue])
+
+    async def persisted(report, config, failures, *, lane):
+        return report
+
+    monkeypatch.setattr(pipeline_module, "_persisted_report", persisted)
+    failures = pipeline_module._Failures()
+    asyncio.run(pipeline_module._verify_report(
+        report, pipeline_module.Config(),
+        pipeline_module.PipelineShard(index=0, cases=(), source_bytes=0),
+        {}, failures, lane="issue-multiset", remote=True,
+    ))
+    mismatch = [item for item in failures.items if "completeness differs" in item]
+    assert bool(mismatch) is expected_failure
+    if not expected_failure:
+        assert failures.count == 0
+
+
+def test_cap_oracle_projects_only_the_remote_runtime_pass() -> None:
+    # CMP-02: the same-file clique cap of every shard is implied and never projected.
+    assert EXPECTED_REMOTE_RUNTIME_CAP_PASSES == (1, 1, 1, 1)
+    assert EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN == (2, 4, 2, 4)
+
+    for shard_index, unknown in enumerate(EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN):
+        assert pipeline_module._expected_cap_issue(shard_index, remote=False) is None
         remote = pipeline_module._expected_cap_issue(shard_index, remote=True)
-        local_details = local["details"]
+        assert remote is not None
         remote_details = remote["details"]
-        assert isinstance(local_details, dict)
         assert isinstance(remote_details, dict)
-        assert remote_details["truncated_candidates"] == local["affected_count"]
+        assert remote_details["truncated_candidates"] == 0
         assert remote_details["truncated_candidates_unknown"] == unknown
         assert (
             remote_details["truncated_candidates"] + remote_details["truncated_candidates_unknown"]
             == remote_details["truncated_candidates_lower_bound"]
             == remote["affected_count"]
         )
-        assert remote_details["capped_passes"] == {
-            "_add_same_file_edges": EXPECTED_CAP_PASSES[shard_index],
-            "_add_runtime_edges": 1,
-        }
+        assert remote_details["capped_passes"] == {"_add_runtime_edges": 1}
 
 
 def test_cap_quality_projection_is_order_invariant_and_rejects_drift() -> None:
@@ -450,10 +566,10 @@ def test_cap_quality_projection_is_order_invariant_and_rejects_drift() -> None:
 
 
 def test_remote_cap_refresh_leaves_direct_and_local_semantic_oracles_unchanged() -> None:
-    assert EXPECTED_SHARD_FINDINGS == (1_332, 541, 542, 765)
-    assert EXPECTED_ALL_FINDING_COUNT == 3_180
+    assert EXPECTED_SHARD_FINDINGS == (991, 917, 588, 756)
+    assert EXPECTED_ALL_FINDING_COUNT == 3_252
     assert EXPECTED_DIRECT_SEMANTIC_SHA256 == (
-        "184d97934ec885df73cba74ff66a6fd42b68cca97c88f96737eea1a7aed0fc9b"
+        "5f37c9d4060dda011be22e4c3740aec7d537fd409ef493df1d9c3a72c205524b"
     )
 
 
@@ -764,6 +880,7 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
         "source_occurrences",
         "source_occurrences_total",
         "source_occurrences_truncated",
+        "test_context_reason",
         "third_party_file",
         "triage_reasons",
         "triage_state",
@@ -778,10 +895,18 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
     unlisted = finding.model_copy(deep=True)
     unlisted.metadata["new_detector_provenance"] = {"producer": "literal"}
     assert pipeline_module._finding_signature(unlisted) != expected
+    # Canonicalizer 3 excludes only the location-derived `test_context_reason` text; the
+    # test-context classification it explains (tag, demoted severity) stays compared.
+    tagged = finding.model_copy(deep=True)
+    tagged.tags = [*tagged.tags, "test-context"]
+    assert pipeline_module._finding_signature(tagged) != expected
+    demoted = finding.model_copy(deep=True)
+    demoted.metadata["pre_demotion_severity"] = "critical"
+    assert pipeline_module._finding_signature(demoted) != expected
     assert pipeline_module._profile_payload()["signature_excluded_metadata_keys"] == sorted(
         pipeline_module._LANE_DERIVED_METADATA_KEYS
     )
-    assert pipeline_module.PIPELINE_CANONICALIZER_VERSION == 2
+    assert pipeline_module.PIPELINE_CANONICALIZER_VERSION == 3
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,6 @@
 """Regression tests for the flow-based exhaustive audit fixes: sourcemap crash-safety,
-crash-safe URL parsing, ReDoS bounds, manifest recursion, secret masking across all report
-formats, HTML XSS escaping, and page-link determinism.
+crash-safe URL parsing, ReDoS bounds, manifest recursion, original values and the ignored
+legacy mask option across all report formats, HTML XSS escaping, and page-link determinism.
 
 Any token-like literals are fake sample values, not real secrets.
 """
@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import time
+import warnings
 
 from bundleInspector.config import Config
 from bundleInspector.parser.ir_builder import build_ir
@@ -104,7 +105,7 @@ def test_manifest_deep_json_no_crash():
     mc._extract_js_paths_from_json(json.loads("[" * 400 + "]" * 400))  # valid deep, iterative
 
 
-# ---------------------------------------------------------------- secret masking (all formats)
+# ---------------------------------------------------------------- legacy mask option (all formats)
 
 _SECRET = "AKIAIOSFODNN7EXAMPLE"
 
@@ -120,20 +121,64 @@ def _secret_report():
     )])
 
 
-def test_json_reporter_masks_secret_in_snippet():
+# Raw-value retention (user decision 2026-11-20, PROGRESS.md checkpoint 38; CONFIG_REFERENCE
+# "Masking has been removed"; kept by the 2026-11-29 program, 00_WORKPLAN section 2 / OUT-01):
+# the legacy mask option is accepted but changes no byte, every report format keeps the original
+# value in extracted_value, evidence.snippet and metadata, and the ignored option is reported.
+
+
+def _with_legacy_mask_option(reporter_type):
+    """Construct with ``mask_secrets=True``; return the reporter and the warnings it emitted."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        reporter = reporter_type(mask_secrets=True)
+    return reporter, [str(item.message) for item in caught]
+
+
+def _assert_ignored_option_reported(reporter_type, emitted):
+    from bundleInspector.core.report_finalizer import legacy_masking_warning
+
+    expected = legacy_masking_warning((f"{reporter_type.__name__}(mask_secrets=True)",))
+    assert [message for message in emitted if message.startswith("Legacy masking")] == [expected]
+
+
+def test_json_reporter_legacy_mask_option_keeps_original_values():
     from bundleInspector.reporter.json_reporter import JSONReporter
-    out = JSONReporter(mask_secrets=True).generate(_secret_report())
-    assert _SECRET not in out  # not in extracted_value NOR evidence.snippet NOR metadata
+    report = _secret_report()
+    reporter, emitted = _with_legacy_mask_option(JSONReporter)
+    out = reporter.generate(report)
+    assert reporter.mask_secrets is False
+    assert out == JSONReporter(mask_secrets=False).generate(report)
+    finding = json.loads(out)["findings"][0]
+    assert finding["extracted_value"] == _SECRET
+    assert finding["evidence"]["snippet"] == f'const k="{_SECRET}";'
+    assert finding["metadata"]["original_snippet"] == f'const k="{_SECRET}";'
+    _assert_ignored_option_reported(JSONReporter, emitted)
 
 
-def test_dashboard_reporter_masks_secret():
+def test_dashboard_reporter_legacy_mask_option_keeps_original_values():
     from bundleInspector.reporter.dashboard_reporter import DashboardReporter
-    assert _SECRET not in DashboardReporter(mask_secrets=True).generate(_secret_report())
+    report = _secret_report()
+    reporter, emitted = _with_legacy_mask_option(DashboardReporter)
+    html = reporter.generate(report)
+    assert reporter.mask_secrets is False
+    assert html == DashboardReporter(mask_secrets=False).generate(report)
+    island = html.split('<script id="bundleInspector-report-data" type="application/json">', 1)[1]
+    data = json.loads(island.split("</script>", 1)[0])
+    assert data["findings"][0]["extracted_value"] == _SECRET
+    assert data["findings"][0]["evidence"]["snippet"] == f'const k="{_SECRET}";'
+    _assert_ignored_option_reported(DashboardReporter, emitted)
 
 
-def test_sarif_reporter_masks_secret():
+def test_sarif_reporter_legacy_mask_option_keeps_original_values():
     from bundleInspector.reporter.sarif_reporter import SARIFReporter
-    assert _SECRET not in SARIFReporter(mask_secrets=True).generate(_secret_report())
+    report = _secret_report()
+    reporter, emitted = _with_legacy_mask_option(SARIFReporter)
+    out = reporter.generate(report)
+    assert reporter.mask_secrets is False
+    assert out == SARIFReporter(mask_secrets=False).generate(report)
+    assert _SECRET in out
+    _assert_ignored_option_reported(SARIFReporter, emitted)
 
 
 # ---------------------------------------------------------------- HTML XSS escaping

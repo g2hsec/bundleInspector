@@ -297,7 +297,7 @@ def _dl(url: str):
     f = Finding(
         rule_id="endpoint-detector",
         category=Category.ENDPOINT,
-        value_type="api_path",
+        value_type="api_endpoint",
         severity=Severity.INFO,
         confidence=Confidence.HIGH,
         title="e",
@@ -312,8 +312,8 @@ def _dl(url: str):
 def test_dqh05_mutation_endpoint_not_download_fp():
     assert _dl("/document/update?docId=1") is None
     assert _dl("/document/delete?docId=1") is None
-    assert _dl("/getFile.do?docId=1") == "confirmed"
-    assert _dl("/cmm/fms/FileDown.do?atchFileId=1") == "confirmed"
+    assert _dl("/getFile.do?docId=1") == "strong_signal"
+    assert _dl("/cmm/fms/FileDown.do?atchFileId=1") == "strong_signal"
 
 
 def test_dqh05_download_target_log_vs_fused_history():
@@ -675,7 +675,7 @@ def test_dqh05_r4_bled_mechanism_not_trusted_on_mutation_endpoint():
         return Finding(
             rule_id="endpoint-detector",
             category=Category.ENDPOINT,
-            value_type="api_path",
+            value_type="api_endpoint",
             severity=Severity.INFO,
             confidence=Confidence.HIGH,
             title="e",
@@ -693,7 +693,7 @@ def test_dqh05_r4_bled_mechanism_not_trusted_on_mutation_endpoint():
     assert classify_download_surface(mk("/user/updateProfile?userId=5")) is None
     # a strong download keyword/param still confirms even with an action word present
     r = classify_download_surface(mk("/cmm/fms/FileDown.do?atchFileId=1"))
-    assert r is not None and r["certainty"] == "confirmed"
+    assert r is not None and r["certainty"] == "strong_signal"
 
 
 def test_dqd02_r3_ext_word_tie_is_upload():

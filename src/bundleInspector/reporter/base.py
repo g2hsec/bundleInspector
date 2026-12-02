@@ -6,20 +6,17 @@ from __future__ import annotations
 
 import hashlib
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import ExitStack
 from pathlib import Path
 
-from bundleInspector.storage.atomic import atomic_publish_text
+from bundleInspector.storage.atomic import atomic_publish_text_chunks
 from bundleInspector.storage.identifiers import is_portable_component
 from bundleInspector.storage.models import Report
 
 
 def mask_secret_findings(report: Report, visible_chars: int = 4) -> None:
-    """Redact raw secret values from the WHOLE report IN PLACE so NO report format leaks a secret in
-    clear text. Two passes: (1) mask each SECRET finding's own value and collect (raw -> masked);
-    (2) sweep EVERY finding of ANY category -- extracted_value, evidence snippet, and metadata tree.
-    A secret literally appears in a co-located NON-secret finding's snippet (e.g. an ENDPOINT
-    `fetch(...Authorization: Bearer <secret>...)`), which a per-SECRET-only pass would leak.
-    Idempotent."""
+    """Legacy API: normalize an isolated projection in place without masking original values."""
     from bundleInspector.reporter.redaction import sanitize_report_copy
 
     sanitized = sanitize_report_copy(
@@ -47,22 +44,7 @@ def mask_secret_findings(report: Report, visible_chars: int = 4) -> None:
 
 
 def _redact_raw_in_tree(obj: object, raw: str, masked: str) -> None:
-    """Recursively replace every occurrence of `raw` with `masked` in all strings inside a
-    metadata dict/list, in place."""
-    if isinstance(obj, dict):
-        for key, val in obj.items():
-            if isinstance(val, str):
-                if raw in val:
-                    obj[key] = val.replace(raw, masked)
-            elif isinstance(val, (dict, list)):
-                _redact_raw_in_tree(val, raw, masked)
-    elif isinstance(obj, list):
-        for i, val in enumerate(obj):
-            if isinstance(val, str):
-                if raw in val:
-                    obj[i] = val.replace(raw, masked)
-            elif isinstance(val, (dict, list)):
-                _redact_raw_in_tree(val, raw, masked)
+    """Legacy API: masking is disabled, so the tree remains unchanged."""
 
 
 class BaseReporter(ABC):
@@ -99,17 +81,25 @@ class BaseReporter(ABC):
         Returns:
             Path to written file
         """
-        content = self.generate(report)
+        chunks = self.iter_generate(report)
 
-        if output_path is None:
-            if is_portable_component(report.id):
-                filename_token = report.id
-            else:
-                filename_token = hashlib.sha256(
-                    report.id.encode("utf-8", "surrogatepass")
-                ).hexdigest()
-            output_path = Path(f"bundleInspector_report_{filename_token}{self.extension}")
+        with ExitStack() as resources:
+            close = getattr(chunks, "close", None)
+            if callable(close):
+                resources.callback(close)
+            if output_path is None:
+                if is_portable_component(report.id):
+                    filename_token = report.id
+                else:
+                    filename_token = hashlib.sha256(
+                        report.id.encode("utf-8", "surrogatepass")
+                    ).hexdigest()
+                output_path = Path(f"bundleInspector_report_{filename_token}{self.extension}")
 
-        atomic_publish_text(output_path, content)
+            atomic_publish_text_chunks(output_path, chunks)
 
         return output_path
+
+    def iter_generate(self, report: Report) -> Iterator[str]:
+        """Compatibility fallback; individual reporters may stream their output."""
+        return iter((self.generate(report),))

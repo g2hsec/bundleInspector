@@ -31,8 +31,10 @@ from bundleInspector.storage.models import Category, EdgeType, Finding, Report
 from bundleInspector.validation.pipeline_metrics import _allow_exact_validation_loopback
 
 _LOOPBACK_HOST = "127.0.0.1"
-_AWS_VENDOR = "AKIA0000000000000001"
-_AWS_FIRST_PARTY = "AKIA0000000000000002"
+# Random-looking synthetic key ids (fragments): a zero fill such as AKIA0000000000000002 is a
+# provider placeholder, which the secret detector demotes and fp_annotate marks as noise (FIX-C2).
+_AWS_VENDOR = "AKIA" + "Q7RZ3MW5KX2TPL6V"
+_AWS_FIRST_PARTY = "AKIA" + "4HXQ7TZPLM2N8RWK"
 _TSX_ENDPOINT = "/api/tsx-modern"
 
 EvidenceMode = Literal["direct", "local", "remote_static", "remote_headless"]
@@ -792,6 +794,21 @@ class _RuntimePage:
         return type("NavigationResponse", (), {"status": 200})()
 
 
+class _FakeCDPSession:
+    """The DevTools session the collector's navigation-hop guard opens on a page."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+        self.handlers: dict[str, Any] = {}
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.sent.append((method, dict(params or {})))
+        return {"targetInfo": {"targetId": "main-frame"}} if method == "Target.getTargetInfo" else {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers[event] = handler
+
+
 class _RuntimeContext:
     def __init__(self, seed_url: str) -> None:
         self.page = _RuntimePage(seed_url)
@@ -799,6 +816,9 @@ class _RuntimeContext:
 
     async def new_page(self) -> _RuntimePage:
         return self.page
+
+    async def new_cdp_session(self, page: Any) -> _FakeCDPSession:
+        return _FakeCDPSession()
 
     async def close(self) -> None:
         self.closed = True

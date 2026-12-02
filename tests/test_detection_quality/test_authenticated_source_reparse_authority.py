@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
@@ -583,7 +584,10 @@ def test_unicode_escaped_identifiers_retain_authenticated_endpoint(source: str) 
     ids=["statement", "initializer", "parenthesized-callee"],
 )
 def test_parenthesisless_new_retains_following_authenticated_endpoint(prefix: str) -> None:
-    source = f'{prefix}fetch(atob("{_ENCODED}"));'
+    # Reparse authority is independent of constructor effects. Acquire the
+    # native functions first so an unresolved Date binding cannot replace the
+    # globals whose identities this parser control relies on.
+    source = f'const send=fetch,nativeAtob=atob;{prefix}send(nativeAtob("{_ENCODED}"));'
     ir, context = _build(source)
 
     analysis = public_static_analysis(ir, context)
@@ -599,6 +603,51 @@ def test_parenthesisless_new_retains_following_authenticated_endpoint(prefix: st
     assert _incomplete_events(context) == []
 
 
+@pytest.mark.parametrize("prefix", ["new Date;", "const value=new Date;", "new (Date);"])
+def test_parenthesisless_unknown_constructor_keeps_decoder_uncertainty(prefix: str) -> None:
+    source = f'{prefix}fetch(atob("{_ENCODED}"));'
+    ir, context = _build(source)
+    analysis = public_static_analysis(ir, context)
+    assert analysis.source_binding_valid is True
+    assert analysis.authority_valid is True
+    assert [
+        (result.extracted_value, result.confidence.value)
+        for result in EndpointDetector().match(ir, context)
+        if result.value_type == "api_endpoint"
+    ] == [("${dynamic}", "low")]
+    assert [event["reason"] for event in _incomplete_events(context)] == [
+        "static_atob_effect_authority_unresolved", "implicit_coercion_unresolved",
+    ]
+
+
+def test_parenthesisless_constructor_runtime_control_keeps_acquired_native_function() -> None:
+    cases = [
+        {"source": source, "replace": replace_constructor, "expected": expected}
+        for prefix in ("new Date;", "const value=new Date;", "new (Date);")
+        for source, replace_constructor, expected in (
+            (f'{prefix}fetch(atob("{_ENCODED}"));', False, _DECODED),
+            (f'{prefix}fetch(atob("{_ENCODED}"));', True, "/runtime"),
+            (
+                f'const send=fetch,nativeAtob=atob;{prefix}send(nativeAtob("{_ENCODED}"));',
+                True, _DECODED,
+            ),
+        )
+    ]
+    driver = r"""
+const vm=require('node:vm'),fs=require('node:fs'),out=[];
+for(const item of JSON.parse(fs.readFileSync(0,'utf8'))){
+ const calls=[],sandbox={fetch:value=>calls.push(value),atob};
+ if(item.replace)sandbox.Date=function(){sandbox.atob=()=>'/runtime'};
+ vm.runInNewContext(item.source,sandbox,{timeout:1000});out.push(calls);
+}process.stdout.write(JSON.stringify(out));
+"""
+    done = subprocess.run(
+        ["node", "-e", driver], input=json.dumps(cases),
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    assert json.loads(done.stdout) == [[case["expected"]] for case in cases]
+
+
 @pytest.mark.parametrize(
     ("source", "projection_count", "sink_value", "taint_value"),
     [
@@ -612,7 +661,9 @@ def test_parenthesisless_new_retains_following_authenticated_endpoint(prefix: st
             "URL/location -> innerhtml=",
         ),
         (
-            "const input: string=location.hash;const view=<a href={input}/>;",
+            # (an href whose start the value controls -- WP-Z Z-7: a bare `location.hash` is a
+            # same-document fragment reference, not a script-injection URL)
+            "const input: string=location.hash.slice(1);const view=<a href={input}/>;",
             1,
             "setAttribute(href)",
             "URL/location -> .setattribute(href)",
@@ -739,14 +790,18 @@ def test_authenticated_reparse_source_byte_cap_is_exact_and_atomic(
         assert any(result.extracted_value == _DECODED for result in endpoints)
         assert _incomplete_events(context) == []
     else:
-        assert analysis.source_binding_valid is False
-        assert endpoints == []
+        # SHARED-01: the parser seal keeps the binding; only the advanced (decoding) facts are
+        # withheld, so the decoded value never surfaces and the cap event preserves coverage.
+        assert analysis.source_binding_valid is True
+        assert analysis.authority_valid is False
+        assert not any(result.extracted_value == _DECODED for result in endpoints)
         _assert_one_raw_free_event(
             context,
             "authenticated_reparse_source_cap",
             _ENCODED,
             _DECODED,
         )
+        assert _incomplete_events(context)[0]["details"]["coverage_preserved"] is True
 
 
 @pytest.mark.parametrize(
@@ -785,18 +840,21 @@ def test_authenticated_reparse_graph_work_cap_is_exact_and_atomic(
     list(DomSinkDetector().match(ir, context))
     list(TaintFlowDetector().match(ir, context))
 
-    assert analysis.source_binding_valid is expect_valid
+    # SHARED-01: the parser seal keeps the binding below the graph-work cap as well.
+    assert analysis.source_binding_valid is True
+    assert analysis.authority_valid is expect_valid
     if expect_valid:
         assert any(result.extracted_value == _DECODED for result in endpoints)
         assert _incomplete_events(context) == []
     else:
-        assert endpoints == []
+        assert not any(result.extracted_value == _DECODED for result in endpoints)
         _assert_one_raw_free_event(
             context,
             "authenticated_reparse_graph_work_cap",
             _ENCODED,
             _DECODED,
         )
+        assert _incomplete_events(context)[0]["details"]["coverage_preserved"] is True
 
 
 def test_authenticated_reparse_failure_is_atomic_and_raw_free(

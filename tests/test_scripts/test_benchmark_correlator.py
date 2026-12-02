@@ -38,6 +38,10 @@ def _promote_to_release(result: dict[str, object]) -> dict[str, object]:
     promoted["runs"] = RELEASE_RUNS
     promoted["warmups"] = RELEASE_WARMUPS
     promoted["timings_ms"] = benchmark_correlator._timing_summary([1.0] * RELEASE_RUNS)
+    # These are fabricated gate fixtures, including the timing samples above.
+    # A previous test's process-wide RSS high-water mark is not their workload.
+    # Real run_benchmark measurements and absolute/relative gates stay intact.
+    promoted["peak_rss_bytes"] = 64 * 1024 * 1024
     return promoted
 
 
@@ -449,6 +453,16 @@ def test_release_gate_rejects_nonpositive_sample_and_memory(
     assert "timing samples must be positive" in failures
     assert "peak_rss_bytes must be positive" in failures
     assert "python_tracemalloc_peak_bytes must be positive" in failures
+
+
+def test_release_gate_still_rejects_real_peak_above_absolute_memory_limit(
+    valid_release_suite: list[dict[str, object]],
+) -> None:
+    result = copy.deepcopy(valid_release_suite[-1])
+    gate = benchmark_correlator.SCENARIO_GATES[500]
+    assert gate.peak_rss_bytes == 1024 * 1024 * 1024
+    result["peak_rss_bytes"] = gate.peak_rss_bytes + 1
+    assert f"peak RSS {gate.peak_rss_bytes + 1} exceeds {gate.peak_rss_bytes} bytes" in evaluate_gates(result)
 
 
 def test_release_gate_binds_requested_run_and_warmup_counts(

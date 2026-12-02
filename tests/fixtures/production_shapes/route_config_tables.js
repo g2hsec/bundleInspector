@@ -1,0 +1,2 @@
+const r=[{path:"/",element:Ie},{path:"/login",element:Le},{path:"/admin",element:Ae,children:[{path:"users",element:Ue},{path:"billing/invoices",element:Be}]},{path:"/internal/debug-tools",element:De},{path:"/settings/security",element:Se}];const router=createBrowserRouter(r);
+const vr=new VueRouter({mode:"history",routes:[{path:"/dashboard",component:Da},{path:"/reports/:reportId",component:Ra,meta:{requiresAuth:!0,roles:["admin"]}}]});

@@ -1,0 +1,11 @@
+var o={NODE_ENV:"production",PUBLIC_URL:"",REACT_APP_API:"https://api.wayne-ent.com",REACT_APP_STRIPE_SK:"sk_live_51Mz3kLQ8hRt7Yb2VxNcP4sDf9GjKw6Ea",REACT_APP_GH_TOKEN:"ghp_R8xvT2mQ9pL4kZ7wY3nB6cF1hJ5sD0aG2eUi",REACT_APP_SLACK_HOOK:"https://hooks.slack.com/services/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",REACT_APP_SENDGRID:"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",REACT_APP_MAPS:"AIzaSyD4xK9mPq2LtW7vB3nZ8cR5yE1hG6jF0sU"};
+const awsCfg={accessKeyId:"AKIA4HXQ7TZPLM2N8RWK",secretAccessKey:"Kq8vR2mX9pL4tZ7wY3nB6cF1hJ5sD0aG2eUiOyTz",region:"us-east-1"};
+const pk="-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA2mKqH4XzP0z8m+8ZQ3vY9nT7rL5kW2jB6cF1hJ5sD0aG2eUi\n-----END RSA PRIVATE KEY-----";
+const jwt="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MjQyIiwicm9sZSI6ImFkbWluIiwiaWF0IjoxNzAwMDAwMDAwfQ.k3J8vQ2mX9pL4tZ7wY3nB6cF1hJ5sD0aG2eUiOyTzXw";
+const mg="key-3ax6xnjp29jd6fds4gc373sgvjxteol0";
+const oa="sk-proj-Xk8vR2mX9pL4tZ7wY3nB6cF1hJ5sD0aG2eUiOyTzQw3eR5tY7uI9oP1aS3dF5gH7jK9";
+var db="postgres://admin:S3cr3tPass99@db.internal.wayne-ent.com:5432/prod";
+var cs={client_id:"wayne-portal",client_secret:"9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc"};
+var tw={accountSid:"AC3f9a2b7c1d4e8f6a0b5c9d2e7f1a3b4c",authToken:"7c2e9f4a1b8d3e6f0a5c2b9d4e7f1a3b"};
+var anth="sk-ant-api03-Kq8vR2mX9pL4tZ7wY3nB6cF1hJ5sD0aG2eUiOyTzQw3eR5tY7uI9oP1aS3dF5gH7jK9lZ2xC4vB6nM8qW0eR2tY4uI6oP8aS0dF2gH4jK6lZ8xC0v-AbCdEfAA";
+var npmt="npm_Kq8vR2mX9pL4tZ7wY3nB6cF1hJ5sD0aG2eUi";

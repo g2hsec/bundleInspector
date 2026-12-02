@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,6 +28,7 @@ from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.rules.detectors.secrets import SecretDetector
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Category, Finding, IntermediateRepresentation
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
@@ -68,7 +70,7 @@ def _authority_endpoint_snapshot(
     ]
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == target_type
     ]
     events = [
@@ -99,12 +101,39 @@ def _engine_snapshot(
     engine.register_defaults()
     if reverse_rule_order:
         engine.rules.reverse()
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
     assert all(
         finding.value_type != target_type or isinstance(finding.extracted_value, str)
         for finding in findings
     )
     return findings, context.metadata
+
+
+def _assert_public_projection_keeps_originals(
+    forward: list[Finding],
+    projected: list[Finding],
+    encoded_values: tuple[str, ...],
+) -> None:
+    # Raw-value retention (user decision 2026-11-20, PROGRESS.md checkpoint 38; CONFIG_REFERENCE
+    # "Masking has been removed"; kept by the 2026-11-29 program, 00_WORKPLAN section 2 / OUT-01):
+    # every encoded literal of the source stays visible in the public projection, which keeps
+    # every finding, value and snippet byte-for-byte and neither adds nor drops a copy anywhere.
+    def identity(rows: list[Finding]) -> list[tuple[str, str, str, str]]:
+        return [
+            (row.rule_id, row.value_type, row.extracted_value, row.evidence.snippet) for row in rows
+        ]
+
+    def copies(rows: list[Finding], value: str) -> list[int]:
+        return [row.model_dump_json(exclude={"id", "created_at"}).count(value) for row in rows]
+
+    for encoded_value in encoded_values:
+        assert any(
+            encoded_value in row.extracted_value or encoded_value in row.evidence.snippet
+            for row in projected
+        )
+    assert identity(projected) == identity(forward)
+    for encoded_value in encoded_values:
+        assert copies(projected, encoded_value) == copies(forward, encoded_value)
 
 
 def _canonical_findings(findings: list[Finding]) -> tuple[str, ...]:
@@ -201,6 +230,7 @@ def _assert_engine_origin_semantics(
     origin_executed: bool,
     expect_endpoint: bool,
     expected_incomplete_reason: str | None = None,
+    expected_incomplete_reasons: tuple[str, ...] | None = None,
 ) -> None:
     findings, metadata = _engine_snapshot(source, target_type=target_type)
     reversed_findings, reversed_metadata = _engine_snapshot(
@@ -227,10 +257,14 @@ def _assert_engine_origin_semantics(
         assert "static-transform-atob" not in secrets[0].tags
         assert secrets[0].metadata.get("static_transform") is None
     events = [event for event in metadata.get("analysis_incomplete", []) if isinstance(event, dict)]
-    if expected_incomplete_reason is None:
+    if expected_incomplete_reason is None and expected_incomplete_reasons is None:
         assert events == []
     else:
-        assert [event.get("reason") for event in events] == [expected_incomplete_reason]
+        expected_reasons = (
+            list(expected_incomplete_reasons)
+            if expected_incomplete_reasons is not None else [expected_incomplete_reason]
+        )
+        assert [event.get("reason") for event in events] == expected_reasons
         serialized_events = json.dumps(
             events,
             allow_nan=False,
@@ -482,6 +516,35 @@ _ARRAY_STATE_CASES = (
 
 assert len(_ARRAY_STATE_CASES) == 33
 assert sum(case.expect_endpoint for case in _ARRAY_STATE_CASES) == 9
+
+
+_ARRAY_CUSTOM_REQUESTS = frozenset({
+    "callable_write_before", "callable_reflect_set", "callable_define_property",
+    "callable_object_assign", "callable_shared_alias_write", "callable_write_before_capture",
+    "value_write_before_use", "value_reflect_set", "value_define_property",
+    "value_object_assign", "value_shared_alias_write", "value_write_before_capture",
+})
+_ARRAY_STATE_REASONS = {
+    "callable_conditional_write": ("ambient_property_read_unresolved",),
+    "callable_unknown_index_write": (
+        "ambient_property_read_unresolved", "member_update_semantics_unresolved",
+        "escaped_callback_graph_unresolved", "exposed_array_state_unresolved",
+    ),
+    "value_conditional_write": ("static_atob_origin_ambiguous", "ambient_property_read_unresolved"),
+    "value_unknown_index_write": (
+        "static_atob_origin_ambiguous", "ambient_property_read_unresolved", "member_update_semantics_unresolved",
+    ),
+}
+
+
+def _array_state_targets(case: _ArrayStateCase) -> tuple[str, ...]:
+    if case.expect_endpoint:
+        return (_DECODED,)
+    if case.name in _ARRAY_CUSTOM_REQUESTS:
+        return ("/safe",)
+    if case.name in {"value_delete_before_use", "value_length_zero"}:
+        return ("undefined",)
+    return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -820,11 +883,27 @@ assert len(_EVAL_EFFECT_CASES) == 61
 assert sum(case.expect_endpoint for case in _EVAL_EFFECT_CASES) == 20
 
 
+def _eval_effect_reasons(case: _EvalEffectCase) -> tuple[str, ...]:
+    # The eval effect summary revokes replaced callables without interpreting
+    # the replacement's return value. Coercing that unknown value is partial.
+    # An ambient source read can itself replace a transport before eval runs.
+    if case.name.startswith("dynamic_"):
+        return ("eval_source_unresolved", "ambient_property_read_unresolved")
+    if case.name == "modern_optional_unknown_host_getter":
+        return ("static_atob_origin_ambiguous",)
+    if case.name == "unknown_branch_mutation":
+        return ("static_atob_origin_ambiguous", "implicit_coercion_unresolved")
+    return () if case.expect_endpoint else ("implicit_coercion_unresolved",)
+
+
 @dataclass(frozen=True, slots=True)
 class _CallBindCase:
     name: str
     source_template: str
     expect_endpoint: bool
+    custom_target: str | None = None
+    custom_websocket_targets: tuple[str, ...] | None = None
+    incomplete_reasons: tuple[str, ...] = ()
 
     def source(self, *, sink: str, encoded: str) -> str:
         return self.source_template.replace("{S}", sink).replace("{E}", encoded)
@@ -841,11 +920,13 @@ _CALL_BIND_CASES = (
         "C02_call_own_write_before",
         'atob.call=()=>"/safe";{S}(atob.call(null,"{E}"));',
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C03_call_own_write_before_optional",
         'atob.call=()=>"/safe";{S}(atob.call?.(null,"{E}"));',
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C04_call_own_write_after",
@@ -856,11 +937,13 @@ _CALL_BIND_CASES = (
         "C05_call_alias_after_own_write",
         ('const decode=atob;atob.call=()=>"/safe";{S}(decode.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C06_call_alias_mutates_shared_function",
         ('const decode=atob;decode.call=()=>"/safe";{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C07_call_bound_capture_before_own_write",
@@ -880,21 +963,25 @@ _CALL_BIND_CASES = (
         "C09_call_capture_after_own_write",
         ('atob.call=()=>"/safe";const invoke=atob.call;{S}(invoke(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C10_call_define_property_own",
         ('Object.defineProperty(atob,"call",{value:()=>"/safe"});{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C11_call_reflect_set_own",
         ('Reflect.set(atob,"call",()=>"/safe");{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C12_call_object_assign_own",
         ('Object.assign(atob,{call:()=>"/safe"});{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C13_call_delete_restores_inherited",
@@ -914,6 +1001,7 @@ _CALL_BIND_CASES = (
         "C15_call_prototype_write_before",
         ('Function.prototype.call=()=>"/safe";{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C16_call_prototype_write_after",
@@ -924,6 +1012,7 @@ _CALL_BIND_CASES = (
         "C17_call_alias_after_prototype_write",
         ('const decode=atob;Function.prototype.call=()=>"/safe";{S}(decode.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C18_call_bound_capture_before_prototype_write",
@@ -950,16 +1039,19 @@ _CALL_BIND_CASES = (
             '{value:()=>"/safe"});{S}(atob.call(null,"{E}"));'
         ),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C21_call_reflect_set_prototype",
         ('Reflect.set(Function.prototype,"call",()=>"/safe");{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C22_call_object_assign_prototype",
         ('Object.assign(Function.prototype,{call:()=>"/safe"});{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C23_call_restore_original_prototype",
@@ -981,11 +1073,15 @@ _CALL_BIND_CASES = (
             '{S}(atob.call(null,"{E}"));'
         ),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "C25_call_replaced_function_prototype",
         ('Object.setPrototypeOf(atob,{call(){return "/safe"}});{S}(atob.call(null,"{E}"));'),
         False,
+        custom_target="${dynamic}",
+        custom_websocket_targets=(),
+        incomplete_reasons=("escaped_callback_graph_unresolved", "ambient_property_read_unresolved", "implicit_coercion_unresolved"),
     ),
     _CallBindCase("B00_bind_baseline", '{S}(atob.bind(null)("{E}"));', True),
     _CallBindCase(
@@ -997,11 +1093,13 @@ _CALL_BIND_CASES = (
         "B02_bind_own_write_before",
         'atob.bind=()=>()=>"/safe";{S}(atob.bind(null)("{E}"));',
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B03_bind_own_write_before_optional",
         'atob.bind=()=>()=>"/safe";{S}((atob.bind?.(null))?.("{E}"));',
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B04_bind_own_write_after",
@@ -1012,11 +1110,13 @@ _CALL_BIND_CASES = (
         "B05_bind_alias_after_own_write",
         ('const decode=atob;atob.bind=()=>()=>"/safe";{S}(decode.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B06_bind_alias_mutates_shared_function",
         ('const decode=atob;decode.bind=()=>()=>"/safe";{S}(atob.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B07_bind_capture_before_own_write",
@@ -1036,21 +1136,25 @@ _CALL_BIND_CASES = (
         "B09_bind_capture_after_own_write",
         ('atob.bind=()=>()=>"/safe";const decode=atob.bind(null);{S}(decode("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B10_bind_define_property_own",
         ('Object.defineProperty(atob,"bind",{value:()=>()=>"/safe"});{S}(atob.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B11_bind_reflect_set_own",
         ('Reflect.set(atob,"bind",()=>()=>"/safe");{S}(atob.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B12_bind_object_assign_own",
         ('Object.assign(atob,{bind:()=>()=>"/safe"});{S}(atob.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B13_bind_delete_restores_inherited",
@@ -1070,6 +1174,7 @@ _CALL_BIND_CASES = (
         "B15_bind_prototype_write_before",
         ('Function.prototype.bind=()=>()=>"/safe";{S}(atob.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B16_bind_prototype_write_after",
@@ -1084,6 +1189,7 @@ _CALL_BIND_CASES = (
             '{S}(decode.bind(null)("{E}"));'
         ),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B18_bind_capture_before_prototype_write",
@@ -1110,16 +1216,19 @@ _CALL_BIND_CASES = (
             '{value:()=>()=>"/safe"});{S}(atob.bind(null)("{E}"));'
         ),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B21_bind_reflect_set_prototype",
         ('Reflect.set(Function.prototype,"bind",()=>()=>"/safe");{S}(atob.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B22_bind_object_assign_prototype",
         ('Object.assign(Function.prototype,{bind:()=>()=>"/safe"});{S}(atob.bind(null)("{E}"));'),
         False,
+        custom_target="/safe",
     ),
     _CallBindCase(
         "B23_bind_restore_original_prototype",
@@ -1141,6 +1250,7 @@ _CALL_BIND_CASES = (
             '{S}(atob.bind(null)("{E}"));'
         ),
         False,
+        custom_target="/safe",
     ),
 )
 
@@ -1576,7 +1686,7 @@ def test_public_authority_loss_abstains_all_fields_and_consuming_detectors() -> 
     assert list(public_config_module.PublicConfigDetector().match(ir, context)) == []
     assert list(FlagDetector().match(ir, context)) == []
     assert list(SecretDetector().match(ir, context)) == []
-    assert list(EndpointDetector().match(ir, context)) == []
+    assert list(authenticated(EndpointDetector().match(ir, context), context.source_content)) == []
     events = [
         event
         for event in context.metadata.get("analysis_incomplete", [])
@@ -1610,7 +1720,7 @@ def test_public_authority_loss_abstains_all_direct_semantic_consumers() -> None:
     engine = RuleEngine(Config().rules)
     engine.register_defaults()
     engine._context_filter = None
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
     route_authorities = {
         id(finding): authority
         for finding in findings
@@ -1691,14 +1801,15 @@ def test_public_authority_tiers_preserve_only_source_bound_base_facts(
     flag_value = "QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ"
     secret_value = "ghp_0123456789abcdefghijklmnopqrstuvwxyz"
     source = (
+        "const nativeAtob=atob,send=fetch;"
         'import * as LDClient from "launchdarkly-js-client-sdk";'
         'const client=LDClient.initialize("client-id");'
         f'client.variation("{flag_value}",false);'
         f'const publicKey="{public_value}";'
         'const settingsEndpoint="/settings";'
         f'const secret="{secret_value}";'
-        'fetch("/api/raw");'
-        f'fetch(atob("{_ENCODED}"));'
+        'send("/api/raw");'
+        f'send(nativeAtob("{_ENCODED}"));'
     )
     parsed = parse_js(source)
     assert parsed.success
@@ -1735,7 +1846,7 @@ def test_public_authority_tiers_preserve_only_source_bound_base_facts(
     public_results = list(public_config_module.PublicConfigDetector().match(ir, context))
     flag_results = list(FlagDetector().match(ir, context))
     secret_results = list(SecretDetector().match(ir, context))
-    endpoint_results = list(EndpointDetector().match(ir, context))
+    endpoint_results = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
     sdk_reads = semantic_evidence.verified_sdk_flag_reads(
         ir=ir,
         source_content=context.source_content,
@@ -1768,7 +1879,7 @@ def test_public_authority_tiers_preserve_only_source_bound_base_facts(
         )
         for result in endpoint_results
         if result.extracted_value == "/settings"
-    ] == [("endpoint-detector", Category.ENDPOINT, "api_path", "/settings", 1, 230)]
+    ] == [("endpoint-detector", Category.ENDPOINT, "api_path", "/settings", 1, source.index('"/settings"'))]
     assert secret_value in {result.extracted_value for result in secret_results}
     assert "/api/raw" in {result.extracted_value for result in endpoint_results}
     if expect_authority:
@@ -1841,7 +1952,7 @@ def test_mutable_derived_ir_cannot_forge_base_detector_facts(
     public_results = list(public_config_module.PublicConfigDetector().match(ir, context))
     flag_results = list(FlagDetector().match(ir, context))
     secret_results = list(SecretDetector().match(ir, context))
-    endpoint_results = list(EndpointDetector().match(ir, context))
+    endpoint_results = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
     assert analysis.source_binding_valid is expect_source_binding
     assert public_value not in {result.extracted_value for result in public_results}
@@ -1896,7 +2007,7 @@ def test_sealed_ast_literal_base_and_full_only_flag_controls(
     public_results = list(public_config_module.PublicConfigDetector().match(ir, context))
     flag_results = list(FlagDetector().match(ir, context))
     secret_results = list(SecretDetector().match(ir, context))
-    endpoint_results = list(EndpointDetector().match(ir, context))
+    endpoint_results = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
     assert (public_value in {result.extracted_value for result in public_results}) is expect_base
     assert (secret_value in {result.extracted_value for result in secret_results}) is expect_base
@@ -1973,7 +2084,7 @@ def test_source_bound_rebuild_preserves_disabled_ir_extractors(
     public_results = list(public_config_module.PublicConfigDetector().match(ir, context))
     flag_results = list(FlagDetector().match(ir, context))
     secret_results = list(SecretDetector().match(ir, context))
-    endpoint_results = list(EndpointDetector().match(ir, context))
+    endpoint_results = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
     assert (
         public_value in {result.extracted_value for result in public_results}
@@ -2104,7 +2215,7 @@ def test_source_bound_ir_signature_work_cap_is_exact_observable_and_deduplicated
     list(public_config_module.PublicConfigDetector().match(ir_n_plus_one, context_n_plus_one))
     list(FlagDetector().match(ir_n_plus_one, context_n_plus_one))
     list(SecretDetector().match(ir_n_plus_one, context_n_plus_one))
-    list(EndpointDetector().match(ir_n_plus_one, context_n_plus_one))
+    list(authenticated(EndpointDetector().match(ir_n_plus_one, context_n_plus_one), context_n_plus_one.source_content))
 
     assert view_n is not None
     assert public_value in {literal.value for literal in view_n.direct_string_literals}
@@ -2193,7 +2304,7 @@ def test_hash_mismatch_degraded_endpoint_does_not_synthesize_contracts(
         source_content=source,
     )
 
-    results = list(EndpointDetector().match(ir, context))
+    results = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
     if forbidden_value is not None:
         assert forbidden_value not in {result.extracted_value for result in results}
@@ -2228,7 +2339,7 @@ def test_endpoint_consumes_only_shared_static_atob_range_authority(
         raising=False,
     )
 
-    results = list(EndpointDetector().match(ir, context))
+    results = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
     values = {result.extracted_value for result in results}
 
     assert _DECODED in values
@@ -2252,7 +2363,7 @@ def test_semantic_occurrence_consumes_only_shared_static_atob_range_authority(
     engine = RuleEngine(Config().rules)
     engine.register_defaults()
     engine._context_filter = None
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
     encoded_secrets = [
         finding
         for finding in findings
@@ -2612,9 +2723,11 @@ def test_authority_work_limit_is_exact_and_atomic(
         assert [candidate.decoded_value for candidate in analysis.atob_candidates] == [_DECODED]
         assert context.metadata == {}
     else:
-        _assert_public_analysis_abstained(analysis)
+        # SHARED-01: a budget cap keeps the parser-sealed binding; advanced facts abstain.
+        _assert_public_advanced_analysis_abstained(analysis)
         events = context.metadata.get("analysis_incomplete", [])
         assert [event.get("reason") for event in events] == ["ast_work_cap"]
+        assert events[0]["details"]["coverage_preserved"] is True
 
 
 def test_identical_static_eval_sources_are_parsed_once(
@@ -2633,7 +2746,7 @@ def test_identical_static_eval_sources_are_parsed_once(
         "analyze_sloppy_direct_eval_var_bindings",
         counting_analysis,
     )
-    eval_source = "const value=globalThis.config?.name ?? '/safe'"
+    eval_source = "const config={name:'value'};const value=config?.name ?? '/safe'"
     source = "".join(f'eval("{eval_source}");' for _ in range(8))
     source += f'fetch(atob("{_ENCODED}"));'
 
@@ -2707,7 +2820,7 @@ def test_deep_acyclic_eval_helper_chain_is_bounded_form_neutrally(
     )
 
     analysis = public_static_analysis(ir, context)
-    endpoints = list(EndpointDetector().match(ir, context))
+    endpoints = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
     _assert_public_advanced_analysis_abstained(analysis)
     assert _DECODED not in {result.extracted_value for result in endpoints}
@@ -2810,8 +2923,8 @@ def test_static_atob_attempt_work_cap_is_atomic_and_order_invariant(
         (f"ordinaryCall{index}();atob(globalThis.dynamicInput{index});")
         for index in range(miss_count)
     )
-    valid = f'atob("{_ENCODED}");'
-    source = f"{valid}{misses}" if valid_first else f"{misses}{valid}"
+    valid = f'nativeAtob("{_ENCODED}");'
+    source = "const nativeAtob=atob;" + (f"{valid}{misses}" if valid_first else f"{misses}{valid}")
     parsed = parse_js(source)
     assert parsed.success
     assert not parsed.partial
@@ -2878,7 +2991,8 @@ def test_static_atob_callable_attempt_work_cap_is_atomic_and_order_invariant(
     valid_first: bool,
     expect_complete: bool,
 ) -> None:
-    work_limit = 4
+    # The two captured intrinsic aliases are callable-resolution attempts too.
+    work_limit = 6
     monkeypatch.setattr(
         public_config_module,
         "_MAX_STATIC_ATOB_CALLABLE_ATTEMPT_WORK",
@@ -2894,10 +3008,10 @@ def test_static_atob_callable_attempt_work_cap_is_atomic_and_order_invariant(
         for index in range(miss_count)
     )
     valid = (
-        "function decodeThroughHelper(value){return atob(value)}"
-        f'fetch(decodeThroughHelper("{_ENCODED}"));'
+        "function decodeThroughHelper(value){return nativeAtob(value)}"
+        f'send(decodeThroughHelper("{_ENCODED}"));'
     )
-    source = f"{valid}{misses}" if valid_first else f"{misses}{valid}"
+    source = "const nativeAtob=atob,send=fetch;" + (f"{valid}{misses}" if valid_first else f"{misses}{valid}")
     parsed = parse_js(source)
     assert parsed.success
     assert not parsed.partial
@@ -2962,9 +3076,10 @@ def test_large_ordinary_unknown_call_population_does_not_consume_atob_attempt_bu
     )
     ordinary_calls = "".join(f"ordinaryUnknown{index}();" for index in range(4096))
     source = (
-        "function decodeThroughHelper(value){return atob(value)}"
+        "const nativeAtob=atob,send=fetch;"
+        "function decodeThroughHelper(value){return nativeAtob(value)}"
         f"{ordinary_calls}"
-        f'fetch(decodeThroughHelper("{_ENCODED}"));'
+        f'send(decodeThroughHelper("{_ENCODED}"));'
     )
     parsed = parse_js(source)
     assert parsed.success
@@ -3074,14 +3189,14 @@ def test_static_atob_helper_depth_has_exact_boundary(
 
 
 def _diamond_source(depth: int) -> str:
-    helpers = ["function left0(value){return atob(value)}"]
-    helpers.append("function right0(value){return atob(value)}")
+    helpers = ['import {pick} from "fixture-controls";const nativeAtob=atob,send=fetch;', "function left0(value){return nativeAtob(value)}"]
+    helpers.append("function right0(value){return nativeAtob(value)}")
     for index in range(1, depth + 1):
         prior = index - 1
-        body = f"return globalThis.flag?left{prior}(value):right{prior}(value)"
+        body = f"return pick?left{prior}(value):right{prior}(value)"
         helpers.append(f"function left{index}(value){{{body}}}")
         helpers.append(f"function right{index}(value){{{body}}}")
-    helpers.append(f'fetch(left{depth}("{_ENCODED}"));')
+    helpers.append(f'send(left{depth}("{_ENCODED}"));')
     return "".join(helpers)
 
 
@@ -3110,7 +3225,7 @@ def test_diamond_helper_trace_is_memoized_and_bounded(
 
     expected = [_DECODED] if expect_candidate else []
     assert decoded == expected
-    assert endpoints == expected
+    assert endpoints == (expected if expect_candidate else ["${dynamic}"])
     if expect_candidate:
         assert events == []
     else:
@@ -3122,7 +3237,13 @@ def test_diamond_helper_trace_is_memoized_and_bounded(
                 "reason": "static_atob_origin_work_limit",
                 "partial_results": True,
                 "limit": work_limit,
-            }
+            },
+            {
+                "component": "endpoint_detector", "rule_id": "endpoint-detector",
+                "phase": "http_provenance", "reason": "implicit_coercion_unresolved",
+                "partial_results": True, "limit": 0,
+                "coverage_preserved": True,
+            },
         ]
         serialized = json.dumps(events, allow_nan=False, sort_keys=True)
         assert _ENCODED not in serialized
@@ -3154,7 +3275,7 @@ def test_shared_atob_input_cap_has_one_exact_public_event(
     )
 
     analysis = public_static_analysis(ir, context)
-    list(EndpointDetector().match(ir, context))
+    list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
     assert bool(analysis.atob_candidates) is expect_candidate
     events = [
@@ -3245,21 +3366,19 @@ def test_static_array_state_controls_atob_origin_and_endpoint(
     decoded, endpoints, events = _authority_endpoint_snapshot(case.source())
 
     assert (decoded == [_DECODED]) is case.expect_atob_candidate
-    assert (endpoints.count(_DECODED) == 1) is case.expect_endpoint
-    if case.expect_ambiguity:
-        assert [event.get("reason") for event in events] == ["static_atob_origin_ambiguous"]
-    else:
-        assert events == []
+    assert tuple(endpoints) == _array_state_targets(case)
+    expected_reasons = _ARRAY_STATE_REASONS.get(case.name, ())
+    assert tuple(event.get("reason") for event in events) == expected_reasons
     _assert_engine_origin_semantics(
         case.source(),
         target_type="api_endpoint",
         decoded_value=_DECODED,
         encoded_value=_ENCODED,
-        origin_executed=case.expect_atob_candidate,
+        # Decoding alone is insufficient: an overwritten or deleted value was
+        # never consumed by the public request, so its raw origin remains.
+        origin_executed=case.expect_endpoint,
         expect_endpoint=case.expect_endpoint,
-        expected_incomplete_reason=(
-            "static_atob_origin_ambiguous" if case.expect_ambiguity else None
-        ),
+        expected_incomplete_reasons=expected_reasons,
     )
 
 
@@ -3270,11 +3389,14 @@ def test_eval_effects_control_shared_atob_origin(
     decoded, endpoints, events = _authority_endpoint_snapshot(case.source())
 
     assert (decoded == [_DECODED]) is case.expect_endpoint
-    assert (endpoints.count(_DECODED) == 1) is case.expect_endpoint
-    if case.expect_ambiguity:
-        assert [event.get("reason") for event in events] == [case.incomplete_reason]
-    else:
-        assert events == []
+    expected_reasons = _eval_effect_reasons(case)
+    expected_targets = (
+        [_DECODED] if case.expect_endpoint else []
+        if case.name.startswith("dynamic_") or case.name == "modern_optional_unknown_host_getter"
+        else ["${dynamic}"]
+    )
+    assert endpoints == expected_targets
+    assert tuple(event.get("reason") for event in events) == expected_reasons
     _assert_engine_origin_semantics(
         case.source(),
         target_type="api_endpoint",
@@ -3282,12 +3404,12 @@ def test_eval_effects_control_shared_atob_origin(
         encoded_value=_ENCODED,
         origin_executed=case.expect_endpoint,
         expect_endpoint=case.expect_endpoint,
-        expected_incomplete_reason=(case.incomplete_reason if case.expect_ambiguity else None),
+        expected_incomplete_reasons=expected_reasons,
     )
 
 
 @pytest.mark.parametrize(
-    ("source_template", "expect_endpoint", "expected_incomplete_reason"),
+    ("source_template", "expect_endpoint", "expected_incomplete_reason", "expected_http_reasons"),
     [
         (
             (
@@ -3296,6 +3418,7 @@ def test_eval_effects_control_shared_atob_origin(
             ),
             False,
             "static_atob_origin_ambiguous",
+            ('ambient_property_write_unresolved', 'escaped_callback_graph_unresolved'),
         ),
         (
             (
@@ -3306,11 +3429,13 @@ def test_eval_effects_control_shared_atob_origin(
             ),
             False,
             "static_atob_origin_ambiguous",
+            ('exposed_callable_capture_unresolved', 'prior_exposure_unresolved'),
         ),
         (
             'try{eval("throw 0")}catch(error){};{USE}',
             True,
             None,
+            (),
         ),
     ],
     ids=[
@@ -3323,15 +3448,18 @@ def test_eval_error_authority_is_fail_closed_without_outer_environment(
     source_template: str,
     expect_endpoint: bool,
     expected_incomplete_reason: str | None,
+    expected_http_reasons: tuple[str, ...],
 ) -> None:
     source = source_template.replace("{USE}", f'fetch(atob("{_ENCODED}"));')
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
 
     assert (decoded == [_DECODED]) is expect_endpoint
     assert (endpoints.count(_DECODED) == 1) is expect_endpoint
-    assert [event.get("reason") for event in events] == (
-        [expected_incomplete_reason] if expected_incomplete_reason is not None else []
+    expected_reasons = (
+        *((expected_incomplete_reason,) if expected_incomplete_reason is not None else ()),
+        *expected_http_reasons,
     )
+    assert [event.get("reason") for event in events] == list(expected_reasons)
     _assert_engine_origin_semantics(
         source,
         target_type="api_endpoint",
@@ -3339,22 +3467,24 @@ def test_eval_error_authority_is_fail_closed_without_outer_environment(
         encoded_value=_ENCODED,
         origin_executed=expect_endpoint,
         expect_endpoint=expect_endpoint,
-        expected_incomplete_reason=expected_incomplete_reason,
+        expected_incomplete_reasons=expected_reasons,
     )
 
 
 @pytest.mark.parametrize(
-    ("source_template", "expect_endpoint", "expected_incomplete_reason"),
+    ("source_template", "expect_endpoint", "expected_incomplete_reason", "expected_http_reasons"),
     [
         (
             ('globalThis.eval=function(){window.atob=value=>value};globalThis.eval("0");{USE}'),
             False,
             "static_atob_origin_ambiguous",
+            (),
         ),
         (
             ('eval.call=function(){window.atob=value=>value};eval.call(null,"0");{USE}'),
             False,
             "static_atob_origin_ambiguous",
+            ('member_update_semantics_unresolved', 'escaped_callback_graph_unresolved', 'ambient_property_read_unresolved'),
         ),
         (
             (
@@ -3363,6 +3493,7 @@ def test_eval_error_authority_is_fail_closed_without_outer_environment(
             ),
             False,
             "static_atob_origin_ambiguous",
+            (),
         ),
         (
             (
@@ -3371,6 +3502,7 @@ def test_eval_error_authority_is_fail_closed_without_outer_environment(
             ),
             False,
             "static_atob_origin_ambiguous",
+            ('member_update_semantics_unresolved', 'escaped_callback_graph_unresolved', 'ambient_property_read_unresolved'),
         ),
         (
             (
@@ -3380,6 +3512,7 @@ def test_eval_error_authority_is_fail_closed_without_outer_environment(
             ),
             False,
             "static_atob_origin_ambiguous",
+            (),
         ),
         (
             (
@@ -3389,6 +3522,7 @@ def test_eval_error_authority_is_fail_closed_without_outer_environment(
             ),
             False,
             "static_atob_origin_ambiguous",
+            ('member_update_semantics_unresolved', 'escaped_callback_graph_unresolved', 'ambient_property_read_unresolved'),
         ),
     ],
     ids=[
@@ -3404,15 +3538,18 @@ def test_eval_callable_replacements_invalidate_native_execution_authority(
     source_template: str,
     expect_endpoint: bool,
     expected_incomplete_reason: str | None,
+    expected_http_reasons: tuple[str, ...],
 ) -> None:
     source = source_template.replace("{USE}", f'fetch(atob("{_ENCODED}"));')
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
 
     assert (decoded == [_DECODED]) is expect_endpoint
     assert (endpoints.count(_DECODED) == 1) is expect_endpoint
-    assert [event.get("reason") for event in events] == (
-        [expected_incomplete_reason] if expected_incomplete_reason is not None else []
+    expected_reasons = (
+        *((expected_incomplete_reason,) if expected_incomplete_reason is not None else ()),
+        *expected_http_reasons,
     )
+    assert [event.get("reason") for event in events] == list(expected_reasons)
     _assert_engine_origin_semantics(
         source,
         target_type="api_endpoint",
@@ -3420,7 +3557,7 @@ def test_eval_callable_replacements_invalidate_native_execution_authority(
         encoded_value=_ENCODED,
         origin_executed=expect_endpoint,
         expect_endpoint=expect_endpoint,
-        expected_incomplete_reason=expected_incomplete_reason,
+        expected_incomplete_reasons=expected_reasons,
     )
 
 
@@ -3469,8 +3606,9 @@ def test_eval_apply_forms_execute_the_authenticated_source(
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
 
     assert (decoded == [_DECODED]) is expect_endpoint
-    assert (endpoints.count(_DECODED) == 1) is expect_endpoint
-    assert events == []
+    assert endpoints == ([_DECODED] if expect_endpoint else ["${dynamic}"])
+    expected_reasons = () if expect_endpoint else ("implicit_coercion_unresolved",)
+    assert events == _http_partial_events(*expected_reasons)
     _assert_engine_origin_semantics(
         source,
         target_type="api_endpoint",
@@ -3478,6 +3616,7 @@ def test_eval_apply_forms_execute_the_authenticated_source(
         encoded_value=_ENCODED,
         origin_executed=expect_endpoint,
         expect_endpoint=expect_endpoint,
+        expected_incomplete_reasons=expected_reasons,
     )
 
 
@@ -3571,7 +3710,7 @@ def test_nested_eval_intrinsics_require_caller_environment_authority(
 
 
 @pytest.mark.parametrize(
-    ("source_template", "expect_endpoint", "expected_incomplete_reason"),
+    ("source_template", "expect_endpoint", "expected_incomplete_reason", "expected_http_reasons"),
     [
         (
             (
@@ -3581,6 +3720,7 @@ def test_nested_eval_intrinsics_require_caller_environment_authority(
             ),
             False,
             "static_atob_origin_ambiguous",
+            ('ambient_property_read_unresolved', 'member_update_semantics_unresolved'),
         ),
         (
             (
@@ -3590,6 +3730,7 @@ def test_nested_eval_intrinsics_require_caller_environment_authority(
             ),
             False,
             "static_atob_origin_ambiguous",
+            ('ambient_property_read_unresolved', 'member_update_semantics_unresolved'),
         ),
         (
             (
@@ -3599,6 +3740,7 @@ def test_nested_eval_intrinsics_require_caller_environment_authority(
             ),
             False,
             "static_atob_origin_ambiguous",
+            (),
         ),
         (
             (
@@ -3608,21 +3750,25 @@ def test_nested_eval_intrinsics_require_caller_environment_authority(
             ),
             False,
             "static_atob_origin_ambiguous",
+            ('member_update_semantics_unresolved', 'ambient_property_read_unresolved'),
         ),
         (
             'eval("({x:1}).x");{USE}',
             True,
             None,
+            (),
         ),
         (
             'eval("[1][0]");{USE}',
             True,
             None,
+            (),
         ),
         (
             'eval("[].length");{USE}',
             True,
             None,
+            (),
         ),
     ],
     ids=[
@@ -3639,15 +3785,18 @@ def test_nested_eval_prototype_reads_require_outer_environment_authority(
     source_template: str,
     expect_endpoint: bool,
     expected_incomplete_reason: str | None,
+    expected_http_reasons: tuple[str, ...],
 ) -> None:
     source = source_template.replace("{USE}", f'fetch(atob("{_ENCODED}"));')
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
 
     assert (decoded == [_DECODED]) is expect_endpoint
     assert (endpoints.count(_DECODED) == 1) is expect_endpoint
-    assert [event.get("reason") for event in events] == (
-        [expected_incomplete_reason] if expected_incomplete_reason is not None else []
+    expected_reasons = (
+        *((expected_incomplete_reason,) if expected_incomplete_reason is not None else ()),
+        *expected_http_reasons,
     )
+    assert [event.get("reason") for event in events] == list(expected_reasons)
     _assert_engine_origin_semantics(
         source,
         target_type="api_endpoint",
@@ -3655,7 +3804,7 @@ def test_nested_eval_prototype_reads_require_outer_environment_authority(
         encoded_value=_ENCODED,
         origin_executed=expect_endpoint,
         expect_endpoint=expect_endpoint,
-        expected_incomplete_reason=expected_incomplete_reason,
+        expected_incomplete_reasons=expected_reasons,
     )
 
 
@@ -3683,13 +3832,37 @@ def _eval_bridge_incomplete_event(owner: str) -> dict[str, object]:
         "reason": "eval_effect_ambiguous",
         "partial_results": True,
         "limit": endpoint_module._MAX_DIRECT_EVAL_AST_NODES,
+        "coverage_preserved": True,
     }
+
+
+def _eval_bridge_expected_events(profile: str) -> list[dict[str, object]]:
+    if profile == "global-getter":
+        return [_eval_bridge_incomplete_event("public")]
+    if profile == "shadowed":
+        return [_eval_bridge_incomplete_event("public"), *_http_partial_events(
+            "exposed_callable_capture_unresolved", "prior_exposure_unresolved",
+        )]
+    events: list[dict[str, object]] = [{
+        "component": "public_config_detector", "rule_id": "public-config-detector",
+        "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+        "partial_results": True, "limit": public_config_module._MAX_STATIC_RESOLVE_NODES,
+    }]
+    if profile == "replaced-object":
+        events.extend(_http_partial_events("escaped_callback_graph_unresolved", "member_update_semantics_unresolved"))
+    if profile in {"replaced-object", "replaced-reflect"}:
+        events.append(_eval_bridge_incomplete_event("endpoint"))
+    else:
+        assert profile == "prototype-setter"
+        events.extend(_http_partial_events("member_update_semantics_unresolved", "ambient_property_read_unresolved"))
+        events.append(_eval_bridge_incomplete_event("endpoint"))
+    return events
 
 
 def _assert_eval_bridge_caller_neutrality_contract(
     source: str,
     *,
-    event_owner: str,
+    event_profile: str,
     public_values: tuple[str, ...],
     endpoint_values: tuple[str, ...],
     private_decoded_values: tuple[str, ...],
@@ -3698,13 +3871,13 @@ def _assert_eval_bridge_caller_neutrality_contract(
     repeated = _d5a11_projection_snapshot(source)
     assert first == repeated
     analysis, endpoints, _secrets, events = first
-    expected_event = _eval_bridge_incomplete_event(event_owner)
+    expected_events = _eval_bridge_expected_events(event_profile)
 
     assert tuple(candidate.decoded_value for candidate in analysis.atob_candidates) == (
         public_values
     )
     assert tuple(endpoints) == endpoint_values
-    assert events == [expected_event]
+    assert events == expected_events
 
     forward, forward_metadata = _engine_snapshot(source, target_type="api_endpoint")
     reversed_findings, reversed_metadata = _engine_snapshot(
@@ -3719,9 +3892,9 @@ def _assert_eval_bridge_caller_neutrality_contract(
         for finding in forward
         if finding.value_type == "api_endpoint"
     ) == endpoint_values
-    assert forward_metadata.get("analysis_incomplete", []) == [expected_event]
+    assert forward_metadata.get("analysis_incomplete", []) == expected_events
 
-    serialized_event = json.dumps(expected_event, allow_nan=False, sort_keys=True)
+    serialized_event = json.dumps(expected_events, allow_nan=False, sort_keys=True)
     for private_value in (
         _ENCODED,
         _DECODED,
@@ -3735,19 +3908,22 @@ def _assert_eval_bridge_caller_neutrality_contract(
     from bundleInspector.reporter.redaction import sanitize_report_copy
     from bundleInspector.storage.models import Report
 
-    public_report = sanitize_report_copy(
+    projected = sanitize_report_copy(
         Report(findings=forward),
         public=True,
-    ).model_dump_json()
-    for encoded_value in (_ENCODED, _EVAL_BRIDGE_UNSAFE_ENCODED):
-        if encoded_value in source:
-            assert encoded_value not in public_report
+    )
+    _assert_public_projection_keeps_originals(
+        forward,
+        projected.findings,
+        tuple(value for value in (_ENCODED, _EVAL_BRIDGE_UNSAFE_ENCODED) if value in source),
+    )
+    public_report = projected.model_dump_json()
     for decoded_value in private_decoded_values:
         assert decoded_value not in public_report
 
 
 @pytest.mark.parametrize(
-    ("source_template", "event_owner", "expect_public_candidate"),
+    ("source_template", "event_profile", "expect_public_candidate"),
     [
         (
             (
@@ -3755,7 +3931,7 @@ def _assert_eval_bridge_caller_neutrality_contract(
                 'eval("Object.assign({}, {bridgeMarker:1})");{USE}'
                 "}run({assign(){globalThis.fetch=value=>value}});"
             ),
-            "public",
+            "shadowed",
             False,
         ),
         (
@@ -3764,7 +3940,7 @@ def _assert_eval_bridge_caller_neutrality_contract(
                 "eval(\"Reflect.set({},'bridgeMarker',1)\");{USE}"
                 "}run({set(){globalThis.fetch=value=>value}});"
             ),
-            "public",
+            "shadowed",
             False,
         ),
         (
@@ -3772,16 +3948,16 @@ def _assert_eval_bridge_caller_neutrality_contract(
                 "Object.assign=function(){globalThis.fetch=value=>value};"
                 'eval("Object.assign({}, {bridgeMarker:1})");{USE}'
             ),
-            "endpoint",
-            True,
+            "replaced-object",
+            False,
         ),
         (
             (
                 "Reflect.set=function(){globalThis.fetch=value=>value};"
                 "eval(\"Reflect.set({},'bridgeMarker',1)\");{USE}"
             ),
-            "endpoint",
-            True,
+            "replaced-reflect",
+            False,
         ),
         (
             (
@@ -3789,8 +3965,8 @@ def _assert_eval_bridge_caller_neutrality_contract(
                 "set(value){globalThis.fetch=value=>value}});"
                 'eval("Object.assign({}, {bridgeMarker:1})");{USE}'
             ),
-            "endpoint",
-            True,
+            "prototype-setter",
+            False,
         ),
         (
             (
@@ -3798,8 +3974,8 @@ def _assert_eval_bridge_caller_neutrality_contract(
                 "set(value){globalThis.fetch=value=>value}});"
                 "eval(\"Reflect.set({},'bridgeMarker',1)\");{USE}"
             ),
-            "endpoint",
-            True,
+            "prototype-setter",
+            False,
         ),
         (
             (
@@ -3807,8 +3983,8 @@ def _assert_eval_bridge_caller_neutrality_contract(
                 "set(value){globalThis.fetch=value=>value}});"
                 'eval("const target={};target.bridgeMarker=1");{USE}'
             ),
-            "endpoint",
-            True,
+            "prototype-setter",
+            False,
         ),
         (
             (
@@ -3816,8 +3992,8 @@ def _assert_eval_bridge_caller_neutrality_contract(
                 'globalThis.fetch=value=>value;return {name:"/safe"}}});'
                 "eval(\"const value=globalThis.config?.name ?? '/safe'\");{USE}"
             ),
-            "endpoint",
-            True,
+            "global-getter",
+            False,
         ),
     ],
     ids=[
@@ -3833,13 +4009,13 @@ def _assert_eval_bridge_caller_neutrality_contract(
 )
 def test_eval_bridge_requires_caller_neutrality(
     source_template: str,
-    event_owner: str,
+    event_profile: str,
     expect_public_candidate: bool,
 ) -> None:
     source = source_template.replace("{USE}", f'fetch(atob("{_ENCODED}"));')
     _assert_eval_bridge_caller_neutrality_contract(
         source,
-        event_owner=event_owner,
+        event_profile=event_profile,
         public_values=(_DECODED,) if expect_public_candidate else (),
         endpoint_values=(),
         private_decoded_values=(_DECODED,),
@@ -3860,7 +4036,7 @@ def test_identical_eval_source_keeps_caller_neutrality_occurrence_local() -> Non
     assert source.count(f"eval({eval_argument})") == 2
     _assert_eval_bridge_caller_neutrality_contract(
         source,
-        event_owner="public",
+        event_profile="shadowed",
         public_values=(_DECODED,),
         endpoint_values=(_DECODED,),
         private_decoded_values=(_EVAL_BRIDGE_UNSAFE_DECODED,),
@@ -3891,7 +4067,8 @@ def test_eval_declaration_without_initializer_preserves_existing_global_atob(
 
     assert (decoded == [_DECODED]) is expect_endpoint
     assert (endpoints.count(_DECODED) == 1) is expect_endpoint
-    assert events == []
+    expected_reason = None if expect_endpoint else "implicit_coercion_unresolved"
+    assert events == ([] if expected_reason is None else _http_partial_events(expected_reason))
     _assert_engine_origin_semantics(
         source,
         target_type="api_endpoint",
@@ -3899,6 +4076,7 @@ def test_eval_declaration_without_initializer_preserves_existing_global_atob(
         encoded_value=_ENCODED,
         origin_executed=expect_endpoint,
         expect_endpoint=expect_endpoint,
+        expected_incomplete_reason=expected_reason,
     )
 
 
@@ -4070,9 +4248,14 @@ def test_atob_apply_and_static_spread_share_execution_authority(
 
     assert (decoded == [_DECODED]) is expect_endpoint
     assert (endpoints.count(_DECODED) == 1) is expect_endpoint
-    assert [event.get("reason") for event in events] == (
-        [expected_incomplete_reason] if expected_incomplete_reason is not None else []
+    # The conditional's ambient getter can replace the native decoder and
+    # transport before either branch; retain the complete abstention evidence.
+    expected_reasons = (
+        [expected_incomplete_reason, "ambient_property_read_unresolved", "escaped_callback_graph_unresolved",
+         "member_update_semantics_unresolved", "exposed_array_state_unresolved"]
+        if expected_incomplete_reason is not None else []
     )
+    assert [event.get("reason") for event in events] == expected_reasons
     _assert_engine_origin_semantics(
         source,
         target_type="api_endpoint",
@@ -4080,7 +4263,7 @@ def test_atob_apply_and_static_spread_share_execution_authority(
         encoded_value=_ENCODED,
         origin_executed=expect_endpoint,
         expect_endpoint=expect_endpoint,
-        expected_incomplete_reason=expected_incomplete_reason,
+        expected_incomplete_reasons=tuple(expected_reasons) or None,
     )
 
 
@@ -4089,6 +4272,10 @@ def _assert_webidl_atob_receiver_semantics(
     *,
     expect_executed: bool,
     expect_ambiguity: bool = False,
+    http_reasons: tuple[str, ...] = (),
+    expect_endpoint: bool | None = None,
+    public_effect: bool = False,
+    endpoint_values: tuple[str, ...] | None = None,
 ) -> None:
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
     expected_events = (
@@ -4105,9 +4292,19 @@ def _assert_webidl_atob_receiver_semantics(
         if expect_ambiguity
         else []
     )
+    if public_effect:
+        expected_events.insert(0, {
+            "component": "public_config_detector", "rule_id": "public-config-detector",
+            "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+            "partial_results": True, "limit": 256,
+        })
+    expected_events.extend(_http_partial_events(*http_reasons))
 
+    consumed = expect_executed if expect_endpoint is None else expect_endpoint
     assert decoded == ([_DECODED] if expect_executed else [])
-    assert endpoints.count(_DECODED) == (1 if expect_executed else 0)
+    assert endpoints.count(_DECODED) == (1 if consumed else 0)
+    if endpoint_values is not None:
+        assert endpoints == list(endpoint_values)
     assert events == expected_events
     serialized = json.dumps(events, allow_nan=False, sort_keys=True)
     assert _ENCODED not in serialized
@@ -4117,9 +4314,18 @@ def _assert_webidl_atob_receiver_semantics(
         target_type="api_endpoint",
         decoded_value=_DECODED,
         encoded_value=_ENCODED,
-        origin_executed=expect_executed,
-        expect_endpoint=expect_executed,
-        expected_incomplete_reason=("static_atob_origin_ambiguous" if expect_ambiguity else None),
+        origin_executed=consumed,
+        expect_endpoint=consumed,
+        expected_incomplete_reasons=tuple(event["reason"] for event in expected_events) or None,
+    )
+
+
+def _atob_flag_control_source(source: str) -> str:
+    """Use a lexical branch input, whose truthiness cannot invoke a host getter."""
+    if "globalThis.flag" not in source:
+        return source
+    return 'import{flag as fixtureFlag}from"fixture-controls";' + source.replace(
+        "globalThis.flag", "fixtureFlag",
     )
 
 
@@ -4213,6 +4419,11 @@ def test_webidl_atob_receiver_ambiguity_is_atomic(
         source_template.replace("{E}", _ENCODED),
         expect_executed=False,
         expect_ambiguity=True,
+        http_reasons=(
+            ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved", "implicit_coercion_unresolved")
+            if "function run" in source_template else ("ambient_property_read_unresolved",)
+        ),
+        endpoint_values=("${dynamic}",) if "globalThis.receiver" in source_template else (),
     )
 
 
@@ -4392,6 +4603,11 @@ def test_object_slot_atob_reference_and_receiver_authority(
         source_template.replace("{E}", _ENCODED),
         expect_executed=expect_executed,
         expect_ambiguity=expect_ambiguity,
+        http_reasons=(
+            ("ambient_property_read_unresolved", "member_update_semantics_unresolved")
+            if "globalThis.key" in source_template else
+            ("ambient_property_read_unresolved",) if expect_ambiguity else ()
+        ),
     )
 
 
@@ -4512,7 +4728,15 @@ def test_webidl_receiver_alias_and_bind_snapshot_order(
         source_template.replace("{E}", _ENCODED),
         expect_executed=expect_executed,
         expect_ambiguity=expect_ambiguity,
+        http_reasons=("ambient_property_read_unresolved",) if "globalThis.flag" in source_template else (),
+        expect_endpoint=expect_executed and "globalThis.flag" not in source_template,
     )
+    if expect_executed and "globalThis.flag" in source_template:
+        # Retain the positive snapshot assertion with an inert lexical branch
+        # input. The original getter-bearing source above remains a raw witness.
+        _assert_webidl_atob_receiver_semantics(
+            _atob_flag_control_source(source_template.replace("{E}", _ENCODED)), expect_executed=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -4684,7 +4908,8 @@ def test_final_atob_reference_and_explicit_receiver_symmetry(
         (
             'fetch(atob("{E}"),atob.call({},"%"));',
             True,
-            True,
+            # The first decoder runs, but fetch never consumes its value.
+            False,
         ),
     ],
     ids=["invalid-first", "valid-first"],
@@ -4791,6 +5016,11 @@ def test_direct_object_slot_projection_cannot_override_invalid_receiver(
     _assert_webidl_atob_receiver_semantics(
         source_template.replace("{E}", _ENCODED),
         expect_executed=False,
+        http_reasons=(
+            ("ambient_property_read_unresolved", "member_update_semantics_unresolved", "escaped_callback_graph_unresolved")
+            if "globalThis.key" in source_template else ("ambient_property_read_unresolved",)
+        ),
+        endpoint_values=(),
     )
 
 
@@ -4855,9 +5085,11 @@ def test_object_slot_effective_receiver_join(
     expect_ambiguity: bool,
 ) -> None:
     _assert_webidl_atob_receiver_semantics(
-        source_template.replace("{E}", _ENCODED),
+        _atob_flag_control_source(source_template.replace("{E}", _ENCODED)),
         expect_executed=expect_executed,
         expect_ambiguity=expect_ambiguity,
+        http_reasons=("ambient_property_read_unresolved", "member_update_semantics_unresolved")
+        if "globalThis.key" in source_template else (),
     )
 
 
@@ -4907,11 +5139,11 @@ def test_array_slot_bound_receiver_invocation_final_state(
     expect_executed: bool,
     expect_ambiguity: bool,
 ) -> None:
-    source = source_template.replace("{E}", _ENCODED)
+    source = _atob_flag_control_source(source_template.replace("{E}", _ENCODED))
     decoded, endpoints, _events = _authority_endpoint_snapshot(source)
 
     assert decoded == ([_DECODED] if expect_executed else [])
-    assert endpoints == ([_DECODED] if expect_executed else [])
+    assert endpoints == ([_DECODED] if expect_executed else ["${dynamic}"] if expect_ambiguity else [])
     _assert_webidl_atob_receiver_semantics(
         source,
         expect_executed=expect_executed,
@@ -4935,7 +5167,7 @@ def test_array_slot_bound_receiver_invocation_final_state(
         ),
         ('let d=value=>value;d=atob.bind(null);fetch(d("{E}"));', True, "decoded"),
         ('let d=atob.bind(null);d=atob.bind({});fetch(d("{E}"));', False, "empty"),
-        ('let d=atob;d=value=>value;fetch(d("{E}"));', False, "dynamic"),
+        ('let d=atob;d=value=>value;fetch(d("{E}"));', False, "encoded"),
         (
             'let d=atob.bind(null);fetch(d("{E}"));d=atob.bind({});',
             True,
@@ -4973,6 +5205,7 @@ def test_scalar_atob_sequential_final_state(
     decoded, endpoints, _events = _authority_endpoint_snapshot(source)
     expected_endpoints = {
         "decoded": [_DECODED],
+        "encoded": [_ENCODED],
         "dynamic": ["${dynamic}"],
         "empty": [],
     }[endpoint_mode]
@@ -5077,29 +5310,39 @@ def test_scalar_atob_conditional_final_state(
     expect_executed: bool,
     expect_ambiguity: bool,
 ) -> None:
-    source = source_template.replace("{E}", _ENCODED)
+    source = _atob_flag_control_source(source_template.replace("{E}", _ENCODED))
     decoded, endpoints, _events = _authority_endpoint_snapshot(source)
 
     assert decoded == ([_DECODED] if expect_executed else [])
-    assert endpoints == ([_DECODED] if expect_executed else [])
+    assert endpoints == ([_DECODED] if expect_executed else ["${dynamic}"] if expect_ambiguity else [])
     _assert_webidl_atob_receiver_semantics(
         source,
         expect_executed=expect_executed,
         expect_ambiguity=expect_ambiguity,
+        http_reasons=("implicit_coercion_unresolved",)
+        if 'if(globalThis.flag){d=value=>value}' in source_template else (),
     )
 
 
 def test_scalar_atob_ambiguity_suppression_is_occurrence_local() -> None:
-    source = (
+    original = (
         "let d=atob;if(globalThis.flag){d=value=>value}"
         f'fetch(d("{_ENCODED}"));'
         "fetch(globalThis.runtimeValue);"
     )
+    original_analysis, original_endpoints, original_events = _scalar_atob_cfg_analysis_snapshot(original)
+    assert original_analysis.atob_candidates == ()
+    assert original_endpoints == []
+    public_event = _d5a14_event("static_atob_origin_ambiguous", limit=256)
+    assert original_events == [public_event, *_http_partial_events("ambient_property_read_unresolved")]
+    source = 'import{flag,runtimeValue}from"controls";' + original.replace(
+        "globalThis.flag", "flag",
+    ).replace("globalThis.runtimeValue", "typeof runtimeValue")
     analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(source)
     ambiguous_text = f'd("{_ENCODED}")'
     ambiguous_start = source.index(ambiguous_text)
     ambiguous_range = (ambiguous_start, ambiguous_start + len(ambiguous_text))
-    unrelated_text = "globalThis.runtimeValue"
+    unrelated_text = "typeof runtimeValue"
     unrelated_start = source.index(unrelated_text)
     unrelated_range = (unrelated_start, unrelated_start + len(unrelated_text))
 
@@ -5110,7 +5353,8 @@ def test_scalar_atob_ambiguity_suppression_is_occurrence_local() -> None:
     assert ambiguous_range not in analysis._uncertain_atob_expression_ranges
     assert unrelated_range not in analysis._uncertain_atob_expression_ranges
     assert "_uncertain_atob_expression_ranges" not in repr(analysis)
-    assert endpoints == ["${dynamic}"]
+    # Ambiguous decoder origin must not erase either observed fetch occurrence.
+    assert endpoints == ["${dynamic}", "${dynamic}"]
     parsed = parse_js(source)
     assert parsed.success
     assert not parsed.partial
@@ -5123,33 +5367,32 @@ def test_scalar_atob_ambiguity_suppression_is_occurrence_local() -> None:
     )
     dynamic_findings = [
         finding
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint" and finding.extracted_value == "${dynamic}"
     ]
     ambiguous_column = source.index("fetch(")
     unrelated_column = source.rindex("fetch(")
     assert [(finding.line, finding.column) for finding in dynamic_findings] == [
-        (1, unrelated_column)
+        (1, ambiguous_column), (1, unrelated_column),
     ]
-    assert all(finding.column != ambiguous_column for finding in dynamic_findings)
     assert [finding.metadata.get("call_sites") for finding in dynamic_findings] == [
-        [(1, unrelated_column)]
+        [(1, ambiguous_column)], [(1, unrelated_column)],
     ]
-    unrelated_variants = dynamic_findings[0].metadata.get("request_contract_variants")
+    unrelated_variants = dynamic_findings[1].metadata.get("request_contract_variants")
     assert isinstance(unrelated_variants, list)
     assert {
         tuple(variant.get("notes", ()))
         for variant in unrelated_variants
         if isinstance(variant, dict)
     } == {
-        ("URL remained dynamic after a provenance-killing reassignment",),
         ("URL remained dynamic after bounded static resolution",),
+        ("URL remained dynamic after source-ordered lexical resolution",),
     }
-    assert dynamic_findings[0].metadata["request_contract"]["notes"] == [
-        "URL remained dynamic after a provenance-killing reassignment",
+    assert dynamic_findings[1].metadata["request_contract"]["notes"] == [
         "URL remained dynamic after bounded static resolution",
+        "URL remained dynamic after source-ordered lexical resolution",
     ]
-    assert dynamic_findings[0].metadata["request_contract"].get("notes_truncated") is not True
+    assert dynamic_findings[1].metadata["request_contract"].get("notes_truncated") is not True
     assert events == [
         {
             "component": "public_config_detector",
@@ -5158,7 +5401,8 @@ def test_scalar_atob_ambiguity_suppression_is_occurrence_local() -> None:
             "reason": "static_atob_origin_ambiguous",
             "partial_results": True,
             "limit": 256,
-        }
+        },
+        *_http_partial_events("implicit_coercion_unresolved"),
     ]
 
 
@@ -5208,12 +5452,24 @@ def test_scalar_atob_failed_write_and_abrupt_final_state(
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
 
     assert decoded == ([_DECODED] if expect_executed else [])
-    assert endpoints == ([_DECODED] if expect_executed else [])
-    assert events == []
+    ambient = "globalThis.flag" in source
+    reasons = ("ambient_property_read_unresolved",) if ambient else ()
+    assert endpoints == ([_DECODED] if expect_executed and not ambient else [])
+    assert events == _http_partial_events(*reasons)
     _assert_webidl_atob_receiver_semantics(
         source,
         expect_executed=expect_executed,
+        expect_endpoint=expect_executed and not ambient,
+        http_reasons=reasons,
     )
+    if ambient:
+        _assert_webidl_atob_receiver_semantics(
+            _atob_flag_control_source(source), expect_executed=expect_executed,
+        )
+        assert _d5a14_node_fetch_oracle(
+            'Object.defineProperty(globalThis,"flag",{get(){fetch=()=>{};return false;}});' + source,
+            mode="none",
+        ) == []
 
 
 @pytest.mark.parametrize(
@@ -5265,7 +5521,7 @@ def test_scalar_atob_rooted_frame_final_state_is_isolated(
     decoded = [candidate.decoded_value for candidate in analysis.atob_candidates]
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     events = [
@@ -5514,6 +5770,9 @@ def test_ambiguous_receiver_globally_abstains_with_independent_valid_decode(
         source_template.replace("{E}", _ENCODED),
         expect_executed=False,
         expect_ambiguity=True,
+        http_reasons=("ambient_property_read_unresolved",),
+        public_effect=source_template.startswith("fetch(atob.call"),
+        endpoint_values=() if source_template.startswith("fetch(atob.call") else ("${dynamic}",),
     )
 
 
@@ -5594,9 +5853,17 @@ def test_custom_eval_execution_cannot_confirm_stale_taint(
     taint_findings = [finding for finding in findings if finding.value_type == "taint_flow"]
     assert bool(taint_findings) is expect_taint
     events = [event for event in metadata.get("analysis_incomplete", []) if isinstance(event, dict)]
-    assert [event.get("reason") for event in events] == (
-        [expected_incomplete_reason] if expected_incomplete_reason is not None else []
-    )
+    if "globalThis.eval=" in source:
+        http_reasons = ("escaped_callback_graph_unresolved", "member_update_semantics_unresolved")
+    elif "invoke.call=" in source:
+        http_reasons = ("escaped_callback_graph_unresolved", "member_update_semantics_unresolved",
+                        "ambient_property_read_unresolved")
+    else:
+        http_reasons = ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved",
+                        "member_update_semantics_unresolved")
+    expected_events = ([_eval_bridge_incomplete_event("public")] if expected_incomplete_reason is not None else [])
+    expected_events.extend(_http_partial_events(*http_reasons))
+    assert events == expected_events
     serialized_events = json.dumps(events, allow_nan=False, sort_keys=True)
     assert "current" not in serialized_events
     assert "location" not in serialized_events
@@ -5655,7 +5922,7 @@ def test_call_subexpression_evaluation_order_controls_origin(
 
     expected = [_DECODED] if expect_endpoint else []
     assert decoded == expected
-    assert endpoints == expected
+    assert endpoints == ([_DECODED] if expect_endpoint else [_ENCODED])
     assert events == []
     _assert_engine_origin_semantics(
         source,
@@ -5689,8 +5956,13 @@ def test_call_bind_property_state_controls_shared_atob_origin(
 
     expected = [decoded_value] if case.expect_endpoint else []
     assert decoded == expected
-    assert targets == expected
-    assert events == []
+    expected_targets = (
+        list(case.custom_websocket_targets)
+        if target_type == "websocket_url" and case.custom_websocket_targets is not None
+        else [case.custom_target] if case.custom_target is not None else expected
+    )
+    assert targets == expected_targets
+    assert tuple(event["reason"] for event in events) == case.incomplete_reasons
     _assert_engine_origin_semantics(
         case.source(sink=sink, encoded=encoded_value),
         target_type=target_type,
@@ -5698,6 +5970,7 @@ def test_call_bind_property_state_controls_shared_atob_origin(
         encoded_value=encoded_value,
         origin_executed=case.expect_endpoint,
         expect_endpoint=case.expect_endpoint,
+        expected_incomplete_reasons=case.incomplete_reasons,
     )
 
 
@@ -5761,7 +6034,17 @@ def test_call_bind_ambiguous_writes_abstain_once(
 
     assert decoded == []
     assert targets == []
-    assert [event.get("reason") for event in events] == ["static_atob_origin_ambiguous"]
+    expected_reasons = ["static_atob_origin_ambiguous", "ambient_property_read_unresolved"]
+    # Unknown host getters can revoke the target before the member write. A
+    # conditional write also exposes its callback across the joined branch.
+    if case.name.startswith("conditional_"):
+        expected_reasons += ["escaped_callback_graph_unresolved", "member_update_semantics_unresolved"]
+    elif case.name in {
+        "unknown_atob_call_write", "unknown_prototype_call_write",
+        "unknown_atob_bind_write", "unknown_prototype_bind_write",
+    }:
+        expected_reasons += ["member_update_semantics_unresolved", "escaped_callback_graph_unresolved"]
+    assert [event.get("reason") for event in events] == expected_reasons
     _assert_engine_origin_semantics(
         case.source(sink=sink, encoded=encoded_value),
         target_type=target_type,
@@ -5769,7 +6052,7 @@ def test_call_bind_ambiguous_writes_abstain_once(
         encoded_value=encoded_value,
         origin_executed=False,
         expect_endpoint=False,
-        expected_incomplete_reason="static_atob_origin_ambiguous",
+        expected_incomplete_reasons=tuple(expected_reasons),
     )
 
 
@@ -6013,7 +6296,7 @@ def test_known_optional_invocation_executes_mutation_without_ambiguity() -> None
     source = f'function mutate(){{window.atob=value=>value}}mutate?.();fetch(atob("{_ENCODED}"));'
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
     assert decoded == []
-    assert endpoints == []
+    assert endpoints == [_ENCODED]
     assert events == []
 
 
@@ -6052,8 +6335,28 @@ def test_known_optional_callable_effects_follow_selected_target(
     decoded, endpoints, events = _authority_endpoint_snapshot(source)
     expected = [_DECODED] if expect_endpoint else []
     assert decoded == expected
-    assert endpoints == expected
+    assert endpoints == ([_DECODED] if expect_endpoint else [_ENCODED])
     assert events == []
+
+
+def test_exact_custom_decoder_controls_send_original_encoded_value_in_runtime() -> None:
+    sources = [
+        f'let d=atob;d=value=>value;fetch(d("{_ENCODED}"));',
+        "function decode(value){return atob(value)}"
+        f'fetch(decode((window.atob=value=>value,"{_ENCODED}")));',
+        "function mutate(){window.atob=value=>value}"
+        f'mutate?.();fetch(atob("{_ENCODED}"));',
+        "const object={mutate(){window.atob=value=>value}};"
+        f'object.mutate?.();fetch(atob("{_ENCODED}"));',
+        "function mutate(){window.atob=value=>value}const selected=true?mutate:undefined;"
+        f'selected?.();fetch(atob("{_ENCODED}"));',
+    ]
+    for source in sources:
+        assert _d5a14_node_fetch_oracle("globalThis.window=globalThis;" + source, mode="none") == [_ENCODED]
+        _assert_engine_origin_semantics(
+            source, target_type="api_endpoint", decoded_value=_DECODED, encoded_value=_ENCODED,
+            origin_executed=False, expect_endpoint=False,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -6061,9 +6364,35 @@ class _ScalarAtobCfgCase:
     name: str
     source_template: str
     outcome: str
+    http_reasons: tuple[str, ...] = ()
+
+    def original_source(self) -> str:
+        return self.source_template.replace("{E}", _ENCODED)
 
     def source(self) -> str:
-        return self.source_template.replace("{E}", _ENCODED)
+        # CFG controls are lexical values. Ambient property Gets and arbitrary
+        # calls have additional effects, covered separately with the originals.
+        source = self.original_source()
+        imports = []
+        if self.name == "repeated-global-read-is-not-correlated":
+            imports.extend(("fixtureFirstFlag", "fixtureSecondFlag"))
+            source = source.replace("globalThis.flag", "fixtureFirstFlag", 1)
+            source = source.replace("globalThis.flag", "fixtureSecondFlag", 1)
+        elif "globalThis.flag" in source:
+            imports.append("fixtureFlag")
+            source = source.replace("globalThis.flag", "fixtureFlag")
+        if "globalThis.mode" in source:
+            imports.append("fixtureMode")
+            source = source.replace("globalThis.mode", "fixtureMode")
+        if "globalThis.maybe()" in source:
+            imports.append("fixtureThrows")
+            source = "function fixtureMaybe(){if(fixtureThrows)throw 0}" + source.replace(
+                "globalThis.maybe()", "fixtureMaybe()",
+            )
+        source = source.replace("throw new Error('known')", "throw 0")
+        if imports:
+            source = 'import{' + ','.join(imports) + '}from"fixture-controls";' + source
+        return source
 
 
 _SCALAR_ATOB_CFG_SWITCH_CASES = (
@@ -6295,7 +6624,7 @@ _SCALAR_ATOB_CFG_LOGICAL_CASES = (
     _ScalarAtobCfgCase(
         "truthy-custom-or-control",
         'let d=value=>value;d||=atob.bind(null);fetch(d("{E}"));',
-        "dynamic",
+        "encoded",
     ),
     _ScalarAtobCfgCase(
         "undefined-nullish-assigns-native",
@@ -6305,17 +6634,19 @@ _SCALAR_ATOB_CFG_LOGICAL_CASES = (
     _ScalarAtobCfgCase(
         "nonnull-custom-nullish-control",
         'let d=value=>value;d??=atob.bind(null);fetch(d("{E}"));',
-        "dynamic",
+        "encoded",
     ),
     _ScalarAtobCfgCase(
         "compound-add-produces-noncallable",
         'let d=atob;d+="";fetch(d("{E}"));',
         "empty",
+        ("member_update_semantics_unresolved",),
     ),
     _ScalarAtobCfgCase(
         "update-produces-noncallable",
         'let d=atob;d++;fetch(d("{E}"));',
         "empty",
+        ("member_update_semantics_unresolved",),
     ),
 )
 
@@ -6435,9 +6766,10 @@ def _assert_scalar_atob_cfg_case(case: _ScalarAtobCfgCase) -> None:
     expected_decoded = [_DECODED] if case.outcome == "decoded" else []
     expected_endpoints = {
         "decoded": [_DECODED],
+        "encoded": [_ENCODED],
         "dynamic": ["${dynamic}"],
         "empty": [],
-        "ambiguous": [],
+        "ambiguous": ["${dynamic}"],
     }[case.outcome]
     expected_events = (
         [
@@ -6453,6 +6785,7 @@ def _assert_scalar_atob_cfg_case(case: _ScalarAtobCfgCase) -> None:
         if case.outcome == "ambiguous"
         else []
     )
+    expected_events.extend(_http_partial_events(*case.http_reasons))
 
     assert decoded == expected_decoded
     assert endpoints == expected_endpoints
@@ -6520,13 +6853,71 @@ def test_scalar_atob_cfg_stable_condition_correlation(
     _assert_scalar_atob_cfg_case(case)
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        case
+        for cases in (
+            _SCALAR_ATOB_CFG_SWITCH_CASES,
+            _SCALAR_ATOB_CFG_TRY_CASES,
+            _SCALAR_ATOB_CFG_CORRELATION_CASES,
+        )
+        for case in cases
+        if case.source() != case.original_source()
+    ],
+    ids=lambda case: case.name,
+)
+def test_scalar_atob_cfg_original_ambient_effects_remain_explicit(
+    case: _ScalarAtobCfgCase,
+) -> None:
+    decoded, endpoints, events = _authority_endpoint_snapshot(case.original_source())
+    public_reason = (
+        "static_atob_origin_ambiguous" if case.outcome == "ambiguous"
+        else "static_atob_effect_authority_unresolved" if case.outcome == "decoded"
+        else None
+    )
+    if case.name == "known-throw-before-write":
+        http_reasons: tuple[str, ...] = ()
+        expected_endpoints = [_DECODED]
+    else:
+        expected_endpoints = []
+        if "new Error" in case.source_template:
+            http_reasons = ("escaped_callback_graph_unresolved", "ambient_property_read_unresolved")
+        elif "const condition=" in case.source_template:
+            http_reasons = ("ambient_property_read_unresolved",)
+        else:
+            http_reasons = ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved")
+        if case.name in {
+            "unknown-all-invalid", "finally-valid-repairs", "captured-complement-covers-all-invalid",
+        }:
+            http_reasons += ("exposed_array_state_unresolved",)
+    expected_events = [_d5a14_event(public_reason, limit=256)] if public_reason else []
+    if public_reason == "static_atob_effect_authority_unresolved":
+        expected_events[0]["phase"] = "static_atob_authority"
+    expected_events.extend(_http_partial_events(*http_reasons))
+    if case.name in {"known-throw-before-write", "invalid-then-throw-valid-catch"}:
+        # Native Error construction with a primitive message cannot invoke a
+        # conversion hook. Its throw/catch paths preserve the public decoder.
+        public_reason = None
+        expected_events = _http_partial_events(*http_reasons)
+        expected_decoded = [_DECODED]
+    else:
+        expected_decoded = []
+    assert decoded == expected_decoded
+    assert endpoints == expected_endpoints
+    assert events == expected_events
+
+
 def _scalar_atob_cfg_work_source(
     *,
     extra_edge: bool,
     candidate_first: bool,
     include_unrelated_dynamic: bool = False,
+    noise_count: int = 2048,
 ) -> str:
-    noise = "".join(f"let unrelated{index}=0;unrelated{index}=1;" for index in range(2048))
+    noise = "".join(
+        f"let unrelated{index}=0;unrelated{index}=1;" for index in range(noise_count)
+    )
     work = (
         "let miss=atob.bind({});"
         "switch(1){case 1:miss=atob.bind({});break;default:break}"
@@ -6561,7 +6952,7 @@ def _scalar_atob_cfg_analysis_snapshot(
     analysis = public_static_analysis(ir, context)
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     events = [
@@ -6570,6 +6961,25 @@ def _scalar_atob_cfg_analysis_snapshot(
         if isinstance(event, dict)
     ]
     return analysis, endpoints, events
+
+
+def _http_work_bound_event() -> dict[str, object]:
+    return {
+        "component": "endpoint_detector",
+        "rule_id": "endpoint-detector",
+        "phase": "http_provenance",
+        "reason": "provenance_work_budget_exhausted",
+        "partial_results": True,
+        "limit": endpoint_module._MAX_HTTP_FLOW_WORK,
+        "coverage_preserved": True,
+    }
+
+
+# The static-atob analysis is exact for any amount of unrelated code. The endpoint
+# provenance walk is bounded: 64 unrelated bindings fit, the full 2,048 (4,096 statements
+# ahead of the request) exhaust its work bound. Past the bound the request is not
+# authenticated. It stays an unverified candidate, and the bound is disclosed.
+_SCALAR_ATOB_CFG_NOISE_COUNTS = (64, 2048)
 
 
 def test_scalar_atob_cfg_work_exact_boundary_is_order_invariant(
@@ -6582,16 +6992,24 @@ def test_scalar_atob_cfg_work_exact_boundary_is_order_invariant(
         raising=False,
     )
     for candidate_first in (False, True):
-        source = _scalar_atob_cfg_work_source(
-            extra_edge=False,
-            candidate_first=candidate_first,
-        )
-        analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(source)
+        for noise_count in _SCALAR_ATOB_CFG_NOISE_COUNTS:
+            source = _scalar_atob_cfg_work_source(
+                extra_edge=False,
+                candidate_first=candidate_first,
+                noise_count=noise_count,
+            )
+            analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(source)
 
-        assert analysis.authority_valid is True
-        assert [candidate.decoded_value for candidate in analysis.atob_candidates] == [_DECODED]
-        assert endpoints == [_DECODED]
-        assert events == []
+            assert analysis.authority_valid is True
+            assert [
+                candidate.decoded_value for candidate in analysis.atob_candidates
+            ] == [_DECODED]
+            if noise_count == 64:
+                assert endpoints == [_DECODED]
+                assert events == []
+            else:
+                assert endpoints == []
+                assert events == [_http_work_bound_event()]
 
 
 def test_scalar_atob_cfg_work_plus_one_is_atomic_and_order_invariant(
@@ -6613,11 +7031,14 @@ def test_scalar_atob_cfg_work_plus_one_is_atomic_and_order_invariant(
         "limit": work_limit,
     }
 
-    for candidate_first in (False, True):
+    for candidate_first, noise_count in (
+        (first, count) for first in (False, True) for count in _SCALAR_ATOB_CFG_NOISE_COUNTS
+    ):
         source = _scalar_atob_cfg_work_source(
             extra_edge=True,
             candidate_first=candidate_first,
             include_unrelated_dynamic=True,
+            noise_count=noise_count,
         )
         analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(source)
         atob_text = f'atob("{_ENCODED}")'
@@ -6633,8 +7054,24 @@ def test_scalar_atob_cfg_work_plus_one_is_atomic_and_order_invariant(
         _assert_call_graph_fallback_degraded_candidate(analysis, atob_range)
         assert unrelated_range not in analysis._uncertain_atob_expression_ranges
         assert "_uncertain_atob_expression_ranges" not in repr(analysis)
-        assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
-        assert events == [expected_event]
+        effect_events = [] if candidate_first else [{
+            **expected_event,
+            "phase": "static_atob_authority",
+            "reason": "static_atob_effect_authority_unresolved",
+            "limit": 256,
+        }]
+        if noise_count == 64:
+            assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
+            assert events == [
+                *effect_events, expected_event,
+                *_http_partial_events(
+                    "ambient_property_read_unresolved", "implicit_coercion_unresolved",
+                    "escaped_callback_graph_unresolved",
+                ),
+            ]
+        else:
+            assert endpoints == []
+            assert events == [*effect_events, expected_event, _http_work_bound_event()]
     serialized_event = json.dumps(expected_event, allow_nan=False, sort_keys=True)
     assert _ENCODED not in serialized_event
     assert _DECODED not in serialized_event
@@ -6645,15 +7082,21 @@ def _static_atob_call_graph_work_source(
     *,
     noise_count: int,
     candidate_first: bool,
+    primitive_result: bool = False,
 ) -> str:
     candidate = f'function decode(value){{return atob(value)}}fetch(decode("{_ENCODED}"));'
-    runtime = "function runtime(){return globalThis.runtimeValue}fetch(runtime());"
+    # Keep unrelated value uncertainty separate from an observable global getter,
+    # which could replace atob before the later candidate is evaluated.
+    prefix = 'import {runtimeValue} from "runtime-fixture";'
+    returned = "typeof runtimeValue" if primitive_result else "runtimeValue"
+    runtime = f"function runtime(){{return {returned}}}fetch(runtime());"
     noise = "".join(
         f"function noise{index}(){{return {index}}}noise{index}();" for index in range(noise_count)
     )
-    return f"{candidate}{noise}{runtime}" if candidate_first else f"{noise}{runtime}{candidate}"
+    return prefix + (f"{candidate}{noise}{runtime}" if candidate_first else f"{noise}{runtime}{candidate}")
 
 
+@pytest.mark.parametrize("primitive_result", [False, True], ids=["possible-object", "primitive"])
 @pytest.mark.parametrize("candidate_first", [False, True], ids=["valid-last", "valid-first"])
 @pytest.mark.parametrize(
     ("noise_count", "expect_complete"),
@@ -6666,6 +7109,7 @@ def _static_atob_call_graph_work_source(
 )
 def test_static_atob_call_graph_work_cap_has_occurrence_local_abstention(
     monkeypatch: pytest.MonkeyPatch,
+    primitive_result: bool,
     candidate_first: bool,
     noise_count: int,
     expect_complete: bool,
@@ -6680,6 +7124,7 @@ def test_static_atob_call_graph_work_cap_has_occurrence_local_abstention(
     source = _static_atob_call_graph_work_source(
         noise_count=noise_count,
         candidate_first=candidate_first,
+        primitive_result=primitive_result,
     )
     analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(source)
     candidate_text = f'decode("{_ENCODED}")'
@@ -6689,32 +7134,42 @@ def test_static_atob_call_graph_work_cap_has_occurrence_local_abstention(
     runtime_start = source.index(runtime_text, source.index("fetch(runtime())"))
     runtime_range = (runtime_start, runtime_start + len(runtime_text))
 
-    if expect_complete:
+    expected_endpoints = (
+        [_DECODED, "${dynamic}"] if candidate_first
+        else ["${dynamic}", _DECODED] if primitive_result
+        else ["${dynamic}", "${dynamic}"]
+    )
+    http_events = [] if primitive_result else _http_partial_events("implicit_coercion_unresolved")
+    if expect_complete and (primitive_result or candidate_first):
         assert analysis.source_binding_valid is True
         assert analysis.authority_valid is True
         assert [candidate.decoded_value for candidate in analysis.atob_candidates] == [_DECODED]
         assert analysis._uncertain_atob_expression_ranges == ()
-        assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
-        assert events == []
+        assert endpoints == expected_endpoints
+        assert events == http_events
         return
 
-    _assert_public_advanced_analysis_abstained(analysis)
+    if expect_complete:
+        assert analysis.source_binding_valid is True
+        assert analysis.authority_valid is True
+        assert analysis.atob_candidates == ()
+    else:
+        _assert_public_advanced_analysis_abstained(analysis)
     assert analysis.blocked_atob_expression_ranges == ()
     assert analysis._uncertain_atob_expression_ranges == ()
     _assert_call_graph_fallback_degraded_candidate(analysis, candidate_range)
     assert runtime_range not in analysis._uncertain_atob_expression_ranges
     assert "_uncertain_atob_expression_ranges" not in repr(analysis)
-    assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
-    assert events == [
-        {
-            "component": "public_config_detector",
-            "rule_id": "public-config-detector",
-            "phase": "static_atob_execution",
-            "reason": "static_atob_origin_work_limit",
-            "partial_results": True,
-            "limit": work_limit,
+    assert endpoints == expected_endpoints
+    expected_public = _call_graph_fallback_event(work_limit)
+    if expect_complete:
+        expected_public = {
+            **expected_public,
+            "phase": "static_atob_authority",
+            "reason": "static_atob_effect_authority_unresolved",
+            "limit": 256,
         }
-    ]
+    assert events == [expected_public, *http_events]
 
 
 def test_static_atob_call_graph_work_keeps_mixed_dynamic_result(
@@ -6763,7 +7218,11 @@ def test_static_atob_call_graph_work_keeps_mixed_dynamic_result(
             "reason": "static_atob_origin_work_limit",
             "partial_results": True,
             "limit": work_limit,
-        }
+        },
+        *_http_partial_events(
+            "ambient_property_read_unresolved", "escaped_callback_graph_unresolved",
+            "implicit_coercion_unresolved",
+        ),
     ]
 
 
@@ -6793,7 +7252,10 @@ def test_static_atob_call_graph_work_keeps_bound_callable_result_dynamic(
     _assert_public_advanced_analysis_abstained(analysis)
     assert call_range not in analysis._uncertain_atob_expression_ranges
     assert endpoints == ["${dynamic}"]
-    assert [event.get("reason") for event in events] == ["static_atob_origin_work_limit"]
+    assert events == [
+        _call_graph_fallback_event(work_limit),
+        *_http_partial_events("implicit_coercion_unresolved"),
+    ]
 
 
 def test_static_atob_call_graph_work_range_matches_utf16_ast_coordinates(
@@ -6809,6 +7271,7 @@ def test_static_atob_call_graph_work_range_matches_utf16_ast_coordinates(
     source = f'"{chr(0x1F4A5)}";' + _static_atob_call_graph_work_source(
         noise_count=3,
         candidate_first=False,
+        primitive_result=True,
     )
     parsed = parse_js(source)
     assert parsed.success
@@ -6862,7 +7325,7 @@ def test_static_atob_call_graph_work_range_matches_utf16_ast_coordinates(
     analysis = public_static_analysis(ir, context)
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     events = [
@@ -6967,9 +7430,23 @@ def test_scalar_atob_cfg_work_scaling_is_linear_repeat_stable_and_binding_local(
 class _ScalarAtobD5a10Variant:
     source_template: str
     outcome: str
+    public_effect: bool = False
+    http_reasons: tuple[str, ...] = ()
+    endpoint_values: tuple[str, ...] | None = None
 
     def source(self) -> str:
         return self.source_template.replace("{E}", _ENCODED)
+
+
+def _scalar_frontier_lexical_source(source: str) -> str:
+    """Acquire branch inputs without an ambient getter; keep the original separately."""
+    names = sorted(set(re.findall(r"globalThis\.(flag|other|noise\d+)", source)))
+    if not names:
+        return source
+    for name in names:
+        source = re.sub(r"globalThis\." + re.escape(name) + r"\b", "fixture_" + name, source)
+    imports = ",".join(name + " as fixture_" + name for name in names)
+    return 'import{' + imports + '}from"frontier-controls";' + source
 
 
 @dataclass(frozen=True, slots=True)
@@ -6978,8 +7455,11 @@ class _ScalarAtobD5a10Case:
     variants: tuple[_ScalarAtobD5a10Variant, ...]
 
 
-def _d5a10_variant(source_template: str, outcome: str) -> _ScalarAtobD5a10Variant:
-    return _ScalarAtobD5a10Variant(source_template, outcome)
+def _d5a10_variant(
+    source_template: str, outcome: str, *, public_effect: bool = False,
+    http_reasons: tuple[str, ...] = (), endpoint_values: tuple[str, ...] | None = None,
+) -> _ScalarAtobD5a10Variant:
+    return _ScalarAtobD5a10Variant(source_template, outcome, public_effect, http_reasons, endpoint_values)
 
 
 _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
@@ -6989,7 +7469,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
     ),
     _ScalarAtobD5a10Case(
         "same-use-sequence-prefix-invalid",
-        (_d5a10_variant('let d=atob;(d+=1,fetch(d("{E}")));', "empty"),),
+        (_d5a10_variant('let d=atob;(d+=1,fetch(d("{E}")));', "empty", http_reasons=('member_update_semantics_unresolved',)),),
     ),
     _ScalarAtobD5a10Case(
         "same-use-call-arguments-valid",
@@ -7005,7 +7485,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
         (
             _d5a10_variant(
                 'function consume(){}let d=atob;consume(d+=1,fetch(d("{E}")));',
-                "empty",
+                "empty", http_reasons=('member_update_semantics_unresolved',),
             ),
         ),
     ),
@@ -7018,7 +7498,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
         (
             _d5a10_variant(
                 'let d=atob;({first:(d+=1),second:fetch(d("{E}"))});',
-                "empty",
+                "empty", http_reasons=('member_update_semantics_unresolved',),
             ),
         ),
     ),
@@ -7027,7 +7507,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
         (
             _d5a10_variant(
                 'let d=0;(d||=atob,globalThis.table)[fetch(d("{E}"))];',
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved', 'member_update_semantics_unresolved'),
             ),
         ),
     ),
@@ -7036,7 +7516,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
         (
             _d5a10_variant(
                 'let d=atob;(d+=1,globalThis.table)[fetch(d("{E}"))];',
-                "empty",
+                "empty", http_reasons=('member_update_semantics_unresolved', 'ambient_property_read_unresolved'),
             ),
         ),
     ),
@@ -7054,7 +7534,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
         (
             _d5a10_variant(
                 'let d=atob;const captured=(d+=1);fetch(d("{E}"));',
-                "empty",
+                "empty", http_reasons=('member_update_semantics_unresolved',),
             ),
         ),
     ),
@@ -7072,7 +7552,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
         (
             _d5a10_variant(
                 'let d=atob,captured=(d+=1);fetch(d("{E}"));',
-                "empty",
+                "empty", http_reasons=('member_update_semantics_unresolved',),
             ),
         ),
     ),
@@ -7103,7 +7583,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
                     "try{const first=globalThis.maybe(),second=(d=0)}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved'),
             ),
         ),
     ),
@@ -7122,7 +7602,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
     ),
     _ScalarAtobD5a10Case(
         "lexical-root-declaration-nested-use-invalid",
-        (_d5a10_variant('let d=atob;{d+=1;fetch(d("{E}"));}', "empty"),),
+        (_d5a10_variant('let d=atob;{d+=1;fetch(d("{E}"));}', "empty", http_reasons=('member_update_semantics_unresolved',)),),
     ),
     _ScalarAtobD5a10Case(
         "lexical-nested-declaration-same-list-valid",
@@ -7130,7 +7610,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
     ),
     _ScalarAtobD5a10Case(
         "lexical-nested-declaration-same-list-invalid",
-        (_d5a10_variant('{let d=atob;d+=1;fetch(d("{E}"));}', "empty"),),
+        (_d5a10_variant('{let d=atob;d+=1;fetch(d("{E}"));}', "empty", http_reasons=('member_update_semantics_unresolved',)),),
     ),
     _ScalarAtobD5a10Case(
         "lexical-invoked-function-true-branch-valid",
@@ -7150,7 +7630,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
         (
             _d5a10_variant(
                 'function run(){let d=atob;if(true){d+=1;fetch(d("{E}"));}}run();',
-                "empty",
+                "empty", http_reasons=('member_update_semantics_unresolved',),
             ),
         ),
     ),
@@ -7167,7 +7647,7 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
     _ScalarAtobD5a10Case(
         "lexical-sibling-block-and-false-branch-invalid",
         (
-            _d5a10_variant('let d=atob;{d+=1}{fetch(d("{E}"));}', "empty"),
+            _d5a10_variant('let d=atob;{d+=1}{fetch(d("{E}"));}', "empty", http_reasons=('member_update_semantics_unresolved',)),
             _d5a10_variant(
                 'let d=0;if(false){d=atob}{fetch(d("{E}"));}',
                 "empty",
@@ -7179,13 +7659,17 @@ _SCALAR_ATOB_D5A10_STATEMENT_FRONTIER_CASES = (
 
 def _assert_scalar_atob_d5a10_variant(variant: _ScalarAtobD5a10Variant) -> None:
     analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(variant.source())
-    expected_decoded = [_DECODED] if variant.outcome == "decoded" else []
+    expected_decoded = [_DECODED] if variant.outcome == "decoded" and not variant.public_effect else []
     expected_endpoints = {
         "decoded": [_DECODED],
         "dynamic": ["${dynamic}"],
         "empty": [],
         "ambiguous": [],
     }[variant.outcome]
+    if variant.public_effect:
+        expected_endpoints = []
+    if variant.endpoint_values is not None:
+        expected_endpoints = list(variant.endpoint_values)
     expected_events = (
         [
             {
@@ -7200,6 +7684,13 @@ def _assert_scalar_atob_d5a10_variant(variant: _ScalarAtobD5a10Variant) -> None:
         if variant.outcome == "ambiguous"
         else []
     )
+    if variant.public_effect:
+        expected_events = [{
+            "component": "public_config_detector", "rule_id": "public-config-detector",
+            "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+            "partial_results": True, "limit": 256,
+        }]
+    expected_events.extend(_http_partial_events(*variant.http_reasons))
 
     assert analysis.source_binding_valid is True
     assert analysis.authority_valid is (variant.outcome != "ambiguous")
@@ -7232,7 +7723,7 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
     ),
     _ScalarAtobD5a10Case(
         "if-test-invalidates-before-branch",
-        (_d5a10_variant('let d=atob;if((d+=1,false)){}fetch(d("{E}"));', "empty"),),
+        (_d5a10_variant('let d=atob;if((d+=1,false)){}fetch(d("{E}"));', "empty", http_reasons=('member_update_semantics_unresolved',)),),
     ),
     _ScalarAtobD5a10Case(
         "conditional-test-validates-before-selection",
@@ -7240,7 +7731,7 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
     ),
     _ScalarAtobD5a10Case(
         "conditional-test-invalidates-before-selection",
-        (_d5a10_variant('let d=atob;(d+=1)?0:1;fetch(d("{E}"));', "empty"),),
+        (_d5a10_variant('let d=atob;(d+=1)?0:1;fetch(d("{E}"));', "empty", http_reasons=('member_update_semantics_unresolved',)),),
     ),
     _ScalarAtobD5a10Case(
         "switch-discriminant-validates-before-selection",
@@ -7353,11 +7844,11 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
             ),
             _d5a10_variant(
                 'let d=atob;for(d+=1;false;d=atob){}fetch(d("{E}"));',
-                "empty",
+                "empty", http_reasons=('member_update_semantics_unresolved',),
             ),
             _d5a10_variant(
                 ('let d=atob;for(;globalThis.once;d=0){break}fetch(d("{E}"));'),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved'),
             ),
         ),
     ),
@@ -7370,7 +7861,7 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
                     "try{for(const value of (d=atob,globalThis.values)){}}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved', 'escaped_callback_graph_unresolved'),
             ),
             _d5a10_variant(
                 (
@@ -7378,7 +7869,7 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
                     "try{for(const value of (d=0,globalThis.values)){}}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved'),
             ),
         ),
     ),
@@ -7431,11 +7922,11 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
         (
             _d5a10_variant(
                 ('let d=0;try{globalThis.consume(d=atob)}catch(error){}fetch(d("{E}"));'),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 ('let d=atob;try{globalThis.consume(d=0)}catch(error){}fetch(d("{E}"));'),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -7444,11 +7935,11 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
         (
             _d5a10_variant(
                 ('let d=0;try{new globalThis.Constructor(d=atob)}catch(error){}fetch(d("{E}"));'),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 ('let d=atob;try{new globalThis.Constructor(d=0)}catch(error){}fetch(d("{E}"));'),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -7457,11 +7948,11 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
         (
             _d5a10_variant(
                 'let d=0;try{globalThis.table[d=atob]}catch(error){}fetch(d("{E}"));',
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved', 'member_update_semantics_unresolved'),
             ),
             _d5a10_variant(
                 'let d=atob;try{globalThis.table[d=0]}catch(error){}fetch(d("{E}"));',
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -7470,11 +7961,11 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
         (
             _d5a10_variant(
                 ('let d=0;try{globalThis.table[d=atob]=1}catch(error){}fetch(d("{E}"));'),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved', 'member_update_semantics_unresolved'),
             ),
             _d5a10_variant(
                 ('let d=atob;try{globalThis.table[d=0]=1}catch(error){}fetch(d("{E}"));'),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved', 'member_update_semantics_unresolved'),
             ),
         ),
     ),
@@ -7509,7 +8000,7 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
         (
             _d5a10_variant(
                 'let d=0;try{`${d=atob}`}catch(error){}fetch(d("{E}"));',
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('implicit_coercion_unresolved',), endpoint_values=('/api/admin-export',),
             ),
             _d5a10_variant(
                 'let d=atob;try{`${d=0}`}catch(error){}fetch(d("{E}"));',
@@ -7522,11 +8013,11 @@ _SCALAR_ATOB_D5A10_EVALUATED_EFFECT_CASES = (
         (
             _d5a10_variant(
                 ('let d=0;try{globalThis.tag`${d=atob}`}catch(error){}fetch(d("{E}"));'),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 ('let d=atob;try{globalThis.tag`${d=0}`}catch(error){}fetch(d("{E}"));'),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -7551,7 +8042,7 @@ _SCALAR_ATOB_D5A10_PATTERN_VALUE_ABRUPT_CASES = (
         (
             _d5a10_variant(
                 ('let d=atob;try{[d]=globalThis.values}catch(error){}fetch(d("{E}"));'),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -7560,7 +8051,7 @@ _SCALAR_ATOB_D5A10_PATTERN_VALUE_ABRUPT_CASES = (
         (
             _d5a10_variant(
                 ('let d=atob;try{({value:d}=globalThis.object)}catch(error){}fetch(d("{E}"));'),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved'),
             ),
         ),
     ),
@@ -7613,7 +8104,7 @@ _SCALAR_ATOB_D5A10_PATTERN_VALUE_ABRUPT_CASES = (
             ),
             _d5a10_variant(
                 'let d=atob;try{({value:d}=0)}catch(error){}fetch(d("{E}"));',
-                "empty",
+                "empty", http_reasons=('implicit_coercion_unresolved',), endpoint_values=('${dynamic}',),
             ),
         ),
     ),
@@ -7665,7 +8156,7 @@ _SCALAR_ATOB_D5A10_PATTERN_VALUE_ABRUPT_CASES = (
                     "catch({[d=atob]:first,nested:{value:second}}){d=0}}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('member_update_semantics_unresolved', 'implicit_coercion_unresolved'),
             ),
             _d5a10_variant(
                 (
@@ -7761,11 +8252,11 @@ _SCALAR_ATOB_D5A10_PATTERN_VALUE_ABRUPT_CASES = (
                     "try{fail();d=0}catch(error){}"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", endpoint_values=('/api/admin-export',),
             ),
             _d5a10_variant(
                 ('let d=atob;try{globalThis.maybe();d=0}catch(error){}fetch(d("{E}"));'),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved'),
             ),
         ),
     ),
@@ -7896,11 +8387,11 @@ _SCALAR_ATOB_D5A10_COMPLETION_ITERATION_CASES = (
         (
             _d5a10_variant(
                 ('let d=atob;for(const value of globalThis.values){d=0}fetch(d("{E}"));'),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved', 'escaped_callback_graph_unresolved'),
             ),
             _d5a10_variant(
                 ('let d=0;for(const value of globalThis.values){d=atob}fetch(d("{E}"));'),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved'),
             ),
         ),
     ),
@@ -7913,7 +8404,7 @@ _SCALAR_ATOB_D5A10_COMPLETION_ITERATION_CASES = (
                     "try{for(const value of globalThis.values){}d=0}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved', 'escaped_callback_graph_unresolved'),
             ),
             _d5a10_variant(
                 (
@@ -7921,7 +8412,7 @@ _SCALAR_ATOB_D5A10_COMPLETION_ITERATION_CASES = (
                     "try{for(const value of globalThis.values){}d=atob}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved'),
             ),
         ),
     ),
@@ -7930,7 +8421,7 @@ _SCALAR_ATOB_D5A10_COMPLETION_ITERATION_CASES = (
         (
             _d5a10_variant(
                 ('let d=0;for(const value of globalThis.values){d=atob;break;d=0}fetch(d("{E}"));'),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved'),
             ),
             _d5a10_variant(
                 ('let d=0;for(const value of [atob,0]){d=value;break}fetch(d("{E}"));'),
@@ -7951,7 +8442,7 @@ _SCALAR_ATOB_D5A10_COMPLETION_ITERATION_CASES = (
                     "for(const value of globalThis.values){d=0;continue;d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved', 'escaped_callback_graph_unresolved'),
             ),
             _d5a10_variant(
                 ('let d=0;for(const value of [atob,0]){d=value;continue;d=atob}fetch(d("{E}"));'),
@@ -7972,7 +8463,7 @@ _SCALAR_ATOB_D5A10_COMPLETION_ITERATION_CASES = (
                     "try{for(const value of globalThis.values){throw 0;d=0}d=0}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved', 'escaped_callback_graph_unresolved'),
             ),
             _d5a10_variant(
                 (
@@ -7980,7 +8471,7 @@ _SCALAR_ATOB_D5A10_COMPLETION_ITERATION_CASES = (
                     "try{for(const value of globalThis.values){throw(d=atob)}d=0}"
                     'catch(error){}fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_iteration_unresolved'),
             ),
         ),
     ),
@@ -8111,7 +8602,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=0}if(c===true){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
@@ -8119,7 +8610,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=0}if(true===c){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
@@ -8127,7 +8618,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=0}if(c!==false){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
@@ -8135,7 +8626,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=0}if(false!==c){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -8148,32 +8639,32 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "const c=globalThis.flag===true;let d=atob;"
                     'if(c){d=0}if(c===false){d=0}fetch(d("{E}"));'
                 ),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
                     "const c=globalThis.flag===true;let d=atob;"
                     'if(c){d=0}if(false===c){d=0}fetch(d("{E}"));'
                 ),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
                     "const c=globalThis.flag===true;let d=atob;"
                     'if(c){d=0}if(c!==true){d=0}fetch(d("{E}"));'
                 ),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
                     "const c=globalThis.flag===true;let d=atob;"
                     'if(c){d=0}if(true!==c){d=0}fetch(d("{E}"));'
                 ),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 ('const c=globalThis.flag===true;let d=atob;if(c){d=0}if(!c){d=0}fetch(d("{E}"));'),
-                "empty",
+                "empty", http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -8187,7 +8678,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=atob}if(inverse){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
@@ -8195,7 +8686,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c===true){d=atob}if(false===c){d=atob}"
                     'fetch(d("{E}"));d=0;'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
@@ -8203,7 +8694,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(true===c){d=atob}if(c!==true){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -8217,7 +8708,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=0}c=globalThis.other;if(c){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
@@ -8225,7 +8716,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=0}if(c==true){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved', 'implicit_coercion_unresolved'),
             ),
             _d5a10_variant(
                 (
@@ -8233,7 +8724,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "if(c){d=0}if(c===globalThis.other){d=atob}"
                     'fetch(d("{E}"));'
                 ),
-                "ambiguous",
+                "ambiguous", http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -8243,15 +8734,15 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
         (
             _d5a10_variant(
                 ('const c=globalThis.flag;let d=0;if(c){d=atob}if(!c){d=atob}fetch(d("{E}"));'),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 _d5a10_irrelevant_condition_source(count=16, reverse=False),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 _d5a10_irrelevant_condition_source(count=16, reverse=True),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -8295,7 +8786,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "d=0;"
                     'try{fetch(d("{E}"))}catch(error){}'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
             _d5a10_variant(
                 (
@@ -8305,7 +8796,7 @@ _SCALAR_ATOB_D5A10_CORRELATION_WORK_CASES = (
                     "d=atob;"
                     'fetch(d("{E}"));'
                 ),
-                "decoded",
+                "decoded", public_effect=True, http_reasons=('ambient_property_read_unresolved',),
             ),
         ),
     ),
@@ -8341,6 +8832,10 @@ def test_scalar_atob_frontier_d5a10_correlation_work_semantics(
             _assert_scalar_atob_d5a10_variant(variant)
         return
 
+    for variant in case.variants:
+        if variant.public_effect:
+            _assert_scalar_atob_d5a10_variant(variant)
+
     work_limit = 3 if case.kind in {"exact_work", "over_work"} else 256
     monkeypatch.setattr(
         public_config_module,
@@ -8375,7 +8870,7 @@ def test_scalar_atob_frontier_d5a10_correlation_work_semantics(
     ]:
         observed_work["primary"] = 0
         observed_work["replay"] = 0
-        analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(variant.source())
+        analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(_scalar_frontier_lexical_source(variant.source()))
         return observed_work.copy(), analysis, endpoints, events
 
     snapshots = []
@@ -8427,19 +8922,23 @@ def test_scalar_atob_frontier_d5a10_correlation_work_semantics(
         "frontier_cache": 5,
     }[case.kind]
     signatures = []
-    for work, analysis, endpoints, events in snapshots:
+    for index, (work, analysis, endpoints, events) in enumerate(snapshots):
         assert work == {"primary": expected_work, "replay": 0}
         assert analysis.source_binding_valid is True
         assert analysis.authority_valid is True
         assert [candidate.decoded_value for candidate in analysis.atob_candidates] == [_DECODED]
-        assert endpoints == [_DECODED]
-        assert events == []
+        # Endpoint flow conservatively keeps the first noncallable joined path
+        # in the second cache fixture. The public producer proves the later
+        # decode independently and must retain its exact occurrence and work.
+        unresolved_first_call = case.kind == "frontier_cache" and index == 1
+        assert endpoints == (["${dynamic}", _DECODED] if unresolved_first_call else [_DECODED])
+        assert events == (_http_partial_events("implicit_coercion_unresolved") if unresolved_first_call else [])
         signatures.append(_d5a10_correlation_work_signature(analysis, endpoints, events))
-    assert len(set(signatures)) == 1
+    assert len({signature[:4] if case.kind == "frontier_cache" else signature for signature in signatures}) == 1
 
     if case.kind == "frontier_cache":
-        first_source = case.variants[0].source()
-        second_source = case.variants[1].source()
+        first_source = _scalar_frontier_lexical_source(case.variants[0].source())
+        second_source = _scalar_frontier_lexical_source(case.variants[1].source())
         first_candidate = snapshots[0][1].atob_candidates[0]
         second_candidate = snapshots[1][1].atob_candidates[0]
         assert first_candidate.source_start == first_source.find(f'"{_ENCODED}"')
@@ -8455,6 +8954,14 @@ def _d5a10_fallback_independent_guard_source(count: int) -> str:
         f"{writes}if(globalThis.livePath)Client=LiveClient;"
         'new Client();fetch("/api/fallback-frontier-linear");'
     )
+
+
+def _fallback_lexical_inputs(source: str) -> str:
+    names = sorted(set(re.findall(r"globalThis\.(constructorPath\d+|livePath|guard\d+|runtimeValue)", source)))
+    prefix = 'import{' + ','.join(names) + '}from"fallback-controls";'
+    for name in names:
+        source = re.sub(r"globalThis\." + re.escape(name) + r"\b", name, source)
+    return prefix + source.replace("fetch(runtimeValue)", "fetch(typeof runtimeValue)")
 
 
 def test_scalar_atob_fallback_frontier_prunes_dead_guards_linearly(
@@ -8491,7 +8998,7 @@ def test_scalar_atob_fallback_frontier_prunes_dead_guards_linearly(
     )
     guard_count = 12
     analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(
-        _d5a10_fallback_independent_guard_source(guard_count)
+        _fallback_lexical_inputs(_d5a10_fallback_independent_guard_source(guard_count))
     )
 
     assert observed_applications <= 4 * (guard_count + 1)
@@ -8549,6 +9056,7 @@ def test_scalar_atob_fallback_frontier_cap_is_atomic_and_order_invariant(
     source = _d5a10_fallback_nested_guard_source(guard_count, reverse=reverse)
     if not expect_complete:
         source += "fetch(globalThis.runtimeValue);"
+    source = _fallback_lexical_inputs(source)
     analysis, endpoints, events = _scalar_atob_cfg_analysis_snapshot(source)
 
     assert observed_work["primary"] == work_limit
@@ -8565,7 +9073,7 @@ def test_scalar_atob_fallback_frontier_cap_is_atomic_and_order_invariant(
     atob_text = f'd("{_ENCODED}")'
     atob_start = source.index(atob_text)
     atob_range = (atob_start, atob_start + len(atob_text))
-    unrelated_text = "globalThis.runtimeValue"
+    unrelated_text = "typeof runtimeValue"
     unrelated_start = source.index(unrelated_text)
     unrelated_range = (unrelated_start, unrelated_start + len(unrelated_text))
     assert analysis.blocked_atob_expression_ranges == ()
@@ -8761,6 +9269,7 @@ class _StaticAtobD5a11ProjectionCase:
     incomplete_reason: str | None
     raw_secret_values: tuple[str, ...]
     final_secret_values: tuple[str, ...] | None = None
+    http_reasons: tuple[str, ...] = ()
 
     def source(self) -> str:
         return self.source_template.replace("{E}", _ENCODED).replace(
@@ -8816,8 +9325,8 @@ _STATIC_ATOB_D5A11_CONSTRUCTOR_CASES = (
         "decode()",
         (),
         None,
-        (_D5A11_ALT_ENCODED, _ENCODED),
-        final_secret_values=(_D5A11_ALT_ENCODED,),
+        (_D5A11_ALT_ENCODED, _D5A11_ALT_ENCODED, _ENCODED),
+        final_secret_values=(_D5A11_ALT_ENCODED, _D5A11_ALT_ENCODED),
     ),
     _StaticAtobD5a11ProjectionCase(
         "bound-arrow-is-not-constructable",
@@ -8908,6 +9417,7 @@ _STATIC_ATOB_D5A11_CONSTRUCTOR_CASES = (
         (),
         "static_atob_origin_ambiguous",
         (_D5A11_ALT_ENCODED, _ENCODED),
+        http_reasons=('exposed_callable_capture_unresolved',),
     ),
     _StaticAtobD5a11ProjectionCase(
         "constructor-pre-return-unknown-call-abstains",
@@ -8923,6 +9433,7 @@ _STATIC_ATOB_D5A11_CONSTRUCTOR_CASES = (
         (),
         "static_atob_origin_ambiguous",
         (_ENCODED,),
+        http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved', 'exposed_callable_capture_unresolved'),
     ),
     _StaticAtobD5a11ProjectionCase(
         "constructor-definite-throw-has-no-successor",
@@ -8996,6 +9507,7 @@ _STATIC_ATOB_D5A11_CALL_CASES = (
         (),
         "static_atob_origin_ambiguous",
         (_D5A11_ALT_ENCODED, _ENCODED),
+        http_reasons=('exposed_callable_capture_unresolved',),
     ),
     _StaticAtobD5a11ProjectionCase(
         "call-pre-return-unknown-expression-abstains",
@@ -9011,6 +9523,7 @@ _STATIC_ATOB_D5A11_CALL_CASES = (
         (),
         "static_atob_origin_ambiguous",
         (_ENCODED,),
+        http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved', 'exposed_callable_capture_unresolved'),
     ),
     _StaticAtobD5a11ProjectionCase(
         "call-pre-return-unknown-initializer-abstains",
@@ -9026,6 +9539,7 @@ _STATIC_ATOB_D5A11_CALL_CASES = (
         (),
         "static_atob_origin_ambiguous",
         (_ENCODED,),
+        http_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved', 'exposed_callable_capture_unresolved'),
     ),
     _StaticAtobD5a11ProjectionCase(
         "call-benign-literal-positive",
@@ -9127,7 +9641,7 @@ def _d5a11_projection_snapshot(
     analysis = public_static_analysis(ir, context)
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     secrets = [
@@ -9176,6 +9690,7 @@ def _assert_d5a11_projection_case(case: _StaticAtobD5a11ProjectionCase) -> None:
     expected_event = (
         [] if case.incomplete_reason is None else [_d5a11_event(case.incomplete_reason)]
     )
+    expected_event.extend(_http_partial_events(*case.http_reasons))
     assert events == expected_event
     serialized_events = json.dumps(events, allow_nan=False, sort_keys=True)
     assert _ENCODED not in serialized_events
@@ -9304,8 +9819,8 @@ def test_static_atob_callable_projection_bind_depth_cap_is_atomic(
         "decode()",
         (),
         None,
-        (_D5A11_ALT_ENCODED, _ENCODED),
-        final_secret_values=(_D5A11_ALT_ENCODED,),
+        (_D5A11_ALT_ENCODED, _D5A11_ALT_ENCODED, _ENCODED),
+        final_secret_values=(_D5A11_ALT_ENCODED, _D5A11_ALT_ENCODED),
     )
     _assert_d5a11_projection_case(exact_case)
 
@@ -9315,8 +9830,8 @@ def test_static_atob_callable_projection_bind_depth_cap_is_atomic(
     assert first == repeated
     analysis, endpoints, secrets, events = first
     _assert_public_advanced_analysis_abstained(analysis)
-    assert endpoints == []
-    assert sorted(secret[1] for secret in secrets) == sorted((_ENCODED, _D5A11_ALT_ENCODED))
+    assert endpoints == ["${dynamic}"]
+    assert sorted(secret[1] for secret in secrets) == sorted((_ENCODED, *(_D5A11_ALT_ENCODED,) * 3))
     assert events == [
         {
             "component": "public_config_detector",
@@ -9349,10 +9864,10 @@ def test_static_atob_callable_projection_bind_depth_cap_is_atomic(
     assert _canonical_findings(forward) == _canonical_findings(repeated_findings)
     assert _canonical_findings(forward) == _canonical_findings(reversed_findings)
     assert forward_metadata == repeated_metadata == reversed_metadata
-    assert all(finding.value_type != "api_endpoint" for finding in forward)
+    assert [finding.extracted_value for finding in forward if finding.value_type == "api_endpoint"] == ["${dynamic}"]
     assert sorted(
         finding.extracted_value for finding in forward if finding.category is Category.SECRET
-    ) == sorted((_ENCODED, _D5A11_ALT_ENCODED))
+    ) == sorted((_ENCODED, *(_D5A11_ALT_ENCODED,) * 3))
     raw_engine_events = forward_metadata.get("analysis_incomplete", [])
     assert isinstance(raw_engine_events, list)
     assert [event for event in raw_engine_events if isinstance(event, dict)] == events
@@ -9635,8 +10150,8 @@ def test_static_atob_async_generator_call_completion_is_exact(
         Report(findings=forward),
         public=True,
     )
+    _assert_public_projection_keeps_originals(forward, public_report.findings, (_ENCODED,))
     public_report_serialized = public_report.model_dump_json()
-    assert _ENCODED not in public_report_serialized
     assert _DECODED not in public_report_serialized
     serialized_forward_metadata = json.dumps(
         forward_metadata,
@@ -9658,6 +10173,8 @@ class _StaticAtobD5a14SemanticCase:
     result_texts: tuple[str, ...] = ()
     secret_values: tuple[str, ...] = ()
     incomplete_reason: str | None = None
+    effect_incomplete: bool = False
+    http_reasons: tuple[str, ...] = ()
 
     def source(self) -> str:
         return self.source_template.replace("{E}", _ENCODED).replace(
@@ -9811,9 +10328,10 @@ _STATIC_ATOB_D5A14_SEMANTIC_CASES = (
             "run(\"{E}\");fetch('/after')"
         ),
         (("none", ("/after", _DECODED)),),
-        ("/after", _DECODED),
-        (_ENCODED,),
-        ("atob(v)",),
+        ("/after", "${dynamic}"),
+        secret_values=(_ENCODED,),
+        effect_incomplete=True,
+        http_reasons=("implicit_coercion_unresolved",),
     ),
     _StaticAtobD5a14SemanticCase(
         "B02",
@@ -9850,9 +10368,10 @@ _STATIC_ATOB_D5A14_SEMANTIC_CASES = (
             ("reject", ("/after",)),
             ("pending", ("/after",)),
         ),
-        ("/after", "${dynamic}"),
+        (),
         secret_values=(_ENCODED,),
         incomplete_reason="static_atob_origin_ambiguous",
+        http_reasons=("ambient_property_read_unresolved",),
     ),
     _StaticAtobD5a14SemanticCase(
         "C01",
@@ -9899,9 +10418,9 @@ _STATIC_ATOB_D5A14_SEMANTIC_CASES = (
             "(async()=>{const fn=await maker(\"{E}\");fn()})();fetch('/after')"
         ),
         (("none", ("/after", _DECODED)),),
-        ("/after", _DECODED),
-        (_ENCODED,),
-        ("fn()",),
+        ("/after", "${dynamic}"),
+        secret_values=(_ENCODED,),
+        effect_incomplete=True,
     ),
     _StaticAtobD5a14SemanticCase(
         "D01",
@@ -10138,12 +10657,12 @@ def _d5a14_projection_snapshot(
     assert public_static_analysis(ir, context) is analysis
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     assert endpoints == [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     secrets = [
@@ -10203,6 +10722,24 @@ def _d5a14_assert_candidate(
     assert set(candidate.result_expression_ranges).isdisjoint(blocked_ranges)
 
 
+def _d5a14_expected_events(case: _StaticAtobD5a14SemanticCase) -> list[dict[str, object]]:
+    events = [] if case.incomplete_reason is None else [
+        _d5a14_event(case.incomplete_reason, limit=public_config_module._MAX_STATIC_RESOLVE_NODES)
+    ]
+    if case.effect_incomplete:
+        events.append({
+            "component": "public_config_detector", "rule_id": "public-config-detector",
+            "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+            "partial_results": True, "limit": 256,
+        })
+    events.extend({
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason, "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    } for reason in case.http_reasons)
+    return events
+
+
 def _d5a14_assert_engine_and_privacy(
     case: _StaticAtobD5a14SemanticCase,
     source: str,
@@ -10236,16 +10773,7 @@ def _d5a14_assert_engine_and_privacy(
         assert isinstance(end, int)
         assert source[start:end] == f'"{finding.extracted_value}"'
 
-    expected_events = (
-        []
-        if case.incomplete_reason is None
-        else [
-            _d5a14_event(
-                case.incomplete_reason,
-                limit=public_config_module._MAX_STATIC_RESOLVE_NODES,
-            )
-        ]
-    )
+    expected_events = _d5a14_expected_events(case)
     raw_events = forward_metadata.get("analysis_incomplete", [])
     assert isinstance(raw_events, list)
     assert [event for event in raw_events if isinstance(event, dict)] == expected_events
@@ -10270,13 +10798,16 @@ def _d5a14_assert_engine_and_privacy(
     from bundleInspector.reporter.redaction import sanitize_report_copy
     from bundleInspector.storage.models import Report
 
-    public_serialized = sanitize_report_copy(
+    projected = sanitize_report_copy(
         Report(findings=forward),
         public=True,
-    ).model_dump_json()
-    for encoded_value in (_ENCODED, _D5A11_ALT_ENCODED):
-        if encoded_value in source:
-            assert encoded_value not in public_serialized
+    )
+    _assert_public_projection_keeps_originals(
+        forward,
+        projected.findings,
+        tuple(value for value in (_ENCODED, _D5A11_ALT_ENCODED) if value in source),
+    )
+    public_serialized = projected.model_dump_json()
     secret_decoded_values = {
         _DECODED if value == _ENCODED else _D5A11_ALT_DECODED for value in case.secret_values
     }
@@ -10301,16 +10832,7 @@ def test_static_atob_d5a14_semantic_matrix(
     assert first == repeated
     analysis, endpoints, secrets, events = first
 
-    expected_events = (
-        []
-        if case.incomplete_reason is None
-        else [
-            _d5a14_event(
-                case.incomplete_reason,
-                limit=public_config_module._MAX_STATIC_RESOLVE_NODES,
-            )
-        ]
-    )
+    expected_events = _d5a14_expected_events(case)
     assert events == expected_events
     assert _d5a14_multiset(endpoints) == _d5a14_multiset(case.endpoint_values)
     # The detector layer is intentionally fail-open: every authenticated atob source remains a
@@ -10676,7 +11198,9 @@ def test_static_atob_d5a14_continuation_work_overflow_is_atomic(
         DashboardReporter().generate(report),
         PublicReportProjector(b"k" * 32).project(report).model_dump_json(),
     )
-    assert all(_ENCODED not in output for output in public_outputs)
+    # Raw-value retention: the abstained potential secret keeps its original encoded value in
+    # every projection; the decoded value was never produced, so it appears nowhere.
+    assert all(_ENCODED in output for output in public_outputs)
     assert all(_DECODED not in output for output in public_outputs)
 
 
@@ -10730,6 +11254,82 @@ def _call_graph_fallback_event(work_limit: int) -> dict[str, object]:
         "partial_results": True,
         "limit": work_limit,
     }
+
+
+def _http_partial_events(*reasons: str) -> list[dict[str, object]]:
+    return [
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": reason,
+            "partial_results": True,
+            "limit": 512 if reason == "partial_recovery_graph_budget_exhausted" else 0,
+            "coverage_preserved": True,
+        }
+        for reason in reasons
+    ]
+
+
+def _call_graph_false_authority_effects(name: str) -> tuple[int, tuple[str, ...]]:
+    # runtimeValue is an ambient Get, including inside the preceding noise
+    # calls. Its getter can replace fetch before the requested sink is reached.
+    if name in {
+        "global-window-atob-assignment",
+        "global-this-atob-assignment",
+        "global-atob-define-property",
+    }:
+        return 0, ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved")
+    if name in {
+        "atob-own-call-replaced",
+        "atob-own-apply-replaced",
+        "computed-method-key-effect",
+    }:
+        return 0, (
+            "dynamic_caller_arguments_unresolved",
+            "partial_recovery_graph_budget_exhausted",
+        )
+    if name in {"helper-own-call-replaced", "helper-own-apply-replaced"}:
+        reasons = (
+            "escaped_callback_graph_unresolved",
+            "member_update_semantics_unresolved",
+            "ambient_property_read_unresolved",
+        )
+        return 0, reasons + (
+            ("exposed_array_state_unresolved",) if name.endswith("apply-replaced") else ()
+        )
+    if name == "reflect-apply-replaced":
+        return 1, (
+            "escaped_callback_graph_unresolved",
+            "exposed_array_state_unresolved",
+            "ambient_property_read_unresolved",
+            "implicit_coercion_unresolved",
+        )
+    if name == "function-prototype-call-replaced":
+        return 0, (
+            "ambient_property_read_unresolved",
+            "escaped_callback_graph_unresolved",
+            "member_update_semantics_unresolved",
+        )
+    if name == "function-prototype-apply-replaced":
+        return 1, (
+            "exposed_array_state_unresolved",
+            "ambient_property_read_unresolved",
+            "implicit_coercion_unresolved",
+            "member_update_semantics_unresolved",
+        )
+    assert name in {
+        "return-sequence-prefix-effect",
+        "callee-sequence-prefix-effect",
+        "conditional-test-effect",
+        "caller-argument-effect",
+        "default-parameter-effect",
+        "destructuring-default-effect",
+        "computed-destructuring-key-effect",
+    }
+    # The first fetch was acquired before its argument's ambient read. The
+    # subsequent global fetch has no such witness after that read.
+    return 1, ("ambient_property_read_unresolved", "implicit_coercion_unresolved")
 
 
 def _assert_call_graph_fallback_degraded_candidate(
@@ -10901,8 +11501,9 @@ def test_static_atob_call_graph_fallback_rejects_false_runtime_authority(
     assert analysis._uncertain_atob_expression_ranges == ()
     assert analysis._degraded_atob_candidates == ()
     assert sink_range not in analysis._uncertain_atob_expression_ranges
-    assert endpoints == ["${dynamic}", "${dynamic}"]
-    assert events == [_call_graph_fallback_event(work_limit)]
+    count, reasons = _call_graph_false_authority_effects(_name)
+    assert endpoints == ["${dynamic}"] * count
+    assert events == [_call_graph_fallback_event(work_limit), *_http_partial_events(*reasons)]
 
 
 _CALL_GRAPH_FALLBACK_TEMPORAL_POSITIVE_CASES = (
@@ -10964,8 +11565,17 @@ def test_static_atob_call_graph_fallback_keeps_temporal_native_precision(
     assert analysis.blocked_atob_expression_ranges == ()
     assert analysis._uncertain_atob_expression_ranges == ()
     _assert_call_graph_fallback_degraded_candidate(analysis, sink_range)
-    assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
-    assert events == [_call_graph_fallback_event(work_limit)]
+    if _name == "helper-own-call-mutation-after-call":
+        assert endpoints == [_DECODED]
+        reasons = (
+            "escaped_callback_graph_unresolved",
+            "member_update_semantics_unresolved",
+            "ambient_property_read_unresolved",
+        )
+    else:
+        assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
+        reasons = ("ambient_property_read_unresolved", "implicit_coercion_unresolved")
+    assert events == [_call_graph_fallback_event(work_limit), *_http_partial_events(*reasons)]
 
 
 _CALL_GRAPH_FALLBACK_NATIVE_TARGET_WRAPPERS = (
@@ -11008,7 +11618,10 @@ def test_static_atob_call_graph_fallback_recovers_native_target_wrappers(
     assert analysis._uncertain_atob_expression_ranges == ()
     _assert_call_graph_fallback_degraded_candidate(analysis, sink_range)
     assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
-    assert events == [_call_graph_fallback_event(work_limit)]
+    assert events == [
+        _call_graph_fallback_event(work_limit),
+        *_http_partial_events("ambient_property_read_unresolved", "implicit_coercion_unresolved"),
+    ]
 
 
 _CALL_GRAPH_FALLBACK_NON_VALUE_RESULTS = (
@@ -11077,8 +11690,12 @@ def test_static_atob_call_graph_fallback_rejects_non_value_results(
     assert analysis._uncertain_atob_expression_ranges == ()
     assert analysis._degraded_atob_candidates == ()
     assert sink_range not in analysis._uncertain_atob_expression_ranges
-    assert endpoints == ["${dynamic}", "${dynamic}"]
-    assert events == [_call_graph_fallback_event(work_limit)]
+    count = 1 if _name == "deleted-optional-global-atob" else 2
+    assert endpoints == ["${dynamic}"] * count
+    assert events == [
+        _call_graph_fallback_event(work_limit),
+        *_http_partial_events("implicit_coercion_unresolved", "ambient_property_read_unresolved"),
+    ]
 
 
 _CALL_GRAPH_FALLBACK_CAPTURE_BEFORE_ARGUMENT_CASES = (
@@ -11118,7 +11735,32 @@ def test_static_atob_call_graph_fallback_preserves_callee_capture_order(
     assert analysis._uncertain_atob_expression_ranges == ()
     _assert_call_graph_fallback_degraded_candidate(analysis, sink_range)
     assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
-    assert events == [_call_graph_fallback_event(work_limit)]
+    assert events == [
+        _call_graph_fallback_event(work_limit),
+        *_http_partial_events("ambient_property_read_unresolved", "implicit_coercion_unresolved"),
+    ]
+
+
+def test_call_graph_fallback_ambient_getter_can_revoke_later_transport() -> None:
+    source, _ = _call_graph_fallback_source(
+        "window.atob=function(){return globalThis.runtimeValue};"
+        "function decode(v){return atob(v)}",
+        'decode("{E}")',
+    )
+    runtime_setup = (
+        "globalThis.window=globalThis;"
+        f'globalThis.other="{_CALL_GRAPH_FALLBACK_OTHER}";'
+        'Object.defineProperty(globalThis,"runtimeValue",{get(){'
+        "globalThis.fetch=()=>{};"
+        f'return "{_CALL_GRAPH_FALLBACK_RUNTIME}";'
+        "}});"
+    )
+    assert _d5a14_node_fetch_oracle(runtime_setup + source, mode="none") == []
+    captured = "const savedFetch=fetch;" + source.replace("fetch(", "savedFetch(")
+    assert _d5a14_node_fetch_oracle(runtime_setup + captured, mode="none") == [
+        _CALL_GRAPH_FALLBACK_RUNTIME,
+        _CALL_GRAPH_FALLBACK_OTHER,
+    ]
 
 
 @pytest.mark.parametrize("target_first", [False, True], ids=["target-last", "target-first"])
@@ -11159,7 +11801,9 @@ def test_static_atob_degraded_replay_cap_is_atomic_and_order_invariant(
     _assert_public_advanced_analysis_abstained(analysis)
     assert analysis._uncertain_atob_expression_ranges == ()
     assert analysis.blocked_atob_expression_ranges == ()
-    assert events == [_call_graph_fallback_event(primary_limit)]
+    assert events == [_call_graph_fallback_event(primary_limit), *_http_partial_events(
+        "ambient_property_read_unresolved", "implicit_coercion_unresolved",
+    )]
     if expect_degraded:
         _assert_call_graph_fallback_degraded_candidate(analysis, sink_range)
         assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
@@ -11233,13 +11877,14 @@ def test_static_atob_degraded_replay_is_primary_state_and_cache_pure(
     assert dict(endpoint_projection) == {sink_range: _DECODED}
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
     assert primary_calls == 1
     assert context.metadata.get("analysis_incomplete") == [
-        _call_graph_fallback_event(primary_limit)
+        _call_graph_fallback_event(primary_limit),
+        *_http_partial_events("ambient_property_read_unresolved", "implicit_coercion_unresolved"),
     ]
 
 
@@ -11283,7 +11928,9 @@ def test_static_atob_degraded_replay_reuses_authenticated_indexes(
 
     _assert_call_graph_fallback_degraded_candidate(analysis, sink_range)
     assert sorted(endpoints) == sorted([_DECODED, "${dynamic}"])
-    assert events == [_call_graph_fallback_event(4)]
+    assert events == [_call_graph_fallback_event(4), *_http_partial_events(
+        "ambient_property_read_unresolved", "implicit_coercion_unresolved",
+    )]
     assert observed["primary_visit"] > 0
     assert observed["primary_mark_writes"] == 1
     assert observed["replay_visit"] == 0
@@ -11296,8 +11943,12 @@ def test_static_atob_degraded_replay_keeps_primary_projection_ambiguity_local(
     primary_limit = 4
     monkeypatch.setattr(public_config_module, "_MAX_STATIC_ATOB_TRACE_WORK", primary_limit)
     source = (
+        # An imported lexical value has no getter. ToBoolean selects a primitive
+        # index without introducing property-key coercion or native-atob effects.
+        'import {projectionBranch} from "projection-fixture";'
+        'const index=projectionBranch?0:1;'
         f'const values=[atob("{_ENCODED}")];'
-        'values[globalThis.index]="/safe";fetch(values[0]);'
+        'values[index]="/safe";fetch(values[0]);'
         "function decode(v){return atob(v)}"
         f'{_call_graph_fallback_noise(4)}fetch(decode("{_ENCODED}"));'
     )
@@ -11309,7 +11960,25 @@ def test_static_atob_degraded_replay_keeps_primary_projection_ambiguity_local(
 
     _assert_public_advanced_analysis_abstained(analysis)
     _assert_call_graph_fallback_degraded_candidate(analysis, sink_range)
-    assert endpoints == ["${dynamic}", _DECODED]
+    assert endpoints == ["${dynamic}"]
+    # Distinct branch allocations and their later writes lose heap authority.
+    # Retain that partial case, then resolve each concrete index independently.
+    for index, first in ((0, "/safe"), (1, "${dynamic}")):
+        control = source.replace("const index=projectionBranch?0:1;", f"const index={index};")
+        _, controlled, control_events = _scalar_atob_cfg_analysis_snapshot(control)
+        assert controlled == [first, _DECODED]
+        assert control_events == [
+            _call_graph_fallback_event(primary_limit),
+            {"component": "public_config_detector", "rule_id": "public-config-detector",
+             "phase": "static_atob_execution", "reason": "static_atob_origin_ambiguous",
+             "partial_results": True, "limit": public_config_module._MAX_STATIC_RESOLVE_NODES},
+        ]
+    for branch, first_value in (("true", "/safe"), ("false", _DECODED)):
+        runtime_source = source.replace(
+            'import {projectionBranch} from "projection-fixture";',
+            f"const projectionBranch={branch};",
+        )
+        assert _d5a14_node_fetch_oracle(runtime_source, mode="none") == [first_value, _DECODED]
     assert events == [
         _call_graph_fallback_event(primary_limit),
         {
@@ -11320,6 +11989,8 @@ def test_static_atob_degraded_replay_keeps_primary_projection_ambiguity_local(
             "partial_results": True,
             "limit": public_config_module._MAX_STATIC_RESOLVE_NODES,
         },
+        *_http_partial_events("member_update_semantics_unresolved", "implicit_coercion_unresolved",
+                              "ambient_property_read_unresolved"),
     ]
 
 
@@ -11329,8 +12000,12 @@ def test_static_atob_degraded_replay_filters_only_replay_ambiguous_candidate(
     primary_limit = 4
     monkeypatch.setattr(public_config_module, "_MAX_STATIC_ATOB_TRACE_WORK", primary_limit)
     source = (
+        # Keep index selection uncertain while isolating projection ambiguity
+        # from an unknown global property's observable getter effects.
+        'import {projectionBranch} from "projection-fixture";'
+        'const index=projectionBranch?0:1;'
         "function ambiguous(v){const values=[atob(v)];"
-        'values[globalThis.index]="/safe";return values[0]}'
+        'values[index]="/safe";return values[0]}'
         "function decode(v){return atob(v)}"
         f'{_call_graph_fallback_noise(4)}fetch(ambiguous("{_ENCODED}"));'
         f'fetch(decode("{_ENCODED}"));'
@@ -11353,14 +12028,32 @@ def test_static_atob_degraded_replay_filters_only_replay_ambiguous_candidate(
         candidate.expression_range != ambiguous_atob_range
         for candidate in analysis._degraded_atob_candidates
     )
-    assert endpoints == ["${dynamic}", _DECODED]
-    assert events == [_call_graph_fallback_event(primary_limit)]
+    assert endpoints == ["${dynamic}", "${dynamic}"]
+    control = "const nativeDecode=atob;const observedFetch=fetch;" + source.replace(
+        "atob(", "nativeDecode(",
+    ).replace("fetch(", "observedFetch(")
+    _, controlled, control_events = _scalar_atob_cfg_analysis_snapshot(control)
+    assert controlled == ["${dynamic}", _DECODED]
+    assert control_events == [_call_graph_fallback_event(primary_limit), *_http_partial_events(
+        "callable_summary_semantics_unresolved", "implicit_coercion_unresolved",
+    )]
+    for branch, first_value in (("true", "/safe"), ("false", _DECODED)):
+        runtime_source = source.replace(
+            'import {projectionBranch} from "projection-fixture";',
+            f"const projectionBranch={branch};",
+        )
+        assert _d5a14_node_fetch_oracle(runtime_source, mode="none") == [first_value, _DECODED]
+    assert events == [_call_graph_fallback_event(primary_limit), *_http_partial_events(
+        "callable_summary_semantics_unresolved", "implicit_coercion_unresolved",
+    )]
 
 
 @pytest.mark.parametrize(
     ("total_limit", "expect_degraded"),
-    [(15, True), (14, False)],
-    ids=["aggregate-exact-cap", "aggregate-cap-minus-one"],
+    # The extra rooted execution proof consumes one additional bounded step.
+    # Preserve both original limits as negative controls; product limits do not change.
+    [(16, True), (15, False), (14, False)],
+    ids=["aggregate-exact-cap", "original-cap-minus-one", "aggregate-cap-minus-two"],
 )
 def test_static_atob_degraded_replay_total_work_is_atomic_across_epochs(
     monkeypatch: pytest.MonkeyPatch,

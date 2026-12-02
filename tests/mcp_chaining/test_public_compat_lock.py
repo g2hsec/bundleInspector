@@ -100,7 +100,8 @@ async def test_shipped_surface_equals_capability_documents_shipped_public_tools(
 
 
 @pytest.mark.asyncio
-async def test_public_v4_response_and_v3_cursor_migration_contract(tmp_path) -> None:
+@pytest.mark.parametrize("old_version", [3, 4, 5])
+async def test_public_v4_response_and_v3_cursor_migration_contract(tmp_path, old_version) -> None:
     from bundleInspector.mcp_server.service import MCPService
     from bundleInspector.reporter.public_view import CursorError
     from bundleInspector.storage.finding_store import FindingStore
@@ -116,19 +117,19 @@ async def test_public_v4_response_and_v3_cursor_migration_contract(tmp_path) -> 
     service = MCPService(repository)
 
     listed = await service.list_jobs(limit=10)
-    assert listed["schema_version"] == 4
+    assert listed["schema_version"] == 6
     _assert_v4_revision(listed["revision"])
-    assert all(row["schema_version"] == 4 for row in listed["jobs"])
+    assert all(row["schema_version"] == 6 for row in listed["jobs"])
     report_row = next(row for row in listed["jobs"] if row.get("report_id") is not None)
     status = await service.get_job_status(str(report_row["job_id"]))
-    assert status["schema_version"] == 4
+    assert status["schema_version"] == 6
     page = await service.get_report_page(str(report_row["job_id"]), limit=1)
-    assert page["schema_version"] == 4
+    assert page["schema_version"] == 6
     _assert_v4_revision(page["revision"])
 
     principal_binding = service._public_id("principal", service.principal_id)
     public_v3_job_cursor = service._encode_cursor({
-        "schema_version": 3,
+        "schema_version": old_version,
         "kind": "jobs",
         "revision": listed["revision"],
         "limit": 1,
@@ -143,7 +144,7 @@ async def test_public_v4_response_and_v3_cursor_migration_contract(tmp_path) -> 
         principal_id=service.principal_id,
     )
     public_v3_report_cursor = service.projector._encode_cursor({
-        "schema_version": 3,
+        "schema_version": old_version,
         "kind": "report",
         "report_id": prepared_v4.report_id,
         "revision": prepared_v4.revision,

@@ -265,7 +265,7 @@ def test_privileged_capability_document_matches_golden_and_is_honest() -> None:
         tool for tool in document.tools if tool.name == "get_request_contract"
     )
     assert request_contract.summary == (
-        "Credential-free reconstructed request contract for a replayable HTTP finding."
+        "Original-value reconstructed request contract for a replayable HTTP finding."
     )
 
 
@@ -417,7 +417,7 @@ async def test_query_findings_oversized_literal_is_leak_free() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ("value_type", "tag"))
-async def test_query_findings_secret_filter_guesses_share_one_empty_success_surface(
+async def test_query_findings_filters_match_original_values_on_wire(
     field: str,
 ) -> None:
     memory = pytest.importorskip("mcp.shared.memory")
@@ -465,10 +465,11 @@ async def test_query_findings_secret_filter_guesses_share_one_empty_success_surf
         )
     correct_data = success_data(correct)
     wrong_data = success_data(wrong)
-    assert correct_data == wrong_data
-    assert correct_data["total"] == 0
+    assert correct_data == success_data(projected_match)
+    assert correct_data["total"] == 1
+    assert wrong_data["total"] == 0
     assert success_data(projected_match)["total"] == 1
-    assert secret not in json.dumps(
+    assert secret in json.dumps(
         [
             correct.structuredContent,
             wrong.structuredContent,
@@ -754,7 +755,7 @@ async def test_manifest_and_context_reflect_runtime_collaboration_discoverabilit
         "nested-webpack-local-uris",
     ),
 )
-async def test_privileged_fastmcp_local_paths_collapse_without_candidate_fingerprints(
+async def test_privileged_fastmcp_preserves_original_path_spellings(
     candidates: tuple[str, str],
 ) -> None:
     memory = pytest.importorskip("mcp.shared.memory")
@@ -775,70 +776,9 @@ async def test_privileged_fastmcp_local_paths_collapse_without_candidate_fingerp
                 "limit": 10,
             },
         )
-    payload = json.dumps(success_data(result), sort_keys=True)
-    assert payload.count("[local-resource]") >= 2
-    for candidate in candidates:
-        assert candidate not in payload
-        assert hashlib.sha256(candidate.encode()).hexdigest()[:16] not in payload
-    for sensitive_fragment in (
-        "Alice Smith",
-        "Bob Jones",
-        "My Project",
-        "Other Project",
-        "app bundle.js",
-        "source map.js",
-        "Doe",
-        "John",
-        "Roe",
-        "Jane",
-        "line 7",
-        "backup/report.json",
-        "/root/private",
-        "/opt/acme",
-        "ANGLE_CANARY_7f9",
-        "GREATER_CANARY_7f9",
-        "PIPE_CANARY_7f9",
-        "QUOTED_CANARY_7f9",
-        "SINGLE_CANARY_7f9",
-        "DOUBLE_CANARY_7f9",
-        "FILE_ONE_SLASH_CANARY_7f9",
-        "FILE_OPAQUE_CANARY_7f9",
-        "WEBPACK_ONE_SLASH_CANARY_7f9",
-        "WEBPACK_OPAQUE_CANARY_7f9",
-        "DRIVE_BACKSLASH_CANARY_7f9",
-        "DRIVE_EMBEDDED_CANARY_7f9",
-        "REPEATED_HOME_CANARY_7f9",
-        "REPEATED_USERS_CANARY_7f9",
-        "GENERIC_NT_CANARY_7f9",
-        "GENERIC_REGISTRY_CANARY_7f9",
-        "SAME_DOUBLE_CANARY_7f9",
-        "SAME_SINGLE_CANARY_7f9",
-        "LINE_CANARY_7f9",
-        "CRLF_CANARY_7f9",
-        "ENCODED_HOME_CANARY_7f9",
-        "ENCODED_DRIVE_CANARY_7f9",
-        "SYSTEM_ROOT_CANARY_7f9",
-        "SYSTEM_MAC_CANARY_7f9",
-        "REARM_POSIX_CANARY_7f9",
-        "REARM_ENCODED_CANARY_7f9",
-        "REARM_FILE_CANARY_7f9",
-        "REARM_LABEL_CANARY_7f9",
-        "PUNCT_SOURCE_CANARY_7f9",
-        "PUNCT_PATH_CANARY_7f9",
-        "PUNCT_FILE_CANARY_7f9",
-        "PUNCT_ENCODED_FILE_CANARY_7f9",
-        "NESTED_FILE_CANARY_7f9",
-        "NESTED_PREFIX_FILE_CANARY_7f9",
-        "NESTED_DRIVE_FILE_CANARY_7f9",
-        "NESTED_PREFIX_DRIVE_FILE_CANARY_7f9",
-        "NESTED_HOME_FILE_CANARY_7f9",
-        "NESTED_VAR_FILE_CANARY_7f9",
-        "NESTED_WEBPACK_CANARY_7f9",
-        "NESTED_WEBPACK_ROOT_CANARY_7f9",
-        "secret.txt",
-    ):
-        if sensitive_fragment in " ".join(candidates):
-            assert sensitive_fragment not in payload
+    findings = success_data(result)["findings"]
+    titles = [finding["title"] for finding in findings]
+    assert all(candidate in titles for candidate in candidates)
 
 
 @pytest.mark.asyncio
@@ -935,7 +875,7 @@ async def test_privileged_fastmcp_url_fragment_uses_scalar_policy_not_local_path
         )
     payload = json.dumps(success_data(result), sort_keys=True)
     assert "https://host.example/" in payload
-    assert "#/root" not in payload
+    assert "#/root" in payload
     assert "[local-resource]" not in payload
 
 

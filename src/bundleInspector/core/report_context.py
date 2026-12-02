@@ -105,20 +105,27 @@ def dashboard_join_references(report: Report) -> DashboardJoinReferences | None:
     )
 
 
-def _new_opaque_ref(prefix: str, forbidden: set[str]) -> str:
+def _new_opaque_ref(
+    prefix: str,
+    forbidden: set[str],
+    *,
+    excluded_previous: str | None = None,
+) -> str:
+    if excluded_previous is not None:
+        # Preserve the old set insertion failure before drawing a new token.
+        hash(excluded_previous)
     for _ in range(_MAX_COLLISION_RETRIES):
         candidate = f"{prefix}{secrets.token_hex(_TOKEN_BYTES)}"
-        if _is_opaque_ref(candidate, prefix) and candidate not in forbidden:
+        if (
+            _is_opaque_ref(candidate, prefix)
+            and candidate not in forbidden
+            and candidate != excluded_previous
+        ):
             return candidate
     raise RuntimeError("unable to allocate a unique dashboard join reference")
 
 
-def provision_dashboard_join_context(report: Report) -> bool:
-    """Provision or repair persisted random join state at canonical finalization only.
-
-    Existing valid references remain byte-for-byte stable. Stale identity bindings, a finding copied
-    from another report, and duplicate finding references are rebound with fresh CSPRNG identities.
-    """
+def _provision_analysis_context(report: Report) -> tuple[DashboardAnalysisJoinContext, bool]:
     changed = False
     previous_analysis = report.dashboard_join_context
     analysis_context = _analysis_context(report)
@@ -136,9 +143,19 @@ def provision_dashboard_join_context(report: Report) -> bool:
         )
         report.dashboard_join_context = analysis_context
         changed = True
+    return analysis_context, changed
 
-    occupied_finding_refs: set[str] = set()
-    for finding in report.findings:
+
+class DashboardJoinProvisioner:
+    """Ordered join repair retaining only the analysis context and occupied opaque refs."""
+
+    def __init__(self, report: Report) -> None:
+        self.analysis_context, self.changed = _provision_analysis_context(report)
+        self.occupied_finding_refs: set[str] = set()
+
+    def provision(self, finding: Finding) -> bool:
+        analysis_context = self.analysis_context
+        occupied_finding_refs = self.occupied_finding_refs
         finding_context = finding.dashboard_join_context
         if (
             isinstance(finding_context, DashboardFindingJoinContext)
@@ -149,17 +166,57 @@ def provision_dashboard_join_context(report: Report) -> bool:
             and finding_context.finding_ref not in occupied_finding_refs
         ):
             occupied_finding_refs.add(finding_context.finding_ref)
-            continue
+            return False
 
-        forbidden = set(occupied_finding_refs)
-        if isinstance(finding_context, DashboardFindingJoinContext):
-            forbidden.add(finding_context.finding_ref)
-        finding_ref = _new_opaque_ref(_FINDING_PREFIX, forbidden)
+        # Check the previous binding separately instead of copying every prior
+        # finding reference for each new binding.
+        finding_ref = _new_opaque_ref(
+            _FINDING_PREFIX,
+            occupied_finding_refs,
+            excluded_previous=(
+                finding_context.finding_ref
+                if isinstance(finding_context, DashboardFindingJoinContext)
+                else None
+            ),
+        )
         finding.dashboard_join_context = DashboardFindingJoinContext(
             analysis_context_id=analysis_context.context_id,
             finding_ref=finding_ref,
             finding_id=finding.id,
         )
         occupied_finding_refs.add(finding_ref)
-        changed = True
-    return changed
+        self.changed = True
+        return True
+
+
+def provision_dashboard_join_context(report: Report) -> bool:
+    """Provision or repair persisted random join state at canonical finalization only.
+
+    Existing valid references remain byte-for-byte stable. Stale identity bindings, a finding copied
+    from another report, and duplicate finding references are rebound with fresh CSPRNG identities.
+    """
+    provisioner = DashboardJoinProvisioner(report)
+    for finding in report.findings:
+        provisioner.provision(finding)
+    return provisioner.changed
+
+
+_JOIN_PROVISION_HOOKS = {
+    name: globals()[name]
+    for name in (
+        "_analysis_context", "_is_opaque_ref", "_new_opaque_ref",
+        "_provision_analysis_context", "DashboardJoinProvisioner",
+        "provision_dashboard_join_context",
+    )
+}
+_JOIN_PROVISION_METHODS = (
+    DashboardJoinProvisioner.__init__, DashboardJoinProvisioner.provision,
+)
+
+
+def supports_streamed_join_provisioning() -> bool:
+    return (
+        all(globals().get(name) is expected for name, expected in _JOIN_PROVISION_HOOKS.items())
+        and (DashboardJoinProvisioner.__init__, DashboardJoinProvisioner.provision)
+        == _JOIN_PROVISION_METHODS
+    )

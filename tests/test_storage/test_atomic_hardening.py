@@ -49,6 +49,18 @@ def test_atomic_bounded_read_stops_at_max_plus_one_without_rewriting(
     assert target.read_bytes() == payload
 
 
+def test_atomic_long_payload_name_does_not_expand_the_temporary_path(tmp_path: Path) -> None:
+    # The payload fits both legacy Windows MAX_PATH and POSIX NAME_MAX. Appending
+    # the temporary random suffix to this full name crosses the respective limit.
+    name_length = min(250, 248 - len(str(tmp_path)) - 1) if os.name == "nt" else 250
+    assert name_length > 32
+    target = tmp_path / ("x" * (name_length - 5) + ".json")
+    target.write_bytes(b"before")
+    atomic_write_bytes(target, b"after")
+    assert atomic_read_bytes(target) == b"after"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
 def test_lock_shards_are_stable_across_process_hash_seeds(tmp_path: Path) -> None:
     target = tmp_path / "Case-Sensitive-Name.json"
     expected = atomic_module._lock_path(target).name
@@ -87,6 +99,39 @@ def test_many_payloads_create_at_most_sixty_four_persistent_sidecars(
     assert sidecars == expected
     assert len(sidecars) <= 64
     assert not list(tmp_path.glob("*.lock"))
+
+
+def test_nonblocking_file_lock_rejects_active_owner_and_can_be_reacquired(tmp_path: Path) -> None:
+    path = tmp_path / "lease"
+    finished = threading.Event()
+    failures = []
+    with (
+        atomic_module._open_lock_with_fallback(path, read_only_fallback=False) as owner,
+        atomic_module._open_lock_with_fallback(path, read_only_fallback=False) as contender,
+    ):
+        atomic_module._lock_file(owner)
+
+        def attempt() -> None:
+            try:
+                atomic_module._lock_file(contender, blocking=False)
+            except OSError as error:
+                failures.append(error)
+            else:
+                atomic_module._unlock_file(contender)
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=attempt, daemon=True)
+        thread.start()
+        try:
+            assert finished.wait(1), "nonblocking acquisition waited for its owner"
+            assert len(failures) == 1
+        finally:
+            atomic_module._unlock_file(owner)
+            thread.join(1)
+        assert not thread.is_alive()
+        atomic_module._lock_file(contender, blocking=False)
+        atomic_module._unlock_file(contender)
 
 
 def test_same_target_updates_remain_serialized_across_threads(tmp_path: Path) -> None:
@@ -387,7 +432,7 @@ def test_injected_replace_failure_preserves_payload_and_cleans_temp_file(
         atomic_write_bytes(target, b"after")
 
     assert target.read_bytes() == b"before"
-    assert not list(tmp_path.glob(f"{target.name}.*.tmp"))
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_one_shot_publisher_preserves_prior_bytes_on_precommit_failure_without_sidecars(
@@ -407,7 +452,7 @@ def test_one_shot_publisher_preserves_prior_bytes_on_precommit_failure_without_s
 
     assert target.read_text(encoding="utf-8") == "before"
     assert not list(target.parent.glob(".bundleinspector-lock-*"))
-    assert not list(target.parent.glob(f"{target.name}.*.tmp"))
+    assert not list(target.parent.glob("*.tmp"))
 
 
 def test_windows_replace_requests_replace_existing_and_write_through(
@@ -511,7 +556,7 @@ def test_publish_detects_immediate_single_link_identity_swap(
     assert isinstance(exc_info.value.cause, UnsafePathError)
     assert "prepared temporary file" in str(exc_info.value.cause)
     assert target.read_bytes() == b"attacker"
-    assert not list(tmp_path.glob(f"{target.name}.*.tmp"))
+    assert not list(tmp_path.glob("*.tmp"))
 
 
 def test_refresh_updates_timestamp_through_the_verified_open_handle(tmp_path: Path) -> None:

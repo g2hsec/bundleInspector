@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import hashlib
+import itertools
 import json
 import os
 import queue
+import re
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import tracemalloc
+import types
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
@@ -27,6 +32,12 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors import endpoints as endpoint_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
+from tests.fixtures.wpbf_counted_work import WorkLadder
+from tests.test_detection_quality.atob_summary_support import (
+    assert_callback_oracles,
+    opaque_callback_source,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_ROOT = _REPO_ROOT / "src"
@@ -53,14 +64,29 @@ _WORKER_LAUNCHER = (
     "runpy.run_path(script,run_name='__main__')\n"
 )
 
-_DIRECT_WALL_LIMIT_S = 0.25
 _DIRECT_PEAK_LIMIT_BYTES = 2 * 1024 * 1024
-_CALLBACK_WALL_LIMIT_S = 1.0
 _CALLBACK_PEAK_LIMIT_BYTES = 8 * 1024 * 1024
-_SUBPROCESS_IMPORT_TIMEOUT_S = 10.0
-_SUBPROCESS_WALL_LIMIT_S = 3.0
+# Hang guard, not a budget: a passing worker is waited for only until it is ready, then until it
+# is done. The bound only separates "eventually" from "never": with every core saturated and two
+# other full suites running, one worker needed more than 300 s just to import and report READY.
+_WORKER_HANG_GUARD_S = 900.0
 _SUBPROCESS_RSS_DELTA_LIMIT_BYTES = 64 * 1024 * 1024
 _SPARSE_ENTRY_LIMIT = 4096
+# The authored wall-clock budgets (0.25 s / 1 s direct, 3 s / 1 s in a worker) failed on a
+# saturated machine without any regression. Counted-work ladders replace them
+# (tests/fixtures/wpbf_counted_work.py): independent runs that grow along the dimension a
+# case's resource claim is about, ending at the authored size, may grow their counted work per
+# step by at most
+_MAX_MAGNITUDE_GROWTH = 1.5  # O(1) in an index magnitude (measured <= 1.22x per step)
+_MAX_LINEAR_GROWTH = 2.5  # linear in a doubled count, width, depth or key length (measured 2.00x)
+_MAX_TWIN_GROWTH = 2.0  # no dearer than the same operation on its ordinary twin (measured <= 0.96x)
+# Ladder sizes before the authored one. Magnitudes stay above the 4096-entry cap, so every
+# step takes the sparse path; sizes double up to the authored 4096/4097.
+_MAGNITUDE_LADDER = ("100000", "1000000")
+_PAIR_TWIN_DIGITS = (6, 7)
+_SIZE_LADDER = (1024, 2048)
+_KEY_LENGTH_LADDER = (1075, 2150)
+_DIAMOND_DEPTH_LADDER = (5, 10)
 
 _LIVE_ENDPOINT = "/api/live"
 _DECODED = "/api/admin-export"
@@ -242,6 +268,7 @@ def _callable_event(limit: int = _SPARSE_ENTRY_LIMIT) -> dict[str, object]:
         "reason": "callable_summary_budget_exhausted",
         "partial_results": True,
         "limit": limit,
+        "coverage_preserved": True,
     }
 
 
@@ -253,6 +280,7 @@ def _legacy_event() -> dict[str, object]:
         "reason": "provenance_budget_exhausted",
         "partial_results": True,
         "limit": _SPARSE_ENTRY_LIMIT,
+        "coverage_preserved": True,
     }
 
 
@@ -320,16 +348,30 @@ class _GuardedList(list[Any], metaclass=_GuardedListMeta):
 
 @contextmanager
 def _guard_summary_list_materialization() -> Iterator[None]:
-    had_override = hasattr(endpoint_module, "list")
-    previous = getattr(endpoint_module, "list", None)
-    endpoint_module.list = _GuardedList
+    # Restrict allocation instrumentation to the summary interpreter. Replacing
+    # the entire module's ``list`` also changes the endpoint interpreter's exact
+    # native-container admission checks and fabricates unresolved heap effects.
+    interpreter = endpoint_module._FlowCallableWriteInterpreter
+    originals = {}
+    guarded_globals = dict(vars(endpoint_module), list=_GuardedList)
+    for name, descriptor in tuple(vars(interpreter).items()):
+        function = descriptor.__func__ if isinstance(descriptor, (staticmethod, classmethod)) else descriptor
+        if not isinstance(function, types.FunctionType):
+            continue
+        guarded = types.FunctionType(
+            function.__code__, guarded_globals, function.__name__,
+            function.__defaults__, function.__closure__,
+        )
+        guarded.__kwdefaults__ = function.__kwdefaults__
+        guarded.__annotations__ = function.__annotations__
+        originals[name] = descriptor
+        replacement = type(descriptor)(guarded) if isinstance(descriptor, (staticmethod, classmethod)) else guarded
+        setattr(interpreter, name, replacement)
     try:
         yield
     finally:
-        if had_override:
-            endpoint_module.list = previous
-        else:
-            delattr(endpoint_module, "list")
+        for name, descriptor in originals.items():
+            setattr(interpreter, name, descriptor)
 
 
 _T = TypeVar("_T")
@@ -338,18 +380,27 @@ _T = TypeVar("_T")
 def _measure_direct(
     action: Callable[[], _T],
     *,
-    wall_limit_s: float = _DIRECT_WALL_LIMIT_S,
+    ladder: tuple[Callable[[], object], ...],
+    max_growth: float,
+    label: str,
     peak_limit_bytes: int = _DIRECT_PEAK_LIMIT_BYTES,
 ) -> _T:
+    """Prove the operation's work bounded by its counted-work ladder, then run ``action``.
+
+    ``ladder`` holds prepared, independent runs of the same operation that grow along the
+    dimension the case's resource claim is about and end at the authored size. ``action`` is
+    the authored run itself, measured under the memory bound.
+    """
+    work = WorkLadder(label, max_growth)
+    for step in ladder:
+        work.measure(step)
+    assert len(work.work) == len(ladder) >= 2
     tracemalloc.start()
-    started = time.perf_counter()
     try:
         result = action()
-        elapsed = time.perf_counter() - started
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    assert elapsed <= wall_limit_s
     assert peak <= peak_limit_bytes
     return result
 
@@ -383,6 +434,32 @@ def _summary_read(interpreter: Any, owner: Any, state: Any, name: str) -> Any:
     return _single_summary_exit(interpreter._read_member(owner, name, state, depth=0)).value
 
 
+def _summary_read_step(index: str) -> Callable[[], Any]:
+    """A fresh empty summary Array; the returned ladder step reads ``index`` from it."""
+    interpreter, owner, state, _context = _summary_array()
+    return lambda: _summary_read(interpreter, owner, state, index)
+
+
+def _summary_writes_step(
+    entries: tuple[tuple[str, str], ...],
+    *,
+    size: int = 0,
+    guarded: bool = False,
+) -> Callable[[], Any]:
+    """A fresh summary Array of ``size`` entries; the step writes a string marker per (key, text)."""
+    interpreter, owner, state, _context = _summary_array(size)
+    writes = [(key, endpoint_module._FlowSummaryValue("string", text)) for key, text in entries]
+
+    def step() -> Any:
+        with _guard_summary_list_materialization() if guarded else nullcontext():
+            current = state
+            for key, marker in writes:
+                current = _summary_write(interpreter, owner, current, key, marker)
+            return current
+
+    return step
+
+
 def _summary_key_properties() -> None:
     interpreter, owner, state, context = _summary_array()
     keys = ("01", "\u0661", "\u00b2")
@@ -394,7 +471,15 @@ def _summary_key_properties() -> None:
             current = _summary_write(interpreter, owner, current, key, marker)
         return current
 
-    final_state = _measure_direct(action)
+    final_state = _measure_direct(
+        action,
+        ladder=(
+            _summary_writes_step(tuple((key, key) for key in ("a", "b", "c"))),
+            _summary_writes_step(tuple((key, key) for key in keys)),
+        ),
+        max_growth=_MAX_TWIN_GROWTH,
+        label="noncanonical numeric keys after ordinary keys",
+    )
     assert [_summary_read(interpreter, owner, final_state, key) for key in keys] == markers
     assert _summary_read(interpreter, owner, final_state, "1").kind == "undefined"
     assert _summary_read(interpreter, owner, final_state, "length").scalar == 0
@@ -405,7 +490,15 @@ def _summary_long_key_property() -> None:
     key = "9" * 4301
     interpreter, owner, state, context = _summary_array()
     marker = endpoint_module._FlowSummaryValue("string", "marker")
-    final_state = _measure_direct(lambda: _summary_write(interpreter, owner, state, key, marker))
+    final_state = _measure_direct(
+        lambda: _summary_write(interpreter, owner, state, key, marker),
+        ladder=tuple(
+            _summary_writes_step((("9" * length, "marker"),))
+            for length in (*_KEY_LENGTH_LADDER, len(key))
+        ),
+        max_growth=_MAX_LINEAR_GROWTH,
+        label="numeric property key by length",
+    )
     assert _summary_read(interpreter, owner, final_state, key) == marker
     assert _summary_read(interpreter, owner, final_state, "length").scalar == 0
     assert _events(context) == []
@@ -413,7 +506,12 @@ def _summary_long_key_property() -> None:
 
 def _summary_high_missing_read() -> None:
     interpreter, owner, state, context = _summary_array()
-    value = _measure_direct(lambda: _summary_read(interpreter, owner, state, "1000000000"))
+    value = _measure_direct(
+        lambda: _summary_read(interpreter, owner, state, "1000000000"),
+        ladder=tuple(_summary_read_step(index) for index in (*_MAGNITUDE_LADDER, "1000000000")),
+        max_growth=_MAX_MAGNITUDE_GROWTH,
+        label="missing summary read by index magnitude",
+    )
     assert value.kind == "undefined"
     assert _summary_read(interpreter, owner, state, "length").scalar == 0
     assert _events(context) == []
@@ -427,7 +525,15 @@ def _summary_high_sparse_write() -> None:
         with _guard_summary_list_materialization():
             return _summary_write(interpreter, owner, state, "1000000000", marker)
 
-    final_state = _measure_direct(action)
+    final_state = _measure_direct(
+        action,
+        ladder=tuple(
+            _summary_writes_step(((index, "marker"),), guarded=True)
+            for index in (*_MAGNITUDE_LADDER, "1000000000")
+        ),
+        max_growth=_MAX_MAGNITUDE_GROWTH,
+        label="sparse summary write by index magnitude",
+    )
     assert _summary_read(interpreter, owner, final_state, "1000000000") == marker
     assert _summary_read(interpreter, owner, final_state, "length").scalar == 1000000001
     assert _events(context) == []
@@ -435,14 +541,28 @@ def _summary_high_sparse_write() -> None:
 
 def _summary_entry_cap(*, over: bool) -> None:
     initial_count = _SPARSE_ENTRY_LIMIT if over else _SPARSE_ENTRY_LIMIT - 1
-    interpreter, owner, state, context = _measure_direct(lambda: _summary_array(initial_count))
+    ladder_counts = (*(size - 1 + int(over) for size in _SIZE_LADDER), initial_count)
+    interpreter, owner, state, context = _measure_direct(
+        lambda: _summary_array(initial_count),
+        ladder=tuple(functools.partial(_summary_array, count) for count in ladder_counts),
+        max_growth=_MAX_LINEAR_GROWTH,
+        label="summary Array literal by entry count",
+    )
     marker = endpoint_module._FlowSummaryValue("string", "boundary")
 
     def action() -> Any:
         with _guard_summary_list_materialization():
             return _summary_write(interpreter, owner, state, str(initial_count), marker)
 
-    final_state = _measure_direct(action)
+    final_state = _measure_direct(
+        action,
+        ladder=tuple(
+            _summary_writes_step(((str(count), "boundary"),), size=count, guarded=True)
+            for count in ladder_counts
+        ),
+        max_growth=_MAX_LINEAR_GROWTH,
+        label="summary boundary write by entry count",
+    )
     if over:
         assert interpreter.unknown_free_write
         assert _events(context) == [_callable_event()]
@@ -462,7 +582,18 @@ def _summary_max_index_sparse() -> None:
             current = _summary_write(interpreter, owner, state, "4294967294", indexed)
             return _summary_write(interpreter, owner, current, "4294967295", ordinary)
 
-    final_state = _measure_direct(action)
+    final_state = _measure_direct(
+        action,
+        ladder=tuple(
+            _summary_writes_step(
+                ((index, "indexed"), (str(int(index) + 1), "ordinary")),
+                guarded=True,
+            )
+            for index in (*_MAGNITUDE_LADDER, "4294967294")
+        ),
+        max_growth=_MAX_MAGNITUDE_GROWTH,
+        label="maximum-index summary writes by index magnitude",
+    )
     assert _summary_read(interpreter, owner, final_state, "4294967294") == indexed
     assert _summary_read(interpreter, owner, final_state, "4294967295") == ordinary
     assert _summary_read(interpreter, owner, final_state, "length").scalar == 4294967295
@@ -486,6 +617,29 @@ def _legacy_member(detector: EndpointDetector, array: dict[str, Any], name: str)
         depth=0,
         captured_name=name,
     )
+
+
+def _legacy_boundary_step(size: int) -> Callable[[], None]:
+    """Fresh legacy Arrays of size-1 and size entries; the step writes and reads one past each."""
+    detector, _context = _detector_with_context()
+    value = detector._flow_static_number(7)
+    under = _legacy_array(detector, size - 1)
+    under_state = under.get("state")
+    over_state = _legacy_array(detector, size).get("state")
+    assert isinstance(under_state, dict)
+    assert isinstance(over_state, dict)
+
+    def step() -> None:
+        detector._flow_write_array_member(
+            under_state, str(size - 1), value, guaranteed=True, delete=False
+        )
+        detector._flow_static_value(_legacy_member(detector, under, str(size - 1)))
+        detector._flow_static_value(_legacy_member(detector, under, "length"))
+        detector._flow_write_array_member(
+            over_state, str(size), value, guaranteed=True, delete=False
+        )
+
+    return step
 
 
 def _legacy_entry_cap() -> None:
@@ -522,7 +676,12 @@ def _legacy_entry_cap() -> None:
             delete=False,
         )
 
-    _measure_direct(action)
+    _measure_direct(
+        action,
+        ladder=tuple(_legacy_boundary_step(size) for size in (*_SIZE_LADDER, _SPARSE_ENTRY_LIMIT)),
+        max_growth=_MAX_LINEAR_GROWTH,
+        label="legacy Array boundary writes by entry count",
+    )
     assert (
         detector._flow_static_value(_legacy_member(detector, over, str(_SPARSE_ENTRY_LIMIT)))
         is None
@@ -590,6 +749,33 @@ def _callback_cycle() -> tuple[Any, Any, Any, AnalysisContext]:
     return interpreter, state, root, context
 
 
+def _callback_acyclic_twin() -> tuple[Any, Any, Any, AnalysisContext]:
+    """The self-cycle's shape with its back edge pointing at a distinct empty object."""
+    root = endpoint_module._FlowSummaryValue("object", aggregate_id=1)
+    aggregate = endpoint_module._FlowSummaryAggregate(
+        "object",
+        properties=(
+            (
+                "self",
+                endpoint_module._FlowSummaryProperty(
+                    endpoint_module._FlowSummaryValue("object", aggregate_id=2)
+                ),
+            ),
+            ("callback", endpoint_module._FlowSummaryProperty(_symbolic(-1))),
+        ),
+    )
+    interpreter, state, context = _callback_runtime(
+        {1: aggregate, 2: endpoint_module._FlowSummaryAggregate("object", properties=())}
+    )
+    return interpreter, state, root, context
+
+
+def _callback_values_step(graph: tuple[Any, Any, Any, AnalysisContext]) -> Callable[[], Any]:
+    """The ladder step collecting the callback values of one freshly built callback graph."""
+    interpreter, state, root, _context = graph
+    return lambda: interpreter._callback_values(root, state)
+
+
 def _callback_diamond(depth: int) -> tuple[Any, Any, Any, AnalysisContext]:
     leaf = _symbolic(-1)
     aggregates: dict[int, Any] = {}
@@ -610,7 +796,11 @@ def _callback_width_contract(*, over: bool) -> None:
     interpreter, state, root, context = _callback_width(width)
     callbacks = _measure_direct(
         lambda: interpreter._callback_values(root, state),
-        wall_limit_s=_CALLBACK_WALL_LIMIT_S,
+        ladder=tuple(
+            _callback_values_step(_callback_width(size)) for size in (*_SIZE_LADDER, width)
+        ),
+        max_growth=_MAX_LINEAR_GROWTH,
+        label="callback graph by width",
         peak_limit_bytes=_CALLBACK_PEAK_LIMIT_BYTES,
     )
     if over:
@@ -627,7 +817,12 @@ def _callback_cycle_contract() -> None:
     interpreter, state, root, context = _callback_cycle()
     callbacks = _measure_direct(
         lambda: interpreter._callback_values(root, state),
-        wall_limit_s=_CALLBACK_WALL_LIMIT_S,
+        ladder=(
+            _callback_values_step(_callback_acyclic_twin()),
+            _callback_values_step(_callback_cycle()),
+        ),
+        max_growth=_MAX_TWIN_GROWTH,
+        label="self-cycle after its acyclic twin",
         peak_limit_bytes=_CALLBACK_PEAK_LIMIT_BYTES,
     )
     assert len(callbacks) == 1
@@ -841,6 +1036,66 @@ _PUBLIC_CASE_PAIRS = {
     **_PUBLIC_PAIRS,
 }
 
+
+def _http_event(reason: str, limit: int = 0) -> dict[str, object]:
+    return {
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason,
+        "partial_results": True, "limit": limit,
+        "coverage_preserved": True,
+    }
+
+
+def _opaque_events() -> list[dict[str, object]]:
+    return [
+        {
+            "component": "public_config_detector", "rule_id": "public-config-detector",
+            "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+            "partial_results": True, "limit": 256,
+        },
+        _http_event("ambient_property_read_unresolved"),
+        _http_event("escaped_callback_graph_unresolved"),
+    ]
+
+
+def _expected_original_pair(case_id: str, pair: _PublicPair) -> dict[str, object]:
+    result = {}
+    for side in ("target", "control"):
+        endpoints = [list(endpoint) for endpoint in getattr(pair, side + "_endpoints")]
+        ownership = _expected_pair_public_ownership(pair)
+        events = []
+        if case_id == "exact1m-summary-r02-high-tail-delete":
+            # The original opaque call can replace the later global fetch.
+            endpoints, ownership = [], [0, 0]
+            events = [*_opaque_events(), _http_event("member_update_semantics_unresolved")]
+        elif case_id in {
+            "exact1m-array-r08-high-freeze-seal", "exact1m-array-r09-high-branch-join",
+        }:
+            # These reads occur before acquisition of the request function.
+            endpoints = []
+            events = [_http_event("ambient_property_read_unresolved")]
+        elif any(value == _DYNAMIC for value, _ in endpoints):
+            # fetch was acquired before the fallback getter and its conversion.
+            events = [
+                _http_event("ambient_property_read_unresolved"),
+                _http_event("implicit_coercion_unresolved"),
+            ]
+        result[side] = {"public_ownership": ownership, "endpoints": endpoints, "events": events}
+    return result
+
+
+def _expected_depth_projection(depth: int) -> dict[str, object]:
+    events = _opaque_events()
+    if depth == 33:
+        events.extend([
+            _http_event("helper_cycle_detected", 250),
+            _http_event("partial_recovery_graph_budget_exhausted", 512),
+        ])
+    else:
+        assert depth == 1000
+        events.append(_http_event("exposed_callable_capture_unresolved"))
+    return {"public_ownership": [0, 0], "endpoints": [], "events": events}
+
 _CALLBACK_SUBPROCESS_IDS = frozenset(
     {
         "exact1m-callback-p01-depth-4096",
@@ -868,7 +1123,7 @@ def _public_snapshot(source: str) -> dict[str, object]:
     ]
     endpoints = [
         [finding.extracted_value, finding.confidence.value]
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     return {
@@ -933,7 +1188,31 @@ def _deep_callback_source(depth: int) -> str:
     )
 
 
-def _meta_public_projection() -> dict[str, object]:
+_WorkerOutcome = tuple[dict[str, object], dict[str, dict[str, object]]]
+
+
+def _ladder_report(ladders: dict[str, WorkLadder]) -> dict[str, dict[str, object]]:
+    return {
+        label: {"max_growth": ladder.max_growth, "work": ladder.work}
+        for label, ladder in ladders.items()
+    }
+
+
+def _scaled_magnitudes(source: str, digits: int) -> str:
+    """Shrink every authored index magnitude (nine or more digits) to ``digits`` digits.
+
+    The first digit and the trailing digits are kept, so 1000000000, 1000000001 and 999999999
+    become 100000, 100001 and 999999 at six digits: the same statements, still far above the
+    4096-entry cap, at a magnitude thousands of times smaller.
+    """
+    return re.sub(
+        r"\d{9,}",
+        lambda match: match[0][0] + match[0][len(match[0]) - digits + 1 :],
+        source,
+    )
+
+
+def _meta_public_projection() -> _WorkerOutcome:
     sources = {
         "unicode-write": 'const a=[];a["\u00b2"]=0;fetch("/api/live")',
         "unicode-define": ('Object.defineProperty([],"\u00b2",{value:0});fetch("/api/live")'),
@@ -945,40 +1224,115 @@ def _meta_public_projection() -> dict[str, object]:
         "length-100001": 'const a=[];a.length=100001;fetch("/api/live")',
         "define-100000": ('Object.defineProperty([],100000,{value:0});fetch("/api/live")'),
     }
+    # Counted-work twins of every projected source, measured before it: the same statement on
+    # an ordinary key, with shorter keys, with a ten times smaller index, and each public pair
+    # at six-digit magnitudes. Each twin runs under its own allocation guards; the authored
+    # sources keep sharing one guarded block as before.
+    twins: dict[str, tuple[tuple[str, ...], float]] = {
+        "unicode-write": (('const a=[];a["b"]=0;fetch("/api/live")',), _MAX_TWIN_GROWTH),
+        "unicode-define": (
+            ('Object.defineProperty([],"b",{value:0});fetch("/api/live")',),
+            _MAX_TWIN_GROWTH,
+        ),
+        "long-write": (
+            tuple(
+                f'const a=[];a["{"9" * length}"]=0;fetch("/api/live")'
+                for length in _KEY_LENGTH_LADDER
+            ),
+            _MAX_LINEAR_GROWTH,
+        ),
+        "long-define": (
+            tuple(
+                f'Object.defineProperty([],"{"9" * length}",{{value:0}});fetch("/api/live")'
+                for length in _KEY_LENGTH_LADDER
+            ),
+            _MAX_LINEAR_GROWTH,
+        ),
+        "write-read-delete-100000": (
+            ('const a=[];a[10000]=0;void a[10000];delete a[10000];fetch("/api/live")',),
+            _MAX_MAGNITUDE_GROWTH,
+        ),
+        "length-100001": (('const a=[];a.length=10001;fetch("/api/live")',), _MAX_MAGNITUDE_GROWTH),
+        "define-100000": (
+            ('Object.defineProperty([],10000,{value:0});fetch("/api/live")',),
+            _MAX_MAGNITUDE_GROWTH,
+        ),
+    }
+    for case_id, pair in _PUBLIC_CASE_PAIRS.items():
+        for side in ("target", "control"):
+            twin = _scaled_magnitudes(getattr(pair, side), _PAIR_TWIN_DIGITS[0])
+            twins[f"{case_id}:{side}"] = ((twin,), _MAX_MAGNITUDE_GROWTH)
+    ladders: dict[str, WorkLadder] = {}
+    for label, (steps, max_growth) in twins.items():
+        ladder = ladders[label] = WorkLadder(f"meta {label}", max_growth)
+        for twin in steps:
+            with _guard_public_dense_missing(), _guard_summary_list_materialization():
+                ladder.measure(functools.partial(_public_snapshot, twin))
+    depth = ladders["callback-depth"] = WorkLadder("meta callback depth", _MAX_LINEAR_GROWTH)
     snapshots: dict[str, object] = {}
     with _guard_public_dense_missing(), _guard_summary_list_materialization():
         for case_id, source in sources.items():
-            snapshots[case_id] = _public_snapshot(source)
+            snapshots[case_id] = ladders[case_id].measure(
+                functools.partial(_public_snapshot, source)
+            )
         for case_id, pair in _PUBLIC_CASE_PAIRS.items():
             snapshots[case_id] = {
-                "target": _public_snapshot(pair.target),
-                "control": _public_snapshot(pair.control),
+                side: ladders[f"{case_id}:{side}"].measure(
+                    functools.partial(_public_snapshot, getattr(pair, side))
+                )
+                for side in ("target", "control")
             }
-        snapshots["callback-depth-1000"] = _public_snapshot(_deep_callback_source(1000))
-    return snapshots
+        snapshots["callback-depth-1000"] = depth.measure(
+            functools.partial(_public_snapshot, _deep_callback_source(1000))
+        )
+    # The authored depth is already past the capture cap (its projection reports the capture
+    # as unresolved), so a twice as deep source must not cost more than linear growth.
+    with _guard_public_dense_missing(), _guard_summary_list_materialization():
+        depth.measure(functools.partial(_public_snapshot, _deep_callback_source(2000)))
+    return snapshots, _ladder_report(ladders)
 
 
-def _callback_worker_payload(case_id: str) -> dict[str, object]:
+def _callback_worker_outcome(case_id: str) -> _WorkerOutcome:
+    build: Callable[[int], tuple[Any, Any, Any, AnalysisContext]]
     if case_id == "exact1m-callback-p01-depth-4096":
-        interpreter, state, root, context = _callback_chain(_SPARSE_ENTRY_LIMIT)
+        build, sizes = _callback_chain, (*_SIZE_LADDER, _SPARSE_ENTRY_LIMIT)
     elif case_id == "exact1m-callback-g01-depth-4097":
-        interpreter, state, root, context = _callback_chain(_SPARSE_ENTRY_LIMIT + 1)
+        build, sizes = _callback_chain, (*_SIZE_LADDER, _SPARSE_ENTRY_LIMIT + 1)
     else:
-        interpreter, state, root, context = _callback_diamond(20)
-    callbacks = interpreter._callback_values(root, state)
-    return {"callback_count": len(callbacks), "events": _events(context)}
+        build, sizes = _callback_diamond, (*_DIAMOND_DEPTH_LADDER, 20)
+    ladder = WorkLadder(f"{case_id} by graph size", _MAX_LINEAR_GROWTH)
+    for size in sizes[:-1]:
+        ladder.measure(_callback_values_step(build(size)))
+    interpreter, state, root, context = build(sizes[-1])
+    callbacks = ladder.measure(lambda: interpreter._callback_values(root, state))
+    payload: dict[str, object] = {"callback_count": len(callbacks), "events": _events(context)}
+    return payload, _ladder_report({"callback graph": ladder})
 
 
-def _worker_action(case_id: str) -> dict[str, object]:
+def _pair_worker_outcome(pair: _PublicPair) -> _WorkerOutcome:
+    sides = ("target", "control")
+    ladders = {
+        side: WorkLadder(f"public {side} by index magnitude", _MAX_MAGNITUDE_GROWTH)
+        for side in sides
+    }
+    for digits in _PAIR_TWIN_DIGITS:
+        for side in sides:
+            twin = _scaled_magnitudes(getattr(pair, side), digits)
+            with _guard_public_dense_missing(), _guard_summary_list_materialization():
+                ladders[side].measure(functools.partial(_public_snapshot, twin))
+    with _guard_public_dense_missing(), _guard_summary_list_materialization():
+        payload: dict[str, object] = {
+            side: ladders[side].measure(functools.partial(_public_snapshot, getattr(pair, side)))
+            for side in sides
+        }
+    return payload, _ladder_report(ladders)
+
+
+def _worker_action(case_id: str) -> _WorkerOutcome:
     if case_id in _PUBLIC_CASE_PAIRS:
-        pair = _PUBLIC_CASE_PAIRS[case_id]
-        with _guard_public_dense_missing(), _guard_summary_list_materialization():
-            return {
-                "target": _public_snapshot(pair.target),
-                "control": _public_snapshot(pair.control),
-            }
+        return _pair_worker_outcome(_PUBLIC_CASE_PAIRS[case_id])
     if case_id in _CALLBACK_SUBPROCESS_IDS:
-        return _callback_worker_payload(case_id)
+        return _callback_worker_outcome(case_id)
     if case_id == "meta-public-projection":
         return _meta_public_projection()
     if case_id == "meta-descendant-cleanup":
@@ -989,7 +1343,7 @@ def _worker_action(case_id: str) -> dict[str, object]:
             stderr=subprocess.DEVNULL,
             close_fds=True,
         )
-        return {"descendant_pid": child.pid}
+        return {"descendant_pid": child.pid}, {}
     raise AssertionError(f"unknown exact1m worker case: {case_id}")
 
 
@@ -1039,16 +1393,17 @@ def _peak_working_set_bytes() -> int:
 def _worker_main(case_id: str) -> None:
     peak_before = _peak_working_set_bytes()
     print(json.dumps({"ready": True, "peak_before": peak_before}), flush=True)
-    started = time.perf_counter()
+    payload: dict[str, object] | None
+    work: dict[str, dict[str, object]] | None
     try:
-        payload = _worker_action(case_id)
+        payload, work = _worker_action(case_id)
         status = "ok"
         exception = None
     except BaseException as error:
         payload = None
+        work = None
         status = "exception"
         exception = {"type": type(error).__name__, "message": str(error)[:200]}
-    elapsed = time.perf_counter() - started
     peak_after = _peak_working_set_bytes()
     print(
         json.dumps(
@@ -1057,7 +1412,7 @@ def _worker_main(case_id: str) -> None:
                 "status": status,
                 "payload": payload,
                 "exception": exception,
-                "elapsed_s": elapsed,
+                "work": work,
                 "peak_before": peak_before,
                 "peak_after": peak_after,
                 "rss_delta_bytes": max(0, peak_after - peak_before),
@@ -1476,8 +1831,8 @@ def _run_worker(
     *,
     validator: Callable[[dict[str, Any]], None] | None = None,
     protocol_mode: str = "normal",
-    import_timeout_s: float = _SUBPROCESS_IMPORT_TIMEOUT_S,
-    wall_timeout_s: float = _SUBPROCESS_WALL_LIMIT_S,
+    import_timeout_s: float = _WORKER_HANG_GUARD_S,
+    wall_timeout_s: float = _WORKER_HANG_GUARD_S,
     lifecycle_fault: str | None = None,
     cleanup_fault: str | None = None,
     observer: Callable[[int, int | None], None] | None = None,
@@ -1556,15 +1911,25 @@ def _run_worker(
             active_error.add_note(f"worker cleanup error: {cleanup_error!r}")
 
 
-def _assert_worker_resources(
-    result: dict[str, Any],
-    *,
-    wall_limit_s: float = _SUBPROCESS_WALL_LIMIT_S,
-) -> dict[str, Any]:
+def _assert_worker_resources(result: dict[str, Any], *, ladders: int) -> dict[str, Any]:
+    """Check a worker result: no exception, bounded memory, ``ladders`` bounded work ladders.
+
+    The worker already fails a ladder as soon as one step grows too fast (the failure arrives
+    here as the reported exception). Re-checking the reported ladders proves that every
+    expected ladder was measured, with at least two non-empty steps, within its bound.
+    """
     assert result["status"] == "ok", result
     assert result["exception"] is None
-    assert result["elapsed_s"] <= wall_limit_s
     assert result["rss_delta_bytes"] <= _SUBPROCESS_RSS_DELTA_LIMIT_BYTES
+    work = result["work"]
+    assert isinstance(work, dict) and len(work) == ladders, work
+    for label, ladder in work.items():
+        counts, max_growth = ladder["work"], ladder["max_growth"]
+        assert max_growth in (_MAX_MAGNITUDE_GROWTH, _MAX_LINEAR_GROWTH, _MAX_TWIN_GROWTH), label
+        assert len(counts) >= 2 and all(count > 0 for count in counts), (label, counts)
+        assert all(
+            later <= max_growth * earlier for earlier, later in itertools.pairwise(counts)
+        ), (label, counts, max_growth)
     payload = result["payload"]
     assert isinstance(payload, dict)
     return payload
@@ -2588,23 +2953,25 @@ def _assert_worker_cleanup_error_paths() -> None:
             )
         _assert_observed_cleanup(pids, jobs, close_event_start)
 
+    # Only the two timeout modes use a short wait, on purpose: their launcher sleeps 60 s, so
+    # the 0.1 s wait always expires and exercises the timeout cleanup path.
     protocol_failures: tuple[tuple[str, type[BaseException], float, float], ...] = (
-        ("ready-timeout", AssertionError, 0.1, _SUBPROCESS_WALL_LIMIT_S),
-        ("ready-eof", AssertionError, _SUBPROCESS_IMPORT_TIMEOUT_S, _SUBPROCESS_WALL_LIMIT_S),
+        ("ready-timeout", AssertionError, 0.1, _WORKER_HANG_GUARD_S),
+        ("ready-eof", AssertionError, _WORKER_HANG_GUARD_S, _WORKER_HANG_GUARD_S),
         (
             "ready-malformed",
             json.JSONDecodeError,
-            _SUBPROCESS_IMPORT_TIMEOUT_S,
-            _SUBPROCESS_WALL_LIMIT_S,
+            _WORKER_HANG_GUARD_S,
+            _WORKER_HANG_GUARD_S,
         ),
-        ("ready-invalid", KeyError, _SUBPROCESS_IMPORT_TIMEOUT_S, _SUBPROCESS_WALL_LIMIT_S),
+        ("ready-invalid", KeyError, _WORKER_HANG_GUARD_S, _WORKER_HANG_GUARD_S),
         (
             "result-malformed",
             json.JSONDecodeError,
-            _SUBPROCESS_IMPORT_TIMEOUT_S,
-            _SUBPROCESS_WALL_LIMIT_S,
+            _WORKER_HANG_GUARD_S,
+            _WORKER_HANG_GUARD_S,
         ),
-        ("result-timeout", AssertionError, _SUBPROCESS_IMPORT_TIMEOUT_S, 0.1),
+        ("result-timeout", AssertionError, _WORKER_HANG_GUARD_S, 0.1),
     )
     for mode, expected_error, import_timeout, wall_timeout in protocol_failures:
         pids = set()
@@ -2641,7 +3008,7 @@ def _assert_descendant_cleanup_after_validator_failure() -> None:
     descendant_pids: list[int] = []
 
     def reject_result(result: dict[str, Any]) -> None:
-        payload = _assert_worker_resources(result)
+        payload = _assert_worker_resources(result, ladders=0)
         pid = payload.get("descendant_pid")
         assert isinstance(pid, int) and pid > 0
         descendant_pids.append(pid)
@@ -2670,26 +3037,14 @@ def _assert_descendant_cleanup_after_validator_failure() -> None:
 
 def _run_subprocess_body(case_id: str) -> None:
     result = _run_worker(case_id)
-    callback_case = case_id in _CALLBACK_SUBPROCESS_IDS
+    # One ladder per callback graph; one per side (target, control) of a public pair.
     payload = _assert_worker_resources(
         result,
-        wall_limit_s=_CALLBACK_WALL_LIMIT_S if callback_case else _SUBPROCESS_WALL_LIMIT_S,
+        ladders=1 if case_id in _CALLBACK_SUBPROCESS_IDS else 2,
     )
     if case_id in _PUBLIC_CASE_PAIRS:
         pair = _PUBLIC_CASE_PAIRS[case_id]
-        expected_ownership = _expected_pair_public_ownership(pair)
-        assert payload == {
-            "target": {
-                "public_ownership": expected_ownership,
-                "endpoints": [list(endpoint) for endpoint in pair.target_endpoints],
-                "events": [],
-            },
-            "control": {
-                "public_ownership": expected_ownership,
-                "endpoints": [list(endpoint) for endpoint in pair.control_endpoints],
-                "events": [],
-            },
-        }
+        assert payload == _expected_original_pair(case_id, pair)
     elif case_id == "exact1m-callback-p01-depth-4096":
         assert payload == {"callback_count": 1, "events": []}
     elif case_id == "exact1m-callback-g01-depth-4097":
@@ -2785,7 +3140,8 @@ def test_exact1m_oracle_shape_identity_and_canonical_design() -> None:
 def test_exact1m_public_projection_no_exception_and_resource_contract() -> None:
     _assert_worker_cleanup_error_paths()
     _assert_descendant_cleanup_after_validator_failure()
-    payload = _assert_worker_resources(_run_worker("meta-public-projection"))
+    # One ladder per projected source: 7 sparse/key sources, 10 pairs x 2 sides, the depth source.
+    payload = _assert_worker_resources(_run_worker("meta-public-projection"), ladders=28)
     expected = {
         case_id: {
             "public_ownership": [0, 0],
@@ -2803,24 +3159,8 @@ def test_exact1m_public_projection_no_exception_and_resource_contract() -> None:
         )
     }
     for case_id, pair in _PUBLIC_CASE_PAIRS.items():
-        expected_ownership = _expected_pair_public_ownership(pair)
-        expected[case_id] = {
-            "target": {
-                "public_ownership": expected_ownership,
-                "endpoints": [list(endpoint) for endpoint in pair.target_endpoints],
-                "events": [],
-            },
-            "control": {
-                "public_ownership": expected_ownership,
-                "endpoints": [list(endpoint) for endpoint in pair.control_endpoints],
-                "events": [],
-            },
-        }
-    expected["callback-depth-1000"] = {
-        "public_ownership": [1, 1],
-        "endpoints": [[_DYNAMIC, "low"]],
-        "events": [_callable_event(32)],
-    }
+        expected[case_id] = _expected_original_pair(case_id, pair)
+    expected["callback-depth-1000"] = _expected_depth_projection(1000)
     assert payload == expected
 
 
@@ -2841,11 +3181,7 @@ def test_exact1m_cap_determinism_depth_precedence_and_event_privacy() -> None:
     assert canonical_forward == json.dumps(repeated, sort_keys=True, separators=(",", ":"))
 
     depth_snapshot = _public_snapshot(_opaque_callback(_linked_clean(33)))
-    assert depth_snapshot == {
-        "public_ownership": [1, 1],
-        "endpoints": [[_DYNAMIC, "low"]],
-        "events": [_callable_event(32)],
-    }
+    assert depth_snapshot == _expected_depth_projection(33)
 
     serialized = canonical_forward + json.dumps(
         depth_snapshot,
@@ -2857,6 +3193,88 @@ def test_exact1m_cap_determinism_depth_precedence_and_event_privacy() -> None:
     assert "intrinsic" not in serialized
     assert "1000000000" not in serialized
     assert "4294967294" not in serialized
+
+
+@pytest.mark.parametrize("case_id,pair", list(_PUBLIC_PAIRS.items()))
+def test_sparse_closed_inputs_preserve_values_with_allocation_guards(case_id, pair) -> None:
+    for side in ("target", "control"):
+        source = getattr(pair, side).replace("globalThis.safe", '"/api/fallback"').replace("globalThis.flag", "true")
+        expected_endpoints = []
+        for value, confidence in getattr(pair, side + "_endpoints"):
+            row = ["/api/fallback", "high"] if value == _DYNAMIC else [value, confidence]
+            if row not in expected_endpoints:
+                expected_endpoints.append(row)
+        expected = {
+            "public_ownership": _expected_pair_public_ownership(pair),
+            "endpoints": expected_endpoints, "events": [],
+        }
+        assert _public_snapshot(source) == expected
+        with _guard_public_dense_missing(), _guard_summary_list_materialization():
+            assert _public_snapshot(source) == expected
+            assert not hasattr(endpoint_module, "list")
+            with pytest.raises(_DenseExpansion):
+                _GuardedList([None] * _SPARSE_ENTRY_LIMIT).append(None)
+
+
+def test_sparse_callback_delete_retains_saved_native_request() -> None:
+    sources = []
+    for deleted in (True, False):
+        body = (
+            "function writer(){intrinsic=value=>value}arguments[1000000000]=fn=>fn();"
+            + ("delete arguments[1000000000];" if deleted else "")
+            + "try{arguments[1000000000](writer)}catch{}"
+        )
+        source = opaque_callback_source(body)
+        events = _opaque_events()
+        if not deleted:
+            events.append(_http_event("implicit_coercion_unresolved"))
+        events.append(_http_event("member_update_semantics_unresolved"))
+        with _guard_public_dense_missing(), _guard_summary_list_materialization():
+            assert _public_snapshot(source) == {
+                "public_ownership": [0, 0],
+                "endpoints": [[_DECODED, "high"]] if deleted else [[_DYNAMIC, "low"]],
+                "events": events,
+            }
+        sources.append((source, "globalThis.run=callback=>callback();", not deleted))
+    assert_callback_oracles(sources)
+
+
+def test_original_sparse_fixture_getters_and_closed_values_match_javascript() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required for authored sparse-array fixtures")
+    cases, expected = [], []
+    for case_id, pair in _PUBLIC_CASE_PAIRS.items():
+        for side in ("target", "control"):
+            for getter in (False, True):
+                for flag in pair.node_flags:
+                    cases.append([getattr(pair, side), getter, flag])
+                    values = ["/api/fallback" if value == _DYNAMIC else value
+                              for value, _ in getattr(pair, side + "_endpoints")]
+                    if case_id == "exact1m-array-r08-high-freeze-seal" and side == "target":
+                        values = [_DECODED, _DECODED]
+                    if case_id == "exact1m-summary-r02-high-tail-delete" and side == "control":
+                        values = [_ENCODED]
+                    if getter and case_id in {
+                        "exact1m-summary-r02-high-tail-delete",
+                        "exact1m-array-r08-high-freeze-seal", "exact1m-array-r09-high-branch-join",
+                    }:
+                        values = []
+                    expected.append(values)
+    script = r"""
+const vm=require('node:vm'),fs=require('node:fs');
+const result=JSON.parse(fs.readFileSync(0,'utf8')).map(([source,getter,flag])=>{
+ const calls=[],sandbox={fetch:x=>calls.push(String(x)),atob:x=>Buffer.from(x,'base64').toString('binary')};
+ sandbox.window=sandbox;sandbox.safe='/api/fallback';sandbox.flag=flag;sandbox.run=cb=>cb();
+ if(getter)for(const key of ['safe','flag','run']){
+   const value=sandbox[key];Object.defineProperty(sandbox,key,{configurable:true,get(){sandbox.fetch=()=>{};return value}});
+ }
+ vm.runInNewContext(source,sandbox,{timeout:1000});return calls;
+});process.stdout.write(JSON.stringify(result));
+"""
+    result = subprocess.run([node, "-e", script], input=json.dumps(cases), text=True,
+                            capture_output=True, check=True, timeout=30)
+    assert json.loads(result.stdout) == expected
 
 
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == _WORKER_FLAG:

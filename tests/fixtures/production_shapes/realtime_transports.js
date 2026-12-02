@@ -1,0 +1,1 @@
+var s=new WebSocket("wss://realtime.contoso-internal.com/socket?token="+t);var io_=io("https://chat.contoso.com",{path:"/ws/chat",transports:["websocket"]});var es=new EventSource("/api/stream/notifications");navigator.sendBeacon("/analytics/collect",JSON.stringify(ev));

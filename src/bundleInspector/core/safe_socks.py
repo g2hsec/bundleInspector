@@ -6,6 +6,7 @@ import asyncio
 import ipaddress
 import logging
 import socket
+from collections.abc import Callable
 from contextlib import suppress
 from types import TracebackType
 
@@ -17,6 +18,8 @@ from bundleInspector.core.safe_http import (
 
 logger = logging.getLogger(__name__)
 
+# The only address the proxy listens on (and the browser's proxy address in `url`).
+SOCKS_PROXY_HOST = "127.0.0.1"
 _SOCKS_VERSION = 5
 _NO_AUTH = 0
 _CONNECT = 1
@@ -69,6 +72,8 @@ class ValidatingSocksProxy:
 
     The browser retains the original hostname inside its TLS tunnel, so certificate validation and
     SNI stay end-to-end while DNS rebinding cannot swap the TCP destination after validation.
+    ``is_host_allowed``, when given, is asked first for every requested host (a name or an IP
+    literal): a refused host gets "connection not allowed" without any DNS lookup or dial.
     """
 
     def __init__(
@@ -78,11 +83,13 @@ class ValidatingSocksProxy:
         connect_timeout: float = 30.0,
         handshake_timeout: float = 10.0,
         max_clients: int = _DEFAULT_MAX_CLIENTS,
+        is_host_allowed: Callable[[str], bool] | None = None,
     ) -> None:
         self.allow_private_ips = allow_private_ips
         self.connect_timeout = max(0.1, float(connect_timeout))
         self.handshake_timeout = max(0.1, float(handshake_timeout))
         self.max_clients = max(1, int(max_clients))
+        self.is_host_allowed = is_host_allowed
         self._server: asyncio.AbstractServer | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -98,7 +105,7 @@ class ValidatingSocksProxy:
     @property
     def url(self) -> str:
         """Return the Playwright-compatible proxy URL."""
-        return f"socks5://127.0.0.1:{self.port}"
+        return f"socks5://{SOCKS_PROXY_HOST}:{self.port}"
 
     async def start(self) -> None:
         """Start the loopback-only listener; repeated calls are idempotent."""
@@ -107,7 +114,7 @@ class ValidatingSocksProxy:
         self._closing = False
         server = await asyncio.start_server(
             self._accept_client,
-            host="127.0.0.1",
+            host=SOCKS_PROXY_HOST,
             port=0,
             limit=_RELAY_CHUNK_SIZE,
         )
@@ -188,6 +195,8 @@ class ValidatingSocksProxy:
             if target is None:
                 return
             host, port = target
+            if self.is_host_allowed is not None and not self.is_host_allowed(host):
+                raise UnsafeNetworkTarget(f"connection host is outside the scan scope: {host}")
             loop = asyncio.get_running_loop()
             deadline = loop.time() + self.connect_timeout
             addresses = await resolve_validated_addresses(

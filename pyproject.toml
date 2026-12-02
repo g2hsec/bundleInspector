@@ -37,7 +37,7 @@ classifiers = [
 dependencies = [
     "httpx>=0.27.1,<0.29",
     "httpcore>=1.0.5,<1.1",
-    "playwright>=1.40.0",
+    "playwright>=1.48.0",
     "beautifulsoup4>=4.12.0",
     "lxml>=4.9.0",
     "esprima>=4.0.0",
@@ -76,7 +76,7 @@ mcp = [
 ]
 
 [project.scripts]
-bundleInspector = "bundleInspector.cli:main"
+bundleInspector = "bundleInspector.entrypoint:main"
 bundleInspector-mcp = "bundleInspector.mcp_server.server:main"
 bundleInspector-mcp-config = "bundleInspector.mcp_server.privileged.config_cli:main"
 bundleInspector-mcp-privileged = "bundleInspector.mcp_server.privileged.server:main"
@@ -98,13 +98,22 @@ include = [
     "/README.en.md",
     "/README.ko.md",
     "/benchmarks",
-    "/docs",
+    # Published documentation is an explicit list; development documents stay local.
+    "/docs/CONFIG_REFERENCE.md",
+    "/docs/CUSTOM_RULES.md",
+    "/docs/USER_GUIDE.ko.md",
+    "/docs/USER_GUIDE.md",
     "/examples",
+    "/native",
     "/packaging",
     "/pyproject.toml",
     "/scripts",
     "/src",
     "/tests",
+]
+exclude = [
+    # Runtime stores contain local keys, locks, and captured artifacts.
+    "/docs/performance/**/cache/",
 ]
 
 [tool.ruff]

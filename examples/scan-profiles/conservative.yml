@@ -19,6 +19,7 @@ crawler:
   headless_wait_time: 1.0
   explore_routes: false
   max_route_exploration: 0
+  probe_chunk_directories: false  # no blind chunk-directory listing requests
   max_retries: 1
   retry_delay: 1.0
 
@@ -27,10 +28,11 @@ parser:
   partial_on_error: true
   beautify: true
   resolve_sourcemaps: false
+  probe_sourcemaps: false  # never request an undeclared <script>.map
 
 rules:
   min_confidence: medium
-  mask_secrets: true
+  mask_secrets: false  # Legacy option; original values are always retained.
 
 output:
   format: html

@@ -14,7 +14,7 @@ from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qsl
 
 from bundleInspector.core.semantic_sarg import (
@@ -28,6 +28,7 @@ from bundleInspector.parser.js_string_codec import (
     AST_SOURCE_COORDINATE_METADATA_KEY,
     AST_SOURCE_SHA256_METADATA_KEY,
     authoritative_ast_source_coordinate_space,
+    slice_decoded_source_spans,
 )
 from bundleInspector.parser.static_intrinsics import decode_browser_atob
 from bundleInspector.reporter.redaction import (
@@ -36,6 +37,13 @@ from bundleInspector.reporter.redaction import (
     redact_url_query_values,
 )
 from bundleInspector.rules.base import AnalysisContext
+from bundleInspector.rules.eval_consumption import qualified_eval_consumptions
+from bundleInspector.rules.eval_projection import (
+    EvalAtobProjectionV1,
+    EvalProjectionSnapshot,
+    OuterLiteralSliceV1,
+    _registered_eval_snapshot,
+)
 from bundleInspector.storage.models import (
     Category,
     DecodedSourceSpan,
@@ -44,6 +52,9 @@ from bundleInspector.storage.models import (
     FindingSourceProtectionInterval,
     IntermediateRepresentation,
 )
+
+if TYPE_CHECKING:
+    from bundleInspector.rules.source_syntax import SourceSyntax
 
 MAX_SEMANTIC_AST_NODES = 100_000
 MAX_SEMANTIC_EVAL_SOURCE_LENGTH = 100_000
@@ -65,6 +76,9 @@ class SafeStringRole(str, Enum):
     ENUM_OR_STATUS_VALUE = "enum_or_status_value"
     CRYPTO_ALPHABET = "crypto_alphabet"
     BABEL_INSTANCE_FIELD_NAME = "babel_instance_field_name"
+    BROWSER_API_NAME = "browser_api_name"
+    MODULE_SPECIFIER = "module_specifier"
+    SDK_CLIENT_SIDE_ID = "sdk_client_side_id"
 
 
 _SAFE_HTTP_METHODS = frozenset({"delete", "get", "head", "options", "patch", "post", "put"})
@@ -189,8 +203,9 @@ def _safe_property_name(node: Any) -> str | None:
     if node.get("type") == "Identifier":
         name = node.get("name")
         return name if isinstance(name, str) else None
-    if node.get("type") == "Literal" and isinstance(node.get("value"), str):
-        return node["value"]
+    value = node.get("value")
+    if node.get("type") == "Literal" and isinstance(value, str):
+        return value
     return None
 
 
@@ -278,9 +293,158 @@ def _safe_looks_like_enum_table(properties: list[Any]) -> bool:
     return True
 
 
+_BROWSER_HOSTS = ("window", "self", "globalThis")
+_BROWSER_NAME = re.compile(r"[\w$.:-]+", re.ASCII)
+# Accept structural selectors and HTML names. Selectors comparing arbitrary values can carry secrets.
+_BROWSER_SELECTOR = re.compile(r"[\w.#:\-\[\], >+~]+", re.ASCII)
+_NAMED_ELEMENT_SELECTOR = re.compile(
+    r"""[\w.-]*\[(?:name|id|class)=(?P<quote>["'])(?:[A-Za-z][\w-]{0,127})(?P=quote)\]""",
+    re.ASCII,
+)
+# CommonJS module loader: its first argument names a module (`node:stream/promises`,
+# `@scope/pkg/sub`, `./util.js`), never credential material. Query strings (`?`, `=`, `&`) and
+# scheme URLs (`//`) are not accepted, so a URL that may carry a token never gets this role.
+_MODULE_SPECIFIER_CALLEES = frozenset({("require",), ("require", "resolve")})
+_MODULE_SPECIFIER = re.compile(r"[\w$.@:/~+-]{1,512}", re.ASCII)
+
+
+def _is_module_specifier(value: str) -> bool:
+    return _MODULE_SPECIFIER.fullmatch(value) is not None and "//" not in value
+
+
+# LaunchDarkly client-side SDK: `initialize(<client-side ID>, <context>[, <options>])`. The
+# client-side ID (24 lowercase hex) is public by design (it is embedded in every browser app that
+# uses the SDK; the secret credentials are the `sdk-` SDK key and the `mob-` mobile key). The
+# second argument is an LD evaluation context / user object (`key`, `kind` or `anonymous`), which
+# keeps a bundler-renamed receiver (`a.initialize`, `(0,a.initialize)`) identifiable (R3-03).
+LAUNCHDARKLY_CLIENT_SIDE_ID = re.compile(r"[0-9a-f]{24}", re.ASCII)
+_LAUNCHDARKLY_CONTEXT_KEYS = frozenset({"key", "kind", "anonymous"})
+
+
+def _call_terminal_name(callee: Any) -> str | None:
+    for _ in range(8):
+        if not isinstance(callee, dict):
+            return None
+        kind = callee.get("type")
+        if kind in {"ChainExpression", "ParenthesizedExpression"}:
+            callee = callee.get("expression")
+        elif kind == "SequenceExpression":
+            expressions = callee.get("expressions") or []
+            callee = expressions[-1] if expressions else None
+        elif kind == "Identifier":
+            name = callee.get("name")
+            return name if isinstance(name, str) else None
+        elif kind == "MemberExpression":
+            prop = callee.get("property")
+            if not callee.get("computed"):
+                name = prop.get("name") if isinstance(prop, dict) else None
+                return name if isinstance(name, str) else None
+            key = _safe_literal_key(prop)
+            return key[2] if key is not None else None
+        else:
+            return None
+    return None
+
+
+def launchdarkly_initialize_client_side_id(call: Any) -> dict[str, Any] | None:
+    """The client-side ID literal of an LD-shaped ``initialize`` call, else None (R3-03).
+
+    Shape: callee named ``initialize``; two or three arguments; the first a string literal of 24
+    lowercase hex characters; the second an object literal with a non-computed ``key``, ``kind``
+    or ``anonymous`` property (an LD context). Every other ``initialize`` call is not recognised.
+    """
+    if not isinstance(call, dict) or call.get("type") != "CallExpression":
+        return None
+    if _call_terminal_name(call.get("callee")) != "initialize":
+        return None
+    arguments = call.get("arguments") or []
+    if not 2 <= len(arguments) <= 3:
+        return None
+    identifier, context = arguments[0], arguments[1]
+    if not isinstance(identifier, dict):
+        return None
+    key = _safe_literal_key(identifier)
+    if key is None or LAUNCHDARKLY_CLIENT_SIDE_ID.fullmatch(key[2]) is None:
+        return None
+    if not isinstance(context, dict) or context.get("type") != "ObjectExpression":
+        return None
+    for prop in context.get("properties") or ():
+        if not isinstance(prop, dict) or prop.get("type") != "Property" or prop.get("computed"):
+            continue
+        prop_key = prop.get("key")
+        name = (
+            prop_key.get("name")
+            if isinstance(prop_key, dict) and prop_key.get("type") == "Identifier"
+            else (_safe_literal_key(prop_key) or (0, 0, ""))[2]
+        )
+        if name in _LAUNCHDARKLY_CONTEXT_KEYS:
+            return identifier
+    return None
+
+
+def _unhosted_browser_path(path: tuple[str, ...]) -> tuple[str, ...]:
+    return path[1:] if path and path[0] in _BROWSER_HOSTS else path
+
+
+def _browser_name_argument(node: dict[str, Any], path: tuple[str, ...]) -> dict | None:
+    arguments = node.get("arguments") or []
+    argument = arguments[0] if arguments else None
+    if not path or not isinstance(argument, dict) or (key := _safe_literal_key(argument)) is None:
+        return None
+    path = _unhosted_browser_path(path)
+    if node["type"] == "NewExpression":
+        supported = path in {("Event",), ("CustomEvent",)}
+    elif path in {("document", "querySelector"), ("document", "querySelectorAll")}:
+        selector = key[2]
+        if _BROWSER_SELECTOR.fullmatch(selector) or _NAMED_ELEMENT_SELECTOR.fullmatch(selector):
+            return argument
+        return None
+    elif path in _MODULE_SPECIFIER_CALLEES:
+        return argument if _is_module_specifier(key[2]) else None
+    else:
+        # `Symbol(description)` labels a symbol exactly like `Symbol.for(key)` names a registry
+        # entry; both are debugging names, not credential material (FIX-C2).
+        supported = path in {
+            ("Symbol",), ("Symbol", "for"), ("document", "getElementById"),
+            ("addEventListener",), ("removeEventListener",),
+            ("document", "addEventListener"), ("document", "removeEventListener"),
+        }
+    return argument if supported and _BROWSER_NAME.fullmatch(key[2]) else None
+
+
+def _possibly_replaced_browser_names(facts: SourceSyntax) -> set[str]:
+    # A write through a local alias or a prototype can replace the same API. Include writes in
+    # other functions as their runtime order relative to the candidate may be unknown.
+    replaced = {
+        path[-1] for owner, path in facts.reference_writes if path and (len(path) > 1 or owner == 0)
+    }
+    for call in facts.nodes_by_type.get("CallExpression", ()):
+        callee = _safe_static_path(call.get("callee"))
+        arguments = call.get("arguments") or []
+        if len(arguments) < 2:
+            continue
+        if callee in {
+            ("Object", "defineProperty"), ("Reflect", "defineProperty"),
+            ("Reflect", "set"), ("Reflect", "deleteProperty"),
+        }:
+            key = _safe_literal_key(arguments[1])
+            if key is not None:
+                replaced.add(key[2])
+        elif callee in {("Object", "defineProperties"), ("Object", "assign")}:
+            for bag in arguments[1:]:
+                if bag.get("type") == "ObjectExpression":
+                    for prop in bag.get("properties") or []:
+                        key_name = _safe_property_name(prop.get("key"))
+                        if key_name:
+                            replaced.add(key_name)
+    return replaced
+
+
 def collect_safe_string_roles(
     ir: IntermediateRepresentation,
     context: AnalysisContext,
+    *,
+    browser_name_candidate: Callable[[str], bool] | None = None,
 ) -> dict[tuple[int, int, str], SafeStringRole]:
     """Return fail-closed, occurrence-scoped safe roles for one source-bound AST.
 
@@ -296,7 +460,7 @@ def collect_safe_string_roles(
         or context.file_hash != ir.file_hash
         or authoritative_ast_source_coordinate_space(root) is None
         or root.get(AST_SOURCE_SHA256_METADATA_KEY)
-        != hashlib.sha256(source.encode("utf-8")).hexdigest()
+        != hashlib.sha256(source.encode("utf-8", "surrogatepass")).hexdigest()
     ):
         return {}
 
@@ -312,13 +476,18 @@ def collect_safe_string_roles(
         nodes.append(node)
         if len(nodes) > MAX_SEMANTIC_AST_NODES:
             return {}
-        for value in node.values():
-            if isinstance(value, dict):
+        for field_name, value in node.items():
+            if _is_parser_owned_non_source_child(node, field_name):
+                continue
+            if isinstance(value, dict) and isinstance(value.get("type"), str):
                 pending.append(value)
             elif isinstance(value, list):
-                pending.extend(item for item in value if isinstance(item, dict))
+                pending.extend(
+                    item for item in value if isinstance(item, dict) and isinstance(item.get("type"), str)
+                )
 
     roles: dict[tuple[int, int, str], SafeStringRole] = {}
+    browser_names: list[tuple[dict, dict, tuple[str, ...]]] = []
 
     def mark(node: Any, role: SafeStringRole) -> None:
         key = _safe_literal_key(node)
@@ -336,10 +505,20 @@ def collect_safe_string_roles(
     for node in nodes:
         node_type = node.get("type")
 
-        if node_type == "CallExpression":
+        if node_type in {"CallExpression", "NewExpression"}:
             arguments = node.get("arguments")
             callee = node.get("callee")
             callee_path = _safe_static_path(callee)
+            browser_name = _browser_name_argument(node, callee_path)
+            if browser_name is not None and (
+                browser_name_candidate is None or browser_name_candidate(browser_name["value"])
+            ):
+                browser_names.append((node, browser_name, callee_path))
+            if node_type == "NewExpression":
+                continue
+            # The public client-side ID of an LD-shaped `initialize(...)` call (R3-03): the
+            # argument shape is the proof, so no receiver binding needs to be proven stable.
+            mark(launchdarkly_initialize_client_side_id(node), SafeStringRole.SDK_CLIENT_SIDE_ID)
             terminal = callee_path[-1] if callee_path else ""
             if not terminal and isinstance(callee, dict) and callee.get("type") == "MemberExpression":
                 terminal = _safe_property_name(callee.get("property")) or ""
@@ -360,8 +539,8 @@ def collect_safe_string_roles(
                 terminal.casefold() == "split"
                 and isinstance(arguments, list)
                 and len(arguments) == 1
-                and _safe_literal_key(arguments[0]) is not None
-                and _safe_literal_key(arguments[0])[2] == ""
+                and (separator_key := _safe_literal_key(arguments[0])) is not None
+                and separator_key[2] == ""
                 and isinstance(callee, dict)
             ):
                 alphabet_node = callee.get("object")
@@ -450,12 +629,12 @@ def collect_safe_string_roles(
 
         elif node_type == "MemberExpression" and node.get("computed"):
             owner_path = _safe_static_path(node.get("object"))
-            property_name = _safe_literal_key(node.get("property"))
+            property_key = _safe_literal_key(node.get("property"))
             if (
                 owner_path
                 and _safe_is_status_name(owner_path[-1])
-                and property_name is not None
-                and not _safe_is_credential_name(property_name[2])
+                and property_key is not None
+                and not _safe_is_credential_name(property_key[2])
             ):
                 mark(node.get("property"), SafeStringRole.ENUM_OR_STATUS_VALUE)
 
@@ -471,6 +650,36 @@ def collect_safe_string_roles(
                 if not _safe_is_credential_name(member_name):
                     mark(member.get("initializer"), SafeStringRole.ENUM_OR_STATUS_VALUE)
 
+    if browser_names:
+        from bundleInspector.rules.source_syntax import SyntaxBudgetExceeded, source_syntax
+
+        facts = source_syntax(ir, context)
+        if facts is None or facts.root is not root or facts.dynamic_scope:
+            return roles
+        replaced = _possibly_replaced_browser_names(facts)
+        analyzer = _SemanticEvidenceAnalyzer(
+            findings=[], ir=ir, source_content=source,
+            analysis_file_hash=context.file_hash, analysis_metadata=None,
+        )
+        if analyzer.prepare():
+            for call, literal, path in browser_names:
+                callee = call["callee"]
+                try:
+                    scope = facts.scopes.get(id(callee))
+                    if (
+                        scope is None or scope.owner(path[0]) is not None
+                        or replaced.intersection(path) or facts.has_direct_write(callee)
+                    ):
+                        continue
+                except SyntaxBudgetExceeded:
+                    break
+                if analyzer.stable_browser_name_call(call, path):
+                    mark(
+                        literal,
+                        SafeStringRole.MODULE_SPECIFIER
+                        if _unhosted_browser_path(path) in _MODULE_SPECIFIER_CALLEES
+                        else SafeStringRole.BROWSER_API_NAME,
+                    )
     return roles
 
 _DecodedSourceSpanProjection = tuple[int, int, int, int, str, str]
@@ -543,6 +752,15 @@ def _exact_decoded_source_span_projection(
     | None
 ):
     spans = getattr(candidate, "decoded_source_spans", None)
+    return _exact_source_span_projection(
+        spans, value_length=value_length, source_length=source_length, spend=spend,
+    )
+
+
+def _exact_source_span_projection(
+    spans: Any, *, value_length: int, source_length: int, spend: Callable[[], bool],
+) -> tuple[tuple[_DecodedSourceSpanProjection, ...], tuple[tuple[int, int], ...]] | None:
+    """Validate source correspondence independently of execution/candidate authority."""
     if type(spans) is not tuple or not spans or len(spans) > MAX_SEMANTIC_EVIDENCE:
         return None
     cursor = 0
@@ -658,9 +876,26 @@ def _exact_decoded_provenance_matches(
         or getattr(candidate, "source_file_hash", None) != expected_file_hash
     ):
         return False
+    return _exact_decoded_provenance_payload_matches(
+        finding, getattr(candidate, "decoded_source_spans", None),
+        expected_file_hash=expected_file_hash, source_length=source_length, spend=spend,
+    )
+
+
+def _exact_decoded_provenance_payload_matches(
+    finding: Finding, expected_spans: Any, *, expected_file_hash: str,
+    source_length: int, spend: Callable[[], bool],
+) -> bool:
+    """Check a finding's payload after the caller authenticates its private origin."""
+    if (
+        type(finding) is not Finding or type(finding.evidence) is not Evidence
+        or type(finding.metadata) is not dict or type(finding.extracted_value) is not str
+        or not finding.extracted_value or len(finding.extracted_value) > MAX_SEMANTIC_SUBJECT_LENGTH
+        or finding.evidence.file_hash != expected_file_hash
+    ):
+        return False
     metadata = finding.metadata
     provenance = metadata.get("decoded_source_provenance")
-    expected_spans = getattr(candidate, "decoded_source_spans", None)
     if (
         type(provenance) is not dict
         or set(provenance)
@@ -737,7 +972,9 @@ def _exact_decoded_provenance_matches(
             return False
         cursor = raw_span["value_end"]
     supplied_digest = metadata.get("subject_sha256")
-    digest = hashlib.sha256(finding.extracted_value.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(
+        finding.extracted_value.encode("utf-8", "surrogatepass")
+    ).hexdigest()
     return bool(
         cursor == len(finding.extracted_value)
         and type(metadata.get("resolved_match_start")) is int
@@ -781,6 +1018,9 @@ _CONDITIONAL_PARENT_TYPES = frozenset(
     }
 )
 _ENDPOINT_TYPES = frozenset({"api_endpoint", "websocket_url"})
+# EndpointDetector's tag for a lane-A request whose network global is only assumed to be
+# preserved by external code (metadata `provenance_assumptions`).
+_ASSUMED_PROVENANCE_TAG = "provenance-assumed"
 _CONFIG_ENDPOINT_AST_TYPES = frozenset(
     {"BinaryExpression", "Literal", "StringLiteral", "TemplateLiteral"}
 )
@@ -1047,6 +1287,7 @@ def capture_trusted_route_finding_authority(
 
 
 _TrustedEndpointInterval = tuple[int, str, str, int, int]
+_TrustedEndpointArgumentSource = tuple[int, int, int, int]
 _TrustedEndpointProjection = tuple[
     str,
     str,
@@ -1061,7 +1302,24 @@ _TrustedEndpointProjection = tuple[
     str,
     tuple[tuple[int, int], ...],
     tuple[_TrustedEndpointInterval, ...],
+    tuple[_TrustedEndpointArgumentSource, ...],
 ]
+
+
+def _trusted_endpoint_argument_sources(value: Any) -> tuple[_TrustedEndpointArgumentSource, ...] | None:
+    if type(value) not in {list, tuple} or len(value) > MAX_SEMANTIC_EVIDENCE:
+        return None
+    sources: list[_TrustedEndpointArgumentSource] = []
+    for row in value:
+        if (
+            type(row) not in {list, tuple} or len(row) != 4
+            or any(type(part) is not int for part in row)
+            or row[0] <= 0 or row[1] < 0 or not 0 <= row[2] < row[3]
+        ):
+            return None
+        sources.append((row[0], row[1], row[2], row[3]))
+    canonical = tuple(sources)
+    return canonical if canonical == tuple(sorted(set(canonical))) else None
 
 
 def _trusted_endpoint_call_sites(finding: Finding) -> tuple[tuple[int, int], ...] | None:
@@ -1161,13 +1419,16 @@ def _trusted_endpoint_finding_projection(finding: Finding) -> _TrustedEndpointPr
     function = metadata.get("function")
     call_sites = _trusted_endpoint_call_sites(finding)
     source_intervals = _trusted_endpoint_source_intervals(finding)
+    argument_sources = _trusted_endpoint_argument_sources(metadata.get("url_argument_sources", ()))
     if (
         type(function) is not str
         or not function
         or len(function) > MAX_SEMANTIC_SUBJECT_LENGTH
         or call_sites is None
         or source_intervals is None
+        or argument_sources is None
         or (finding.value_type == "websocket_url" and source_intervals)
+        or (finding.value_type == "websocket_url" and argument_sources)
     ):
         return None
     return (
@@ -1184,6 +1445,7 @@ def _trusted_endpoint_finding_projection(finding: Finding) -> _TrustedEndpointPr
         function,
         call_sites,
         source_intervals,
+        argument_sources,
     )
 
 
@@ -1205,6 +1467,7 @@ class TrustedEndpointFindingAuthority:
     metadata_function: str
     metadata_call_sites: tuple[tuple[int, int], ...]
     source_protection_intervals: tuple[_TrustedEndpointInterval, ...]
+    url_argument_sources: tuple[_TrustedEndpointArgumentSource, ...]
 
     def matches(self, finding: Finding) -> bool:
         current = _trusted_endpoint_finding_projection(finding)
@@ -1248,6 +1511,9 @@ def _trusted_endpoint_authority_projection(
         or len(authority.metadata_call_sites) > MAX_SEMANTIC_EVIDENCE
         or type(authority.source_protection_intervals) is not tuple
         or len(authority.source_protection_intervals) > MAX_SEMANTIC_EVIDENCE
+        or type(authority.url_argument_sources) is not tuple
+        or _trusted_endpoint_argument_sources(authority.url_argument_sources) != authority.url_argument_sources
+        or (authority.value_type == "websocket_url" and authority.url_argument_sources)
     ):
         return None
     call_sites: list[tuple[int, int]] = []
@@ -1309,6 +1575,7 @@ def _trusted_endpoint_authority_projection(
         authority.metadata_function,
         canonical_sites,
         canonical_intervals,
+        authority.url_argument_sources,
     )
 
 
@@ -1334,6 +1601,7 @@ def capture_trusted_endpoint_finding_authority(
         metadata_function,
         metadata_call_sites,
         source_protection_intervals,
+        url_argument_sources,
     ) = projection
     return TrustedEndpointFindingAuthority(
         finding_ref=finding,
@@ -1350,6 +1618,7 @@ def capture_trusted_endpoint_finding_authority(
         metadata_function=metadata_function,
         metadata_call_sites=metadata_call_sites,
         source_protection_intervals=source_protection_intervals,
+        url_argument_sources=url_argument_sources,
     )
 
 
@@ -1464,6 +1733,8 @@ class _SemanticEvidenceAnalyzer:
         analysis_metadata: dict[str, Any] | None,
         static_atob_values: Mapping[tuple[int, int], str] | None = None,
         public_static_analysis: Any | None = None,
+        eval_authority_context: AnalysisContext | None = None,
+        trusted_endpoint_finding_authorities: Mapping[int, TrustedEndpointFindingAuthority] | None = None,
     ) -> None:
         self.findings = findings
         self.ir = ir
@@ -1472,6 +1743,8 @@ class _SemanticEvidenceAnalyzer:
         self.analysis_metadata = analysis_metadata
         self.static_atob_values = static_atob_values or {}
         self.public_static_analysis = public_static_analysis
+        self._eval_authority_context = eval_authority_context
+        self._trusted_endpoint_finding_authorities = trusted_endpoint_finding_authorities
         self.root = ir.raw_ast if isinstance(ir.raw_ast, dict) else None
         self.nodes: list[dict[str, Any]] = []
         self.nodes_by_id: dict[int, dict[str, Any]] = {}
@@ -1669,7 +1942,7 @@ class _SemanticEvidenceAnalyzer:
             self._record_incomplete("coordinate_program_range_invalid")
             return False
         codepoint_length = len(self.source_content)
-        utf16_length = len(self.source_content.encode("utf-16-le")) // 2
+        utf16_length = len(self.source_content.encode("utf-16-le", "surrogatepass")) // 2
         coordinate_length = (
             codepoint_length if coordinate_space == "unicode_code_point" else utf16_length
         )
@@ -3914,6 +4187,32 @@ class _SemanticEvidenceAnalyzer:
             return None
         return first
 
+    def _published_endpoint_operand(
+        self,
+        call: dict[str, Any],
+        source_range: tuple[int, int],
+    ) -> dict[str, Any] | None:
+        """Bind the native producer's URL slot to one actual argument subtree."""
+        if not 0 <= source_range[0] < source_range[1] <= self.coordinate_length:
+            return None
+        nodes = self.nodes_by_coordinate_range.get(source_range, ())
+        if len(nodes) != 1:
+            return None
+        operand = nodes[0]
+        current = operand
+        seen: set[int] = set()
+        while id(current) not in seen:
+            if not self._spend_relation_work():
+                return None
+            seen.add(id(current))
+            edge = self._parent_edge(current)
+            if edge is None:
+                return None
+            if edge.parent is call:
+                return operand if edge.field == "arguments" else None
+            current = edge.parent
+        return None
+
     def _enclosing_function(
         self,
         node: dict[str, Any],
@@ -3984,6 +4283,44 @@ class _SemanticEvidenceAnalyzer:
                 return False
         return matched == 1
 
+    def _endpoint_bound_argument_use_node(
+        self,
+        argument: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Retain the bind-time site only for a directly captured primitive literal."""
+        if (
+            argument.get("type") not in {"Literal", "StringLiteral"}
+            or type(argument.get("value")) not in {str, int, float, bool, type(None)}
+            or "regex" in argument
+            or "bigint" in argument
+        ):
+            # Identifiers and other expressions need captured-value semantics;
+            # resolving them at the eventual invocation could observe a later write.
+            return None
+        edge = self._parent_edge(argument)
+        if (
+            edge is None
+            or edge.field != "arguments"
+            or type(edge.index) is not int
+            or edge.index <= 0
+        ):
+            return None
+        bind_call = edge.parent
+        callee = bind_call.get("callee")
+        arguments = bind_call.get("arguments")
+        if (
+            bind_call.get("type") != "CallExpression"
+            or bind_call.get("optional")
+            or not isinstance(callee, dict)
+            or callee.get("type") != "MemberExpression"
+            or self._static_property_name(callee) != "bind"
+            or not isinstance(arguments, list)
+            or edge.index >= len(arguments)
+            or arguments[edge.index] is not argument
+        ):
+            return None
+        return bind_call
+
     def _endpoint_parameter_contexts(
         self,
         endpoint_call: dict[str, Any],
@@ -4025,8 +4362,20 @@ class _SemanticEvidenceAnalyzer:
         contexts: list[dict[str, _ParameterValue]] = []
         for invocation in invocations:
             arguments = invocation.get("arguments") or []
-            if not self._spend_relation_work(len(arguments)):
+            target = self.callable_target_by_invocation.get(id(invocation))
+            bound_arguments = target.bound_arguments if target is not None else ()
+            if not self._spend_relation_work(len(bound_arguments) + len(arguments)):
                 return ()
+            bound_use_nodes: list[dict[str, Any]] = []
+            bound_context_valid = target is None or target.function is function
+            for argument in bound_arguments:
+                bind_call = self._endpoint_bound_argument_use_node(argument)
+                if bind_call is None:
+                    bound_context_valid = False
+                    break
+                bound_use_nodes.append(bind_call)
+            supplied_count = len(arguments)
+            arguments = [*bound_arguments, *arguments]
             conditional_invocation = self._is_conditional(invocation)
             exact_generator_iteration = False
             if conditional_invocation:
@@ -4039,8 +4388,13 @@ class _SemanticEvidenceAnalyzer:
             if (
                 invocation.get("optional")
                 or (conditional_invocation and not exact_generator_iteration)
+                or not bound_context_valid
                 or len(arguments) != len(parameters)
                 or any(not isinstance(argument, dict) for argument in arguments)
+                or (
+                    bound_arguments
+                    and any(argument.get("type") == "SpreadElement" for argument in arguments)
+                )
             ):
                 self._record_incomplete("call_context_ambiguous")
                 resolved = ({},)
@@ -4048,10 +4402,13 @@ class _SemanticEvidenceAnalyzer:
                 return resolved
             if not self._spend_relation_work(len(parameters)):
                 return ()
+            use_nodes = [*bound_use_nodes, *([invocation] * supplied_count)]
             contexts.append(
                 {
-                    str(parameter["name"]): _ParameterValue(argument, invocation, {})
-                    for parameter, argument in zip(parameters, arguments, strict=True)
+                    str(parameter["name"]): _ParameterValue(argument, use_node, {})
+                    for parameter, argument, use_node in zip(
+                        parameters, arguments, use_nodes, strict=True,
+                    )
                 }
             )
         resolved = tuple(contexts)
@@ -4078,6 +4435,10 @@ class _SemanticEvidenceAnalyzer:
             type(metadata) is not dict
             or finding.rule_id != "endpoint-detector"
             or finding.category is not Category.ENDPOINT
+            # A request published under the documented external-code assumption (00_WORKPLAN
+            # 2.1 P3) is not proven: it never authenticates the provenance of what reaches it.
+            or _ASSUMED_PROVENANCE_TAG in finding.tags
+            or "provenance_assumptions" in metadata
             or expected_node_type is None
             or finding.evidence.file_hash != self.ir.file_hash
             or finding.evidence.file_hash != self.analysis_file_hash
@@ -4128,6 +4489,16 @@ class _SemanticEvidenceAnalyzer:
 
         structural_operands: list[tuple[dict[str, Any], dict[str, Any]]] = []
         function_terminal = function_name.rsplit(".", 1)[-1].lower()
+        argument_sources: dict[tuple[int, int], set[tuple[int, int]]] = defaultdict(set)
+        authority = (
+            self._trusted_endpoint_finding_authorities.get(id(finding))
+            if self._trusted_endpoint_finding_authorities is not None else None
+        )
+        if type(authority) is TrustedEndpointFindingAuthority and authority.matches(finding):
+            for source_line, source_column, start, end in authority.url_argument_sources:
+                if not self._spend_relation_work():
+                    return ()
+                argument_sources[(source_line, source_column)].add((start, end))
         for site in sites:
             site_operands: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for call in self.calls_by_location.get(site, ()):
@@ -4138,7 +4509,13 @@ class _SemanticEvidenceAnalyzer:
                     or self._callee_terminal_name(call.get("callee") or {}) != function_terminal
                 ):
                     continue
-                operand = self._endpoint_operand(call, function_name)
+                published = argument_sources.get(site, set())
+                operand = (
+                    self._published_endpoint_operand(call, next(iter(published)))
+                    if len(published) == 1 else None
+                )
+                if operand is None:
+                    operand = self._endpoint_operand(call, function_name)
                 if self._work_exhausted:
                     return ()
                 if operand is not None:
@@ -4610,6 +4987,23 @@ class _SemanticEvidenceAnalyzer:
                         if isinstance(item, dict) and isinstance(item.get("type"), str)
                     )
         return False
+
+    def stable_browser_name_call(self, call: dict, path: tuple[str, ...]) -> bool:
+        """Only a source-bound call to an unshadowed, stable browser API owns a public name."""
+        root, *members = path
+        if (
+            self.work_exhausted or self._binding_at(root, call) is not None
+            or self.dynamic_scope_hazard_owners.intersection(self._scope_chain(call))
+        ):
+            return False
+        if not self._symbol_is_stable(root, call, member_path=tuple(members) or None):
+            return False
+        global_path = path[1:] if root in _BROWSER_HOSTS else path
+        return all(
+            self._symbol_is_stable(host, call, member_path=global_path[:length])
+            for host in _BROWSER_HOSTS
+            for length in range(1, len(global_path) + 1)
+        )
 
     def _symbol_is_stable(
         self,
@@ -5240,7 +5634,9 @@ class _SemanticEvidenceAnalyzer:
                 file_hash=self.ir.file_hash,
                 source_start=node_range[0],
                 source_end=node_range[1],
-                subject_sha256=hashlib.sha256(origin.value.encode("utf-8")).hexdigest(),
+                subject_sha256=hashlib.sha256(
+                    origin.value.encode("utf-8", "surrogatepass")
+                ).hexdigest(),
             ),
         )
         if evidence in self._evidence:
@@ -5277,7 +5673,9 @@ class _SemanticEvidenceAnalyzer:
             if not self._work_exhausted:
                 self._record_incomplete("occurrence_provenance_invalid")
             return None
-        digest = hashlib.sha256(finding.extracted_value.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(
+            finding.extracted_value.encode("utf-8", "surrogatepass")
+        ).hexdigest()
         return SemanticOccurrenceIdentity(
             file_hash=self.ir.file_hash,
             source_start=start,
@@ -5515,6 +5913,143 @@ class _SemanticEvidenceAnalyzer:
             return None
         return identity, linked_endpoint_ordinals
 
+    def _qualified_eval_source_valid(self, projection: EvalAtobProjectionV1) -> bool:
+        """Validate registered nested source slices without promoting an outer literal."""
+        if (
+            type(projection) is not EvalAtobProjectionV1
+            or type(projection.encoded_value) is not str or not projection.encoded_value
+            or len(projection.encoded_value) > MAX_SEMANTIC_SUBJECT_LENGTH
+            or type(projection.decoded_value) is not str
+            or len(projection.decoded_value) > MAX_SEMANTIC_SUBJECT_LENGTH
+            or projection.source_file_hash != self.ir.file_hash
+            or type(projection.outer_literal_slices) is not tuple
+            or not projection.outer_literal_slices
+            or len(projection.outer_literal_slices) > MAX_SEMANTIC_EVIDENCE
+        ):
+            return False
+        validated = _exact_source_span_projection(
+            projection.decoded_source_spans, value_length=len(projection.encoded_value),
+            source_length=len(self.source_content), spend=self._spend_relation_work,
+        )
+        if validated is None:
+            return False
+        region = projection.region
+        if (
+            type(region.program_source) is not str
+            or len(region.program_source) > MAX_SEMANTIC_EVAL_SOURCE_LENGTH
+            or region.outer_literal_key[2] != region.program_source
+            or len(self.literal_nodes_by_key.get(region.outer_literal_key, ())) != 1
+        ):
+            return False
+        expected: list[_DecodedSourceSpanProjection] = []
+        pieces: list[str] = []
+        cursor = 0
+        for part in projection.outer_literal_slices:
+            if not self._spend_relation_work(1 + len(region.source_spans)):
+                return False
+            if (
+                type(part) is not OuterLiteralSliceV1 or part.literal_key != region.outer_literal_key
+                or type(part.value_range) is not tuple or len(part.value_range) != 2
+                or any(type(offset) is not int for offset in part.value_range)
+            ):
+                return False
+            start, end = part.value_range
+            if not 0 <= start < end <= len(region.program_source):
+                return False
+            spans = slice_decoded_source_spans(region.source_spans, start, end)
+            if (
+                not spans or spans[0].value_start != start or spans[-1].value_end != end
+                or any(left.value_end != right.value_start for left, right in zip(spans, spans[1:], strict=False))
+            ):
+                return False
+            pieces.append(region.program_source[start:end])
+            expected.extend(
+                (
+                    cursor + span.value_start - start, cursor + span.value_end - start,
+                    span.source_start, span.source_end, span.kind, span.mode,
+                )
+                for span in spans
+            )
+            cursor += end - start
+        return "".join(pieces) == projection.encoded_value and tuple(expected) == validated[0]
+
+    def qualified_eval_credential_protections(self) -> dict[str, SemanticOccurrenceIdentity]:
+        """Protect exact transformed credentials; nested slices never suppress raw findings."""
+        context = self._eval_authority_context
+        if context is None or self._work_exhausted:
+            return {}
+        snapshot = _registered_eval_snapshot(self.public_static_analysis, self.ir, context)
+        if type(snapshot) is not EvalProjectionSnapshot:
+            return {}
+        endpoint_links, secret_links = qualified_eval_consumptions(
+            self.ir, context, snapshot, self.findings,
+            self._trusted_endpoint_finding_authorities, spend=self._spend_relation_work,
+        )
+        endpoints: dict[EvalAtobProjectionV1, list[Finding]] = defaultdict(list)
+        for link in endpoint_links:
+            if not self._spend_relation_work():
+                return {}
+            endpoints[link.receipt.projection].append(link.finding)
+        protected: dict[str, SemanticOccurrenceIdentity] = {}
+        for linked in secret_links:
+            if not self._spend_relation_work():
+                return {}
+            finding, projection = linked.finding, linked.projection
+            if (
+                finding.category is not Category.SECRET or finding.value_type != "potential_secret"
+                or "entropy" not in finding.tags or finding.extracted_value != projection.encoded_value
+                or not endpoints.get(projection)
+                or not self._endpoint_carries_credential(projection.decoded_value)
+                or not any(
+                    self._endpoint_values_match(projection.decoded_value, endpoint.extracted_value)
+                    for endpoint in endpoints[projection]
+                )
+                or not self._qualified_eval_source_valid(projection)
+            ):
+                continue
+            metadata = finding.metadata
+            start, end = projection.source_start, projection.source_end
+            if (
+                metadata.get("static_transform") != "atob" or metadata.get("static_composed") is not True
+                or metadata.get("source_start") != start or metadata.get("source_end") != end
+                or not 0 <= start < end <= len(self.source_content)
+                or finding.evidence.file_url != self.ir.file_url
+                or finding.evidence.line != projection.line or finding.evidence.column != projection.column
+                or finding.evidence.ast_node_type != "CallExpression"
+                or metadata.get("transformed_match_start") != linked.match_start
+                or metadata.get("transformed_match_end") != linked.match_end
+                or metadata.get("decoded_value_length") != len(projection.decoded_value)
+                or metadata.get("decoded_match_length") != linked.match_end - linked.match_start
+                or not _exact_decoded_provenance_payload_matches(
+                    finding, projection.decoded_source_spans, expected_file_hash=self.ir.file_hash,
+                    source_length=len(self.source_content), spend=self._spend_relation_work,
+                )
+            ):
+                continue
+            try:
+                decoded_bytes = projection.decoded_value.encode("latin-1")
+                match_bytes = projection.decoded_value[linked.match_start:linked.match_end].encode("latin-1")
+            except UnicodeEncodeError:
+                continue
+            if (
+                metadata.get("decoded_value_sha256") != hashlib.sha256(decoded_bytes).hexdigest()
+                or metadata.get("decoded_match_sha256") != hashlib.sha256(match_bytes).hexdigest()
+            ):
+                continue
+            identity = SemanticOccurrenceIdentity(
+                file_hash=self.ir.file_hash, source_start=start, source_end=end,
+                subject_sha256=hashlib.sha256(
+                    finding.extracted_value.encode("utf-8", "surrogatepass")
+                ).hexdigest(),
+            )
+            evidence = SemanticOccurrenceEvidence(semantic_class="credential_endpoint", identity=identity)
+            if evidence not in self._evidence and len(self._evidence) >= MAX_SEMANTIC_EVIDENCE:
+                self._record_incomplete("evidence_output_cap", limit=MAX_SEMANTIC_EVIDENCE)
+                return {}
+            self._evidence.add(evidence)
+            protected[finding.id] = identity
+        return {} if self._work_exhausted else protected
+
     @staticmethod
     def _join_proof_states(states: list[_ProofState]) -> _ProofState:
         if any(state == _RAW_USE for state in states):
@@ -5662,6 +6197,14 @@ class _SemanticEvidenceAnalyzer:
         binding_key = (id(binding), member_path)
         if binding_key in visiting:
             return _PROOF_UNKNOWN
+        if (
+            member_path == ("0",)
+            and isinstance(binding.value, dict)
+            and binding.value.get("type") == "ArrayExpression"
+        ):
+            vector_state = self._prove_public_vector_transfer(origin_key, binding=binding)
+            if vector_state is not None:
+                return vector_state
         if (
             binding.kind == "variable"
             and binding.declaration_kind == "var"
@@ -5984,6 +6527,38 @@ class _SemanticEvidenceAnalyzer:
             return 1
         return None
 
+    def _native_atob_fallback_is_rooted(self, call: dict[str, Any]) -> bool:
+        """Require an actual caller chain before suppressing an unprojected origin.
+
+        A dormant endpoint inventory also contains the decoder in a returned
+        closure. A dynamic URL there does not prove that the returned callable
+        was ever invoked, especially after its result slot has been replaced.
+        """
+        pending = [(call, 0)]
+        seen: set[int] = set()
+        while pending:
+            current, depth = pending.pop()
+            if not self._spend_relation_work():
+                return False
+            if depth > MAX_SEMANTIC_CALL_DEPTH:
+                self._record_incomplete("direct_call_depth_cap", limit=MAX_SEMANTIC_CALL_DEPTH)
+                return False
+            if id(current) in seen or self._node_activation(current) != "active":
+                continue
+            seen.add(id(current))
+            function = self._enclosing_function(current)
+            if function is None:
+                return not self._work_exhausted
+            # Creating a generator is not a body invocation. Those continuations
+            # require the public producer's exact candidate instead of fallback.
+            if function.get("generator"):
+                continue
+            for invocation in self.invocations_by_function.get(id(function), ()):
+                if not self._spend_relation_work():
+                    return False
+                pending.append((invocation, depth + 1))
+        return False
+
     def _exact_public_prebound_atob_argument(
         self,
         call: dict[str, Any],
@@ -6137,6 +6712,8 @@ class _SemanticEvidenceAnalyzer:
         self,
         candidate: Any,
         binding: _Binding,
+        *,
+        ordinal: int | None = None,
     ) -> bool:
         expression_range = getattr(candidate, "expression_range", None)
         if not (
@@ -6153,15 +6730,220 @@ class _SemanticEvidenceAnalyzer:
         if len(calls) != 1:
             return False
         call = calls[0]
-        if self._is_conditional(call):
+        if self._is_conditional(call) and not self._exact_statically_active_conditional_path(call):
             return False
         callee = call.get("callee")
-        if not isinstance(callee, dict) or callee.get("type") != "Identifier":
+        arguments = call.get("arguments")
+        if isinstance(arguments, list) and len(arguments) == 3:
+            reflected_target = self._exact_authenticated_reflect_apply_target(
+                call, candidate, binding, ordinal=ordinal,
+            )
+            if reflected_target is not None:
+                callee = reflected_target
+        return self._exact_bound_callable_reference(callee, call, binding)
+
+    def _exact_bound_callable_reference(
+        self,
+        node: Any,
+        use_node: dict[str, Any],
+        expected: _Binding,
+        *,
+        depth: int = 0,
+        resolving: frozenset[int] = frozenset(),
+    ) -> bool:
+        """Follow immutable lexical aliases, never a matching decoded string."""
+        if not isinstance(node, dict) or not self._spend_relation_work():
             return False
-        name = callee.get("name")
-        if not isinstance(name, str) or self._binding_at(name, call) is not binding:
+        if depth > MAX_SEMANTIC_RESOLVE_DEPTH:
+            self._record_incomplete("resolve_depth_cap", limit=MAX_SEMANTIC_RESOLVE_DEPTH)
             return False
-        return self._identifier_expression(name, call) is binding.value
+        if node.get("type") == "SequenceExpression":
+            expressions = node.get("expressions")
+            if not isinstance(expressions, list) or not expressions:
+                return False
+            # Only a literal prefix can be discarded without another effect or
+            # raw-use proof. The producer still owns the complete invocation.
+            if any(not isinstance(item, dict) or item.get("type") != "Literal" for item in expressions[:-1]):
+                return False
+            return self._exact_bound_callable_reference(
+                expressions[-1], use_node, expected, depth=depth + 1, resolving=resolving,
+            )
+        if node.get("type") != "Identifier" or not isinstance(node.get("name"), str):
+            return False
+        binding = self._binding_at(node["name"], use_node)
+        if (
+            not isinstance(binding, _Binding)
+            or id(binding) in resolving or self._binding_is_directly_exported(binding)
+            or self._execution_owner(binding.node) in self.dynamic_scope_hazard_owners
+        ):
+            return False
+        if binding.kind == "parameter":
+            function = self._enclosing_function(node)
+            references = self.references_by_binding.get(id(binding), ())
+            if (
+                function is None or self._enclosing_function(binding.node) is not function
+                or id(function) in self.arguments_hazard_functions
+                or self.writes_by_binding.get(id(binding))
+                or len(self.invocations_by_function.get(id(function), ())) != 1
+                or len(references) != 1 or references[0] is not node
+            ):
+                return False
+            contexts = self._endpoint_parameter_contexts(use_node)
+            parameter = contexts[0].get(binding.name) if len(contexts) == 1 else None
+            if parameter is None:
+                return False
+            return self._exact_bound_callable_reference(
+                parameter.expression, parameter.use_node, expected,
+                depth=depth + 1, resolving=resolving | {id(binding)},
+            )
+        if (
+            binding.kind != "variable" or binding.declaration_kind != "const"
+            or self._identifier_expression(node["name"], use_node) is not binding.value
+        ):
+            return False
+        if binding is expected:
+            return True
+        return self._exact_bound_callable_reference(
+            binding.value, binding.node, expected,
+            depth=depth + 1, resolving=resolving | {id(binding)},
+        )
+
+    def _exact_captured_reflect_apply(
+        self, node: Any, use_node: dict[str, Any], *,
+        depth: int = 0, resolving: frozenset[int] = frozenset(),
+    ) -> bool:
+        if not isinstance(node, dict) or not self._spend_relation_work():
+            return False
+        if depth > MAX_SEMANTIC_RESOLVE_DEPTH:
+            self._record_incomplete("resolve_depth_cap", limit=MAX_SEMANTIC_RESOLVE_DEPTH)
+            return False
+        if node.get("type") == "MemberExpression":
+            owner = node.get("object")
+            return bool(
+                not node.get("optional") and not node.get("computed")
+                and self._static_property_name(node) == "apply"
+                and isinstance(owner, dict) and owner.get("type") == "Identifier"
+                and owner.get("name") == "Reflect" and self._binding_at("Reflect", use_node) is None
+                and self._symbol_is_stable("Reflect", use_node, member_path=("apply",))
+            )
+        if node.get("type") != "Identifier" or not isinstance(node.get("name"), str):
+            return False
+        binding = self._binding_at(node["name"], use_node)
+        if (
+            not isinstance(binding, _Binding) or binding.kind != "variable"
+            or binding.declaration_kind != "const" or id(binding) in resolving
+            or self._binding_is_directly_exported(binding)
+            or self._execution_owner(binding.node) in self.dynamic_scope_hazard_owners
+            or self._identifier_expression(node["name"], use_node) is not binding.value
+        ):
+            return False
+        return self._exact_captured_reflect_apply(
+            binding.value, binding.node, depth=depth + 1, resolving=resolving | {id(binding)},
+        )
+
+    def _exact_authenticated_reflect_apply_target(
+        self,
+        call: dict[str, Any],
+        candidate: Any,
+        binding: _Binding,
+        *,
+        ordinal: int | None,
+    ) -> dict[str, Any] | None:
+        """Normalize one producer-authenticated, nonescaping Reflect.apply call."""
+        expression_range = self._node_range(call)
+        if expression_range is None or not self._spend_relation_work():
+            return None
+        indexed = self._public_atob_candidates_by_expression_range.get(expression_range, ())
+        authenticated = self._authenticated_endpoint_atob_ordinals_cache
+        if (
+            type(ordinal) is not int
+            or type(authenticated) is not frozenset
+            or ordinal not in authenticated
+            or len(indexed) != 1
+            or indexed[0][0] != ordinal
+            or indexed[0][1] is not candidate
+            or getattr(candidate, "expression_range", None) != expression_range
+            or self._public_atob_origin(ordinal, candidate) is None
+            or self._work_exhausted
+            or self._binding_is_directly_exported(binding)
+            or self._execution_owner(binding.node) in self.dynamic_scope_hazard_owners
+            or self._execution_owner(call) in self.dynamic_scope_hazard_owners
+        ):
+            return None
+        callee = call.get("callee")
+        arguments = call.get("arguments")
+        if (
+            call.get("optional")
+            or not self._exact_captured_reflect_apply(callee, call)
+            or not isinstance(arguments, list)
+            or len(arguments) != 3
+            or any(not isinstance(argument, dict) for argument in arguments)
+        ):
+            return None
+        target, receiver, vector = arguments
+        if (
+            target.get("type") != "Identifier"
+            or receiver.get("type") != "Literal"
+            or receiver.get("value") is not None
+            or receiver.get("raw") != "null"
+            or "regex" in receiver
+            or "bigint" in receiver
+            or vector.get("type") != "ArrayExpression"
+            or vector.get("elements") != []
+        ):
+            return None
+        references = self.references_by_binding.get(id(binding), ())
+        if len(references) != 1 or references[0] is not target:
+            return None
+        # The exact public candidate at this *whole call* is the native witness:
+        # _atob_call_shape requires _reflect_apply_is_native (the lookup-time
+        # target_mode="reflect" ledger) before publishing this wrapper. Neither
+        # member spelling nor a matching decoded value supplies that authority.
+        return target
+
+    def _exact_immutable_atob_receiver(
+        self,
+        node: Any,
+        use_node: dict[str, Any],
+        *,
+        depth: int = 0,
+        resolving: frozenset[int] = frozenset(),
+    ) -> bool:
+        """Resolve only immutable receiver snapshots for captured-apply ownership."""
+        if not isinstance(node, dict) or not self._spend_relation_work():
+            return False
+        if depth > MAX_SEMANTIC_RESOLVE_DEPTH:
+            self._record_incomplete("resolve_depth_cap", limit=MAX_SEMANTIC_RESOLVE_DEPTH)
+            return False
+        if self._callee_is_atob(node, use_node):
+            return True
+        if node.get("type") == "SequenceExpression":
+            expressions = node.get("expressions")
+            if not isinstance(expressions, list) or not expressions or any(
+                not isinstance(item, dict) or item.get("type") != "Literal"
+                for item in expressions[:-1]
+            ):
+                return False
+            return self._exact_immutable_atob_receiver(
+                expressions[-1], use_node, depth=depth + 1, resolving=resolving,
+            )
+        if node.get("type") != "Identifier" or not isinstance(node.get("name"), str):
+            return False
+        binding = self._binding_at(node["name"], use_node)
+        if (
+            not isinstance(binding, _Binding)
+            or binding.kind != "variable"
+            or binding.declaration_kind != "const"
+            or id(binding) in resolving
+            or self._identifier_expression(node["name"], use_node) is not binding.value
+        ):
+            return False
+        return self._exact_immutable_atob_receiver(
+            binding.value,
+            binding.node,
+            depth=depth + 1,
+            resolving=resolving | {id(binding)},
+        )
 
     def _exact_public_captured_apply_vector_member(
         self,
@@ -6187,7 +6969,7 @@ class _SemanticEvidenceAnalyzer:
                 for argument in arguments
             )
             or not isinstance(arguments[0], dict)
-            or not self._resolved_callee_is_atob(arguments[0], call)
+            or not self._exact_immutable_atob_receiver(arguments[0], call)
             or not self._exact_captured_atob_apply_target(callee.get("object"), call)
         ):
             return False
@@ -6206,10 +6988,580 @@ class _SemanticEvidenceAnalyzer:
                 return False
             if exact_origin is None or origin_key not in exact_origin[0][2]:
                 continue
-            if match is not None or not self._candidate_invokes_exact_binding(candidate, binding):
+            if match is not None or not self._candidate_invokes_exact_binding(
+                candidate, binding, ordinal=ordinal,
+            ):
                 return False
             match = candidate
         return match is not None
+
+    def _captured_vector_local_binding(
+        self, node: Any, use_node: dict[str, Any],
+    ) -> tuple[_Binding, dict[str, Any]] | None:
+        """Resolve a const array through lexical aliases or one exact parameter."""
+        anchor = use_node
+        seen: set[int] = set()
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            if (
+                not isinstance(node, dict) or node.get("type") != "Identifier"
+                or not isinstance(node.get("name"), str) or not self._spend_relation_work()
+            ):
+                return None
+            binding = self._binding_at(node["name"], node)
+            if (
+                not isinstance(binding, _Binding) or id(binding) in seen
+                or self._binding_is_directly_exported(binding)
+                or self.writes_by_binding.get(id(binding))
+                or self._execution_owner(binding.node) in self.dynamic_scope_hazard_owners
+            ):
+                return None
+            seen.add(id(binding))
+            if binding.kind == "parameter":
+                function = self._enclosing_function(binding.node)
+                if function is None or id(function) in self.arguments_hazard_functions:
+                    return None
+                parameters = function.get("params")
+                invocations = self.invocations_by_function.get(id(function), ())
+                if (
+                    not isinstance(parameters, list) or len(invocations) != 1
+                    or any(not isinstance(parameter, dict) or parameter.get("type") != "Identifier"
+                           for parameter in parameters)
+                ):
+                    return None
+                indices = [index for index, parameter in enumerate(parameters) if parameter is binding.node]
+                invocation = invocations[0]
+                arguments = invocation.get("arguments")
+                if (
+                    len(indices) != 1 or invocation.get("optional")
+                    or self._is_conditional(invocation) or not isinstance(arguments, list)
+                    or indices[0] >= len(arguments)
+                    or any(not isinstance(argument, dict) or argument.get("type") == "SpreadElement"
+                           for argument in arguments)
+                ):
+                    return None
+                node, use_node, anchor = arguments[indices[0]], invocation, invocation
+                continue
+            if (
+                binding.kind != "variable" or binding.declaration_kind != "const"
+                or not isinstance(binding.value, dict)
+                or self._identifier_expression(binding.name, use_node) is not binding.value
+            ):
+                return None
+            if binding.value.get("type") == "ArrayExpression":
+                return binding, anchor
+            node, use_node = binding.value, binding.node
+        self._record_incomplete("resolve_depth_cap", limit=MAX_SEMANTIC_RESOLVE_DEPTH)
+        return None
+
+    def _prove_captured_apply_slot_assignment(
+        self,
+        assignment: dict[str, Any],
+        origin_key: tuple[int, int, str],
+        protected_node_ids: tuple[int, ...],
+        visiting: frozenset[tuple[int, tuple[str, ...]]],
+    ) -> _ProofState:
+        """Follow one exact replacement of a captured local Array's first slot."""
+        left = assignment.get("left")
+        right = assignment.get("right")
+        parent = self._parent(assignment)
+        origin_nodes = self.literal_nodes_by_key.get(origin_key, ())
+        if (
+            assignment.get("operator") != "="
+            or self._node_activation(assignment) != "active"
+            or not isinstance(parent, dict)
+            or parent.get("type") != "ExpressionStatement"
+            or parent.get("expression") is not assignment
+            or not isinstance(left, dict)
+            or left.get("type") != "MemberExpression"
+            or self._static_property_name(left) != "0"
+            or not isinstance(right, dict)
+            or len(origin_nodes) != 1 or origin_nodes[0] is not right
+        ):
+            return _RAW_USE
+        resolved = self._captured_vector_local_binding(left.get("object"), assignment)
+        if resolved is None:
+            return _RAW_USE
+        binding, assignment_anchor = resolved
+        assert isinstance(binding.value, dict)
+        elements = binding.value.get("elements")
+        if (
+            not isinstance(elements, list) or not elements
+            or not isinstance(elements[0], dict)
+            or elements[0].get("type") == "SpreadElement"
+        ):
+            return _RAW_USE
+
+        # The public analyzer's existing array/descriptor ledger must already
+        # bind this exact replacement literal to one authenticated endpoint.
+        authenticated = self._authenticated_endpoint_atob_ordinals_cache
+        candidates = getattr(self.public_static_analysis, "atob_candidates", None)
+        if type(authenticated) is not frozenset or type(candidates) is not tuple:
+            return _PROOF_UNKNOWN
+        matching_candidates: list[Any] = []
+        for ordinal, candidate in enumerate(candidates):
+            if not self._spend_relation_work():
+                return _PROOF_UNKNOWN
+            origin = self._public_atob_origin(ordinal, candidate)
+            if origin is not None and origin_key in origin[0][2]:
+                if ordinal not in authenticated or matching_candidates:
+                    return _PROOF_UNKNOWN
+                matching_candidates.append(candidate)
+        if len(matching_candidates) != 1 or self._work_exhausted:
+            return _PROOF_UNKNOWN
+        candidate = matching_candidates[0]
+        invocation_range = getattr(candidate, "expression_range", None)
+        assignment_position = self._node_position(assignment_anchor)
+        allocation_position = self._node_position(binding.value)
+        if (
+            type(invocation_range) is not tuple or len(invocation_range) != 2
+            or type(invocation_range[0]) is not int
+            or invocation_range[0] <= assignment_position
+            or allocation_position >= assignment_position
+        ):
+            return _PROOF_UNKNOWN
+
+        bound_calls = 0
+        for reference in self.references_by_binding.get(id(binding), ()):
+            if not self._spend_relation_work():
+                return _PROOF_UNKNOWN
+            edge = self._parent_edge(reference)
+            # A fresh local vector can be captured on either side of its plain
+            # replacement. The producer has already authenticated the consumed
+            # origin; both operations must precede that exact invocation.
+            if (
+                edge is not None and edge.field == "arguments" and edge.index == 2
+                and edge.parent.get("type") == "CallExpression"
+                and allocation_position < self._node_position(edge.parent) < invocation_range[0]
+                and (
+                    self._node_position(edge.parent) < assignment_position
+                    or self._execution_owner(edge.parent) == self._execution_owner(assignment_anchor)
+                )
+                and self._exact_public_captured_apply_vector_member(
+                    edge.parent, 2, ("0",), origin_key,
+                )
+            ):
+                bound_calls += 1
+        if bound_calls != 1 or self._work_exhausted:
+            return _PROOF_UNKNOWN
+
+        # Exempt only this plain overwrite. The complete root/alias/parameter
+        # reference walk still rejects raw reads, escapes and RHS consumption.
+        return self._prove_binding_uses(
+            binding,
+            ("0",),
+            origin_key,
+            (*protected_node_ids, id(left)),
+            visiting,
+            empty_is_raw=True,
+        )
+
+    def _closed_vector_intrinsic_prefix(
+        self, call: dict[str, Any], origin_key: tuple[int, int, str] | None,
+        *, initializer: bool = False,
+    ) -> bool:
+        """Prove the untouched intrinsic from a closed declaration-only prefix.
+
+        A matching property name is insufficient: preceding calls, host reads,
+        imports or writes can replace the method. This narrow lane admits only
+        literal containers, lexical aliases and authenticated decoder captures.
+        """
+        if not isinstance(self.root, dict):
+            return False
+        statement = self._parent(call)
+        if initializer:
+            if (
+                not isinstance(statement, dict) or statement.get("type") != "VariableDeclarator"
+                or statement.get("init") is not call
+                or not isinstance(statement.get("id"), dict)
+                or statement["id"].get("type") != "Identifier"
+            ):
+                return False
+            declaration = self._parent(statement)
+            if (
+                not isinstance(declaration, dict) or declaration.get("type") != "VariableDeclaration"
+                or declaration.get("kind") != "const"
+                or declaration.get("declarations") != [statement]
+            ):
+                return False
+            statement = declaration
+        body = self.root.get("body")
+        if (
+            not isinstance(statement, dict)
+            or (not initializer and (
+                statement.get("type") != "ExpressionStatement" or statement.get("expression") is not call
+            ))
+            or self._parent(statement) is not self.root
+            or not isinstance(body, list) or id(self.root) in self.dynamic_scope_hazard_owners
+        ):
+            return False
+        for preceding in body:
+            if preceding is statement:
+                return True
+            if not self._spend_relation_work() or not isinstance(preceding, dict):
+                return False
+            if preceding.get("type") == "EmptyStatement":
+                continue
+            if preceding.get("type") != "VariableDeclaration" or preceding.get("kind") != "const":
+                return False
+            declarations = preceding.get("declarations")
+            if not isinstance(declarations, list):
+                return False
+            for declaration in declarations:
+                if not self._spend_relation_work() or not isinstance(declaration, dict):
+                    return False
+                declared, value = declaration.get("id"), declaration.get("init")
+                if not isinstance(declared, dict) or declared.get("type") != "Identifier" or not isinstance(value, dict):
+                    return False
+                kind = value.get("type")
+                if kind == "Literal" and value.get("regex") is None and value.get("bigint") is None:
+                    continue
+                if kind == "ArrayExpression":
+                    elements = value.get("elements")
+                    if not isinstance(elements, list) or any(
+                        not isinstance(element, dict) or element.get("type") != "Literal"
+                        or element.get("regex") is not None or element.get("bigint") is not None
+                        for element in elements
+                    ) or not self._spend_relation_work(len(elements)):
+                        return False
+                    continue
+                if kind == "Identifier":
+                    binding = self._binding_at(str(value.get("name") or ""), value)
+                    if (
+                        isinstance(binding, _Binding) and binding.kind == "variable"
+                        and binding.declaration_kind == "const" and binding.position < self._node_position(value)
+                        and not self.writes_by_binding.get(id(binding))
+                    ):
+                        continue
+                    return False
+                if kind == "MemberExpression" and self._exact_captured_atob_apply_target(value, value):
+                    continue
+                if kind == "CallExpression" and origin_key is not None and self._exact_public_captured_apply_vector_member(
+                    value, 2, ("0",), origin_key,
+                ):
+                    continue
+                return False
+        return False
+
+    def _exact_intrinsic_identity_carrier(self, call: dict[str, Any], argument_index: int) -> bool:
+        """Prove a native integrity call returns its fresh ordinary container.
+
+        Resolve the selected method before argument evaluation. Only a closed
+        declaration prefix and a single fresh literal argument are admitted;
+        aliases, preceding effects, proxies and extra arguments stay unproved.
+        """
+        callee, arguments = call.get("callee"), call.get("arguments")
+        if (
+            argument_index != 0 or call.get("type") != "CallExpression" or call.get("optional")
+            or not isinstance(callee, dict) or callee.get("type") != "MemberExpression"
+            or callee.get("optional")
+            or self._static_property_name(callee) not in {"freeze", "seal", "preventExtensions"}
+            or not isinstance(arguments, list) or len(arguments) != 1
+            or not isinstance(arguments[0], dict)
+            or arguments[0].get("type") not in {"ArrayExpression", "ObjectExpression"}
+        ):
+            return False
+        owner = callee.get("object")
+        if (
+            not isinstance(owner, dict) or owner.get("type") != "Identifier"
+            or owner.get("name") != "Object" or self._binding_at("Object", call) is not None
+        ):
+            return False
+        return self._closed_vector_intrinsic_prefix(call, None, initializer=True)
+
+    def _prove_vector_intrinsic_transfer(
+        self, call: dict[str, Any], argument_index: int, member_path: tuple[str, ...],
+        origin_key: tuple[int, int, str], protected_node_ids: tuple[int, ...],
+        visiting: frozenset[tuple[int, tuple[str, ...]]],
+    ) -> _ProofState | None:
+        """A native data write transfers an occurrence into the captured slot."""
+        callee, arguments = call.get("callee"), call.get("arguments")
+        if (
+            call.get("optional") or not isinstance(callee, dict) or callee.get("type") != "MemberExpression"
+            or callee.get("optional") or not isinstance(arguments, list)
+            or any(not isinstance(argument, dict) or argument.get("type") == "SpreadElement" for argument in arguments)
+        ):
+            return None
+        owner = callee.get("object")
+        name = owner.get("name") if isinstance(owner, dict) and owner.get("type") == "Identifier" else None
+        method = self._static_property_name(callee)
+        if (
+            (name, method) not in {("Reflect", "set"), ("Object", "assign"), ("Object", "defineProperty")}
+            or not isinstance(name, str) or self._binding_at(name, call) is not None
+            or not arguments or not self._closed_vector_intrinsic_prefix(call, origin_key)
+        ):
+            return None
+        resolved = self._captured_vector_local_binding(arguments[0], call)
+        if resolved is None:
+            return None
+
+        def data_fields(node: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
+            if node.get("type") != "ObjectExpression" or not isinstance(node.get("properties"), list):
+                return None
+            fields: dict[str, dict[str, Any]] = {}
+            for prop in node["properties"]:
+                if not self._spend_relation_work() or not isinstance(prop, dict):
+                    return None
+                key, value = self._static_property_key(prop), prop.get("value")
+                if (
+                    prop.get("type") != "Property" or prop.get("computed") or prop.get("method")
+                    or prop.get("kind") not in {None, "init"} or key is None or key in fields
+                    or not isinstance(value, dict) or value.get("type") != "Literal"
+                    or value.get("regex") is not None or value.get("bigint") is not None
+                ):
+                    return None
+                fields[key] = value
+            return fields
+
+        written: dict[str, Any] | None = None
+        value_index = 2
+        value_path: tuple[str, ...] = ()
+        if method == "set" and len(arguments) == 3:
+            if arguments[1].get("type") == "Literal" and type(arguments[1].get("value")) in {str, int} and str(arguments[1]["value"]) == "0":
+                written = arguments[2]
+        elif method == "assign" and len(arguments) == 2:
+            fields = data_fields(arguments[1])
+            written = fields.get("0") if fields is not None and set(fields) == {"0"} else None
+            value_index, value_path = 1, ("0",)
+        elif method == "defineProperty" and len(arguments) == 3:
+            fields = data_fields(arguments[2])
+            if (
+                arguments[1].get("type") == "Literal" and type(arguments[1].get("value")) in {str, int}
+                and str(arguments[1]["value"]) == "0" and fields is not None
+                and set(fields) <= {"value", "writable", "configurable", "enumerable"}
+                and all(type(value.get("value")) is bool for key, value in fields.items() if key != "value")
+            ):
+                written = fields.get("value")
+            value_path = ("value",)
+        if (
+            not isinstance(written, dict) or written.get("type") != "Literal"
+            or not isinstance(written.get("value"), str)
+        ):
+            return None
+        if argument_index == 0 and member_path == ("0",):
+            return (
+                _TRANSFORM_ONLY if self._origin_has_authenticated_public_consumption(origin_key)
+                else _RAW_USE
+            )
+        origins = self.literal_nodes_by_key.get(origin_key, ())
+        if (
+            argument_index != value_index or member_path != value_path
+            or len(origins) != 1 or origins[0] is not written
+        ):
+            return None
+        return self._prove_binding_uses(
+            resolved[0], ("0",), origin_key, protected_node_ids, visiting, empty_is_raw=True,
+        )
+
+    def _vector_proof_straight_line_path(self, node: dict[str, Any]) -> tuple[int, ...] | None:
+        """Allow the producer's exact root path, including a try body's prefix."""
+        current = node
+        path: list[int] = []
+        while current is not self.root:
+            if not self._spend_relation_work():
+                return None
+            parent = self._parent(current)
+            if parent is None or parent.get("type") in _FUNCTION_TYPES:
+                return None
+            if parent.get("type") == "TryStatement":
+                if parent.get("block") is not current:
+                    return None
+                path.append(id(current))
+            elif parent.get("type") in _CONDITIONAL_PARENT_TYPES:
+                return None
+            current = parent
+        return tuple(path)
+
+    def _prove_public_vector_transfer(
+        self,
+        origin_key: tuple[int, int, str],
+        *,
+        binding: _Binding | None = None,
+        argument_call: dict[str, Any] | None = None,
+        argument_index: int | None = None,
+    ) -> _ProofState | None:
+        """Consume native ledger evidence, then check every carrier reference.
+
+        The producer owns slot transitions and selected-method authority. This
+        consumer never reconstructs mutations from names or matching strings.
+        Unlisted references, including a different slot before a shift or an
+        operation after decoding, keep the original occurrence raw.
+        """
+        from bundleInspector.rules.detectors.public_config import (
+            StaticAtobVectorOwnershipProof,
+            static_atob_vector_ownership_proof,
+        )
+
+        if argument_call is not None:
+            callee = argument_call.get("callee")
+            if (
+                not isinstance(callee, dict) or callee.get("type") != "MemberExpression"
+                or self._static_property_name(callee) not in {"fill", "push"}
+            ):
+                return None
+        origins = self.literal_nodes_by_key.get(origin_key, ())
+        candidates = getattr(self.public_static_analysis, "atob_candidates", None)
+        authenticated = self._authenticated_endpoint_atob_ordinals_cache
+        context = self._eval_authority_context
+        if (
+            len(origins) != 1 or type(candidates) is not tuple
+            or type(authenticated) is not frozenset or context is None
+        ):
+            return None
+        matches: list[tuple[int, Any]] = []
+        for ordinal, candidate in enumerate(candidates):
+            if not self._spend_relation_work():
+                return _PROOF_UNKNOWN
+            origin = self._public_atob_origin(ordinal, candidate)
+            if origin is not None and origin_key in origin[0][2]:
+                matches.append((ordinal, candidate))
+                if len(matches) > 1:
+                    return None
+        if len(matches) != 1 or matches[0][0] not in authenticated:
+            return None
+        candidate = matches[0][1]
+        proof = static_atob_vector_ownership_proof(self.ir, context, candidate)
+        if type(proof) is not StaticAtobVectorOwnershipProof:
+            return None
+        if proof.candidate is not candidate or proof.origin_node is not origins[0]:
+            return _PROOF_UNKNOWN
+        allocation = proof.allocation_node
+        declaration = self._parent(allocation)
+        actual_binding = (
+            self.bindings_by_declaration.get(id(declaration))
+            if isinstance(declaration, dict) else None
+        )
+        path = self._vector_proof_straight_line_path(allocation)
+        if (
+            not isinstance(actual_binding, _Binding)
+            or actual_binding.kind != "variable" or actual_binding.declaration_kind != "const"
+            or actual_binding.value is not allocation or allocation.get("type") != "ArrayExpression"
+            or declaration is None or declaration.get("init") is not allocation
+            or binding is not None and actual_binding is not binding
+            or self._binding_is_directly_exported(actual_binding)
+            or self.writes_by_binding.get(id(actual_binding))
+            or path is None or self._vector_proof_straight_line_path(proof.origin_node) != path
+            or id(self.root) in self.dynamic_scope_hazard_owners
+        ):
+            return _PROOF_UNKNOWN
+        capture, consuming = proof.capture_call, proof.consuming_call
+        if (
+            self.nodes_by_id.get(id(capture)) is not capture
+            or self.nodes_by_id.get(id(consuming)) is not consuming
+            or self._node_range(consuming) != getattr(candidate, "expression_range", None)
+            or self._vector_proof_straight_line_path(capture) != path
+            or self._vector_proof_straight_line_path(consuming) != path
+            or not self._node_position(allocation) < self._node_position(capture) < self._node_position(consuming)
+        ):
+            return _PROOF_UNKNOWN
+        capture_arguments = capture.get("arguments")
+        capture_callee = capture.get("callee")
+        if (
+            capture.get("type") != "CallExpression" or capture.get("optional")
+            or not isinstance(capture_arguments, list) or len(capture_arguments) != 3
+            or any(not isinstance(item, dict) or item.get("type") == "SpreadElement" for item in capture_arguments)
+            or not isinstance(capture_callee, dict) or capture_callee.get("type") != "MemberExpression"
+            or capture_callee.get("optional") or self._static_property_name(capture_callee) != "bind"
+            or not self._exact_immutable_atob_receiver(capture_arguments[0], capture)
+            or capture_arguments[1].get("type") != "Literal" or capture_arguments[1].get("value") is not None
+            or capture_arguments[1].get("regex") is not None or capture_arguments[1].get("bigint") is not None
+            or not self._exact_captured_atob_apply_target(capture_callee.get("object"), capture)
+        ):
+            return _PROOF_UNKNOWN
+        capture_reference = capture_arguments[2]
+        if (
+            capture_reference.get("type") != "Identifier"
+            or self._binding_at(str(capture_reference.get("name") or ""), capture_reference) is not actual_binding
+            or self._identifier_expression(actual_binding.name, capture) is not allocation
+        ):
+            return _PROOF_UNKNOWN
+        callable_binding = self._exact_bound_callable_binding(capture)
+        consuming_callee = consuming.get("callee")
+        callable_references = self.references_by_binding.get(id(callable_binding), ())
+        if (
+            callable_binding is None or self._binding_is_directly_exported(callable_binding)
+            or not isinstance(consuming_callee, dict) or consuming_callee.get("type") != "Identifier"
+            or consuming.get("optional") or consuming.get("arguments") != []
+            or self._binding_at(str(consuming_callee.get("name") or ""), consuming) is not callable_binding
+            or self._identifier_expression(callable_binding.name, consuming) is not capture
+            or len(callable_references) != 1 or callable_references[0] is not consuming_callee
+        ):
+            return _RAW_USE
+        operations: dict[int, Any] = {}
+        selected_methods: dict[int, dict[str, Any]] = {}
+        for operation in proof.operations:
+            if not self._spend_relation_work():
+                return _PROOF_UNKNOWN
+            call = operation.call_node
+            if (
+                type(call) is not dict or self.nodes_by_id.get(id(call)) is not call
+                or id(call) in operations
+            ):
+                return _PROOF_UNKNOWN
+            operations[id(call)] = operation
+            selected = operation.selected_method_node
+            if selected is not None:
+                if type(selected) is not dict or self.nodes_by_id.get(id(selected)) is not selected:
+                    return _PROOF_UNKNOWN
+                selected_methods[id(selected)] = selected
+        if argument_call is not None:
+            arguments = argument_call.get("arguments")
+            if (
+                not isinstance(arguments, list) or type(argument_index) is not int
+                or not 0 <= argument_index < len(arguments) or arguments[argument_index] is not proof.origin_node
+                or id(argument_call) not in operations
+            ):
+                return None
+        approved: dict[int, dict[str, Any]] = {id(capture_reference): capture_reference}
+        for reference in proof.receiver_references:
+            if not self._spend_relation_work():
+                return _PROOF_UNKNOWN
+            if (
+                type(reference) is not dict or reference.get("type") != "Identifier"
+                or self.nodes_by_id.get(id(reference)) is not reference or id(reference) in approved
+                or self._binding_at(str(reference.get("name") or ""), reference) is not actual_binding
+                or self._vector_proof_straight_line_path(reference) != path
+                or not self._node_position(allocation) < self._node_position(reference) < self._node_position(consuming)
+            ):
+                return _PROOF_UNKNOWN
+            member = self._parent(reference)
+            operation_node = self._parent(member) if isinstance(member, dict) else None
+            statement = self._parent(operation_node) if isinstance(operation_node, dict) else None
+            if (
+                not isinstance(member, dict) or member.get("type") != "MemberExpression"
+                or member.get("object") is not reference
+                or not isinstance(operation_node, dict) or not isinstance(statement, dict)
+                or statement.get("type") != "ExpressionStatement" or statement.get("expression") is not operation_node
+            ):
+                return _RAW_USE
+            assert isinstance(operation_node, dict)
+            if operation_node.get("type") == "CallExpression":
+                selected_operation = operations.get(id(operation_node))
+                if (
+                    operation_node.get("callee") is not member or operation_node.get("optional")
+                    or selected_operation is None or selected_operation.receiver_reference is not reference
+                ):
+                    return _RAW_USE
+            elif operation_node.get("type") == "AssignmentExpression":
+                selected = operation_node.get("right")
+                if (
+                    operation_node.get("operator") != "=" or operation_node.get("left") is not member
+                    or type(selected) is not dict
+                    or selected_methods.get(id(selected)) is not selected
+                ):
+                    return _RAW_USE
+            else:
+                return _RAW_USE
+            approved[id(reference)] = reference
+        references = self.references_by_binding.get(id(actual_binding), ())
+        for reference in references:
+            if not self._spend_relation_work():
+                return _PROOF_UNKNOWN
+            if approved.get(id(reference)) is not reference:
+                return _RAW_USE
+        return (
+            _TRANSFORM_ONLY if len(references) == len(approved) and not self._work_exhausted
+            else _PROOF_UNKNOWN
+        )
 
     def _exact_public_atob(
         self,
@@ -6307,7 +7659,7 @@ class _SemanticEvidenceAnalyzer:
                 return False
             visited.add(current_id)
             current_type = current.get("type")
-            if current_type == "ConditionalExpression":
+            if current_type in {"ConditionalExpression", "IfStatement"}:
                 test_value = self._exact_boolean_literal(current.get("test"))
                 selected = current.get("consequent" if test_value else "alternate")
                 if test_value is None or child is not selected:
@@ -6705,25 +8057,37 @@ class _SemanticEvidenceAnalyzer:
                 return _PROOF_UNKNOWN
         returned = self._exact_unique_returned_callable_target(target)
         if returned is None:
-            return _RAW_USE
-        returned_invocations = self.invocations_by_function.get(id(returned.function), ())
-        if len(returned_invocations) != 1:
-            return _PROOF_UNKNOWN
-        returned_invocation = returned_invocations[0]
-        returned_target = self.callable_target_by_invocation.get(id(returned_invocation))
-        if (
-            returned_target is None
-            or returned_target.function is not returned.function
-            or returned_target.returned_from is not invocation
-            or returned_invocation.get("optional")
-        ):
-            return _PROOF_UNKNOWN
-        if self._is_conditional(returned_invocation):
-            exact_return_context = self._exact_statically_active_conditional_path(
-                returned_invocation
-            )
-            if self._work_exhausted or not exact_return_context:
+            # A bound native decoder has no local function node. Its consumed
+            # public origin authenticates the native bind; every use of the
+            # constructor parameter must still pass the ordinary carrier proof.
+            result = self._single_function_result(target.function)
+            arguments = result.get("arguments") if isinstance(result, dict) else None
+            if not (
+                isinstance(result, dict) and result.get("type") == "CallExpression"
+                and isinstance(arguments, list) and len(arguments) == 2
+                and self._origin_has_authenticated_public_consumption(origin_key)
+                and self._exact_public_prebound_atob_argument(result, 1, origin_key) is not None
+            ):
+                return _RAW_USE
+        else:
+            returned_invocations = self.invocations_by_function.get(id(returned.function), ())
+            if len(returned_invocations) != 1:
                 return _PROOF_UNKNOWN
+            returned_invocation = returned_invocations[0]
+            returned_target = self.callable_target_by_invocation.get(id(returned_invocation))
+            if (
+                returned_target is None
+                or returned_target.function is not returned.function
+                or returned_target.returned_from is not invocation
+                or returned_invocation.get("optional")
+            ):
+                return _PROOF_UNKNOWN
+            if self._is_conditional(returned_invocation):
+                exact_return_context = self._exact_statically_active_conditional_path(
+                    returned_invocation
+                )
+                if self._work_exhausted or not exact_return_context:
+                    return _PROOF_UNKNOWN
         parameters = target.function.get("params")
         if (
             not isinstance(parameters, list)
@@ -6812,6 +8176,105 @@ class _SemanticEvidenceAnalyzer:
             protected_node_ids,
             visiting,
         )
+
+    def _origin_has_authenticated_public_consumption(self, origin_key: tuple[int, int, str]) -> bool:
+        """An overwrite exemption requires proof that this occurrence was used.
+
+        The native-decoder fallback can identify a transport without tracking
+        mutable slot epochs. It must not credit a previous slot value merely
+        because a later value is passed to that transport.
+        """
+        authenticated = self._authenticated_endpoint_atob_ordinals_cache
+        if type(authenticated) is not frozenset:
+            return False
+        origins = self._authenticated_endpoint_atob_ordinals_by_origin(authenticated)
+        for origin in origins:
+            if not self._spend_relation_work():
+                return False
+            if origin_key in origin[0][2]:
+                return True
+        return False
+
+    def _exact_public_native_array_spread(
+        self, slot: _CarrierSlot, spread: dict[str, Any], origin_key: tuple[int, int, str],
+    ) -> bool:
+        """Follow a consumed first cell through an untouched Array iterator.
+
+        The decoder proof authenticates the consumed occurrence, but does not
+        prove that iteration could not expose its raw bytes. Require a closed
+        prefix and literal-only cells before connecting this individual use.
+        The ordinary binding walk still checks every other reference/escape.
+        """
+        if slot.member_path != ("0",) or spread.get("argument") is not slot.node:
+            return False
+        vector = slot.node
+        if vector.get("type") == "Identifier":
+            resolved = self._captured_vector_local_binding(vector, spread)
+            if resolved is None or not isinstance(resolved[0].value, dict):
+                return False
+            vector = resolved[0].value
+        elements = vector.get("elements")
+        origins = self.literal_nodes_by_key.get(origin_key, ())
+        if (
+            vector.get("type") != "ArrayExpression" or not isinstance(elements, list) or not elements
+            or len(origins) != 1 or elements[0] is not origins[0]
+            or not self._spend_relation_work(len(elements))
+            or any(not isinstance(element, dict) or element.get("type") != "Literal"
+                   or element.get("regex") is not None or element.get("bigint") is not None
+                   for element in elements)
+            or not self._origin_has_authenticated_public_consumption(origin_key)
+        ):
+            return False
+        current = spread
+        for _depth in range(MAX_SEMANTIC_RESOLVE_DEPTH + 1):
+            if not self._spend_relation_work():
+                return False
+            edge = self._parent_edge(current)
+            if edge is None:
+                return False
+            parent = edge.parent
+            if parent.get("type") == "ArrayExpression" and parent.get("elements") == [current]:
+                current = parent
+                continue
+            if parent.get("type") == "SpreadElement" and parent.get("argument") is current:
+                current = parent
+                continue
+            if parent.get("type") != "CallExpression" or parent.get("optional"):
+                return False
+            callee, arguments = parent.get("callee"), parent.get("arguments")
+            if not isinstance(callee, dict) or not isinstance(arguments, list):
+                return False
+            direct = (
+                callee.get("type") == "Identifier" and callee.get("name") == "atob"
+                and arguments == [current] and current.get("type") == "SpreadElement"
+            )
+            receiver = callee.get("object")
+            apply = (
+                callee.get("type") == "MemberExpression" and not callee.get("optional")
+                and self._static_property_name(callee) == "apply"
+                and isinstance(receiver, dict) and receiver.get("type") == "Identifier"
+                and receiver.get("name") == "atob" and len(arguments) == 2
+                and isinstance(arguments[0], dict) and arguments[0].get("type") == "Literal"
+                and arguments[0].get("value") is None
+                and arguments[1] is current and current.get("type") == "ArrayExpression"
+            )
+            if (
+                not (direct or apply) or self._binding_at("atob", parent) is not None
+                or self._exact_public_atob(parent, origin_key) is None
+            ):
+                return False
+            outer = self._parent(parent)
+            if not isinstance(outer, dict) or outer.get("type") != "CallExpression" or outer.get("optional"):
+                return False
+            target = outer.get("callee")
+            return (
+                isinstance(target, dict) and target.get("type") == "Identifier"
+                and target.get("name") == "fetch" and self._binding_at("fetch", outer) is None
+                and outer.get("arguments") == [parent]
+                and self._closed_vector_intrinsic_prefix(outer, origin_key)
+            )
+        self._record_incomplete("resolve_depth_cap", limit=MAX_SEMANTIC_RESOLVE_DEPTH)
+        return False
 
     def _prove_carrier_slot(
         self,
@@ -6914,6 +8377,18 @@ class _SemanticEvidenceAnalyzer:
                 if binding is not None
                 else _PROOF_UNKNOWN
             )
+        elif (
+            parent_type == "AssignmentExpression" and edge.field == "left"
+            and parent.get("operator") == "=" and not slot.member_path
+            and slot.node.get("type") == "MemberExpression"
+        ):
+            # PutValue does not read the previous cell, but that alone cannot
+            # prove its value reached a later decoder. Only the producer's
+            # occurrence-bound consumption proof can exempt this overwrite.
+            state = (
+                _TRANSFORM_ONLY if self._origin_has_authenticated_public_consumption(origin_key)
+                else _RAW_USE
+            )
         elif parent_type == "AssignmentExpression" and edge.field == "right":
             left = parent.get("left")
             if isinstance(left, dict) and left.get("type") == "Identifier":
@@ -6929,6 +8404,10 @@ class _SemanticEvidenceAnalyzer:
                     )
                     if isinstance(resolved_binding, _Binding)
                     else _RAW_USE
+                )
+            elif not slot.member_path:
+                state = self._prove_captured_apply_slot_assignment(
+                    parent, origin_key, protected_node_ids, visiting | {visit_key},
                 )
             else:
                 state = _RAW_USE
@@ -6987,10 +8466,30 @@ class _SemanticEvidenceAnalyzer:
                 if parent_type == "CallExpression" and edge.index is not None
                 else None
             )
+            intrinsic_state = (
+                self._prove_vector_intrinsic_transfer(
+                    parent, edge.index, slot.member_path, origin_key, protected_node_ids, visiting | {visit_key},
+                )
+                if parent_type == "CallExpression" and edge.index is not None else None
+            )
             if edge.index is None:
                 state = _RAW_USE
             elif bound_state is not None:
                 state = bound_state
+            elif intrinsic_state is not None:
+                state = intrinsic_state
+            elif self._exact_intrinsic_identity_carrier(parent, edge.index):
+                state = self._prove_carrier_slot(
+                    _CarrierSlot(parent, slot.member_path),
+                    origin_key, protected_node_ids, visiting | {visit_key},
+                )
+            elif (
+                parent_type == "CallExpression" and not slot.member_path
+                and (vector_state := self._prove_public_vector_transfer(
+                    origin_key, argument_call=parent, argument_index=edge.index,
+                )) is not None
+            ):
+                state = vector_state
             elif slot.member_path:
                 if parent_type == "CallExpression" and self._exact_public_atob_argument_carrier(
                     parent,
@@ -7055,7 +8554,10 @@ class _SemanticEvidenceAnalyzer:
                 if authenticated_state is not None:
                     state = authenticated_state
         elif parent_type == "SpreadElement":
-            state = _PROOF_UNKNOWN
+            state = (
+                _TRANSFORM_ONLY if self._exact_public_native_array_spread(slot, parent, origin_key)
+                else _PROOF_UNKNOWN
+            )
         elif parent_type == "AssignmentPattern" and edge.field == "right":
             left = parent.get("left")
             binding = self.bindings_by_declaration.get(id(left)) if isinstance(left, dict) else None
@@ -7174,6 +8676,11 @@ class _SemanticEvidenceAnalyzer:
                 nested,
                 (str(edge.index), *member_path),
             )
+        if (
+            parent_type == "CallExpression" and edge.field == "arguments" and edge.index is not None
+            and self._exact_intrinsic_identity_carrier(parent, edge.index)
+        ):
+            return self._result_reaches_any_target(parent, target_node_ids, nested, member_path)
         if parent_type == "VariableDeclarator" and edge.field == "init":
             binding = self.bindings_by_declaration.get(id(parent))
             return bool(
@@ -7479,6 +8986,11 @@ class _SemanticEvidenceAnalyzer:
                     "_no_normal_completion_expression_ranges",
                     (),
                 ),
+                *(
+                    source_range
+                    for candidate in getattr(self.public_static_analysis, "_degraded_atob_candidates", ())
+                    for source_range in (candidate.expression_range, *candidate.result_expression_ranges)
+                ),
             }
         )
         native_transport_call_ids = frozenset(
@@ -7495,6 +9007,7 @@ class _SemanticEvidenceAnalyzer:
             and (call_range := self._node_range(self.nodes_by_id[call_id])) is not None
             and call_range not in fallback_blocked_ranges
             and not self._public_atob_candidates_by_expression_range.get(call_range)
+            and self._native_atob_fallback_is_rooted(self.nodes_by_id[call_id])
             and self._result_reaches_any_target(
                 self.nodes_by_id[call_id],
                 dynamic_target_node_ids,
@@ -9462,6 +10975,13 @@ def _semantic_secret_decisions_prepared(
         identity = potential_identities_by_id.get(finding_id)
         if identity is not None:
             protections_set.add(identity)
+    nested_protections = analyzer.qualified_eval_credential_protections()
+    if analyzer.work_exhausted:
+        return _empty_secret_decisions()
+    for finding_id, identity in nested_protections.items():
+        potential_identities_by_id[finding_id] = identity
+        credential_safety_protected_ids.add(finding_id)
+        protections_set.add(identity)
     suppressions = frozenset(suppressions_set - protections_set)
     protections = frozenset(protections_set)
     suppressed_finding_ids: set[str] = set()
@@ -9543,7 +11063,7 @@ def semantic_context_filter_decisions(
     )
     if public_authority is None:
         return _empty_context_filter_decisions()
-    _, public_analysis = public_authority
+    authority_context, public_analysis = public_authority
     analyzer = _SemanticEvidenceAnalyzer(
         findings=findings,
         ir=ir,
@@ -9552,6 +11072,8 @@ def semantic_context_filter_decisions(
         analysis_metadata=analysis_metadata,
         static_atob_values=_exact_static_atob_values(public_analysis),
         public_static_analysis=public_analysis,
+        eval_authority_context=authority_context,
+        trusted_endpoint_finding_authorities=trusted_endpoint_finding_authorities,
     )
     candidates = _collect_semantic_filter_candidates(
         analyzer,

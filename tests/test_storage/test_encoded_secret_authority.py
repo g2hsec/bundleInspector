@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 
 import pytest
 
@@ -21,7 +20,6 @@ from bundleInspector.storage.models import (
 )
 from bundleInspector.storage.source_redaction_authority import (
     build_source_redaction_authority,
-    validate_source_redaction_authority,
 )
 
 _AWS_DECODED = "AKIAABCDEFGHIJKLMNOP"
@@ -89,22 +87,16 @@ def _report_for_source(source_text: str) -> Report:
         ),
     ],
 )
-def test_encoded_secret_authority_validates_without_persisting_source_or_plaintext(
+def test_encoded_secret_originals_survive_projection(
     source: str,
     authority_type: type[SourceRedactionAuthority] | type[SourceRedactionAuthorityV2],
 ) -> None:
-    raw_report = _report_for_source(source)
-    authority = build_source_redaction_authority(raw_report, _KEY)
-
-    assert type(authority) is authority_type
-    committed = sanitize_report_copy(raw_report)
-    committed.source_redaction_authority = authority
-    assert validate_source_redaction_authority(committed, _KEY)
-
-    serialized = json.dumps(
-        committed.model_dump(mode="json"),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    assert _AWS_DECODED not in serialized
-    assert _AWS_ENCODED not in serialized
+    raw = _report_for_source(source)
+    assert build_source_redaction_authority(raw, _KEY) is None
+    committed = sanitize_report_copy(raw)
+    assert committed.source_redaction_authority is None
+    assert [f.extracted_value for f in committed.findings] == [f.extracted_value for f in raw.findings]
+    assert [f.evidence.snippet for f in committed.findings] == [f.evidence.snippet for f in raw.findings]
+    assert [f.value_type for f in committed.findings] == [f.value_type for f in raw.findings]
+    assert all(f.masked_value is None for f in committed.findings)
+    assert committed is not raw

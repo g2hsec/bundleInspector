@@ -814,7 +814,7 @@ def create_privileged_server(
         item_id: _DisclosureItemId,
         expected_analysis_revision: _RevisionToken | None = None,
     ) -> wire.PrivilegedToolResult:
-        """Fetch one reserved, credential-redacted UTF-8 source slice (<=16 KiB; no caller offsets)."""
+        """Fetch one reserved, original UTF-8 source slice (<=16 KiB; no caller offsets)."""
         source_slice = await _guard(
             service.get_source_slice(
                 analysis_id,
@@ -951,7 +951,7 @@ def create_privileged_server(
         cursor: _Cursor | None = None,
         expected_analysis_revision: _RevisionToken | None = None,
     ) -> wire.PrivilegedToolResult:
-        """Credential-free reconstructed request contract for an endpoint finding (no bearer values)."""
+        """Original-value reconstructed request contract for an endpoint finding."""
         if field_selector is not None and len(set(field_selector)) != len(field_selector):
             raise ValueError("invalid argument")
         normalized_field_selector = (
@@ -992,7 +992,7 @@ def create_privileged_server(
         cursor: _Cursor | None = None,
         expected_analysis_revision: _RevisionToken | None = None,
     ) -> wire.PrivilegedToolResult:
-        """Ordered credential-free source->sink data-flow path for a taint-flow finding."""
+        """Ordered source->sink data-flow path for a taint-flow finding."""
         view = await _guard(
             service.get_flow_path(
                 analysis_id,

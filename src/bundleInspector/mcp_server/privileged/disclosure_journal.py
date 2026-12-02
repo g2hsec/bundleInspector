@@ -26,7 +26,7 @@ import weakref
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO, cast
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -36,6 +36,9 @@ from bundleInspector.storage.atomic import (
     atomic_write_bytes,
     ensure_safe_directory,
 )
+
+if TYPE_CHECKING:
+    from bundleInspector.core.windows_platform_types import WindowsCRT, WindowsCTypes
 
 __all__ = [
     "DisclosureJournal",
@@ -289,7 +292,7 @@ def _windows_path_is_remote_or_unknown(path: Path) -> bool:
     anchor = path.anchor
     if not anchor:
         return True
-    get_drive_type = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+    get_drive_type = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True).GetDriveTypeW
     get_drive_type.argtypes = [wintypes.LPCWSTR]
     get_drive_type.restype = wintypes.UINT
     drive_type = int(get_drive_type(anchor))
@@ -401,7 +404,8 @@ def _lock_lease_nonblocking(handle: BinaryIO) -> None:
         import msvcrt
 
         handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        native_crt = cast("WindowsCRT", msvcrt)
+        native_crt.locking(handle.fileno(), native_crt.LK_NBLCK, 1)
         return
 
     fcntl = import_module("fcntl")
@@ -413,7 +417,8 @@ def _unlock_lease(handle: BinaryIO) -> None:
         import msvcrt
 
         handle.seek(0)
-        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        native_crt = cast("WindowsCRT", msvcrt)
+        native_crt.locking(handle.fileno(), native_crt.LK_UNLCK, 1)
         return
 
     fcntl = import_module("fcntl")

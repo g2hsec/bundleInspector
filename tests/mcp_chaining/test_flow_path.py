@@ -82,6 +82,37 @@ def _report(steps: int = 3) -> Report:
     return report
 
 
+@pytest.mark.parametrize("case", ["same-asset", "different-asset", "stale", "ambiguous"])
+def test_saved_locations_respect_the_single_asset_flow_contract(case: str) -> None:
+    from tests.test_reporter.test_semantic_report_contract import _recorded_flow_report
+
+    report = Report.model_validate_json(_recorded_flow_report().model_dump_json())
+    finding = report.findings[0]
+    finding.metadata["flow_path"] = ["read the value", "display the value"]
+    anchors = finding.metadata["flow_locations"]
+    if case != "different-asset":
+        for key in ("file_url", "file_hash"):
+            anchors["source"][key] = anchors["sink"][key]
+    if case == "stale":
+        anchors["sink"]["column"] += 1
+    if case == "ambiguous":
+        report.assets.append(report.assets[-1].model_copy(deep=True))
+    projector = PrivilegedAnalysisProjector(KEY)
+    view = projector.flow_path(report, finding, raw_analysis_key=RAW_KEY)
+    manifest = projector.build_manifest(report, analysis_kind=AnalysisKind.LOCAL, raw_analysis_key=RAW_KEY)
+    context = projector.finding_context(report, finding, analysis_kind=AnalysisKind.LOCAL, raw_analysis_key=RAW_KEY)
+    feature = next(item for item in manifest.feature_availability if item.feature == "flow_path")
+    link = next(item for item in context.links if item.component.value == "flow_path")
+    if case == "same-asset":
+        assert view is not None and view.source.line == 4 and view.sink.line == 9
+        assert view.source.evidence_ref.asset_ref == view.sink.evidence_ref.asset_ref == context.summary.asset_ref
+        assert context.summary.asset_ref is not None
+        assert feature.state.value == link.state.value == "available"
+    else:
+        assert view is None
+        assert feature.state.value == link.state.value == "unavailable"
+
+
 class _Loader:
     def __init__(self, report: Report) -> None:
         self._report = report
@@ -110,7 +141,7 @@ def _pj() -> PrivilegedAnalysisProjector:
 # --- projection --------------------------------------------------------------------------------
 
 
-def test_flow_path_orders_steps_and_redacts_without_leaking_secret() -> None:
+def test_flow_path_orders_steps_and_preserves_original_text() -> None:
     projector = _pj()
     report = _report()
     view = projector.flow_path(report, report.findings[0], raw_analysis_key=RAW_KEY)
@@ -119,7 +150,7 @@ def test_flow_path_orders_steps_and_redacts_without_leaking_secret() -> None:
     assert view.source.kind == "location.hash" and view.source.line == 5
     assert view.sink.kind == "innerHTML" and view.sink.line == 12
     assert [step.order for step in view.steps] == [0, 1, 2]
-    assert FLOW_SECRET not in json.dumps(view.model_dump(mode="json"))
+    assert FLOW_SECRET in json.dumps(view.model_dump(mode="json"))
 
 
 def test_flow_path_direction_reverses_steps() -> None:
@@ -198,7 +229,7 @@ async def test_service_returns_flow_and_context_unavailable() -> None:
     analysis_id = projector.analysis_id(RAW_KEY)
     view = await service.get_flow_path(analysis_id, projector.finding_id("finding-flow", RAW_KEY))
     assert view.state == "confirmed"
-    assert FLOW_SECRET not in json.dumps(view.model_dump(mode="json"))
+    assert FLOW_SECRET in json.dumps(view.model_dump(mode="json"))
     with pytest.raises(ContextUnavailable):
         await service.get_flow_path(analysis_id, projector.finding_id("finding-plain", RAW_KEY))
 
@@ -228,4 +259,4 @@ async def test_served_flow_path() -> None:
         view = success_data(result)
         payload = json.dumps(view)
         assert view["state"] == "confirmed" and view["step_count"] == 3
-        assert FLOW_SECRET not in payload
+        assert FLOW_SECRET in payload

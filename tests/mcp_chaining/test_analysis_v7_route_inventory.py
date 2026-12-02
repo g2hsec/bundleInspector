@@ -50,7 +50,7 @@ _AWS_DECODED = "AKIAABCDEFGHIJKLMNOP"
 _AWS_ENCODED = "QUtJQUFCQ0RFRkdISUpLTE1OT1A="
 _ATOB_TAG = "static-transform-atob"
 _ROUTE_VALUE_TYPES = frozenset(
-    {"client_route", "route_path", "chunk_route", "nextjs_page"}
+    {"client_route"}
 )
 _ROUTE_KINDS = frozenset(
     {
@@ -180,14 +180,14 @@ _ROUTE_SUMMARY_CASES = (
         "/reports",
         "route_path",
         {"route": "/reports"},
-        "route_pattern",
+        None,
     ),
     (
         "chunk",
         "/dashboard",
         "chunk_route",
         {"inferred_route": "/dashboard"},
-        "chunk_inference",
+        None,
     ),
 )
 
@@ -293,11 +293,11 @@ def _projected_code(value: object) -> str:
 
 
 def test_analysis_schema_version_is_v7() -> None:
-    assert analysis_contract.ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-7"
+    assert analysis_contract.ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-9"
 
 
-def test_public_projection_schema_version_is_v4() -> None:
-    assert PUBLIC_PROJECTION_SCHEMA_VERSION == 4
+def test_public_projection_schema_version_is_v6() -> None:
+    assert PUBLIC_PROJECTION_SCHEMA_VERSION == 6
 
 
 def test_route_inventory_summary_is_closed_strict_and_bounded() -> None:
@@ -354,7 +354,7 @@ def test_route_inventory_summary_is_closed_strict_and_bounded() -> None:
         )
 
 
-def test_query_findings_projects_all_six_route_inventory_kinds() -> None:
+def test_query_findings_distinguishes_route_definitions_from_legacy_path_clues() -> None:
     report = _route_report()
     page = PrivilegedAnalysisProjector(_KEY).query_findings(
         report,
@@ -370,6 +370,10 @@ def test_query_findings_projects_all_six_route_inventory_kinds() -> None:
     for title, path, value_type, _metadata, expected_kind in _ROUTE_SUMMARY_CASES:
         summary = by_title[title]
         assert summary.value_type == value_type
+        if expected_kind is None:
+            assert summary.route_inventory is None
+            assert summary.meaning.kind == "string_clue"
+            continue
         assert summary.route_inventory.model_dump(mode="json") == {
             "path": path,
             "kind": expected_kind,
@@ -474,7 +478,7 @@ def test_public_v4_preserves_route_query_and_fragment_identity() -> None:
         f"route-{index}": value
         for index, value in enumerate(values)
     }
-    assert page.schema_version == 4
+    assert page.schema_version == 6
 
 
 @pytest.mark.parametrize(
@@ -729,7 +733,7 @@ def test_malformed_route_limit_event_is_not_promoted() -> None:
     assert privileged_issue.telemetry is None
 
 
-def test_static_atob_secret_mcp_projections_do_not_disclose_transform_material() -> None:
+def test_static_atob_secret_mcp_projections_preserve_original_value() -> None:
     findings, _metadata = _analyze(
         f'const credential=atob("{_AWS_ENCODED}");'
     )
@@ -774,7 +778,7 @@ def test_static_atob_secret_mcp_projections_do_not_disclose_transform_material()
 
     for blob in blobs:
         assert _AWS_DECODED not in blob
-        assert _AWS_ENCODED not in blob
+        assert secret.extracted_value in blob
         assert decoded_digest not in blob
         assert "decoded_value_sha256" not in blob
         assert "static_transform" not in blob
@@ -832,7 +836,7 @@ def test_static_atob_secret_tag_survives_both_mcp_projections() -> None:
 
 def test_route_inventory_contract_covers_only_the_shared_route_value_types() -> None:
     assert _ROUTE_VALUE_TYPES == frozenset(
-        {"client_route", "route_path", "chunk_route", "nextjs_page"}
+        {"client_route"}
     )
     route_summary_model = getattr(
         analysis_contract,

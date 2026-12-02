@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import unquote, urljoin, urlunparse
 
 from bundleInspector.config import ScopeConfig, ThirdPartyPolicy
+from bundleInspector.core.text_decode import usv_text
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 
 
@@ -264,6 +265,31 @@ class ScopePolicy:
 
         return True
 
+    def is_host_allowed(self, host: str) -> bool:
+        """Whether any URL on ``host`` can be in scope.
+
+        The host-level part of `is_allowed` - domain denial, the allowed domains and the
+        third-party policy - for a transport that sees only the host it connects to. It is a
+        necessary condition of `is_allowed`: whenever `is_allowed(url)` holds, this holds for the
+        URL's hostname, so applying it to connections never refuses an in-scope request.
+        """
+        if not isinstance(host, str):
+            return False
+        domain = host.lower()
+        if domain.startswith("[") and domain.endswith("]"):
+            domain = domain[1:-1]
+        if not domain:
+            return False
+        if self._matches_patterns(domain, self._compiled_denied):
+            return False
+        if not self.config.allowed_domains:
+            return not (
+                self.config.third_party_policy == ThirdPartyPolicy.SKIP and self._is_cdn(domain)
+            )
+        if self._matches_patterns(domain, self._compiled_allowed):
+            return True
+        return self.config.third_party_policy != ThirdPartyPolicy.SKIP
+
     def is_first_party(self, url: str) -> bool:
         """
         Check if URL is first-party (vs third-party CDN etc).
@@ -412,13 +438,16 @@ def normalize_url(
     if not isinstance(url, str):
         return invalid("URL must be a string")
 
-    url = url.strip()
+    # A URL taken from a JS string value can hold UTF-16 surrogate code points, which no request
+    # can carry (httpx raises UnicodeEncodeError / InvalidURL). A browser's URL parser converts
+    # them first (lone surrogate -> U+FFFD, then percent-encoded); `usv_text` does the same.
+    url = usv_text(url).strip()
     if not url or any(ord(char) < 0x20 or ord(char) == 0x7F for char in url):
         return invalid("URL is empty or contains control characters")
     if base_url is not None:
         if not isinstance(base_url, str):
             return invalid("Base URL must be a string")
-        base_url = base_url.strip()
+        base_url = usv_text(base_url).strip()
         if any(ord(char) < 0x20 or ord(char) == 0x7F for char in base_url):
             return invalid("Base URL contains control characters")
 

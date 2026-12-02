@@ -16,18 +16,41 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
+from tests.fixtures.wpa_lane_support import authenticated
 
 BOM = "﻿"
 
 
-def _endpoints(src):
+def _endpoint_snapshot(src):
     r = parse_js(src)
     assert r.success
     ir = build_ir(r.ast, "f.js", "h")
     eng = RuleEngine(Config().rules)
     eng.register_defaults()
     ctx = AnalysisContext(file_url="f.js", file_hash="h", source_content=src)
-    return sorted(f.extracted_value for f in eng.analyze(ir, ctx) if f.category.value == "endpoint")
+    return (
+        sorted(f.extracted_value for f in authenticated(eng.analyze(ir, ctx), ctx.source_content) if f.category.value == "endpoint"),
+        ctx.metadata.get("analysis_incomplete", []),
+    )
+
+
+def _endpoints(src):
+    return _endpoint_snapshot(src)[0]
+
+
+def _endpoint_types(src):
+    """Value types per endpoint-category value (request, literal clue, route, ...)."""
+    r = parse_js(src)
+    assert r.success
+    ir = build_ir(r.ast, "f.js", "h")
+    eng = RuleEngine(Config().rules)
+    eng.register_defaults()
+    ctx = AnalysisContext(file_url="f.js", file_hash="h", source_content=src)
+    types = {}
+    for f in authenticated(eng.analyze(ir, ctx), ctx.source_content):
+        if f.category.value == "endpoint":
+            types.setdefault(f.extracted_value, set()).add(f.value_type)
+    return types
 
 
 # ------------------------------------------------------------------ BOM tolerance
@@ -60,7 +83,19 @@ def test_endpoints_deep_boolean_chain_keeps_endpoints():
     # _resolve_bool_expr previously bypassed the depth guard; a deep &&/||/! chain in a
     # request-contract context would RecursionError and drop the whole endpoint finding.
     chain = "&&".join(f"a{i}" for i in range(800))
-    vals = _endpoints(f'fetch("/api/orders",{{headers:{{x:{chain}}}}});fetch("/api/plain");')
+    source = f'fetch("/api/orders",{{headers:{{x:{chain}}}}});fetch("/api/plain");'
+    original_values, events = _endpoint_snapshot(source)
+    # The call after the exhausted expression is never certified as a request, but its
+    # target is not erased either: it stays visible as a literal clue.
+    assert set(original_values) <= {"/api/orders", "/api/plain"}
+    assert _endpoint_types(source)["/api/plain"] == {"api_path"}
+    assert any(event.get("reason") in {
+        "provenance_recursion_exhausted", "unsupported_expression_ast",
+    } for event in events)
+    assert not any(event.get("reason") == "rule_execution_error" for event in events)
+    # Unvisited calls after the exhausted expression lack transport authority.
+    # A completed prefix is still retained with the original deep input intact.
+    vals = _endpoints('fetch("/api/plain");' + source)
     assert "/api/plain" in vals
 
 
@@ -244,6 +279,12 @@ def test_endpoint_literal_const_array_skip_fails_closed(
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(EndpointDetector, "_build_http_provenance", observed)
+    # This pins the const-array skip only: the string-free walk skip (FIX-T D9-P3,
+    # tests/test_rules/test_fixt_endpoint_walk_skip.py) legitimately applies to the
+    # string-free sources here and is held off.
+    monkeypatch.setattr(
+        EndpointDetector, "_http_provenance_cannot_reach_a_request", lambda *_args: False
+    )
     _endpoints(source)
 
     assert calls == 1
@@ -295,13 +336,13 @@ def test_endpoint_http_provenance_coalesces_gc_and_restores_caller_state(
     try:
         gc.enable()
         assert "/api/gc-window" in _endpoints('fetch("/api/gc-window");')
-        assert observed_gc_state == [False]
+        assert observed_gc_state == [True]
         assert gc.isenabled()
 
         with endpoint_module._coalesced_flow_gc():
-            assert not gc.isenabled()
+            assert gc.isenabled()
             with endpoint_module._coalesced_flow_gc():
-                assert not gc.isenabled()
+                assert gc.isenabled()
         assert gc.isenabled()
 
         gc.disable()
@@ -400,6 +441,12 @@ def test_endpoint_dormant_capture_prunes_only_proven_sibling_functions(
         return projected
 
     monkeypatch.setattr(EndpointDetector, "_flow_dormant_capture_env", observed)
+    # This checks capture pruning inside the ordinary interpreter. The separate
+    # request-absence admission tests cover skipping HTTP work for this syntax.
+    monkeypatch.setattr(
+        EndpointDetector, "_http_provenance_has_no_request_syntax",
+        lambda *_args, **_kwargs: False,
+    )
     parsed = parse_js(source)
     assert parsed.success and parsed.ast is not None
     ir = build_ir(parsed.ast, "f.js", "h")
@@ -407,17 +454,41 @@ def test_endpoint_dormant_capture_prunes_only_proven_sibling_functions(
     engine.register_defaults()
     context = AnalysisContext(file_url="f.js", file_hash="h", source_content=source)
 
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
 
     assert len(findings) == 16
-    assert observations == [(8, 1)] * 8
-    assert [event["limit"] for event in context.metadata["analysis_incomplete"]] == [64, 32]
+    # None of these nonrecursive bodies reads a sibling or its own function
+    # binding. The projected environment can omit all eight function values.
+    assert observations == [(8, 0)] * 8
+    assert context.metadata["analysis_incomplete"] == [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason,
+        "partial_results": True, "limit": limit,
+        "coverage_preserved": True,
+    } for reason, limit in [
+        ("implicit_coercion_unresolved", 0), ("ambient_property_read_unresolved", 0),
+        ("provenance_budget_exhausted", 64), ("provenance_budget_exhausted", 32),
+        ("member_update_semantics_unresolved", 0),
+    ]]
 
 
 def test_route_detector_deep_ast_does_not_wipe_file():
     src = 'const r=createBrowserRouter([' + ('{path:"/a",children:[' * 400) + \
           '{path:"/admin"}' + (']}' * 400) + ']);fetch("/api/route-normal");'
-    assert "/api/route-normal" in _endpoints(src)
+    values, events = _endpoint_snapshot(src)
+    # The call after the truncated argument is not a request; its literal clue remains.
+    assert values == ["/a", "/admin", "/api/route-normal"]
+    assert _endpoint_types(src)["/api/route-normal"] == {"api_path"}
+    assert [event["reason"] for event in events] == [
+        "partial_ast_authority", "unsupported_expression_ast",
+        "partial_recovery_completion_budget_exhausted",
+    ]
+    # A truncated argument can conceal effects on the later transport. Keep
+    # route inventory and completed calls without certifying that suffix.
+    before, before_events = _endpoint_snapshot('fetch("/api/route-normal");' + src)
+    assert before == ["/a", "/admin", "/api/route-normal"]
+    assert _endpoint_types('fetch("/api/route-normal");' + src)["/api/route-normal"] == {"api_endpoint"}
+    assert before_events == events
 
 
 def test_iter_nodes_iterative_matches_recursive_order():

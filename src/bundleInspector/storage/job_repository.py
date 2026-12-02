@@ -18,6 +18,7 @@ from bundleInspector.storage.atomic import (
 from bundleInspector.storage.finding_store import (
     ReportCommitHead,
     list_visible_report_ids,
+    materialize_report_snapshot,
     read_authenticated_report_head,
     read_authenticated_report_snapshot,
     read_visible_report_snapshot,
@@ -163,7 +164,9 @@ class JobRepository:
                 raise
             return self._prepare_legacy_job(job_id), False
 
-    def assert_access(self, job_id: str, principal_id: str) -> Path:
+    def assert_access(
+        self, job_id: str, principal_id: str, *, existing_only: bool = False,
+    ) -> Path:
         path = self._job_path(job_id)
         if not path.is_dir():
             raise FileNotFoundError(f"job not found: {job_id}")
@@ -172,7 +175,9 @@ class JobRepository:
         if not owner_path.is_file():
             raise JobAccessError("job ownership is unavailable")
         try:
-            owner = atomic_read_text(owner_path).strip()
+            owner = atomic_read_text(
+                owner_path, **({"existing_only": True} if existing_only else {}),
+            ).strip()
         except (OSError, UnicodeDecodeError) as exc:
             raise JobAccessError("job ownership is unavailable") from exc
         if not _PRINCIPAL_ID_RE.fullmatch(owner) or not hmac_compare(owner, principal_id):
@@ -212,7 +217,7 @@ class JobRepository:
         if snapshot is None:
             return None
         parsed = decode_report_with_source_redaction_authority(
-            snapshot.payload,
+            materialize_report_snapshot(snapshot, job_path=job_path),
             report_head_key=snapshot.report_head_key,
             authenticated=snapshot.head is not None,
         )
@@ -241,7 +246,7 @@ class JobRepository:
         if snapshot is None:
             return None
         parsed = decode_report_with_source_redaction_authority(
-            snapshot.payload,
+            materialize_report_snapshot(snapshot, job_path=job_path),
             report_head_key=snapshot.report_head_key,
             authenticated=True,
         )

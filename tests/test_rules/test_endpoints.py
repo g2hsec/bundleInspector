@@ -9,6 +9,16 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Confidence
+from tests.fixtures.wpa_lane_support import assert_assumed_contract, authenticated, is_assumed
+
+
+def _http_events(*reasons):
+    return [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason,
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    } for reason in reasons]
 
 
 class TestEndpointDetector:
@@ -34,7 +44,7 @@ class TestEndpointDetector:
         ir = build_ir(result.ast, context.file_url, context.file_hash)
         context.source_content = source
 
-        return list(detector.match(ir, context))
+        return authenticated(detector.match(ir, context), source)
 
     def test_detect_fetch(self, detector, context):
         """Test detection of fetch calls."""
@@ -66,7 +76,7 @@ class TestEndpointDetector:
         engine = RuleEngine(RuleConfig(enabled_categories=["endpoint"]))
         engine.register(EndpointDetector())
 
-        engine.analyze(ir, context)
+        authenticated(engine.analyze(ir, context), context.source_content)
 
         incomplete = context.metadata.get("analysis_incomplete", [])
         assert not any(
@@ -106,13 +116,21 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
     def test_dynamic_sentinel_preserves_distinct_call_sites(self, detector, context):
         source = "fetch(globalThis.runtimeOne);fetch(globalThis.runtimeTwo);"
 
+        original = [item for item in self._analyze(source, detector, context)
+                    if item.value_type == "api_endpoint"]
+        assert [(item.extracted_value, item.line, item.column) for item in original] == [("${dynamic}", 1, 0)]
+        assert context.metadata["analysis_incomplete"] == _http_events(
+            "ambient_property_read_unresolved", "implicit_coercion_unresolved",
+        )
+        source = "const send=fetch;" + source.replace("fetch(", "send(")
+
         findings = [
             finding
             for finding in self._analyze(source, detector, context)
             if finding.value_type == "api_endpoint" and finding.extracted_value == "${dynamic}"
         ]
 
-        expected_sites = [(1, source.index("fetch(")), (1, source.rindex("fetch("))]
+        expected_sites = [(1, source.index("send(")), (1, source.rindex("send("))]
         assert [(finding.line, finding.column) for finding in findings] == expected_sites
         assert [finding.metadata["call_sites"] for finding in findings] == [
             [site] for site in expected_sites
@@ -123,6 +141,14 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
             'function send(url,mode){fetch(url,{headers:{"X-Mode":mode}})}'
             'send(globalThis.one,"one");send(globalThis.two,"two");'
         )
+
+        original = [item for item in self._analyze(source, detector, context)
+                    if item.value_type == "api_endpoint"]
+        assert original == []
+        assert context.metadata["analysis_incomplete"] == _http_events(
+            "ambient_property_read_unresolved", "escaped_callback_graph_unresolved",
+        )
+        source = "const observedFetch=fetch;" + source.replace("fetch(", "observedFetch(")
 
         findings = [
             finding
@@ -222,7 +248,25 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
             if finding.value_type == "api_endpoint"
         ]
 
-        assert findings == expected
+        if "globalThis." in source:
+            getter_after_request = 'fetch(a[0]);a[globalThis.i]' in source
+            assert findings == (expected if getter_after_request else [])
+            reasons = ["ambient_property_read_unresolved"]
+            if "Object.defineProperty" not in source:
+                reasons.append("member_update_semantics_unresolved")
+            assert context.metadata["analysis_incomplete"] == _http_events(*reasons)
+            if "axios.get(" in source:
+                control = "const observedGet=axios.get;" + source.replace("axios.get(", "observedGet(")
+            else:
+                control = "const observedFetch=fetch;"
+                if "new Request(" in source:
+                    control += "const SavedRequest=Request;"
+                control += source.replace("fetch(", "observedFetch(").replace("new Request(", "new SavedRequest(")
+            controlled = [item.extracted_value for item in self._analyze(control, detector, context)
+                          if item.value_type == "api_endpoint"]
+            assert controlled == expected
+        else:
+            assert findings == expected
 
     def test_detect_axios(self, detector, context):
         """Test detection of axios calls."""
@@ -230,11 +274,21 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
         axios.get("/api/products");
         axios.post("/api/orders", { item: 1 });
         """
-        findings = self._analyze(source, detector, context)
+        result = parse_js(source)
+        assert result.success
+        context.source_content = source
+        findings = list(detector.match(build_ir(result.ast, context.file_url, context.file_hash), context))
 
-        assert len(findings) >= 2
-        assert any("/api/products" in f.extracted_value for f in findings)
-        assert any("/api/orders" in f.extracted_value for f in findings)
+        # Both calls are requests with their verbs. Reading the ambient `axios` global for
+        # the first call lets a hostile host replace it afterwards, so the second request
+        # is published under the external-code assumption instead of being authenticated.
+        assert [
+            (f.value_type, f.extracted_value, f.metadata["method"], is_assumed(f)) for f in findings
+        ] == [
+            ("api_endpoint", "/api/products", "GET", False),
+            ("api_endpoint", "/api/orders", "POST", True),
+        ]
+        assert_assumed_contract(findings[1], source)
 
     def test_detect_xmlhttprequest_open(self, detector, context):
         """Detect practical XMLHttpRequest `.open(method, url)` calls."""
@@ -1039,10 +1093,15 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
         """
         findings = self._analyze(source, detector, context)
 
-        assert any(
-            f.extracted_value == "/api/users/${userId}" and f.confidence == Confidence.MEDIUM
-            for f in findings
-        )
+        endpoints = [item for item in findings if item.value_type == "api_endpoint"]
+        # The unknown operand stays an unresolved slot (no value is fabricated for it);
+        # the literal prefix that the declarations prove is kept around it.
+        assert [(item.extracted_value, item.confidence) for item in endpoints] == [
+            ("/api/users/${...}", Confidence.MEDIUM),
+        ]
+        control = source.replace("currentUserId", '"42"')
+        exact = [item for item in self._analyze(control, detector, context) if item.value_type == "api_endpoint"]
+        assert [(item.extracted_value, item.confidence) for item in exact] == [("/api/users/42", Confidence.HIGH)]
 
     def test_skip_static_asset_parameterized_helper_false_positive(self, detector, context):
         """Do not classify helper-composed static assets as endpoints."""
@@ -1642,14 +1701,24 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
         assert any(f.extracted_value == "https://api.example.com/users" for f in findings)
 
     def test_resolve_new_url_tostring_in_http_call(self, detector, context):
-        """Resolve URL-object `.toString()` calls used as endpoint arguments."""
+        """An unproven method is projected from syntax; the explicit native href is exact."""
         source = """
         const API_BASE = "https://api.example.com/v1/";
         axios.get(new URL("orders", API_BASE).toString());
         """
         findings = self._analyze(source, detector, context)
 
-        assert any(f.extracted_value == "https://api.example.com/v1/orders" for f in findings)
+        (projected,) = [item for item in findings if item.value_type == "api_endpoint"]
+        # The walk does not prove `toString`: the target is the syntax projection of the
+        # URL construction, at medium confidence and with its assumption named.
+        assert projected.extracted_value == "https://api.example.com/v1/orders"
+        assert projected.confidence == Confidence.MEDIUM
+        assert projected.metadata["projection_assumptions"] == ["builtin_operations_unmodified"]
+        assert context.metadata["analysis_incomplete"] == _http_events("ambient_property_read_unresolved")
+        control = "const SavedURL=URL;" + source.replace("new URL(", "new SavedURL(").replace(".toString()", ".href")
+        exact = [item.extracted_value for item in self._analyze(control, detector, context)
+                 if item.value_type == "api_endpoint"]
+        assert exact == ["https://api.example.com/v1/orders"]
 
     def test_resolve_bound_url_object_href_in_fetch_call(self, detector, context):
         """Resolve `URL` instances read back through `.href` properties."""
@@ -1775,7 +1844,7 @@ fetch('/api/a', {headers: {'X-Mode':'one'}});"""
 def _endpoint_values(src: str) -> list[str]:
     ir = build_ir(parse_js(src).ast, "f.js", "h")
     ctx = AnalysisContext(file_url="f.js", file_hash="h", source_content=src)
-    return [f.extracted_value for f in EndpointDetector().match(ir, ctx)]
+    return [f.extracted_value for f in authenticated(EndpointDetector().match(ir, ctx), ctx.source_content)]
 
 
 def test_shadowed_constant_does_not_fabricate_cross_scope_url():

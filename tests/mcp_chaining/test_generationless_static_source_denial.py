@@ -13,7 +13,7 @@ from bundleInspector.mcp_server.contract.analysis import (
     FindingComponent,
     FindingContextLink,
 )
-from bundleInspector.mcp_server.contract.envelopes import AvailabilityState, ReasonCode
+from bundleInspector.mcp_server.contract.envelopes import AvailabilityState
 from bundleInspector.mcp_server.contract.source import DisclosureCandidate
 from bundleInspector.mcp_server.privileged.disclosure import SourceDisclosureLedger
 from bundleInspector.mcp_server.privileged.grant import GrantTier, PrivilegedGrant
@@ -27,7 +27,6 @@ from bundleInspector.mcp_server.privileged.service import (
 from bundleInspector.mcp_server.privileged.source_slice import SourceSliceEngine
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
-from bundleInspector.reporter.redaction import REDACTED
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import (
@@ -37,9 +36,7 @@ from bundleInspector.storage.models import (
     Report,
     SourceRedactionAuthorityV2,
 )
-from bundleInspector.storage.source_redaction_authority import (
-    build_source_redaction_authority,
-)
+from tests.fixtures.legacy_source_authority import legacy_authority
 from tests.mcp_chaining.wire_helpers import error_envelope, success_data
 
 _RAW_KEY = "generationless-static-source-job"
@@ -301,7 +298,7 @@ _STATIC_COMPOSITION_CASES = (
     _STATIC_COMPOSITION_CASES,
     ids=[case[0] for case in _STATIC_COMPOSITION_CASES],
 )
-async def test_actual_scanner_static_composition_suppresses_generationless_source_anchor(
+async def test_static_composition_keeps_source_anchor_without_masking_proof(
     _name: str,
     program: str,
     secret: str,
@@ -325,17 +322,17 @@ async def test_actual_scanner_static_composition_suppresses_generationless_sourc
         raw_finding_id=case.endpoint_finding_id,
     )
 
-    assert link.state is AvailabilityState.UNAVAILABLE
-    assert link.reason_code is ReasonCode.SOURCE_ARTIFACT_UNAVAILABLE
-    assert link.anchor is None
-    assert harness.gateway.resolve_calls == 0
+    assert link.state is AvailabilityState.AVAILABLE
+    assert link.reason_code is None
+    assert link.anchor is not None
+    assert harness.gateway.resolve_calls > 0
     assert harness.gateway.read_calls == 0
     assert harness.ledger._plans == {}
     assert harness.ledger._committed == {}
     assert harness.ledger._total_bytes == {}
 
 
-async def test_actual_fastmcp_static_composition_is_unavailable_without_an_anchor() -> None:
+async def test_static_source_is_available_but_forged_anchor_is_rejected() -> None:
     memory = pytest.importorskip("mcp.shared.memory")
     case = _scan_case(_STATIC_COMPOSITION_CASES[3][1])
     harness = _harness(case)
@@ -375,14 +372,14 @@ async def test_actual_fastmcp_static_composition_is_unavailable_without_an_ancho
             )
         )
 
-    assert link["state"] == "unavailable"
-    assert link["reason_code"] == "source_artifact_unavailable"
-    assert link["anchor"] is None
+    assert link["state"] == "available"
+    assert link["reason_code"] is None
+    assert link["anchor"] is not None
     assert denied_plan.error.code.value == "RESOURCE_UNAVAILABLE"
     serialized = json.dumps(context, sort_keys=True)
     assert case.program not in serialized
     assert case.secret not in serialized
-    assert harness.gateway.resolve_calls == 0
+    assert harness.gateway.resolve_calls > 0
     assert harness.gateway.read_calls == 0
     assert harness.ledger._plans == {}
     assert harness.ledger._committed == {}
@@ -479,7 +476,7 @@ async def test_static_composition_rejects_existing_plan_before_provider_or_commi
 
 
 @pytest.mark.parametrize("invalid_flag", (None, 0, 1, "true", [], {}))
-async def test_generationless_present_ill_typed_static_flag_fails_closed(
+async def test_legacy_static_mask_flag_does_not_gate_source_access(
     invalid_flag: object,
 ) -> None:
     case = _scan_case(
@@ -496,10 +493,10 @@ async def test_generationless_present_ill_typed_static_flag_fails_closed(
         raw_finding_id=case.endpoint_finding_id,
     )
 
-    assert link.state is AvailabilityState.UNAVAILABLE
-    assert link.reason_code is ReasonCode.SOURCE_ARTIFACT_UNAVAILABLE
-    assert link.anchor is None
-    assert harness.gateway.resolve_calls == 0
+    assert link.state is AvailabilityState.AVAILABLE
+    assert link.reason_code is None
+    assert link.anchor is not None
+    assert harness.gateway.resolve_calls > 0
     assert harness.gateway.read_calls == 0
 
 
@@ -540,22 +537,20 @@ async def test_generationless_legacy_single_literal_cooked_secret_remains_suppor
         item_id=plan.items[0].item_id,
     )
 
-    assert REDACTED in source_slice.text
-    assert case.secret not in source_slice.text
-    assert r"\x41lphaCredential123" not in source_slice.text
-    assert source_slice.redacted is True
+    assert source_slice.text == case.program + "\n"
+    assert source_slice.redacted is False
     assert harness.ledger.committed_bytes(
         _PRINCIPAL,
         case.content_hash,
     ) == source_slice.byte_length
 
 
-async def test_generationless_v2_authority_is_rejected_without_authenticated_recovery() -> None:
+async def test_legacy_v2_masking_proof_does_not_gate_source_access() -> None:
     case = _scan_case(
         r'const z="\x41lphaCredential123"; fetch("/api/x");'
     )
     report = case.report.model_copy(deep=True)
-    authority = build_source_redaction_authority(report, _AUTHORITY_KEY)
+    authority = legacy_authority("v2")
     assert type(authority) is SourceRedactionAuthorityV2
     report.source_redaction_authority = authority
     harness = _harness(case, report=report)
@@ -565,10 +560,10 @@ async def test_generationless_v2_authority_is_rejected_without_authenticated_rec
         raw_finding_id=case.endpoint_finding_id,
     )
 
-    assert link.state is AvailabilityState.UNAVAILABLE
-    assert link.reason_code is ReasonCode.SOURCE_ARTIFACT_UNAVAILABLE
-    assert link.anchor is None
-    assert harness.gateway.resolve_calls == 0
+    assert link.state is AvailabilityState.AVAILABLE
+    assert link.reason_code is None
+    assert link.anchor is not None
+    assert harness.gateway.resolve_calls > 0
     assert harness.gateway.read_calls == 0
     assert harness.ledger._plans == {}
     assert harness.ledger._committed == {}

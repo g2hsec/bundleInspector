@@ -12,6 +12,7 @@ from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.rules.detectors.taint import TaintFlowDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 _ENCODED_ENDPOINT = "L2FwaS9hZG1pbi1leHBvcnQ="
 _DECODED_ENDPOINT = "/api/admin-export"
@@ -54,7 +55,7 @@ def _endpoint_results(source: str) -> tuple[list[RuleResult], AnalysisContext]:
         file_hash="fixture-hash",
         source_content=source,
     )
-    return list(EndpointDetector().match(ir, context)), context
+    return list(authenticated(EndpointDetector().match(ir, context), context.source_content)), context
 
 
 def _incomplete_reasons(context: AnalysisContext, component: str) -> set[str]:
@@ -112,7 +113,16 @@ def test_unresolved_direct_eval_abstains_with_explicit_incompleteness() -> None:
     )
 
     assert decoded == []
-    assert flows == []
+    # The unresolved eval may rebind `document`/`location` before the sink, so the taint detector
+    # abstains from a CONFIRMED verdict. The flow is surfaced as PROBABLE with the explicit eval
+    # assumption instead of being erased (TNT-05).
+    assert _taint_sinks(flows) == ["innerhtml="]
+    assert all(flow.metadata["confirmed"] is False for flow in flows)
+    assert all(flow.metadata["evidence"] == "probable" for flow in flows)
+    assert all(
+        flow.metadata["provenance_assumptions"] == ["eval_preserves_bindings"]
+        for flow in flows
+    )
     assert "eval_source_unresolved" in _incomplete_reasons(
         context,
         "public_config_detector",
@@ -120,6 +130,11 @@ def test_unresolved_direct_eval_abstains_with_explicit_incompleteness() -> None:
     assert "eval_source_unresolved" in _incomplete_reasons(
         context,
         "taint_detector",
+    )
+    assert all(
+        event.get("coverage_preserved") is True
+        for event in context.metadata.get("analysis_incomplete", [])
+        if isinstance(event, dict) and event.get("component") == "taint_detector"
     )
 
 
@@ -367,6 +382,7 @@ def test_endpoint_possible_eval_write_abstains_once_with_raw_free_event() -> Non
             "reason": "eval_effect_ambiguous",
             "partial_results": True,
             "limit": 1024,
+            "coverage_preserved": True,
         }
     ]
     serialized = json.dumps(events, allow_nan=False, sort_keys=True)

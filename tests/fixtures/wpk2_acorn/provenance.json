@@ -1,0 +1,19 @@
+{
+ "acorn": "8.15.0",
+ "files": {
+  "crlf_astral_templates": {
+   "acorn_json_bytes": 4943,
+   "source_bytes": 148
+  },
+  "nested_tagged_templates": {
+   "acorn_json_bytes": 5720,
+   "source_bytes": 138
+  },
+  "s1_template_receiver": {
+   "acorn_json_bytes": 2916,
+   "source_bytes": 121
+  }
+ },
+ "generator": "src/bundleInspector/parser/acorn_parse.js (unmodified product sidecar) via node",
+ "node": "v20.19.0"
+}

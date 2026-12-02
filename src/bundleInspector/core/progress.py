@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 
+from bundleInspector.core.performance_metrics import PerformanceCollector, current_collector
+
 
 class PipelineStage(Enum):
     """Pipeline stages."""
@@ -63,9 +65,22 @@ class ProgressTracker:
     on_stage_complete: Callable[[PipelineStage, StageProgress], None] | None = None
     on_progress: Callable[[PipelineStage, int, int], None] | None = None
     on_stage_detail: Callable[[PipelineStage, str], None] | None = None
+    _performance_spans: dict[PipelineStage, tuple[PerformanceCollector, object]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def start_stage(self, stage: PipelineStage, total: int = 0) -> None:
         """Start a pipeline stage."""
+        collector = current_collector()
+        if collector is not None and stage is not PipelineStage.COMPLETE:
+            try:
+                previous = self._performance_spans.pop(stage, None)
+                if previous is not None:
+                    previous[0].end_span(previous[1], status="failed")
+                    previous[0].invalidate("incomplete_instrumentation")
+                self._performance_spans[stage] = (collector, collector.start_span(stage.value))
+            except BaseException:
+                self._observation_failed(collector)
         self.current_stage = stage
         self.stages[stage] = StageProgress(
             stage=stage,
@@ -113,6 +128,14 @@ class ProgressTracker:
         if self.current_stage in self.stages:
             progress = self.stages[self.current_stage]
             progress.completed_at = datetime.now(timezone.utc)
+            measured = self._performance_spans.pop(self.current_stage, None)
+            if measured is not None:
+                try:
+                    measured[0].end_span(measured[1])
+                    if progress.failed:
+                        measured[0].incomplete("component_incomplete")
+                except BaseException:
+                    self._observation_failed(measured[0])
 
             if self.on_stage_complete:
                 self.on_stage_complete(self.current_stage, progress)
@@ -121,6 +144,7 @@ class ProgressTracker:
         """Complete the entire pipeline."""
         if self.cancelled_at is not None:
             return
+        self.finish_observations("completed")
         self.completed_at = datetime.now(timezone.utc)
         self.current_stage = PipelineStage.COMPLETE
 
@@ -128,6 +152,23 @@ class ProgressTracker:
         """Mark progress cancelled without misreporting the pipeline as complete."""
         if self.completed_at is None and self.cancelled_at is None:
             self.cancelled_at = datetime.now(timezone.utc)
+            self.finish_observations("cancelled")
+
+    def finish_observations(self, status: str) -> None:
+        """Close optional timings without altering the native pipeline outcome."""
+        spans, self._performance_spans = self._performance_spans, {}
+        for collector, token in spans.values():
+            try:
+                collector.end_span(token, status=status)
+            except BaseException:
+                self._observation_failed(collector)
+
+    @staticmethod
+    def _observation_failed(collector: PerformanceCollector) -> None:
+        try:
+            collector.invalidate("incomplete_instrumentation")
+        except BaseException:
+            pass
 
     @property
     def is_cancelled(self) -> bool:

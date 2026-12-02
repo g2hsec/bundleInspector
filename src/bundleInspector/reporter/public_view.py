@@ -24,11 +24,11 @@ from bundleInspector.core.correlation_quality import (
 )
 from bundleInspector.core.finding_semantics import (
     ROUTE_INVENTORY_INCOMPLETE_CODES,
-    is_replayable_http_finding,
     is_semantic_occurrence_incomplete_candidate,
     project_route_incomplete_details,
     project_semantic_occurrence_incomplete_details,
 )
+from bundleInspector.core.informational_events import status_issues
 from bundleInspector.core.report_finalizer import is_closed_runtime_observation_limit_issue
 from bundleInspector.core.runtime_observation import runtime_observation_marker
 from bundleInspector.core.triage import (
@@ -39,24 +39,18 @@ from bundleInspector.core.triage import (
 )
 from bundleInspector.reporter.redaction import (
     REDACTED,
-    SecretPatternBudgetExceeded,
-    SecretPatternLimits,
-    _replace_known_secrets,
     _SecretReplacementIndex,
     _SecretReplacements,
-    build_semantic_secret_candidates,
-    is_canonical_redaction_mask,
     is_compatible_redaction_mask,
     redact_text,
-    sanitize_uri,
     semantic_secret_variants,
-    uri_host_contains_known_secret,
 )
 from bundleInspector.storage.models import (
     Category,
     Cluster,
     Correlation,
     Finding,
+    FindingMeaning,
     JSAsset,
     Report,
     RiskTier,
@@ -64,7 +58,7 @@ from bundleInspector.storage.models import (
 )
 
 PublicPageKind = Literal["findings", "assets", "correlations", "clusters"]
-PUBLIC_PROJECTION_SCHEMA_VERSION: Literal[4] = 4
+PUBLIC_PROJECTION_SCHEMA_VERSION: Literal[6] = 6
 _MAX_HEADER_ITEMS = 100
 _MAX_CLUSTER_FINDING_IDS = 100
 _MAX_CURSOR_LENGTH = 4096
@@ -511,6 +505,10 @@ class PublicFinding(PublicModel):
     title: str
     description: str
     value_type: str
+    meaning: FindingMeaning
+    extracted_value: str = ""
+    value_truncated: StrictBool = False
+    # Compatibility alias for older clients; this now contains the original value.
     masked_value: str
     risk_tier: str | None = None
     risk_score: float = Field(ge=0, allow_inf_nan=False)
@@ -566,7 +564,7 @@ class PublicCluster(PublicModel):
 
 
 class PublicReportView(PublicModel):
-    schema_version: Literal[4] = PUBLIC_PROJECTION_SCHEMA_VERSION
+    schema_version: Literal[6] = PUBLIC_PROJECTION_SCHEMA_VERSION
     report_id: str
     job_id: str
     revision: str
@@ -598,7 +596,7 @@ class CursorError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class PreparedPublicReportSnapshot:
-    """Immutable redacted projection suitable for a generation-bound caller cache.
+    """Immutable original-value projection suitable for a generation-bound caller cache.
 
     ``estimated_items`` counts all retained collection rows. ``estimated_bytes`` is the exact
     deterministic encoded weight of the retained header, opaque cursor context, and item payloads;
@@ -765,12 +763,12 @@ class PublicReportProjector:
     ) -> str:
         revision_key = hmac.new(
             self._signing_key,
-            b"bundle-inspector-public-report-revision-key-v4\0",
+            b"bundle-inspector-public-report-revision-key-v5\0",
             hashlib.sha256,
         ).digest()
         digest = hmac.new(
             revision_key,
-            b"bundle-inspector-public-report-snapshot-v4\0",
+            b"bundle-inspector-public-report-snapshot-v5\0",
             hashlib.sha256,
         )
         self._hash_revision_record(digest, "principal", principal_id)
@@ -836,7 +834,7 @@ class PublicReportProjector:
         principal_id: str = "local",
         limits: PublicProjectionLimits | None = None,
     ) -> PreparedPublicReportSnapshot:
-        """Project a report once into immutable redacted bytes for generation-bound caching."""
+        """Project a report once into immutable projected bytes for generation-bound caching."""
 
         estimated_items = (
             len(report.findings)
@@ -1090,11 +1088,13 @@ class PublicReportProjector:
             for issue in report.completeness.issues[:_MAX_HEADER_ITEMS]
         ]
         public_status = report.completeness.status.value
-        if public_status == "complete" and report.completeness.issues:
+        # The confidence-threshold note is listed but informs only (R3-06).
+        reduced = status_issues(report.completeness.issues)
+        if public_status == "complete" and reduced:
             public_status = "partial"
         completeness = {
             "status": public_status,
-            "is_complete": public_status == "complete" and not report.completeness.issues,
+            "is_complete": public_status == "complete" and not reduced,
             "retryable": bool(report.completeness.retryable),
             "issue_count": len(report.completeness.issues),
             "issues_truncated": len(report.completeness.issues) > len(issues),
@@ -1254,17 +1254,11 @@ class PublicReportProjector:
                     finding.masked_value,
                 )
                 if finding.extracted_value
-                else REDACTED
+                else ""
             )
         else:
             source_value = finding.extracted_value
-        public_value = self._public_text(
-            source_value,
-            replacements,
-            max_length=300,
-        )
-        if is_replayable_http_finding(finding):
-            public_value = public_value.split("?", 1)[0].split("#", 1)[0]
+        public_value = self._public_text(source_value[:300], (), max_length=300)
         return {
             "id": self._id("finding", finding.id, report.id),
             "rule_id": self._public_text(finding.rule_id, replacements, max_length=150),
@@ -1283,6 +1277,9 @@ class PublicReportProjector:
                 max_length=100,
             ),
             "masked_value": public_value,
+            "extracted_value": public_value,
+            "value_truncated": len(source_value) > 300,
+            "meaning": finding.meaning.model_dump(mode="json"),
             "risk_tier": finding_effective_risk_tier(finding),
             "risk_score": finding_effective_risk_score(finding),
             "raw_severity": finding.severity.value,
@@ -1334,35 +1331,7 @@ class PublicReportProjector:
         max_length: int = 500,
         replacements: _SecretReplacements = (),
     ) -> str:
-        if len(value) > _MAX_PUBLIC_SCALAR_INPUT:
-            marker = _replace_known_secrets(
-                "[oversized-uri]",
-                replacements,
-                max_output_length=max_length,
-            )
-            redacted = redact_text(marker, public=True, max_length=max_length)
-            return _replace_known_secrets(
-                redacted,
-                replacements,
-                max_output_length=max_length,
-            )
-        if uri_host_contains_known_secret(value, replacements):
-            return REDACTED
-        redacted = _replace_known_secrets(
-            value,
-            replacements,
-            max_output_length=_MAX_PUBLIC_SCALAR_INPUT,
-        )
-        redacted = sanitize_uri(redacted, public=True)
-        if len(redacted) > max_length:
-            redacted = redacted[:max_length] + "..."
-        if uri_host_contains_known_secret(redacted, replacements):
-            return REDACTED
-        return _replace_known_secrets(
-            redacted,
-            replacements,
-            max_output_length=max_length,
-        )
+        return redact_text(value, max_length=max_length)
 
     @staticmethod
     def _secret_replacements(report: Report) -> _SecretReplacements:
@@ -1392,76 +1361,7 @@ class PublicReportProjector:
         *,
         limits: PublicProjectionLimits | None = None,
     ) -> tuple[tuple[tuple[str, str], ...], int]:
-        def entries() -> Iterable[tuple[str, str]]:
-            for finding in report.findings:
-                raw = finding.extracted_value
-                if not raw or len(raw) > _MAX_PUBLIC_SCALAR_INPUT:
-                    continue
-                if finding.category != Category.SECRET:
-                    if is_canonical_redaction_mask(raw):
-                        yield raw, REDACTED
-                    continue
-                masked = PublicReportProjector._selected_secret_mask(
-                    raw,
-                    finding.masked_value,
-                )
-                yield raw, PublicReportProjector._normalized_secret_mask(masked)
-
-        def rejected_values() -> Iterable[str]:
-            for finding in report.findings:
-                raw = finding.extracted_value
-                existing_mask = finding.masked_value
-                if not existing_mask:
-                    continue
-                if finding.category != Category.SECRET:
-                    if existing_mask != raw:
-                        yield existing_mask
-                    continue
-                if not raw:
-                    yield existing_mask
-                    continue
-                if not PublicReportProjector._is_safe_secret_mask(
-                    raw,
-                    existing_mask,
-                ):
-                    yield existing_mask
-
-        pattern_limit = min(
-            4_096,
-            limits.max_secret_patterns if limits is not None else 4_096,
-        )
-        configured_pattern_bytes = min(
-            16 * 1_024,
-            limits.max_secret_pattern_bytes if limits is not None else 16 * 1_024,
-        )
-        total_bytes = limits.max_bytes if limits is not None else configured_pattern_bytes
-        shared_limits = SecretPatternLimits(
-            max_patterns=pattern_limit,
-            max_pattern_bytes=min(configured_pattern_bytes, total_bytes),
-            max_scalar_chars=_MAX_PUBLIC_SCALAR_INPUT,
-        )
-        try:
-            replacements, _exact_masks, pattern_bytes = build_semantic_secret_candidates(
-                entries(),
-                rejected_values=rejected_values(),
-                limits=shared_limits,
-                skip_oversized=True,
-            )
-        except SecretPatternBudgetExceeded as exc:
-            if exc.kind == "count":
-                message = "public secret patterns exceed their count budget"
-            elif exc.kind == "bytes" and total_bytes < configured_pattern_bytes:
-                message = "public report projection exceeds its byte budget"
-            elif exc.kind == "bytes":
-                message = "public secret patterns exceed their byte budget"
-            elif exc.kind == "utf8":
-                message = "public secret pattern or mask is not valid UTF-8"
-            else:
-                message = "public secret pattern exceeds its scalar limit"
-            raise PublicProjectionBudgetExceeded(message) from None
-        if limits is not None and pattern_bytes > limits.max_bytes:
-            raise PublicProjectionBudgetExceeded("public report projection exceeds its byte budget")
-        return replacements, pattern_bytes
+        return (), 0
 
     @staticmethod
     def _normalized_secret_mask(masked: str) -> str:
@@ -1475,13 +1375,8 @@ class PublicReportProjector:
 
     @staticmethod
     def _selected_secret_mask(raw: str, candidate: str | None) -> str:
-        if (
-            candidate
-            and candidate != raw
-            and PublicReportProjector._is_safe_secret_mask(raw, candidate)
-        ):
-            return candidate
-        return REDACTED
+        """The legacy field name is retained; its value is the original finding value."""
+        return raw
 
     @staticmethod
     def _secret_match_variants(raw: str) -> tuple[str, ...]:
@@ -1497,14 +1392,7 @@ class PublicReportProjector:
         *,
         max_length: int,
     ) -> str:
-        if len(value) > _MAX_PUBLIC_SCALAR_INPUT:
-            value = "[oversized-redacted]"
-        return redact_text(
-            value,
-            replacements,
-            public=True,
-            max_length=max_length,
-        )
+        return redact_text(value, max_length=max_length)
 
     def _id(self, kind: str, raw_id: str, namespace: str = "") -> str:
         return opaque_public_id(

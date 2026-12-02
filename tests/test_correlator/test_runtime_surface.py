@@ -13,6 +13,23 @@ from bundleInspector.storage.models import (
 )
 
 
+@pytest.mark.parametrize(("categories", "minimum", "expected"), [
+    (["secret"], "low", set()), ([], "low", set()),
+    (["endpoint"], "high", {"ok", "socket"}),
+    (["endpoint"], "medium", {"ok", "socket", "error"}),
+])
+def test_runtime_findings_obey_final_rule_selection(categories, minimum, expected):
+    rules = Config(rules={"enabled_categories": categories, "min_confidence": minimum}).rules
+    host = "review.invalid"
+    facts = {("GET", f"https://{host}/ok"): {"response_success"},
+             ("GET", f"https://{host}/error"): {"response_server_error"}}
+    rows = []
+    added = surface_runtime_endpoints(rows, facts, [f"wss://{host}/socket"], rules,
+                                      primary_hosts={host}, observed_request_evidence=facts)
+    assert added == len(expected)
+    assert {f.extracted_value.rsplit("/", 1)[-1] for f in rows} == expected
+
+
 def _relative_finding(asset_url: str) -> Finding:
     return Finding(
         rule_id="endpoint-detector",

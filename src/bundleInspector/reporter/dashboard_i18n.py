@@ -8,9 +8,10 @@ import re
 from collections.abc import Mapping
 from functools import lru_cache
 from importlib.resources import files
-from typing import Any
+from typing import Any, get_args
 
 from bundleInspector.reporter.explain import BUILTIN_EXPLANATION_IDS, BUILTIN_FLOW_SOURCE_KINDS
+from bundleInspector.storage.models import FindingMeaning
 
 CATALOG_SCHEMA = 1
 SUPPORTED_LOCALES = ("en", "ko")
@@ -52,6 +53,19 @@ _DYNAMIC_MESSAGE_KEYS = frozenset(
             )
         },
         *{f"confidence.{value}" for value in ("high", "medium", "low")},
+        *{
+            f"meaning.{namespace}.{value}"
+            for namespace, field in (("kind", "kind"), ("execution", "execution"), ("impact", "security_impact"))
+            for value in get_args(FindingMeaning.model_fields[field].annotation)
+        },
+        *{
+            f"meaning.limit.{value}"
+            for value in get_args(get_args(FindingMeaning.model_fields["limitations"].annotation)[0])
+        },
+        *{
+            f"meaning.context.{value}"
+            for value in get_args(get_args(FindingMeaning.model_fields["source_context_roles"].annotation)[0])
+        },
         *{
             f"status.{value}"
             for value in ("confirmed_signal", "needs_review", "likely_noise", "demoted")

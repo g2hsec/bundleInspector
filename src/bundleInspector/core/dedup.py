@@ -6,7 +6,38 @@ from __future__ import annotations
 
 import hashlib
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass
+
+# Byte-identical sources collected at several locations are analysed once (content dedup); every
+# other location of the same bytes is an alias of the analysed representative. The producer of an
+# AnalysisContext records the aliases under this metadata key so location-based context decisions
+# (test / mock / fixture paths) can use the strongest alias instead of whichever location happened
+# to be collected first (S-4).
+SOURCE_ALIAS_URLS_METADATA_KEY = "source_alias_urls"
+MAX_SOURCE_ALIAS_URLS = 4096
+# Finding metadata that shows a reader every location of analysed-once content (FIX-C2): the
+# strongest location (a non-test copy when one exists), the alias count and a bounded sorted sample.
+STRONGEST_CONTENT_LOCATION_METADATA_KEY = "strongest_content_location"
+CONTENT_ALIAS_URLS_METADATA_KEY = "content_alias_urls"
+CONTENT_ALIAS_COUNT_METADATA_KEY = "content_alias_count"
+MAX_CONTENT_ALIAS_SAMPLE = 8
+
+
+def source_alias_urls(primary_url: str, location_urls: Iterable[object]) -> tuple[str, ...]:
+    """Deterministic alias list of ``primary_url``: sorted, unique, bounded, primary excluded.
+
+    ``location_urls`` is every location of the same content (for a collected asset, the URLs of
+    its provenance records). Order-independent, so the result does not depend on collection order.
+    """
+    aliases = sorted(
+        {
+            url
+            for url in location_urls
+            if isinstance(url, str) and url and url != primary_url
+        }
+    )
+    return tuple(aliases[:MAX_SOURCE_ALIAS_URLS])
 
 
 @dataclass

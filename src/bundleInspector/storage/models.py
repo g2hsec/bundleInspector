@@ -17,12 +17,17 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
+    ValidationInfo,
     computed_field,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
+from bundleInspector.core.evidence_meaning import FindingMeaning as FindingMeaning
+from bundleInspector.core.informational_events import is_informational_issue
 from bundleInspector.core.security import mask_sensitive_value
 from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 
@@ -95,7 +100,10 @@ class AnalysisCompleteness(BaseModel):
 
     @computed_field
     def is_complete(self) -> bool:
-        return self.status == CompletenessStatus.COMPLETE and not self.issues
+        # An informational issue (the confidence-threshold note) describes no incomplete analysis.
+        return self.status == CompletenessStatus.COMPLETE and all(
+            is_informational_issue(issue) for issue in self.issues
+        )
 
     @computed_field
     def retryable(self) -> bool:
@@ -474,6 +482,13 @@ class JSReference(BaseModel):
     load_context: str = ""  # Route/page context
     method: LoadMethod = LoadMethod.SCRIPT_TAG
     headers: dict[str, str] = Field(default_factory=dict)
+    # How the referring element decodes this script when its body has no BOM (FIX-RX3, WHATWG
+    # classic-script decoding): the element's `charset` attribute, else its document's encoding -
+    # a WHATWG encoding name, None when it is UTF-8 or unknown. A module script (`type=module`) is
+    # always UTF-8 decoded; `module_script` marks one (as do the dynamic-import and modulepreload
+    # load methods).
+    script_encoding: str | None = None
+    module_script: bool = False
     # In-page inline <script> body (DQ-I01). When set, the ref has no fetchable URL: the download
     # stage synthesizes the asset directly from this content, bypassing SSRF/HTTP/rate-limit.
     inline_content: str | None = None
@@ -522,6 +537,12 @@ class AssetProvenance(BaseModel):
     method: LoadMethod = LoadMethod.SCRIPT_TAG
 
 
+# Resolve the forward provenance type before producer contracts are captured.
+# Otherwise the first reference construction lazily replaces Pydantic's class
+# metadata and makes an unchanged static-analysis implementation look modified.
+JSReference.model_rebuild()
+
+
 class JSAsset(BaseModel):
     """A collected JavaScript asset."""
 
@@ -550,6 +571,11 @@ class JSAsset(BaseModel):
 
     # HTTP metadata
     headers: dict[str, str] = Field(default_factory=dict)
+    # FIX-RX3: the WHATWG encoding a browser decodes the downloaded (raw) body with when it has no
+    # BOM - the HTTP charset, else for a classic script its element's charset or document encoding
+    # (``core.web_encoding.script_encoding``). None means UTF-8, the default. A normalized body is
+    # UTF-8 regardless (``core.text_decode.asset_text_encoding``).
+    script_encoding: str | None = None
     status_code: int = 200
     etag: str | None = None
     last_modified: str | None = None
@@ -631,12 +657,22 @@ class Finding(BaseModel):
     # Extracted value
     extracted_value: str
     value_type: str = ""  # api_key, jwt, url, domain, etc.
-    masked_value: str | None = None  # Masked version for reports
+    masked_value: str | None = None  # Legacy display field; new projections prefer extracted_value.
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def meaning(self) -> FindingMeaning:
+        """Derive from preserved evidence; stale or supplied labels cannot promote it."""
+        from bundleInspector.core.finding_semantics import finding_meaning
+
+        return finding_meaning(self)
 
     @computed_field
     def value_hash(self) -> str:
         """Hash of extracted value for deduplication."""
-        return hashlib.sha256(self.extracted_value.encode()).hexdigest()[:16]
+        return hashlib.sha256(
+            self.extracted_value.encode("utf-8", "surrogatepass")
+        ).hexdigest()[:16]
 
     # Risk
     risk_tier: RiskTier | None = None
@@ -669,7 +705,7 @@ class Finding(BaseModel):
     )
 
     def mask_value(self, visible_chars: int = 4) -> str:
-        """Create masked version of extracted value."""
+        """Return the original value through the legacy masking API."""
         self.masked_value = mask_sensitive_value(
             self.extracted_value,
             visible_start=visible_chars,
@@ -991,10 +1027,320 @@ class IntermediateRepresentation(BaseModel):
 # =============================================================================
 
 
+_TERMINAL_CAPTURE_CONTEXT = object()
+_TERMINAL_REVISION_DOMAIN = b"bundleinspector.terminal-analysis.v1\0"
+
+
+class TerminalAnalysisPublicationSnapshotV1(BaseModel):
+    """Body-free final report inputs, not evidence of publication or ownership.
+
+    The root is frozen and nested inputs are copied. Nested model/container
+    edits are detected before serialization, checkpoint admission, or report
+    reconstruction. Only an authenticated checkpoint read can establish the
+    origin of these bytes; the content digest itself grants no authority.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    schema_version: Literal[1] = 1
+    analysis_revision: str = ""
+    report_id: str = Field(min_length=1, strict=True)
+    job_id: str = Field(min_length=1, strict=True)
+    report_created_at: datetime
+    report_completed_at: datetime
+    duration_seconds: float = Field(ge=0.0, allow_inf_nan=False)
+    seed_urls: tuple[str, ...] = ()
+    report_config: dict[str, Any] = Field(default_factory=dict)
+    assets: tuple[JSAsset, ...] = ()
+    findings: tuple[Finding, ...] = ()
+    correlations: tuple[Correlation, ...] = ()
+    clusters: tuple[Cluster, ...] = ()
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+
+    @field_validator("assets", mode="before")
+    @classmethod
+    def _body_free_asset_inputs(cls, values: Any) -> Any:
+        if type(values) not in (list, tuple):
+            raise ValueError("terminal assets must be an ordered sequence")
+        copied = []
+        fields = set(JSAsset.model_fields) - {"content", "sourcemap_content"}
+        for value in values:
+            if type(value) is JSAsset:
+                if value.content != b"" or value.sourcemap_content is not None:
+                    raise ValueError("terminal assets cannot contain source bodies")
+                value = value.model_dump(
+                    mode="json", exclude={"content", "sourcemap_content"},
+                    exclude_computed_fields=True,
+                )
+            if type(value) is not dict or set(value) - fields:
+                raise ValueError("terminal asset descriptor contains unsupported fields")
+            copied.append(value)
+        return copied
+
+    @field_validator("findings", mode="before")
+    @classmethod
+    def _inert_finding_inputs(cls, values: Any) -> Any:
+        if type(values) not in (list, tuple):
+            raise ValueError("terminal findings must be an ordered sequence")
+        copied = []
+        fields = set(Finding.model_fields) - {
+            "dashboard_join_context", "source_protection_intervals",
+        }
+        for value in values:
+            if type(value) is Finding:
+                value = value.model_dump(mode="json", exclude_computed_fields=True)
+            if type(value) is not dict or set(value) - fields:
+                raise ValueError("terminal finding contains unsupported authority fields")
+            copied.append(value)
+        return copied
+
+    @field_serializer("assets")
+    def _serialize_asset_descriptors(self: object, values: tuple[JSAsset, ...]) -> list[dict[str, Any]]:
+        return [
+            value.model_dump(
+                mode="json", exclude={"content", "sourcemap_content"},
+                exclude_computed_fields=True,
+            )
+            for value in values
+        ]
+
+    @field_serializer("findings")
+    def _serialize_findings(self, values: tuple[Finding, ...]) -> list[dict[str, Any]]:
+        return [value.model_dump(mode="json", exclude_computed_fields=True) for value in values]
+
+    @property
+    def asset_hashes(self) -> list[str]:
+        """Ordered identities retain duplicates and never replace descriptors."""
+        return [asset.content_hash for asset in self.assets]
+
+    def _projection(self) -> dict[str, Any]:
+        # Explicit projection avoids recursive calls into this model's checked
+        # serializer and never includes excluded native proof/join fields.
+        return {
+            "schema_version": self.schema_version,
+            "report_id": self.report_id,
+            "job_id": self.job_id,
+            "report_created_at": self.report_created_at.isoformat(),
+            "report_completed_at": self.report_completed_at.isoformat(),
+            "duration_seconds": self.duration_seconds,
+            "seed_urls": self.seed_urls,
+            "report_config": self.report_config,
+            "assets": self._serialize_asset_descriptors(self.assets),
+            "findings": [finding.model_dump(mode="json", exclude_computed_fields=True)
+                         for finding in self.findings],
+            "correlations": [item.model_dump(mode="json", exclude_computed_fields=True)
+                             for item in self.correlations],
+            "clusters": [item.model_dump(mode="json", exclude_computed_fields=True)
+                         for item in self.clusters],
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "completeness": self.completeness.model_dump(mode="json", exclude_computed_fields=True),
+        }
+
+    def _expected_revision(self) -> str:
+        # Import lazily: reporter package initialization also imports models.
+        from bundleInspector.reporter.streaming import iter_json_chunks
+
+        digest = hashlib.sha256(_TERMINAL_REVISION_DOMAIN)
+        for piece in iter_json_chunks(
+            self._projection(), ensure_ascii=True, allow_nan=False,
+            separators=(",", ":"), sort_keys=True,
+        ):
+            digest.update(piece.encode("ascii"))
+        return digest.hexdigest()
+
+    def validate_snapshot(self) -> None:
+        if any(
+            type(asset) is not JSAsset or asset.content != b""
+            or asset.sourcemap_content is not None
+            for asset in self.assets
+        ):
+            raise ValueError("terminal assets cannot contain source bodies")
+        if any(
+            type(finding) is not Finding or finding.dashboard_join_context is not None
+            or finding.source_protection_intervals
+            or set(vars(finding)) - set(Finding.model_fields)
+            for finding in self.findings
+        ):
+            raise ValueError("terminal findings cannot carry process-local authority")
+        if (
+            type(self.analysis_revision) is not str or len(self.analysis_revision) != 64
+            or any(character not in "0123456789abcdef" for character in self.analysis_revision)
+            or self.analysis_revision != self._expected_revision()
+        ):
+            raise ValueError("terminal analysis revision does not match captured inputs")
+
+    @model_validator(mode="after")
+    def _validate_revision(self, info: ValidationInfo) -> TerminalAnalysisPublicationSnapshotV1:
+        if (
+            self.analysis_revision == "" and type(info.context) is dict
+            and info.context.get("terminal_capture") is _TERMINAL_CAPTURE_CONTEXT
+        ):
+            object.__setattr__(self, "analysis_revision", self._expected_revision())
+        self.validate_snapshot()
+        return self
+
+    @model_serializer(mode="wrap")
+    def _checked_serialization(self, handler: SerializerFunctionWrapHandler) -> Any:
+        self.validate_snapshot()
+        return handler(self)
+
+    @classmethod
+    def _capture_inputs(cls, values: dict[str, Any]) -> TerminalAnalysisPublicationSnapshotV1:
+        """Private content-revision factory; no storage or trust is established."""
+        return cls.model_validate(values, context={"terminal_capture": _TERMINAL_CAPTURE_CONTEXT})
+
+
+ANALYSIS_FINDING_BLOCK_MAX_BYTES = 8 * 1024 * 1024 + 128
+ANALYSIS_FINDING_JOURNAL_MAX_BYTES = 32 * 1024 * 1024 * 1024
+ANALYSIS_FINDING_BLOCK_MAX_RECORDS = 65_536
+ANALYSIS_FINDING_JOURNAL_MAX_BLOCKS = 131_072
+
+
+class AnalysisFindingBlock(BaseModel):
+    """Authenticated-checkpoint reference to one immutable encrypted raw page."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, revalidate_instances="always")
+
+    generation: str = Field(min_length=32, max_length=32, pattern=r"^[0-9a-f]{32}$")
+    count: int = Field(ge=1, le=ANALYSIS_FINDING_BLOCK_MAX_RECORDS)
+    size_bytes: int = Field(ge=75, le=ANALYSIS_FINDING_BLOCK_MAX_BYTES)
+    sha256: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def _bounded_framing(self) -> AnalysisFindingBlock:
+        # Header includes the closed codec fingerprint, then length/nonce/tag.
+        if self.count * 33 + 42 > self.size_bytes:
+            raise ValueError("analysis finding block count exceeds its byte bounds")
+        return self
+
+
+class TerminalAnalysisPublicationSnapshotV2(BaseModel):
+    """Final report inputs with inert findings in authenticated journal pages.
+
+    The revision binds the exact ordered immutable descriptors. It conveys no
+    ownership or publication authority and never authenticates page contents.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, revalidate_instances="always")
+
+    schema_version: Literal[2] = 2
+    analysis_revision: str = ""
+    report_id: str = Field(min_length=1, strict=True)
+    job_id: str = Field(min_length=1, strict=True)
+    report_created_at: datetime
+    report_completed_at: datetime
+    duration_seconds: float = Field(ge=0.0, allow_inf_nan=False)
+    seed_urls: tuple[str, ...] = ()
+    report_config: dict[str, Any] = Field(default_factory=dict)
+    assets: tuple[JSAsset, ...] = ()
+    finding_blocks: tuple[AnalysisFindingBlock, ...] = Field(
+        default=(), max_length=ANALYSIS_FINDING_JOURNAL_MAX_BLOCKS,
+    )
+    correlations: tuple[Correlation, ...] = ()
+    clusters: tuple[Cluster, ...] = ()
+    errors: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+
+    @field_validator("assets", mode="before")
+    @classmethod
+    def _body_free_asset_inputs(cls, values: Any) -> Any:
+        return TerminalAnalysisPublicationSnapshotV1._body_free_asset_inputs(values)
+
+    @field_serializer("assets")
+    def _serialize_asset_descriptors(self, values: tuple[JSAsset, ...]) -> list[dict[str, Any]]:
+        return TerminalAnalysisPublicationSnapshotV1._serialize_asset_descriptors(self, values)
+
+    @property
+    def asset_hashes(self) -> list[str]:
+        return [asset.content_hash for asset in self.assets]
+
+    def _projection(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "report_id": self.report_id,
+            "job_id": self.job_id,
+            "report_created_at": self.report_created_at.isoformat(),
+            "report_completed_at": self.report_completed_at.isoformat(),
+            "duration_seconds": self.duration_seconds,
+            "seed_urls": self.seed_urls,
+            "report_config": self.report_config,
+            "assets": self._serialize_asset_descriptors(self.assets),
+            "finding_blocks": [block.model_dump(mode="json") for block in self.finding_blocks],
+            "correlations": [item.model_dump(mode="json", exclude_computed_fields=True)
+                             for item in self.correlations],
+            "clusters": [item.model_dump(mode="json", exclude_computed_fields=True)
+                         for item in self.clusters],
+            "errors": self.errors,
+            "warnings": self.warnings,
+            "completeness": self.completeness.model_dump(mode="json", exclude_computed_fields=True),
+        }
+
+    def _expected_revision(self) -> str:
+        from bundleInspector.reporter.streaming import iter_json_chunks
+
+        digest = hashlib.sha256(b"bundleinspector.terminal-analysis.v2\0")
+        for piece in iter_json_chunks(
+            self._projection(), ensure_ascii=True, allow_nan=False,
+            separators=(",", ":"), sort_keys=True,
+        ):
+            digest.update(piece.encode("ascii"))
+        return digest.hexdigest()
+
+    def validate_snapshot(self) -> None:
+        if any(
+            type(asset) is not JSAsset or asset.content != b""
+            or asset.sourcemap_content is not None
+            for asset in self.assets
+        ):
+            raise ValueError("terminal assets cannot contain source bodies")
+        if (
+            type(self.finding_blocks) is not tuple
+            or len(self.finding_blocks) > ANALYSIS_FINDING_JOURNAL_MAX_BLOCKS
+        ):
+            raise ValueError("terminal finding blocks require bounded immutable descriptors")
+        total = 0
+        for block in self.finding_blocks:
+            if type(block) is not AnalysisFindingBlock:
+                raise ValueError("terminal finding blocks require native descriptors")
+            AnalysisFindingBlock.model_validate(block)
+            total += block.size_bytes
+        if total > ANALYSIS_FINDING_JOURNAL_MAX_BYTES:
+            raise ValueError("terminal finding blocks exceed their byte limit")
+        if (
+            type(self.analysis_revision) is not str or len(self.analysis_revision) != 64
+            or any(character not in "0123456789abcdef" for character in self.analysis_revision)
+            or self.analysis_revision != self._expected_revision()
+        ):
+            raise ValueError("terminal analysis revision does not match captured inputs")
+
+    @model_validator(mode="after")
+    def _validate_revision(self, info: ValidationInfo) -> TerminalAnalysisPublicationSnapshotV2:
+        if (
+            self.analysis_revision == "" and type(info.context) is dict
+            and info.context.get("terminal_capture") is _TERMINAL_CAPTURE_CONTEXT
+        ):
+            object.__setattr__(self, "analysis_revision", self._expected_revision())
+        self.validate_snapshot()
+        return self
+
+    @model_serializer(mode="wrap")
+    def _checked_serialization(self, handler: SerializerFunctionWrapHandler) -> Any:
+        self.validate_snapshot()
+        return handler(self)
+
+    @classmethod
+    def _capture_inputs(cls, values: dict[str, Any]) -> TerminalAnalysisPublicationSnapshotV2:
+        return cls.model_validate(values, context={"terminal_capture": _TERMINAL_CAPTURE_CONTEXT})
+
+
 class PipelineCheckpoint(BaseModel):
     """Serializable pipeline checkpoint for stage resume."""
 
-    schema_version: Literal[1, 2] = 1
+    schema_version: Literal[1, 2, 3, 4] = 1
     job_id: str
     seed_urls: list[str] = Field(default_factory=list)
     stage: str = ""
@@ -1004,18 +1350,90 @@ class PipelineCheckpoint(BaseModel):
     line_mappers: dict[str, dict[str, Any]] = Field(default_factory=dict)
     sourcemaps: dict[str, dict[str, Any]] = Field(default_factory=dict)
     findings: list[Finding] = Field(default_factory=list)
+    finding_blocks: list[AnalysisFindingBlock] = Field(
+        default_factory=list, max_length=ANALYSIS_FINDING_JOURNAL_MAX_BLOCKS,
+    )
     stage_state: dict[str, Any] = Field(default_factory=dict)
     completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+    terminal_analysis_snapshot: (
+        TerminalAnalysisPublicationSnapshotV1 | TerminalAnalysisPublicationSnapshotV2 | None
+    ) = Field(default=None, discriminator="schema_version")
 
     @model_validator(mode="after")
     def _body_encoding_matches_schema(self) -> PipelineCheckpoint:
+        return self.validate_checkpoint()
+
+    def validate_checkpoint(self) -> PipelineCheckpoint:
+        """Recheck mutable checkpoint fields through the same native validator."""
+        self._validate_finding_blocks()
         if self.schema_version == 1:
             if any(reference.body_ref is not None for reference in self.js_refs):
                 raise ValueError("checkpoint schema v1 cannot contain body_ref descriptors")
+            if self.terminal_analysis_snapshot is not None:
+                raise ValueError("terminal analysis snapshot requires checkpoint schema v2")
             return self
         if any(
             reference.inline_content is not None or reference.captured_content is not None
             for reference in self.js_refs
         ):
             raise ValueError("checkpoint schema v2 cannot contain raw JavaScript bodies")
+        self._validate_terminal_binding()
         return self
+
+    def _validate_finding_blocks(self) -> None:
+        if self.finding_blocks and self.schema_version not in (3, 4):
+            raise ValueError("finding blocks require checkpoint schema v3")
+        if self.schema_version in (3, 4) and self.findings:
+            raise ValueError(f"checkpoint schema v{self.schema_version} cannot contain inline findings")
+        if self.schema_version == 3 and self.terminal_analysis_snapshot is not None:
+            raise ValueError("terminal analysis snapshot requires checkpoint schema v2")
+        if self.schema_version == 4 and type(
+            self.terminal_analysis_snapshot
+        ) is not TerminalAnalysisPublicationSnapshotV2:
+            raise ValueError("checkpoint schema v4 requires a native terminal analysis snapshot v2")
+        if len(self.finding_blocks) > ANALYSIS_FINDING_JOURNAL_MAX_BLOCKS:
+            raise ValueError("checkpoint finding block count exceeds its limit")
+        total = 0
+        for block in self.finding_blocks:
+            if type(block) is not AnalysisFindingBlock:
+                raise ValueError("checkpoint finding blocks require native descriptors")
+            AnalysisFindingBlock.model_validate(block)
+            total += block.size_bytes
+        if total > ANALYSIS_FINDING_JOURNAL_MAX_BYTES:
+            raise ValueError("checkpoint finding blocks exceed their byte limit")
+
+    def _validate_terminal_binding(self) -> None:
+        snapshot = self.terminal_analysis_snapshot
+        if snapshot is not None:
+            if type(snapshot) is TerminalAnalysisPublicationSnapshotV1:
+                if self.schema_version != 2:
+                    raise ValueError("terminal analysis snapshot requires checkpoint schema v2")
+            elif type(snapshot) is TerminalAnalysisPublicationSnapshotV2:
+                if self.schema_version != 4:
+                    raise ValueError("terminal analysis snapshot v2 requires checkpoint schema v4")
+                if tuple(self.finding_blocks) != snapshot.finding_blocks:
+                    raise ValueError("terminal analysis snapshot finding blocks do not match checkpoint")
+            else:
+                raise ValueError("terminal analysis snapshot requires the native snapshot model")
+            snapshot.validate_snapshot()
+            if snapshot.job_id != self.job_id:
+                raise ValueError("terminal analysis snapshot job does not match checkpoint")
+            if list(snapshot.seed_urls) != self.seed_urls:
+                raise ValueError("terminal analysis snapshot seeds do not match checkpoint")
+            # Local report projection can expand one analyzed content identity
+            # into several URL/id/provenance descriptors. The stage inventory
+            # remains deduplicated; only its unique content coverage couples.
+            if {value for value in snapshot.asset_hashes if value} != set(self.asset_hashes):
+                raise ValueError("terminal analysis snapshot assets do not match checkpoint")
+            if snapshot.completeness != self.completeness:
+                raise ValueError("terminal analysis snapshot completeness does not match checkpoint")
+
+    @model_serializer(mode="wrap")
+    def _checked_terminal_serialization(self, handler: SerializerFunctionWrapHandler) -> Any:
+        # Checkpoints remain mutable for ordinary stage progress. Once terminal
+        # inputs are attached, recheck their parent binding before any bytes can
+        # replace an earlier checkpoint. Preserve the ordinary serializer path.
+        self._validate_finding_blocks()
+        if self.terminal_analysis_snapshot is not None:
+            self._validate_terminal_binding()
+        return handler(self)

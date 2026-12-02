@@ -12,18 +12,101 @@ import hashlib
 import json
 import posixpath
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Literal
 from urllib.parse import unquote_to_bytes, urljoin, urlsplit, urlunsplit
 
 from bundleInspector.core.rate_limiter import AdaptiveRateLimiter, RateLimiter
+from bundleInspector.core.text_decode import loads_json_text, usv_text
+from bundleInspector.parser.lexical_context import code_context_offsets, line_comment_end
 
 # NOTE: httpx is imported lazily inside the two async methods that need it (setup /
 # _fetch_sourcemap). This keeps `import bundleInspector.normalizer.sourcemap` httpx-free so
 # the light per-asset analysis module (which imports SourceMapResolver for offline position
 # mapping only) does not drag httpx into spawned worker processes.
+
+
+_DIRECTIVE_START = re.compile(r"(//|/\*)\s*[#@]\s*(sourceMappingURL|sourceURL)\s*=", re.IGNORECASE)
+# `SourceMap` is the standard response header; `X-SourceMap` is its deprecated spelling.
+_SOURCEMAP_HEADER_NAMES = ("sourcemap", "x-sourcemap")
+_MAX_SOURCEMAP_REFERENCE_CHARS = 4096
+_REFERENCE_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]{0,31}):")
+_PROBE_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
+
+
+def iter_source_directives(source: str) -> Iterator[tuple[int, str, str]]:
+    """Yield the offset, name and target of each directive attached to a real JS comment."""
+    candidates = list(_DIRECTIVE_START.finditer(source))
+    if not candidates:
+        return
+    offsets = {match.start() for match in candidates}
+    starts = None
+    if "</" in source:
+        from bundleInspector.parser.tree_sitter_backend import jsx_comment_starts
+
+        starts = jsx_comment_starts(source, offsets)
+    if starts is None:
+        starts = code_context_offsets(source, offsets)
+    for match in candidates:
+        if match.start() not in starts:
+            continue
+        if match[1] == "//":
+            end = line_comment_end(source, match.start() + 2)
+        else:
+            end = source.find("*/", match.start() + 2)
+            if end < 0:
+                end = len(source)
+        target = source[match.end():end].strip()
+        if target and not any(ch.isspace() for ch in target):
+            yield match.start(), match[2], target
+
+
+def sourcemap_header_reference(headers: Mapping[str, str] | None) -> str | None:
+    """Return the map reference of a ``SourceMap`` / ``X-SourceMap`` response header.
+
+    The header is the standard way to link a map without touching the script body. Only a
+    bounded, whitespace-free relative or http(s) reference is accepted; anything else
+    (``data:``, other schemes, control characters) is ignored rather than reported, because
+    a malformed header says nothing about whether a map exists.
+    """
+    if not headers:
+        return None
+    for wanted in _SOURCEMAP_HEADER_NAMES:
+        for name, value in headers.items():
+            if not isinstance(name, str) or name.lower() != wanted or not isinstance(value, str):
+                continue
+            reference = value.strip()
+            if (
+                not reference
+                or len(reference) > _MAX_SOURCEMAP_REFERENCE_CHARS
+                or any(char.isspace() or ord(char) < 0x20 or ord(char) == 0x7F for char in reference)
+            ):
+                continue
+            scheme = _REFERENCE_SCHEME.match(reference)
+            if scheme is not None and scheme.group(1).lower() not in {"http", "https"}:
+                continue
+            return reference
+    return None
+
+
+def sourcemap_probe_url(js_url: str) -> str | None:
+    """Conventional sibling map location of a script: ``<script path>.map``.
+
+    Bundlers write the map next to the file they describe, keeping the query string a
+    signed or versioned URL needs. Only a script URL (``.js`` / ``.mjs`` / ``.cjs``) has
+    such a sibling.
+    """
+    try:
+        parts = urlsplit(js_url)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        return None
+    if not parts.path.lower().endswith(_PROBE_SCRIPT_SUFFIXES):
+        return None
+    return urlunsplit((parts.scheme, parts.netloc, parts.path + ".map", parts.query, ""))
 
 
 @dataclass
@@ -180,7 +263,14 @@ class SourceMapResolver:
         is_allowed: Callable[[str], bool] | None = None,
         max_retries: int = 0,
         retry_delay: float = 0.0,
+        *,
+        follow_redirects: bool = True,
+        max_redirects: int | None = None,
     ):
+        """``follow_redirects`` / ``max_redirects`` carry the crawler's redirect policy
+        (``crawler.follow_redirects`` / ``crawler.max_redirects``) to every map request; the
+        resolver never follows more than :attr:`MAX_REDIRECTS` hops whatever the policy allows.
+        """
         self.timeout = timeout
         self.allow_private_ips = allow_private_ips
         self.rate_limiter = rate_limiter
@@ -188,11 +278,20 @@ class SourceMapResolver:
         self.is_allowed = is_allowed
         self.max_retries = max(0, int(max_retries))
         self.retry_delay = max(0.0, float(retry_delay))
+        self.follow_redirects = bool(follow_redirects)
+        self.max_redirects = self._redirect_bound(max_redirects)
         self._client: Any | None = None
         self.last_diagnostic = SourceMapDiagnostic(
             status="not_found",
             discovered=False,
         )
+
+    @classmethod
+    def _redirect_bound(cls, max_redirects: int | None) -> int:
+        """Redirect hops a map request may follow: the policy's limit, never above our own."""
+        if max_redirects is None:
+            return cls.MAX_REDIRECTS
+        return min(cls.MAX_REDIRECTS, max(0, int(max_redirects)))
 
     @staticmethod
     def _diagnostic_reference(reference: str, *, inline: bool = False) -> str:
@@ -270,79 +369,10 @@ class SourceMapResolver:
         Returns:
             Source map URL or None
         """
-        # Only comment tokens can carry a pragma. A regex/string/template containing comment-like
-        # text is data and must never trigger network egress. Template interpolation is executable
-        # code, so comments inside `${...}` remain visible to this iterative lexical scan.
         found: str | None = None
-        mode = "code"
-        template_depth = 0
-        expression_depths: list[int] = []
-        i = 0
-        length = len(js_content)
-        while i < length:
-            char = js_content[i]
-            nxt = js_content[i + 1] if i + 1 < length else ""
-            if mode in {"single", "double"}:
-                if char == "\\":
-                    i += 2
-                    continue
-                if (mode == "single" and char == "'") or (mode == "double" and char == '"'):
-                    mode = "code"
-                i += 1
-                continue
-            if mode == "template":
-                if char == "\\":
-                    i += 2
-                    continue
-                if char == "`":
-                    template_depth -= 1
-                    mode = "code"
-                    i += 1
-                    continue
-                if char == "$" and nxt == "{":
-                    expression_depths.append(1)
-                    mode = "code"
-                    i += 2
-                    continue
-                i += 1
-                continue
-
-            if char == "'":
-                mode = "single"
-            elif char == '"':
-                mode = "double"
-            elif char == "`":
-                template_depth += 1
-                mode = "template"
-            elif char == "/" and nxt == "/":
-                end = i + 2
-                while end < length and js_content[end] not in "\r\n":
-                    end += 1
-                match = self.SOURCEMAP_PRAGMA_PATTERN.match(js_content[i + 2:end])
-                if match:
-                    found = match.group(1)
-                i = end
-                continue
-            elif char == "/" and nxt == "*":
-                end = js_content.find("*/", i + 2)
-                if end < 0:
-                    end = length
-                    advance = end
-                else:
-                    advance = end + 2
-                match = self.SOURCEMAP_PRAGMA_PATTERN.match(js_content[i + 2:end])
-                if match:
-                    found = match.group(1)
-                i = advance
-                continue
-            elif expression_depths and char == "{":
-                expression_depths[-1] += 1
-            elif expression_depths and char == "}":
-                expression_depths[-1] -= 1
-                if expression_depths[-1] == 0:
-                    expression_depths.pop()
-                    mode = "template"
-            i += 1
+        for _, name, target in iter_source_directives(js_content):
+            if name.lower() == "sourcemappingurl":
+                found = target
         return found
 
     async def resolve(
@@ -367,7 +397,80 @@ class SourceMapResolver:
                 discovered=False,
             )
             return None
+        return await self.resolve_reference(sourcemap_ref, js_url)
 
+    @staticmethod
+    def _without_xssi_guard(content: str) -> str:
+        """Drop a byte-order mark and the ``)]}'`` guard line a map may be served with.
+
+        The source map specification lets a server prepend a line starting with ``)]}`` to
+        defeat cross-site script inclusion and requires consumers to skip that line.
+        """
+        text = content.lstrip("\ufeff")
+        if text.lstrip(" \t\r\n").startswith(")]}"):
+            _, _, text = text.partition("\n")
+        return text
+
+    @classmethod
+    def _looks_like_sourcemap(cls, content: str) -> bool:
+        """Cheap shape check that separates a real map from a catch-all 200 page."""
+        head = cls._without_xssi_guard(content[:512]).lstrip(" \t\r\n")
+        return head.startswith("{") and ('"mappings"' in content or '"sections"' in content)
+
+    async def probe_sourcemap_content(
+        self,
+        js_url: str,
+        *,
+        follow_redirects: bool | None = None,
+        max_redirects: int | None = None,
+    ) -> tuple[str, str] | None:
+        """Request the conventional ``<script>.map`` once; a miss is "no map", never a failure.
+
+        Nothing announced this map, so every unsuccessful outcome - an HTTP error, a scope or
+        network-policy rejection, an oversized or non-map body - leaves the diagnostic at
+        ``not_found``. The request itself runs under the same scope, SSRF, redirect, size and
+        rate-limit policy as a declared map, with a single attempt. ``follow_redirects`` /
+        ``max_redirects`` can only tighten the resolver's redirect policy for this request.
+        """
+        target = sourcemap_probe_url(js_url)
+        acquired = (
+            await self._fetch_sourcemap_content(
+                target,
+                max_attempts=1,
+                follow_redirects=follow_redirects,
+                max_redirects=max_redirects,
+            )
+            if target is not None
+            else None
+        )
+        if acquired is not None and self._looks_like_sourcemap(acquired[0]):
+            return acquired
+        self.last_diagnostic = SourceMapDiagnostic(status="not_found", discovered=False)
+        return None
+
+    async def probe(self, js_url: str) -> SourceMapInfo | None:
+        """Resolve the conventional sibling map of a script that declares none."""
+        acquired = await self.probe_sourcemap_content(js_url)
+        if acquired is None:
+            return None
+        content, final_url = acquired
+        result = self._parse_sourcemap_json(content, is_inline=False, url=final_url)
+        if result is None:
+            self.last_diagnostic = SourceMapDiagnostic(status="not_found", discovered=False)
+            return None
+        self.last_diagnostic = SourceMapDiagnostic(
+            status="resolved",
+            discovered=True,
+            reference=self._diagnostic_reference(final_url),
+        )
+        return result
+
+    async def resolve_reference(
+        self,
+        sourcemap_ref: str,
+        js_url: str,
+    ) -> SourceMapInfo | None:
+        """Resolve an already-discovered map reference (a directive or a response header)."""
         # Check for inline source map
         inline_match = self.DATA_SOURCEMAP_PATTERN.match(sourcemap_ref)
         if inline_match:
@@ -507,6 +610,38 @@ class SourceMapResolver:
 
     async def _fetch_sourcemap(self, url: str) -> SourceMapInfo | None:
         """Fetch and parse external source map."""
+        acquired = await self._fetch_sourcemap_content(url)
+        if acquired is None:
+            return None
+        content, final_url = acquired
+        try:
+            result = self._parse_sourcemap_json(content, is_inline=False, url=final_url)
+            if result is None:
+                self._record_failure("malformed_sourcemap", final_url)
+            else:
+                self.last_diagnostic = SourceMapDiagnostic(
+                    status="resolved", discovered=True,
+                    reference=self._diagnostic_reference(final_url),
+                )
+            return result
+        except Exception:
+            self._record_failure("fetch_error", final_url)
+            return None
+
+    async def _fetch_sourcemap_content(
+        self,
+        url: str,
+        *,
+        max_attempts: int | None = None,
+        follow_redirects: bool | None = None,
+        max_redirects: int | None = None,
+    ) -> tuple[str, str] | None:
+        """Acquire bounded text under the existing network policy, without parsing.
+
+        ``max_attempts`` overrides the configured retry budget (a speculative probe is
+        sent once). ``follow_redirects`` / ``max_redirects`` tighten, never loosen, the
+        resolver's redirect policy for this request; every hop is scope- and SSRF-checked.
+        """
         from bundleInspector.core.security import is_url_safe
 
         diagnostic_url = url
@@ -516,10 +651,16 @@ class SourceMapResolver:
             self._record_failure("client_unavailable", diagnostic_url)
             return None
 
+        follows = self.follow_redirects and follow_redirects is not False
+        redirect_limit = (
+            self.max_redirects
+            if max_redirects is None
+            else min(self.max_redirects, self._redirect_bound(max_redirects))
+        )
         current_url = url
         redirect_statuses = {301, 302, 303, 307, 308}
         try:
-            for hop in range(self.MAX_REDIRECTS + 1):
+            for hop in range(redirect_limit + 1):
                 # SSRF guard: validate immediately before every network egress. With automatic
                 # redirects disabled, no redirect can bypass this check or carry implicit auth /
                 # custom headers to another origin (this resolver deliberately sends none).
@@ -541,7 +682,9 @@ class SourceMapResolver:
                     )
                     return None
 
-                attempts = self.max_retries + 1
+                attempts = (
+                    self.max_retries + 1 if max_attempts is None else max(1, max_attempts)
+                )
                 for attempt in range(attempts):
                     if self.rate_limiter is not None:
                         await self.rate_limiter.acquire(current_url)
@@ -578,7 +721,10 @@ class SourceMapResolver:
                         continue
                     break
                 if status_code in redirect_statuses:
-                    if hop >= self.MAX_REDIRECTS:
+                    if not follows:
+                        self._record_failure("redirect_not_followed", current_url)
+                        return None
+                    if hop >= redirect_limit:
                         self._record_failure("redirect_limit", current_url)
                         return None
                     location = response_headers.get("location")
@@ -605,20 +751,12 @@ class SourceMapResolver:
                 if content is None:
                     self._record_failure("malformed_sourcemap", current_url)
                     return None
-                result = self._parse_sourcemap_json(
-                    content,
-                    is_inline=False,
-                    url=current_url,
-                )
-                if result is None:
-                    self._record_failure("malformed_sourcemap", current_url)
-                    return None
                 self.last_diagnostic = SourceMapDiagnostic(
                     status="resolved",
                     discovered=True,
                     reference=self._diagnostic_reference(current_url),
                 )
-                return result
+                return content, current_url
             return None
 
         except Exception:
@@ -642,9 +780,19 @@ class SourceMapResolver:
         if len(content) > self.MAX_SOURCEMAP_BYTES:
             return None
         try:
-            data = json.loads(content)
+            # `loads_json_text`: one number with more digits than Python converts (in any field)
+            # no longer rejects the whole map; it reads as JSON.parse reads it.
+            data = loads_json_text(content)
         except (json.JSONDecodeError, ValueError, RecursionError):
-            return None
+            # Maps published in the wild deviate from strict JSON in two harmless ways: the
+            # XSSI guard line (or a byte-order mark) in front of the object, and raw control
+            # characters - usually line breaks - inside `sourcesContent` strings written by
+            # hand-rolled tooling. Neither changes what the map says, so both are accepted
+            # rather than losing the original sources.
+            try:
+                data = loads_json_text(self._without_xssi_guard(content), strict=False)
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                return None
         if not isinstance(data, dict):
             return None
         return self._parse_sourcemap_object(
@@ -669,6 +817,8 @@ class SourceMapResolver:
         source_root = data.get("sourceRoot")
         if source_root is not None and not isinstance(source_root, str):
             return None
+        if source_root is not None:
+            source_root = usv_text(source_root)
         raw_sections = data.get("sections")
         if raw_sections is not None:
             if (
@@ -728,11 +878,14 @@ class SourceMapResolver:
                 }),
             )
 
+        # JSON `\uD800` escapes can decode to surrogate code points that no source file (bytes
+        # decoded as UTF-8) holds and no UTF-8 output can carry; names and original sources are
+        # kept as Unicode scalar values (`usv_text`: offsets and line structure unchanged).
         sources = data.get("sources")
         if sources is None:
             normalized_sources: list[str] = []
         elif isinstance(sources, list) and all(isinstance(item, str) for item in sources):
-            normalized_sources = list(sources)
+            normalized_sources = [usv_text(item) for item in sources]
         else:
             return None
         sources_content = data.get("sourcesContent")
@@ -741,7 +894,9 @@ class SourceMapResolver:
         elif isinstance(sources_content, list) and all(
             item is None or isinstance(item, str) for item in sources_content
         ):
-            normalized_content = list(sources_content)
+            normalized_content = [
+                usv_text(item) if item is not None else None for item in sources_content
+            ]
         else:
             return None
         mappings = data.get("mappings", "")

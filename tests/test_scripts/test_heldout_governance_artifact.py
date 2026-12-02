@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from bundleInspector.validation import metrics as metrics_module
 from bundleInspector.validation.metrics import _analyze_case, load_manifest
 from scripts import build_heldout_governance_corpus as builder
 from scripts import update_heldout_governance_artifact as updater
@@ -100,7 +101,7 @@ def test_frozen_builder_carries_step45_semantic_oracles_without_new_cases(
         "/frozen/encoded/object",
         "/frozen/encoded/optional",
     }
-    credential_endpoint = "/frozen/encoded/credential?access_token=***redacted***"
+    credential_endpoint = "/frozen/encoded/credential?access_token=RnJvemVuOVRva2VuN1ZhbHVlMjlQ"
     assert encoded_endpoint_values | {credential_endpoint} <= {
         label["value"]
         for label in endpoint["labels"]
@@ -169,7 +170,7 @@ def test_frozen_builder_carries_step45_semantic_oracles_without_new_cases(
         )
         for item in endpoint["forbidden"]
     } >= {
-        ("endpoint", "api_endpoint", decoded_credential_endpoint, credential_line),
+        ("endpoint", "api_endpoint", "/frozen/encoded/credential?access_token=***redacted***", credential_line),
         ("secret", "potential_secret", credential_value, credential_line),
     }
 
@@ -401,6 +402,24 @@ def test_frozen_dynamic_route_case_requires_bounded_incompleteness(
     }
     assert incomplete == [
         {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "member_update_semantics_unresolved",
+            "partial_results": True,
+            "limit": 0,
+            "coverage_preserved": True,
+        },
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "ambient_property_read_unresolved",
+            "partial_results": True,
+            "limit": 0,
+            "coverage_preserved": True,
+        },
+        {
             "component": "route_detector",
             "reason": "route_catalog_dynamic_mutation",
             "partial_results": True,
@@ -467,15 +486,37 @@ def test_frozen_route_corpus_does_not_duplicate_config_endpoints(
     }
 
 
-def test_committed_artifact_is_byte_reproducible_and_default_gate_passes(tmp_path: Path) -> None:
+def test_committed_artifact_is_byte_reproducible_and_default_gate_passes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     source = tmp_path / "source"
     shutil.copytree(updater.DEFAULT_SOURCE, source)
     (source / "heldout.json").unlink()
     archive = tmp_path / "frozen-governance.zip"
     checksum = tmp_path / "frozen-governance.sha256"
+    case_diagnostics = {}
+    original_analyze = metrics_module._analyze_case
+
+    def observe_diagnostics(case):
+        result = original_analyze(case)
+        assert case.case_id not in case_diagnostics
+        case_diagnostics[case.case_id] = result[3]
+        return result
+
+    monkeypatch.setattr(metrics_module, "_analyze_case", observe_diagnostics)
 
     digest = updater.publish_artifact(source, archive, checksum)
 
+    # Pin every ordered diagnostic and budget while all original label,
+    # forbidden-result, parser and graph checks run through the real gate.
+    assert len(case_diagnostics) == 13
+    diagnostic_bytes = json.dumps(
+        case_diagnostics, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+    assert hashlib.sha256(diagnostic_bytes).hexdigest() == (
+        "f04654fc21279705e434bdc90fe93af4d9b610d9028d19b5c9ea63c38b87774d"
+    )
     assert digest == hashlib.sha256(updater.DEFAULT_ARCHIVE.read_bytes()).hexdigest()
     assert archive.read_bytes() == updater.DEFAULT_ARCHIVE.read_bytes()
     assert checksum.read_bytes() == updater.DEFAULT_CHECKSUM.read_bytes()

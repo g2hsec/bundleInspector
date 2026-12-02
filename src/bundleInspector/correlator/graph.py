@@ -48,6 +48,70 @@ _T = TypeVar("_T")
 _DEFAULT_TRAVERSAL_WORK_LIMIT = 4096
 _AssetKey = tuple[str, str]
 _EdgeMembershipKey = tuple[str, str, EdgeType, str]
+_UNSET = object()
+
+
+class _SortMetadata:
+    """The canonical metadata JSON component of a finding sort key, built on demand.
+
+    Ordering and equality are exactly those of the canonical JSON strings. The
+    text is serialized only when every earlier key component ties, so ordering
+    findings that already differ never encodes their (possibly multi-megabyte)
+    file-level metadata.
+    """
+
+    __slots__ = ("_metadata", "_text")
+
+    def __init__(self, metadata: object) -> None:
+        self._metadata = metadata
+        self._text: str | None = None
+
+    @property
+    def text(self) -> str:
+        text = self._text
+        if text is None:
+            text = json.dumps(
+                self._metadata,
+                sort_keys=True,
+                separators=(",", ":"),
+                default=str,
+            )
+            self._text = text
+            self._metadata = None
+        return text
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _SortMetadata):
+            return NotImplemented
+        return self is other or self.text == other.text
+
+    def __ne__(self, other: object) -> bool:
+        if not isinstance(other, _SortMetadata):
+            return NotImplemented
+        return self is not other and self.text != other.text
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, _SortMetadata):
+            return NotImplemented
+        return self.text < other.text
+
+    def __le__(self, other: object) -> bool:
+        if not isinstance(other, _SortMetadata):
+            return NotImplemented
+        return self.text <= other.text
+
+    def __gt__(self, other: object) -> bool:
+        if not isinstance(other, _SortMetadata):
+            return NotImplemented
+        return self.text > other.text
+
+    def __ge__(self, other: object) -> bool:
+        if not isinstance(other, _SortMetadata):
+            return NotImplemented
+        return self.text >= other.text
+
+    def __hash__(self) -> int:
+        return hash(self.text)
 
 
 @dataclass
@@ -446,17 +510,16 @@ class Correlator:
 
     @staticmethod
     def _finding_sort_key(f: Finding) -> tuple:
-        """Stable semantic ordering with ID only as a final tie for identical findings."""
+        """Stable semantic ordering with ID only as a final tie for identical findings.
+
+        The metadata component compares as its canonical JSON text but is only
+        serialized when all earlier components tie (see `_SortMetadata`).
+        """
         ev = getattr(f, "evidence", None)
         cat = getattr(f, "category", None)
         sev = getattr(f, "severity", None)
         confidence = getattr(f, "confidence", None)
-        metadata = json.dumps(
-            getattr(f, "metadata", {}) or {},
-            sort_keys=True,
-            separators=(",", ":"),
-            default=str,
-        )
+        metadata = _SortMetadata(getattr(f, "metadata", {}) or {})
         return (
             (getattr(ev, "file_url", "") or "") if ev else "",
             (getattr(ev, "file_hash", "") or "") if ev else "",
@@ -485,17 +548,20 @@ class Correlator:
         Returns:
             CorrelationGraph
         """
+        # DQ-G02: process findings in a deterministic content order so the correlation output -- which
+        # the per-pass edge caps make order-sensitive -- does not depend on the CALLER's finding order
+        # (reversing it previously flipped which related edges/risk survived the cap). A local copy;
+        # the caller's list is not reordered.
+        return self._correlate_ordered(sorted(findings, key=self._finding_sort_key))
+
+    def _correlate_ordered(self, findings: list[Finding]) -> CorrelationGraph:
+        """Consume semantic order; internal journal views preserve this exact ordering."""
         graph = CorrelationGraph()
         self._correlation_cache = {}
         self._ambiguous_import_resolutions = set()
         self._active_graph = graph
         self._active_traversals = []
 
-        # DQ-G02: process findings in a deterministic content order so the correlation output -- which
-        # the per-pass edge caps make order-sensitive -- does not depend on the CALLER's finding order
-        # (reversing it previously flipped which related edges/risk survived the cap). A local copy;
-        # the caller's list is not reordered.
-        findings = sorted(findings, key=self._finding_sort_key)
         severity_order = {
             Severity.CRITICAL: 4,
             Severity.HIGH: 3,
@@ -504,18 +570,18 @@ class Correlator:
             Severity.INFO: 0,
         }
         confidence_order = {"high": 3, "medium": 2, "low": 1}
-        self._finding_priorities = {
-            finding.id: (
-                int(finding.metadata.get("confirmed") is True),
-                severity_order.get(finding.severity, 0),
-                confidence_order.get(finding.confidence.value, 0),
-            )
-            for finding in findings
-        }
-        for finding in findings:
-            finding.cluster_id = None
-
         try:
+            self._finding_priorities = {
+                finding.id: (
+                    int(finding.metadata.get("confirmed") is True),
+                    severity_order.get(finding.severity, 0),
+                    confidence_order.get(finding.confidence.value, 0),
+                )
+                for finding in findings
+            }
+            for finding in findings:
+                finding.cluster_id = None
+
             # Index findings by various attributes
             by_file = self._group_by_file(findings)
             by_asset = self._group_by_asset(findings)
@@ -606,9 +672,14 @@ class Correlator:
             return graph
         finally:
             self._correlation_cache = None
+            self._ambiguous_import_resolutions.clear()
             self._active_graph = None
             self._active_traversals = []
             self._finding_priorities = {}
+            if type(self._cluster_builder) is ClusterBuilder:
+                # The returned graph owns the cluster list. A long-lived
+                # correlator must not retain that result through the next job.
+                self._cluster_builder._clusters.clear()
 
     def _cache_result(
         self,
@@ -622,6 +693,133 @@ class Correlator:
         if key not in cache:
             cache[key] = factory()
         return cast(_T, cache[key])
+
+    def _finding_set_memo(
+        self,
+        name: str,
+        findings: Iterable[Finding],
+        factory: Callable[[tuple[Finding, ...]], _T],
+        *qualifiers: object,
+    ) -> _T:
+        """Compute a pure function of an exact finding sequence once per correlate() call.
+
+        Per-file / per-asset tables were rebuilt for every scope, pair or symbol that
+        consulted them; each rebuild re-read every finding of the file, which for
+        journal-backed findings means re-reading complete records. The key is the
+        identity of every member in order (never the identity of a possibly
+        short-lived container), and the entry keeps the members alive, so no member
+        identity can be recycled while it is cached. Results are shared read-only.
+        """
+        members = tuple(findings)
+        cache = self._correlation_cache
+        if cache is None:
+            return factory(members)
+        key = ("finding_set", name, *qualifiers, tuple(map(id, members)))
+        entry = cast(tuple[tuple[Finding, ...], _T] | None, cache.get(key))
+        if entry is None:
+            entry = (members, factory(members))
+            cache[key] = entry
+        return entry[1]
+
+    @staticmethod
+    def _enclosing_scope(finding: Finding) -> str:
+        """The normalized enclosing scope the scope-based passes group findings by."""
+        return (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
+
+    def _file_hashes(self, findings: list[Finding]) -> list[str]:
+        """The sorted distinct file versions of one file's findings."""
+        return self._finding_set_memo(
+            "file_hashes",
+            findings,
+            lambda members: sorted({finding.evidence.file_hash for finding in members}),
+        )
+
+    def _asset_member_findings(self, findings: list[Finding], file_hash: str) -> list[Finding]:
+        """The findings of one file version, in their original order."""
+        return self._finding_set_memo(
+            "asset_members",
+            findings,
+            lambda members: [
+                finding for finding in members if finding.evidence.file_hash == file_hash
+            ],
+            file_hash,
+        )
+
+    def _asset_groups(self, findings: list[Finding]) -> dict[_AssetKey, list[Finding]]:
+        """`_group_by_asset` of one finding sequence."""
+        return self._finding_set_memo(
+            "asset_groups",
+            findings,
+            lambda members: dict(self._group_by_asset(list(members))),
+        )
+
+    def _scope_groups(self, findings: list[Finding]) -> dict[str, list[Finding]]:
+        """Findings grouped by enclosing scope, each group in original order."""
+
+        def build(members: tuple[Finding, ...]) -> dict[str, list[Finding]]:
+            by_scope: dict[str, list[Finding]] = defaultdict(list)
+            for finding in members:
+                by_scope[self._enclosing_scope(finding)].append(finding)
+            return dict(by_scope)
+
+        return self._finding_set_memo("scope_groups", findings, build)
+
+    def _sorted_scopes(self, findings: list[Finding]) -> list[str]:
+        """The sorted distinct enclosing scopes of a finding sequence."""
+        return self._finding_set_memo(
+            "sorted_scopes",
+            findings,
+            lambda members: sorted({self._enclosing_scope(finding) for finding in members}),
+        )
+
+    def _scope_export_rows(
+        self,
+        findings: list[Finding],
+    ) -> tuple[tuple[Finding, str, str, set[str]], ...]:
+        """(finding, id, enclosing scope, exported names) for each finding, in order."""
+
+        def build(
+            members: tuple[Finding, ...],
+        ) -> tuple[tuple[Finding, str, str, set[str]], ...]:
+            rows = []
+            for finding in members:
+                scope = self._enclosing_scope(finding)
+                exports = {
+                    export_name
+                    for export_name in finding.metadata.get("exports", [])
+                    if isinstance(export_name, str) and export_name
+                }
+                rows.append((finding, finding.id, scope, exports))
+            return tuple(rows)
+
+        return self._finding_set_memo("scope_export_rows", findings, build)
+
+    def _register_merged_call_graph(self, call_graph: dict[str, list[str]]) -> None:
+        """Remember a call graph merged in this run (merged graphs are never mutated)."""
+        cache = self._correlation_cache
+        if cache is not None:
+            cache[("merged_call_graph", id(call_graph))] = [call_graph, None]
+
+    def _call_graph_content_key(
+        self,
+        call_graph: dict[str, list[str]],
+    ) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """The content key of a call graph, built once for each graph merged in this run."""
+        cache = self._correlation_cache
+        entry = (
+            cast(list[object] | None, cache.get(("merged_call_graph", id(call_graph))))
+            if cache is not None
+            else None
+        )
+        if entry is not None and entry[0] is call_graph and entry[1] is not None:
+            return cast(tuple[tuple[str, tuple[str, ...]], ...], entry[1])
+        key = tuple(
+            (scope, tuple(sorted(targets)))
+            for scope, targets in sorted(call_graph.items())
+        )
+        if entry is not None and entry[0] is call_graph:
+            entry[1] = key
+        return key
 
     @staticmethod
     def _nearest_correlation_pass() -> str:
@@ -941,9 +1139,12 @@ class Correlator:
                 groups[f"initiator:{initiator}"].append(finding)
 
         def candidates_for(context: str, group: list[Finding]) -> Iterator[Edge]:
-            for i, f1 in enumerate(group):
-                for f2 in group[i + 1 :]:
-                    if f1.evidence.file_url == f2.evidence.file_url:
+            # Read each file URL once: same-file pairs are skipped without yielding, so
+            # this scan is quadratic in the group even when the edge cap is reached early.
+            rows = [(finding, finding.evidence.file_url) for finding in group]
+            for i, (f1, f1_url) in enumerate(rows):
+                for f2, f2_url in rows[i + 1 :]:
+                    if f1_url == f2_url:
                         continue
                     yield create_runtime_edge(
                         f1.id,
@@ -1178,12 +1379,7 @@ class Correlator:
                 if not intermediate_findings:
                     continue
 
-                intermediate_scopes = sorted(
-                    {
-                        (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-                        for finding in intermediate_findings
-                    }
-                )
+                intermediate_scopes = self._sorted_scopes(intermediate_findings)
 
                 for intermediate_scope in intermediate_scopes:
                     cache_key = (intermediate_url, intermediate_scope)
@@ -1343,12 +1539,7 @@ class Correlator:
                 if not intermediate_findings:
                     continue
 
-                intermediate_scopes = sorted(
-                    {
-                        (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-                        for finding in intermediate_findings
-                    }
-                )
+                intermediate_scopes = self._sorted_scopes(intermediate_findings)
 
                 for intermediate_scope in intermediate_scopes:
                     cache_key = (intermediate_url, intermediate_scope)
@@ -1813,12 +2004,7 @@ class Correlator:
                 if not intermediate_findings:
                     continue
 
-                intermediate_scopes = sorted(
-                    {
-                        (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-                        for finding in intermediate_findings
-                    }
-                )
+                intermediate_scopes = self._sorted_scopes(intermediate_findings)
 
                 for intermediate_scope in intermediate_scopes:
                     cache_key = (intermediate_url, intermediate_scope)
@@ -1885,12 +2071,7 @@ class Correlator:
                 if not intermediate_findings:
                     continue
 
-                intermediate_scopes = sorted(
-                    {
-                        (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-                        for finding in intermediate_findings
-                    }
-                )
+                intermediate_scopes = self._sorted_scopes(intermediate_findings)
 
                 for intermediate_scope in intermediate_scopes:
                     cache_key = (intermediate_url, intermediate_scope)
@@ -1965,14 +2146,8 @@ class Correlator:
                 for (
                     _asset_url,
                     intermediate_hash,
-                ), asset_findings in self._group_by_asset(intermediate_findings).items():
-                    intermediate_scopes = sorted(
-                        {
-                            (finding.metadata.get("enclosing_scope") or "global").strip()
-                            or "global"
-                            for finding in asset_findings
-                        }
-                    )
+                ), asset_findings in self._asset_groups(intermediate_findings).items():
+                    intermediate_scopes = self._sorted_scopes(asset_findings)
                     for intermediate_scope in intermediate_scopes:
                         cache_key = (
                             intermediate_url,
@@ -2039,10 +2214,7 @@ class Correlator:
             if not call_graph:
                 return
 
-            by_scope: dict[str, list[Finding]] = defaultdict(list)
-            for finding in file_findings:
-                scope = (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-                by_scope[scope].append(finding)
+            by_scope = self._scope_groups(file_findings)
 
             for source_scope in sorted(call_graph):
                 source_findings = by_scope.get(source_scope, [])
@@ -2219,10 +2391,7 @@ class Correlator:
             if not call_graph:
                 return
 
-            by_scope: dict[str, list[Finding]] = defaultdict(list)
-            for finding in file_findings:
-                scope = (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-                by_scope[scope].append(finding)
+            by_scope = self._scope_groups(file_findings)
 
             for source_scope in sorted(call_graph):
                 source_findings = by_scope.get(source_scope, [])
@@ -2269,16 +2438,24 @@ class Correlator:
     ) -> None:
         """Add edges between secrets and endpoints in same file."""
         def candidates_for(file_findings: list[Finding]) -> Iterator[Edge]:
-            secrets = [finding for finding in file_findings if finding.category == Category.SECRET]
-            endpoints = [
-                finding for finding in file_findings if is_network_request_finding(finding)
+            # Lines are read once per finding: distant pairs are skipped without yielding,
+            # so this scan is secrets x endpoints even when the edge cap is reached early.
+            secrets = [
+                (finding, finding.evidence.line)
+                for finding in file_findings
+                if finding.category == Category.SECRET
             ]
-            for secret in secrets:
-                for endpoint in endpoints:
+            endpoints = [
+                (finding, finding.evidence.line)
+                for finding in file_findings
+                if is_network_request_finding(finding)
+            ]
+            for secret, secret_line in secrets:
+                for endpoint, endpoint_line in endpoints:
                     if (
-                        secret.evidence.line > 0
-                        and endpoint.evidence.line > 0
-                        and abs(secret.evidence.line - endpoint.evidence.line) < 20
+                        secret_line > 0
+                        and endpoint_line > 0
+                        and abs(secret_line - endpoint_line) < 20
                     ):
                         yield Edge(
                             source_id=secret.id,
@@ -2287,8 +2464,8 @@ class Correlator:
                             confidence=secret.confidence,
                             reasoning="Secret and endpoint in close proximity",
                             metadata={
-                                "secret_line": secret.evidence.line,
-                                "endpoint_line": endpoint.evidence.line,
+                                "secret_line": secret_line,
+                                "endpoint_line": endpoint_line,
                             },
                         )
 
@@ -2404,29 +2581,59 @@ class Correlator:
             ),
         )
 
+    # The `_collect_*` tables merge file-level metadata that every finding of an asset
+    # repeats (core.asset_analyzer copies the same objects into each finding). Each is
+    # memoized per exact finding sequence, and a value identical (`is`) to the previous
+    # finding's is skipped: merging the same object again is a no-op for every table.
+
     def _collect_imports(self, findings: list[Finding]) -> set[str]:
         """Collect unique import sources from finding metadata."""
+        return self._finding_set_memo("imports", findings, self._merge_imports)
+
+    @staticmethod
+    def _merge_imports(findings: tuple[Finding, ...]) -> set[str]:
         imports: set[str] = set()
+        previous: object = _UNSET
         for finding in findings:
-            for source in finding.metadata.get("imports", []):
+            raw_imports = finding.metadata.get("imports", [])
+            if raw_imports is previous:
+                continue
+            previous = raw_imports
+            for source in raw_imports:
                 if isinstance(source, str) and source.strip():
                     imports.add(source.strip())
         return imports
 
     def _collect_dynamic_imports(self, findings: list[Finding]) -> set[str]:
         """Collect unique dynamic import sources from finding metadata."""
+        return self._finding_set_memo("dynamic_imports", findings, self._merge_dynamic_imports)
+
+    @staticmethod
+    def _merge_dynamic_imports(findings: tuple[Finding, ...]) -> set[str]:
         imports: set[str] = set()
+        previous: object = _UNSET
         for finding in findings:
-            for source in finding.metadata.get("dynamic_imports", []):
+            raw_imports = finding.metadata.get("dynamic_imports", [])
+            if raw_imports is previous:
+                continue
+            previous = raw_imports
+            for source in raw_imports:
                 if isinstance(source, str) and source.strip():
                     imports.add(source.strip())
         return imports
 
     def _collect_call_graph(self, findings: list[Finding]) -> dict[str, list[str]]:
         """Collect a merged call graph from finding metadata."""
+        return self._finding_set_memo("call_graph", findings, self._merge_call_graph)
+
+    def _merge_call_graph(self, findings: tuple[Finding, ...]) -> dict[str, list[str]]:
         merged: dict[str, set[str]] = defaultdict(set)
+        previous: object = _UNSET
         for finding in findings:
             raw_graph = finding.metadata.get("call_graph", {})
+            if raw_graph is previous:
+                continue
+            previous = raw_graph
             if not isinstance(raw_graph, dict):
                 continue
             for source_scope, targets in raw_graph.items():
@@ -2435,18 +2642,32 @@ class Correlator:
                 for target in targets or []:
                     if isinstance(target, str) and target:
                         merged[source_scope].add(target)
-        return {scope: sorted(targets) for scope, targets in merged.items()}
+        result = {scope: sorted(targets) for scope, targets in merged.items()}
+        self._register_merged_call_graph(result)
+        return result
 
     def _collect_import_bindings(self, findings: list[Finding]) -> list[dict[str, object]]:
         """Collect structured import bindings from finding metadata."""
+        return self._finding_set_memo("import_bindings", findings, self._merge_import_bindings)
+
+    @staticmethod
+    def _merge_import_bindings(findings: tuple[Finding, ...]) -> list[dict[str, object]]:
         bindings: list[dict[str, object]] = []
         seen: set[tuple[str, str, str, str, str, bool, bool, bool, bool]] = set()
+        previous: tuple[object, object] | None = None
 
         for finding in findings:
-            raw_bindings = [
-                *finding.metadata.get("import_bindings", []),
-                *finding.metadata.get("re_export_bindings", []),
-            ]
+            metadata = finding.metadata
+            raw_imports = metadata.get("import_bindings", [])
+            raw_re_exports = metadata.get("re_export_bindings", [])
+            if (
+                previous is not None
+                and raw_imports is previous[0]
+                and raw_re_exports is previous[1]
+            ):
+                continue
+            previous = (raw_imports, raw_re_exports)
+            raw_bindings = [*raw_imports, *raw_re_exports]
             for binding in raw_bindings:
                 if not isinstance(binding, dict):
                     continue
@@ -2490,9 +2711,17 @@ class Correlator:
 
     def _collect_scoped_calls(self, findings: list[Finding]) -> dict[str, list[str]]:
         """Collect scope-local call names from finding metadata."""
+        return self._finding_set_memo("scoped_calls", findings, self._merge_scoped_calls)
+
+    @staticmethod
+    def _merge_scoped_calls(findings: tuple[Finding, ...]) -> dict[str, list[str]]:
         merged: dict[str, set[str]] = defaultdict(set)
+        previous: object = _UNSET
         for finding in findings:
             raw_calls = finding.metadata.get("scoped_calls", {})
+            if raw_calls is previous:
+                continue
+            previous = raw_calls
             if not isinstance(raw_calls, dict):
                 continue
             for scope, calls in raw_calls.items():
@@ -2505,9 +2734,17 @@ class Correlator:
 
     def _collect_export_scopes(self, findings: list[Finding]) -> dict[str, list[str]]:
         """Collect exported-symbol entry scopes from finding metadata."""
+        return self._finding_set_memo("export_scopes", findings, self._merge_export_scopes)
+
+    @staticmethod
+    def _merge_export_scopes(findings: tuple[Finding, ...]) -> dict[str, list[str]]:
         merged: dict[str, set[str]] = defaultdict(set)
+        previous: object = _UNSET
         for finding in findings:
             raw_export_scopes = finding.metadata.get("export_scopes", {})
+            if raw_export_scopes is previous:
+                continue
+            previous = raw_export_scopes
             if not isinstance(raw_export_scopes, dict):
                 continue
             for export_name, scopes in raw_export_scopes.items():
@@ -2520,9 +2757,19 @@ class Correlator:
 
     def _collect_default_object_exports(self, findings: list[Finding]) -> set[str]:
         """Collect callable members exposed through a module's default object export."""
+        return self._finding_set_memo(
+            "default_object_exports", findings, self._merge_default_object_exports,
+        )
+
+    @staticmethod
+    def _merge_default_object_exports(findings: tuple[Finding, ...]) -> set[str]:
         exports: set[str] = set()
+        previous: object = _UNSET
         for finding in findings:
             raw_members = finding.metadata.get("default_object_exports", [])
+            if raw_members is previous:
+                continue
+            previous = raw_members
             if not isinstance(raw_members, list):
                 continue
             for member in raw_members:
@@ -2532,9 +2779,19 @@ class Correlator:
 
     def _collect_named_object_exports(self, findings: list[Finding]) -> dict[str, set[str]]:
         """Collect callable members exposed through named object exports."""
+        return self._finding_set_memo(
+            "named_object_exports", findings, self._merge_named_object_exports,
+        )
+
+    @staticmethod
+    def _merge_named_object_exports(findings: tuple[Finding, ...]) -> dict[str, set[str]]:
         exports: dict[str, set[str]] = defaultdict(set)
+        previous: object = _UNSET
         for finding in findings:
             raw_members = finding.metadata.get("named_object_exports", {})
+            if raw_members is previous:
+                continue
+            previous = raw_members
             if not isinstance(raw_members, dict):
                 continue
             for export_name, members in raw_members.items():
@@ -2547,9 +2804,17 @@ class Correlator:
 
     def _collect_scope_parents(self, findings: list[Finding]) -> dict[str, list[str]]:
         """Collect lexical parent-scope chains from finding metadata."""
+        return self._finding_set_memo("scope_parents", findings, self._merge_scope_parents)
+
+    @staticmethod
+    def _merge_scope_parents(findings: tuple[Finding, ...]) -> dict[str, list[str]]:
         merged: dict[str, list[str]] = {}
+        previous: object = _UNSET
         for finding in findings:
             raw_scope_parents = finding.metadata.get("scope_parents", {})
+            if raw_scope_parents is previous:
+                continue
+            previous = raw_scope_parents
             if not isinstance(raw_scope_parents, dict):
                 continue
             for scope, parents in raw_scope_parents.items():
@@ -2672,12 +2937,7 @@ class Correlator:
                 variant_hashes = (
                     [file_hash]
                     if file_hash is not None
-                    else sorted(
-                        {
-                            finding.evidence.file_hash
-                            for finding in by_file.get(file_url, [])
-                        }
-                    )
+                    else self._file_hashes(by_file.get(file_url, []))
                 )
                 resolved: dict[str, tuple[Finding, list[list[str]]]] = {}
                 for variant_hash in variant_hashes:
@@ -2733,11 +2993,7 @@ class Correlator:
     ) -> list[tuple[Finding, list[str]]]:
         """Resolve directly and transitively reachable cross-module call targets."""
         budget = self._active_traversal()
-        module_findings = [
-            finding
-            for finding in by_file.get(file_url, [])
-            if finding.evidence.file_hash == file_hash
-        ]
+        module_findings = self._asset_member_findings(by_file.get(file_url, []), file_hash)
         if max_depth <= 0:
             if budget is not None and self._collect_import_bindings(module_findings):
                 budget.note_depth_cap(1)
@@ -2843,7 +3099,7 @@ class Correlator:
                     for target_url in target_urls:
                         if budget is not None and budget.exhausted:
                             break
-                        target_assets = self._group_by_asset(by_file[target_url])
+                        target_assets = self._asset_groups(by_file[target_url])
                         for (
                             _target_asset_url,
                             target_hash,
@@ -3038,10 +3294,7 @@ class Correlator:
         if not call_graph:
             return []
 
-        by_scope: dict[str, list[Finding]] = defaultdict(list)
-        for finding in findings:
-            scope = (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-            by_scope[scope].append(finding)
+        by_scope = self._scope_groups(findings)
 
         reachable_scopes = self._collect_transitive_scope_paths(call_graph, entry_scope)
         if not reachable_scopes:
@@ -3093,13 +3346,7 @@ class Correlator:
             for entry_scope in entry_scopes
         }
 
-        for finding in findings:
-            scope = (finding.metadata.get("enclosing_scope") or "global").strip() or "global"
-            exports = {
-                export_name
-                for export_name in finding.metadata.get("exports", [])
-                if isinstance(export_name, str) and export_name
-            }
+        for finding, finding_id, scope, exports in self._scope_export_rows(findings):
             for entry_scope in entry_scopes:
                 if scope == entry_scope:
                     self._store_shortest_target_chain(matches, finding, [])
@@ -3111,9 +3358,9 @@ class Correlator:
                         finding,
                         reachable_chain,
                     )
-                if finding.id in matches:
+                if finding_id in matches:
                     break
-            if finding.id in matches:
+            if finding_id in matches:
                 continue
             if target_symbol in exports and scope == "global":
                 self._store_shortest_target_chain(global_fallback, finding, [])
@@ -3313,10 +3560,7 @@ class Correlator:
         max_depth: int = 5,
     ) -> dict[str, list[list[str]]]:
         """Collect reachable intra-module call-graph scopes from an exported entry scope."""
-        graph_key = tuple(
-            (scope, tuple(sorted(targets)))
-            for scope, targets in sorted(call_graph.items())
-        )
+        graph_key = self._call_graph_content_key(call_graph)
         return self._cache_result(
             ("transitive_scope_paths", graph_key, entry_scope, max_depth),
             lambda: self._collect_transitive_scope_paths_uncached(

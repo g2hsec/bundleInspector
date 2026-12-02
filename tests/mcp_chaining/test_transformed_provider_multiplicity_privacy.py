@@ -54,7 +54,7 @@ def _raw_report() -> Report:
     return report
 
 
-def test_dashboard_and_mcp_views_are_multi_match_and_non_disclosing() -> None:
+def test_dashboard_and_mcp_views_preserve_multiple_original_matches() -> None:
     raw = _raw_report()
     committed = sanitize_report_copy(raw)
     public_page = PublicReportProjector(_KEY).project(raw)
@@ -96,7 +96,6 @@ def test_dashboard_and_mcp_views_are_multi_match_and_non_disclosing() -> None:
         *(context.model_dump_json() for context in contexts),
     ]
     for blob in blobs:
-        for material in (_DECODED, _AWS, _GITHUB, _ENCODED):
-            assert material not in blob
+        assert _ENCODED in blob
         assert "decoded_match_sha256" not in blob
         assert "decoded_value_sha256" not in blob

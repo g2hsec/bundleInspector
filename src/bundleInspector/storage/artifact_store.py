@@ -45,6 +45,10 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _DERIVED_HASH_RE = re.compile(r"[0-9a-f]{16}\Z")
 _JS_ARTIFACT_NAME_RE = re.compile(r"[0-9a-f]{64}\.js\Z")
 _AST_ARTIFACT_NAME_RE = re.compile(r"[0-9a-f]{64}_[0-9a-f]{16}\.json\Z")
+_PARSE_CACHE_ARTIFACT_NAME_RE = re.compile(r"parse-v1-[0-9a-f]{64}\.pcache\Z")
+_AST_NAMESPACE_NAME_RE = re.compile(
+    r"(?:[0-9a-f]{64}_[0-9a-f]{16}\.json|parse-v1-[0-9a-f]{64}\.pcache)\Z"
+)
 _SOURCEMAP_ARTIFACT_NAME_RE = re.compile(r"[0-9a-f]{64}_[0-9a-f]{16}\.map\Z")
 _META_ARTIFACT_NAME_RE = re.compile(r"[0-9a-f]{64}\.json\Z")
 _SEALED_MAGIC = b"BIC1"
@@ -249,10 +253,38 @@ class ExistingArtifactReader:
         self._js_path = js.path
         self._directories = tuple(directories)
         self._key_path = self.base_path / ".artifact-key"
+        key_stat = safe_regular_file_stat(self._key_path)
         key = self._read_bounded_sync(self._key_path, max_bytes=32)
         if len(key) != 32:
             raise ValueError("invalid artifact encryption key")
+        self._key = key
+        self._key_identity = self._key_stat_identity(key_stat)
         self._cipher = AESGCM(key)
+        self.validate_generation()
+
+    @staticmethod
+    def _key_stat_identity(metadata: os.stat_result) -> tuple[int, int, int, int]:
+        return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
+
+    def validate_generation(self) -> None:
+        """Recheck the pinned existing key and directories without provisioning state.
+
+        This detects replacement around a strict read; it is not a cross-process
+        lease. Consumers call it before and after exact reads and before reusing
+        any cached body. The reader never adopts a replacement key generation.
+        """
+        self._validate_directories(self._directories)
+        before = safe_regular_file_stat(self._key_path)
+        key = self._read_bounded_sync(self._key_path, max_bytes=32)
+        after = safe_regular_file_stat(self._key_path)
+        if (
+            self._key_stat_identity(before) != self._key_identity
+            or self._key_stat_identity(after) != self._key_identity
+            or len(key) != 32
+            or not hmac.compare_digest(key, self._key)
+        ):
+            raise ValueError("artifact encryption key generation changed")
+        self._validate_directories(self._directories)
 
     @staticmethod
     def _validate_directories(directories: tuple[_ExistingDirectory, ...]) -> None:
@@ -435,7 +467,7 @@ class ArtifactStore:
     ) -> tuple[tuple[Path, re.Pattern[str]], ...]:
         return (
             (self._js_path, _JS_ARTIFACT_NAME_RE),
-            (self._ast_path, _AST_ARTIFACT_NAME_RE),
+            (self._ast_path, _AST_NAMESPACE_NAME_RE),
             (self._sourcemap_path, _SOURCEMAP_ARTIFACT_NAME_RE),
             (self._meta_path, _META_ARTIFACT_NAME_RE),
         )
@@ -453,20 +485,28 @@ class ArtifactStore:
                 ):
                     raise ArtifactPathAliasError(path)
 
-    def _validate_target_alias(self, target: Path) -> None:
+    def _validate_target_alias(
+        self, target: Path, *, max_directory_entries: int | None = None,
+    ) -> None:
         for directory, canonical_name in self._artifact_name_kinds():
             if target.parent != directory:
                 continue
             if not canonical_name.fullmatch(target.name):
                 raise ValueError(f"noncanonical internal artifact path: {target.name}")
             target_name = target.name.casefold()
-            for path in directory.iterdir():
+            for index, path in enumerate(directory.iterdir()):
+                if max_directory_entries is not None and index >= max_directory_entries:
+                    raise ValueError("artifact directory enumeration exceeds limit")
                 if path.name != target.name and path.name.casefold() == target_name:
                     raise ArtifactPathAliasError(path)
             return
         raise ValueError("artifact target is outside the configured cache directories")
 
     def _validate_plaintext_cache_before_key_creation(self) -> None:
+        # Parse results have no legacy plaintext form. Never create a new generation
+        # beside any protected-cache candidate whose provenance cannot be checked.
+        if any(path.suffix.casefold() == ".pcache" for path in self._ast_path.iterdir()):
+            raise ArtifactKeyUnavailableError()
         for directory, suffixes, validator, plaintext_limit in self._cache_kinds():
             for path in self._cache_candidates(directory, suffixes):
                 try:
@@ -672,21 +712,19 @@ class ArtifactStore:
             expected_size=expected_size,
         )
 
-    async def get_js_exact(self, content_hash: str, expected_size: int) -> bytes | None:
-        """Read one sealed JS entry under its exact authenticated plaintext-size bound."""
+    def get_js_exact_sync(self, content_hash: str, expected_size: int) -> bytes | None:
+        """Read one exact sealed JS entry from an existing background operation."""
         if not _valid_exact_js_request(content_hash, expected_size):
             return None
         file_path = self._js_path / f"{content_hash}.js"
         try:
-            return await asyncio.to_thread(
-                partial(
-                    self._read_js_exact_sync,
-                    file_path,
-                    expected_size=expected_size,
-                )
-            )
+            return self._read_js_exact_sync(file_path, expected_size=expected_size)
         except FileNotFoundError:
             return None
+
+    async def get_js_exact(self, content_hash: str, expected_size: int) -> bytes | None:
+        """Read one sealed JS entry under its exact authenticated plaintext-size bound."""
+        return await asyncio.to_thread(self.get_js_exact_sync, content_hash, expected_size)
 
     async def get_js(self, content_hash: str) -> bytes | None:
         """Get JS content by hash."""
@@ -807,6 +845,34 @@ class ArtifactStore:
         content = self._open(file_path, payload)
         _validate_sourcemap_payload(file_path, content)
         return content
+
+    def _read_sourcemap_exact_sync(self, file_path: Path, *, expected_size: int) -> bytes:
+        envelope_size = _SEALED_OVERHEAD + expected_size
+        payload = self._read_current_generation(file_path, max_bytes=envelope_size)
+        if len(payload) != envelope_size:
+            raise ValueError("source map cache envelope size mismatch")
+        content = self._open(file_path, payload)
+        if len(content) != expected_size:
+            raise ValueError("source map cache plaintext size mismatch")
+        _validate_sourcemap_payload(file_path, content)
+        return content
+
+    async def get_sourcemap_exact(
+        self, js_hash: str, sm_hash: str, expected_size: int,
+    ) -> bytes | None:
+        """Authenticate a source map without reading beyond its admitted size."""
+        if not (
+            _valid_exact_js_request(js_hash, expected_size)
+            and _safe_derived_hash(sm_hash)
+        ):
+            return None
+        file_path = self._sourcemap_path / f"{js_hash}_{sm_hash}.map"
+        try:
+            return await asyncio.to_thread(
+                partial(self._read_sourcemap_exact_sync, file_path, expected_size=expected_size)
+            )
+        except FileNotFoundError:
+            return None
 
     async def store_asset_meta(self, asset: JSAsset) -> None:
         """Store asset metadata."""

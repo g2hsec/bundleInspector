@@ -1,0 +1,1 @@
+var a,i=n(3402);function c(e,t){return t||(t=e.slice(0)),Object.freeze(Object.defineProperties(e,{raw:{value:Object.freeze(t)}}))}var s=Object(i.gql)(a||(a=c(["\n  query OrphanReport($id: ID!) {\n    report(id: $id) {\n      id\n    }\n  }\n"])));t.ORPHAN=s;

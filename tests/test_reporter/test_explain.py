@@ -43,7 +43,8 @@ class TestExplainFinding:
 
     def test_taint_flow_explains_the_xss_dataflow(self):
         e = explain_finding(_f(Category.SINK, "taint_flow"))
-        assert "sanitized" in e["why"].lower() or "encoded" in e["why"].lower()
+        assert "static analysis" in e["why"].lower()
+        assert "not been verified" in e["why"].lower()
         assert "xss" in e["impact"].lower()
         assert e["fix"]  # non-empty remediation
 
@@ -92,7 +93,7 @@ class TestExplainFinding:
         e = explain_finding(_f(Category.ENDPOINT, "client_route"))
         assert "route" in e["why"].lower() and "server" in e["fix"].lower()
 
-    @pytest.mark.parametrize("value_type", ("client_route", "route_path", "chunk_route", "nextjs_page"))
+    @pytest.mark.parametrize("value_type", ("client_route",))
     def test_route_inventory_uses_client_route_descriptor(self, value_type):
         assert (
             explanation_key(_f(Category.ENDPOINT, value_type))
@@ -101,7 +102,7 @@ class TestExplainFinding:
 
     @pytest.mark.parametrize(
         "value_type",
-        ("client_route", "route_path", "chunk_route", "nextjs_page"),
+        ("client_route",),
     )
     def test_route_inventory_explanation_denies_server_and_reachability_claims(
         self,
@@ -123,6 +124,17 @@ class TestExplainFinding:
         assert "not a server api" in encoded
         assert "reachability" in encoded
         assert "not assessed" in encoded
+
+    def test_page_filename_is_a_module_reference_not_a_route_definition(self):
+        finding = _f(Category.ENDPOINT, "nextjs_page")
+        assert explanation_key(finding) == "finding.explanation.module_reference"
+        assert "does not define a client route" in explain_finding(finding)["impact"]
+
+    @pytest.mark.parametrize("value_type", ("route_path", "chunk_route"))
+    def test_path_patterns_keep_location_clue_explanations(self, value_type):
+        finding = _f(Category.ENDPOINT, value_type)
+        assert explanation_key(finding) == "finding.explanation.api_path"
+        assert "location clue" in explain_finding(finding)["impact"].lower()
 
     def test_unknown_value_type_falls_back_to_category(self):
         # a value_type with no specific entry still gets a sensible sink-level explanation

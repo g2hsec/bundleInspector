@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import struct
+import warnings
 
 import pytest
 
@@ -120,23 +121,25 @@ def test_public_provider_values_are_config_not_secrets() -> None:
     assert "marker alone is not a secret" in service_marker.description
 
 
-def test_genuine_secrets_remain_secret_and_masked() -> None:
+def test_genuine_secrets_remain_secret_with_original_values() -> None:
     findings = _analyze(
         'const stripeSecret = "sk_live_1234567890abcdefghijklmn";\n'
         'const privateKey = "-----BEGIN PRIVATE KEY-----";'
     )
 
-    secret_types = {
-        finding.value_type
-        for finding in findings
-        if finding.category == Category.SECRET
-    }
+    secrets = [finding for finding in findings if finding.category == Category.SECRET]
+    secret_types = {finding.value_type for finding in secrets}
     assert {"stripe_secret_key", "private_key"} <= secret_types
-    assert all(
-        finding.masked_value
-        for finding in findings
-        if finding.category == Category.SECRET
-    )
+    assert {
+        (finding.value_type, finding.extracted_value)
+        for finding in secrets
+        if finding.value_type in {"stripe_secret_key", "private_key"}
+    } == {
+        ("stripe_secret_key", "sk_live_1234567890abcdefghijklmn"),
+        ("private_key", "-----BEGIN PRIVATE KEY-----"),
+    }
+    # masked_value is only a legacy alias of the original value; no masked form exists.
+    assert all(finding.masked_value in (None, finding.extracted_value) for finding in secrets)
 
 
 def test_service_account_marker_requires_an_ast_object_property() -> None:
@@ -763,7 +766,7 @@ def test_provider_candidate_cap_is_bounded_and_explicitly_incomplete() -> None:
     ]
 
 
-def test_nonhex_twilio_account_sid_is_secret_classified_and_masked() -> None:
+def test_nonhex_twilio_account_sid_is_secret_classified_with_original_value() -> None:
     findings = _analyze(
         f'const secret = "{TWILIO_NONHEX_ACCOUNT_SID}";'
     )
@@ -775,30 +778,42 @@ def test_nonhex_twilio_account_sid_is_secret_classified_and_masked() -> None:
     assert {finding.extracted_value for finding in secret_findings} == {
         TWILIO_NONHEX_ACCOUNT_SID
     }
-    assert all(finding.masked_value for finding in secret_findings)
+    # masked_value is only a legacy alias of the original value; no masked form exists.
     assert all(
-        TWILIO_NONHEX_ACCOUNT_SID not in (finding.masked_value or "")
+        finding.masked_value in (None, finding.extracted_value)
         for finding in secret_findings
     )
 
 
 @pytest.mark.parametrize(
-    "reporter",
+    "reporter_type",
     [
-        pytest.param(JSONReporter(mask_secrets=True), id="json"),
-        pytest.param(DashboardReporter(mask_secrets=True), id="dashboard"),
-        pytest.param(SARIFReporter(mask_secrets=True), id="sarif"),
+        pytest.param(JSONReporter, id="json"),
+        pytest.param(DashboardReporter, id="dashboard"),
+        pytest.param(SARIFReporter, id="sarif"),
     ],
 )
-def test_nonhex_twilio_account_sid_never_leaks_from_masked_reports(
-    reporter: JSONReporter | DashboardReporter | SARIFReporter,
+def test_nonhex_twilio_account_sid_is_reported_unchanged_with_legacy_mask_option(
+    reporter_type: type[JSONReporter | DashboardReporter | SARIFReporter],
 ) -> None:
     findings = _analyze(
         f'const secret = "{TWILIO_NONHEX_ACCOUNT_SID}";'
     )
-    rendered = reporter.generate(Report(findings=findings))
+    report = Report(findings=findings)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        reporter = reporter_type(mask_secrets=True)
+    rendered = reporter.generate(report)
 
-    assert TWILIO_NONHEX_ACCOUNT_SID not in rendered
+    assert reporter.mask_secrets is False
+    assert rendered == reporter_type(mask_secrets=False).generate(report)
+    assert TWILIO_NONHEX_ACCOUNT_SID in rendered
+    # The ignored option is reported (OUT-01 text), never silently dropped.
+    from bundleInspector.core.report_finalizer import legacy_masking_warning
+
+    assert [
+        str(item.message) for item in caught if str(item.message).startswith("Legacy masking")
+    ] == [legacy_masking_warning((f"{reporter_type.__name__}(mask_secrets=True)",))]
 
 
 def test_firebase_storage_subtype_projects_to_dashboard_bucket_inventory() -> None:

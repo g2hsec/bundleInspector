@@ -305,7 +305,6 @@ document.body[atob("{_ENCODED_INNER_HTML}")]=location.hash;
                 ("innerHTML=", 3),
                 ("innerHTML=", 5),
                 ("innerHTML=", 6),
-                ("innerHTML=", 7),
             },
         ),
         (
@@ -345,6 +344,15 @@ def test_dom_sink_degraded_tiers_keep_only_direct_syntax_and_never_atob_facts(
     )
 
     assert _sink_rows(ir, context) == expected_rows
+
+    captured = 'const read=atob;' + _DIRECT_AND_DECODED_SINK_SOURCE.replace('atob(', 'read(')
+    ir, context = _inputs(
+        captured,
+        context_hash="different-hash" if tier == "hash_mismatch" else _FILE_HASH,
+        raw_partial=tier == "raw_partial",
+        ir_partial=tier == "ir_partial",
+    )
+    assert _sink_rows(ir, context) == expected_rows | ({("innerHTML=", 7)} if tier == "full" else set())
 
 
 @pytest.mark.parametrize("tier", ("full", "hash_mismatch"))
@@ -546,7 +554,15 @@ def test_possible_eval_global_effects_never_produce_confirmed_flow(
     source = f"eval({eval_source!r});{trailing_source}"
     ir, context = _inputs(source)
 
-    assert _taint_results(ir, context) == []
+    # A possible eval write is in-file ambiguity: never CONFIRMED, but the flow stays visible as
+    # PROBABLE with the eval assumption (TNT-05).
+    flows = _taint_results(ir, context)
+    assert flows
+    assert all(flow.metadata["confirmed"] is False for flow in flows)
+    assert all(
+        flow.metadata["provenance_assumptions"] == ["eval_preserves_bindings"]
+        for flow in flows
+    )
 
 
 def test_eval_throw_stops_following_flow_and_caught_throw_resumes() -> None:
@@ -562,19 +578,27 @@ def test_eval_throw_stops_following_flow_and_caught_throw_resumes() -> None:
 
 
 @pytest.mark.parametrize(
-    "eval_source",
+    ("eval_source", "expected_assumptions"),
     (
-        "if(flag)throw 0",
-        "unknown()",
+        ("if(flag)throw 0", None),
+        ("unknown()", ["eval_preserves_bindings"]),
     ),
 )
 def test_mixed_or_unknown_eval_completion_abstains_from_confirmed_flow(
     eval_source: str,
+    expected_assumptions: list[str] | None,
 ) -> None:
     source = f"eval({eval_source!r});el.innerHTML=location.hash;"
     ir, context = _inputs(source)
 
-    assert _taint_results(ir, context) == []
+    # Abstain from CONFIRMED, never erase (TNT-05): the sink after an eval whose completion is
+    # mixed is reachable only on the normal path, and unknown eval effects are an explicit
+    # assumption -- both surface as PROBABLE.
+    flows = _taint_results(ir, context)
+    assert len(flows) == 1
+    assert flows[0].metadata["confirmed"] is False
+    assert flows[0].metadata["evidence"] == "probable"
+    assert flows[0].metadata.get("provenance_assumptions") == expected_assumptions
 
 
 def test_nonterminating_eval_makes_following_sink_unreachable() -> None:
@@ -604,13 +628,18 @@ def test_eval_incomplete_reasons_are_canonical_and_raw_free(
         source = """eval("location={hash:'private'}");el.innerHTML=location.hash;"""
     ir, context = _inputs(source)
 
-    assert _taint_results(ir, context) == []
+    # The flow behind the unanalyzable eval is surfaced as PROBABLE with the eval assumption
+    # (TNT-05); the incompleteness event stays and marks the coverage as preserved (CMP-01).
+    flows = _taint_results(ir, context)
+    assert [flow.metadata["confirmed"] for flow in flows] == [False]
+    assert flows[0].metadata["provenance_assumptions"] == ["eval_preserves_bindings"]
     events = [
         event
         for event in context.metadata.get("analysis_incomplete", [])
         if isinstance(event, dict) and event.get("component") == "taint_detector"
     ]
     assert [event.get("reason") for event in events] == [expected_reason]
+    assert [event.get("coverage_preserved") for event in events] == [True]
     serialized = json.dumps(events, allow_nan=False, sort_keys=True)
     assert protected not in serialized
     assert "direct_eval_" not in serialized

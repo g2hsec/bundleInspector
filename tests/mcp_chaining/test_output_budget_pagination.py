@@ -129,6 +129,10 @@ def _wire_summary(index: int, *, title: str) -> FindingSummary:
         severity="high",
         confidence="high",
         title=title,
+        meaning={
+            "kind": "unclassified", "basis": "unknown", "execution": "unverified",
+            "security_impact": "not_assessed", "limitations": ["semantic_classification_unavailable"],
+        },
         tags_total=0,
         tags_truncated=False,
         risk_tier="P1",

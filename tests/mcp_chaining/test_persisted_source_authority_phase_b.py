@@ -41,7 +41,6 @@ from bundleInspector.mcp_server.privileged.source_slice import (
 )
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
-from bundleInspector.reporter.redaction import REDACTED
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage import artifact_store as artifact_store_module
@@ -57,11 +56,8 @@ from bundleInspector.storage.models import (
     Report,
     RiskTier,
     Severity,
-    SourceRedactionAuthorityV2,
 )
-from bundleInspector.storage.source_redaction_authority import (
-    build_source_redaction_authority,
-)
+from tests.fixtures.legacy_source_authority import legacy_authority
 
 _PROJECTOR_KEY = b"P" * 32
 _ANCHOR_KEY = b"A" * 32
@@ -385,8 +381,8 @@ async def _persist_secret_report(
     if authority_state == "invalid":
         reloaded = await finding_store.get_report(_REPORT_ID)
         assert reloaded is not None
-        assert reloaded.source_redaction_authority is not None
-        reloaded.source_redaction_authority = reloaded.source_redaction_authority.model_copy(
+        assert reloaded.source_redaction_authority is None
+        reloaded.source_redaction_authority = legacy_authority("v1").model_copy(
             update={"authentication": "0" * 64}
         )
         await finding_store.store_report(reloaded)
@@ -397,7 +393,7 @@ async def _persist_secret_report(
         report_id=_REPORT_ID,
     )
     assert persisted is not None
-    assert _OPAQUE_SECRET not in persisted.model_dump_json()
+    assert _OPAQUE_SECRET in persisted.model_dump_json()
     return repository, finding_store, persisted, content
 
 
@@ -425,7 +421,7 @@ async def _context_anchor(
 
 
 @pytest.mark.parametrize("authority_state", ["missing", "invalid"])
-async def test_persisted_masked_secret_without_valid_authority_suppresses_anchor(
+async def test_persisted_original_needs_no_masking_authority_for_source_anchor(
     tmp_path: Path,
     authority_state: str,
 ) -> None:
@@ -443,16 +439,16 @@ async def test_persisted_masked_secret_without_valid_authority_suppresses_anchor
 
     _analysis_id, _finding_id, link = await _context_anchor(service, projector)
 
-    assert link.state is AvailabilityState.UNAVAILABLE
-    assert link.anchor is None
+    assert link.state is AvailabilityState.AVAILABLE
+    assert link.anchor is not None
     assert _ledger_state(engine) == before
 
 
-async def test_persisted_valid_authority_recovers_opaque_secret_for_slice_redaction(
+async def test_persisted_original_source_survives_restart_and_slice_delivery(
     tmp_path: Path,
 ) -> None:
     repository, _finding_store, persisted, _content = await _persist_secret_report(tmp_path)
-    assert persisted.source_redaction_authority is not None
+    assert persisted.source_redaction_authority is None
     gateway = JobArtifactGateway(cache_dir=tmp_path, raw_keys=(_RAW_KEY,))
     service, projector, _engine = _service(
         loader=_ExactReportLoader(repository),
@@ -480,8 +476,8 @@ async def test_persisted_valid_authority_recovers_opaque_secret_for_slice_redact
         item_id=plan.items[0].item_id,
     )
 
-    assert _OPAQUE_SECRET not in source_slice.text
-    assert source_slice.redacted is True
+    assert _OPAQUE_SECRET in source_slice.text
+    assert source_slice.redacted is False
 
 
 async def test_transformed_endpoint_interval_survives_restart_and_real_mcp_slice(
@@ -490,10 +486,12 @@ async def test_transformed_endpoint_interval_survives_restart_and_real_mcp_slice
     decoded_endpoint = "/api/admin-export"
     encoded_endpoint = base64.b64encode(decoded_endpoint.encode("ascii")).decode("ascii")
     target_line = (
-        "async function run(v){await Promise.resolve();fetch(atob(v))}"
+        "const nativeAtob=atob;"
+        "async function run(v){await Promise.resolve();fetch(nativeAtob(v))}"
         f'run("{encoded_endpoint}");fetch("/after")'
     )
-    source_text = f"{target_line}\n/*{'x' * 1_200}*/"
+    # Keep the requested line within the existing fractional disclosure budget.
+    source_text = f"{target_line}\n/*{'x' * (10 * len(target_line))}*/"
     content = source_text.encode("utf-8")
 
     repository = JobRepository(tmp_path)
@@ -529,7 +527,7 @@ async def test_transformed_endpoint_interval_survives_restart_and_real_mcp_slice
     interval = transformed_endpoint.source_protection_intervals[0]
     assert interval.file_hash == content_hash
     assert source_text[interval.codepoint_start : interval.codepoint_end] == encoded_endpoint
-    assert encoded_endpoint not in transformed_endpoint.evidence.snippet
+    assert encoded_endpoint in transformed_endpoint.evidence.snippet
     assert "source_protection_intervals" not in transformed_endpoint.model_dump(mode="json")
 
     report = Report(
@@ -555,9 +553,7 @@ async def test_transformed_endpoint_interval_survives_restart_and_real_mcp_slice
         report_id=_REPORT_ID,
     )
     assert persisted is not None
-    assert type(persisted.source_redaction_authority) is SourceRedactionAuthorityV2
-    assert persisted.source_redaction_authority.recipes == ()
-    assert persisted.source_redaction_authority.protected_intervals
+    assert persisted.source_redaction_authority is None
     assert all(not finding.source_protection_intervals for finding in persisted.findings)
 
     gateway = JobArtifactGateway(cache_dir=tmp_path, raw_keys=(_RAW_KEY,))
@@ -590,70 +586,14 @@ async def test_transformed_endpoint_interval_survives_restart_and_real_mcp_slice
         item_id=plan.items[0].item_id,
     )
 
-    assert encoded_endpoint not in source_slice.text
+    assert encoded_endpoint in source_slice.text
     assert decoded_endpoint not in source_slice.text
-    assert REDACTED in source_slice.text
-    assert source_slice.redacted is True
+    assert source_slice.text == target_line + "\n"
+    assert source_slice.redacted is False
 
 
-async def test_authority_removal_rejects_surviving_anchor_before_plan_reservation(
-    tmp_path: Path,
-) -> None:
-    repository, finding_store, _persisted, _content = await _persist_secret_report(tmp_path)
-    gateway = JobArtifactGateway(cache_dir=tmp_path, raw_keys=(_RAW_KEY,))
-    service, projector, engine = _service(
-        loader=_ExactReportLoader(repository),
-        gateway=gateway,
-    )
-    analysis_id, _finding_id, link = await _context_anchor(service, projector)
-    assert link.anchor is not None
-    await _remove_persisted_authority(finding_store)
-    before = _ledger_state(engine)
-    error: Exception | None = None
-    try:
-        await service.plan_source_disclosure(
-            analysis_id,
-            candidates=(DisclosureCandidate(slice_anchor_id=link.anchor),),
-            idempotency_key="removed-before-plan",
-        )
-    except Exception as exc:
-        error = exc
-
-    assert _ledger_state(engine) == before
-    assert isinstance(error, PassiveResourceUnavailable)
 
 
-async def test_authority_removal_rejects_existing_plan_before_slice_commit(
-    tmp_path: Path,
-) -> None:
-    repository, finding_store, _persisted, _content = await _persist_secret_report(tmp_path)
-    gateway = JobArtifactGateway(cache_dir=tmp_path, raw_keys=(_RAW_KEY,))
-    service, projector, engine = _service(
-        loader=_ExactReportLoader(repository),
-        gateway=gateway,
-    )
-    analysis_id, _finding_id, link = await _context_anchor(service, projector)
-    assert link.anchor is not None
-    plan = await service.plan_source_disclosure(
-        analysis_id,
-        candidates=(DisclosureCandidate(slice_anchor_id=link.anchor, before=0, after=0),),
-        idempotency_key="removed-before-get",
-    )
-    assert len(plan.items) == 1
-    await _remove_persisted_authority(finding_store)
-    before = _ledger_state(engine)
-    error: Exception | None = None
-    try:
-        await service.get_source_slice(
-            analysis_id,
-            disclosure_plan_id=plan.plan_id,
-            item_id=plan.items[0].item_id,
-        )
-    except Exception as exc:
-        error = exc
-
-    assert _ledger_state(engine) == before
-    assert isinstance(error, PassiveResourceUnavailable)
 
 
 def _same_url_report(
@@ -989,8 +929,8 @@ def _raw_authority_report() -> Report:
 
 def test_analysis_revision_changes_with_validated_authority_authentication() -> None:
     raw = _raw_authority_report()
-    first_authority = build_source_redaction_authority(raw, b"1" * 32)
-    second_authority = build_source_redaction_authority(raw, b"2" * 32)
+    first_authority = legacy_authority("v1")
+    second_authority = first_authority.model_copy(update={"authentication": "2" * 64})
     assert first_authority is not None
     assert second_authority is not None
     unavailable = raw.model_copy(deep=True)
@@ -1016,7 +956,7 @@ def test_analysis_revision_uses_only_fixed_authority_projection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     raw = _raw_authority_report()
-    authority = build_source_redaction_authority(raw, b"3" * 32)
+    authority = legacy_authority("v1")
     assert authority is not None
     available = raw.model_copy(deep=True)
     available.source_redaction_authority = authority

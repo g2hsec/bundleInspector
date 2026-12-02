@@ -1789,6 +1789,41 @@ async def test_recoverable_cap_counts_replace_across_three_encrypted_resumes(
     assert third.completeness.issues == []
 
 
+@pytest.mark.parametrize("change", ["version", "count", "duplicate", "extra_field"])
+async def test_terminal_cap_identity_requires_matching_public_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    _patch_collectors(monkeypatch, _PermanentUnionCollector)
+    seed = "https://example.com"
+    config = _config(tmp_path, "terminal-cap-binding")
+    first = await Orchestrator(config).run([seed])
+    store = FindingStore(config.cache_dir / config.job_id)
+    checkpoint = await store.get_checkpoint()
+    assert checkpoint is not None and checkpoint.terminal_analysis_snapshot is not None
+    payload = checkpoint.stage_state[orchestrator_module._CAP_ISSUES_CHECKPOINT_KEY]
+    private_code = _cap_code("permanent_union_cap")
+    assert payload["issues"][0]["code"] == private_code
+    assert private_code not in first.model_dump_json()
+    assert checkpoint.completeness.issues[0].code == _EXTERNAL_CAP_REPORT_CODE
+    if change == "version":
+        payload["version"] = 2
+    elif change == "count":
+        payload["issues"][0]["affected_count"] = 1
+        payload["issues"][0]["details"]["dropped"] = 1
+    elif change == "duplicate":
+        payload["issues"].append(dict(payload["issues"][0]))
+    else:
+        payload["issues"][0]["extra"] = "untrusted"
+    await store.store_checkpoint(checkpoint)
+    restored_owner = Orchestrator(_config(tmp_path, "terminal-cap-binding"))
+    assert await restored_owner._load_checkpoint([seed]) is not None
+    assert all(issue.code != private_code for issue in restored_owner._completeness_issues)
+    assert sorted(
+        (issue.retryable, issue.affected_count)
+        for issue in restored_owner._completeness_issues
+    ) == [(False, 4), (True, 2)]
+
+
 @pytest.mark.asyncio
 async def test_retryable_cap_snapshots_deduplicate_same_loss_unit_before_fan_in(
     tmp_path: Path,

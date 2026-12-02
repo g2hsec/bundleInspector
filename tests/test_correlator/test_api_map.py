@@ -73,7 +73,7 @@ def test_template_and_concrete_id_merge_into_one_route():
             title="t",
             evidence=Evidence(file_url="f", file_hash="h", line=1),
             extracted_value=v,
-            value_type="api_path",
+            value_type="api_endpoint",
             metadata={"method": m},
         )
 

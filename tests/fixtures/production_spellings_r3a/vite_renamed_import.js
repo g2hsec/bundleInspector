@@ -1,0 +1,1 @@
+import{a as h,c as x}from"./index-1b2c3d4e.js";export const listOrders=()=>h.get("/orders"),cancelOrder=i=>h.delete("/orders/"+i),renameOrder=(i,n)=>h.patch(`/orders/${i}`,{name:n}),exportOrders=i=>x({url:"/exports/orders/"+i,method:"post"});

@@ -31,6 +31,11 @@ def language_hint_from_path(value: str) -> LanguageHint | None:
     if len(value) >= 2 and value[1] == ":":
         path = value.split("#", 1)[0].split("?", 1)[0]
     else:
-        path = urlsplit(value).path
+        try:
+            path = urlsplit(value).path
+        except ValueError:
+            # A malformed authority (`webpack://[::1/app.ts`, a source-map `sources` name) makes
+            # urlsplit raise; only the suffix matters here, so read the text as a plain path.
+            path = value.split("#", 1)[0].split("?", 1)[0]
     suffix = PurePosixPath(unquote(path).replace("\\", "/")).suffix.lower()
     return _EXTENSION_HINTS.get(suffix)

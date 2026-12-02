@@ -4202,13 +4202,23 @@ async def test_crawl_handled_exception_flushes_only_unpublished_suffix(
         FakeManifestCollector,
     )
 
-    with pytest.raises(RuntimeError, match="collector failed"):
-        await orchestrator._crawl_url(
-            "https://example.com",
-            on_ref_discovered=_ref_callback,
-        )
+    # FIX-RX2: the static phase is contained like headless - the collector's exception ends only
+    # its phase (a terminal `static_crawl_failed` issue) after the unpublished suffix is flushed.
+    refs = await orchestrator._crawl_url(
+        "https://example.com",
+        on_ref_discovered=_ref_callback,
+    )
 
     assert snapshots == expected_snapshots
+    assert len(refs) == accepted_count
+    failed = [
+        issue
+        for issue in orchestrator._completeness_issues
+        if issue.code == "static_crawl_failed"
+    ]
+    assert [(issue.retryable, issue.details) for issue in failed] == [
+        (False, {"phase": "static", "error_type": "RuntimeError"})
+    ]
 
 
 @pytest.mark.asyncio

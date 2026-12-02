@@ -1,7 +1,7 @@
 """SourceSliceEngine — server-mediated, budget-bounded source disclosure (sub-increment 2e-ii).
 
 Wires the certified :class:`SourceDisclosureLedger` (unique-byte budget, doc 09 MCP-AI-013) to the
-immutable artifact bytes so an AI can read *bounded, credential-redacted* windows of an analyzed asset
+immutable artifact bytes so an AI can read *bounded original* windows of an analyzed asset
 without ever reconstructing it (doc 11 VAL-035/037/038/039). Every trust boundary is enforced here:
 
 * **No caller-chosen offsets.** The AI never names a byte range. It presents a *server-issued, opaque
@@ -289,7 +289,7 @@ class _ByteLineIndex:
 
 
 class SourceSliceEngine:
-    """Issues anchors and serves budget-bounded, redacted source slices for one passive grant."""
+    """Issues anchors and serves budget-bounded original source slices for one passive grant."""
 
     def __init__(
         self,
@@ -1153,7 +1153,7 @@ class SourceSliceEngine:
             raise SourceSliceError("disclosure plan item is unavailable") from exc
         if (start, end) != expected_interval or start >= end or end > len(data):
             raise SourceSliceError("disclosure interval no longer matches the plan")
-        raw_text = data[start:end].decode("utf-8", errors="strict")
+        data[start:end].decode("utf-8", errors="strict")
         redaction = redact_source_slice_bytes_result(
             data,
             start,
@@ -1207,7 +1207,7 @@ class SourceSliceEngine:
             start_line=index.line_at(start),
             end_line=index.line_at(end - 1),
             scoped_digest=scoped_digest,
-            redacted=redacted != raw_text,
+            redacted=False,
             truncated=item_id in plan.truncated_items or redaction.truncated,
             source_map_relation=AvailabilityState.NOT_COLLECTED,
             disclosure_committed_bytes=budget_state.committed_bytes,

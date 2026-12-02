@@ -974,13 +974,11 @@ def test_request_dtos_reject_schema_valid_credential_and_auth_forgery() -> None:
         projection_revision="projection-1",
         scoped_evidence_digest="a" * 64,
     )
-    with pytest.raises(ValidationError):
-        ContractField(
-            name="Authorization",
-            value="Bearer TOP_SECRET_CANARY",
-            credential_slot="authorization",
-            evidence_ref=evidence_ref,
-        )
+    field = ContractField(
+        name="Authorization", value="Bearer TOP_SECRET_CANARY",
+        credential_slot="authorization", evidence_ref=evidence_ref,
+    )
+    assert field.value == "Bearer TOP_SECRET_CANARY"
 
     for forged in (
         {"scheme": "bearer", "location": "header", "field_name": "X-Ordinary"},
@@ -1345,5 +1343,5 @@ async def test_source_results_echo_authoritative_ref_plan_and_item() -> None:
 
 
 def test_breaking_contract_versions_are_explicit() -> None:
-    assert ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-7"
+    assert ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-9"
     assert COLLABORATION_SCHEMA_VERSION == "mcp-ai-collaboration-2"

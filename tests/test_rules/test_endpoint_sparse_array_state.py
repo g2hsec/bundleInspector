@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
+import subprocess
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +16,7 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -28,10 +32,14 @@ class _PublicCase:
     source: str
     expected_endpoints: tuple[tuple[str, str], ...]
     expected_public: tuple[int, int]
+    expected_incomplete: bool = False
+    expected_extra_reasons: tuple[str, ...] = ()
 
 
-def _literal_case(case_id: str, source: str, value: str, confidence: str) -> _PublicCase:
-    return _PublicCase(case_id, source, ((value, confidence),), (0, 0))
+def _literal_case(
+    case_id: str, source: str, value: str, confidence: str, *, expected_incomplete: bool = False,
+) -> _PublicCase:
+    return _PublicCase(case_id, source, ((value, confidence),), (0, 0), expected_incomplete)
 
 
 def _atob_case(case_id: str, source: str, value: str, confidence: str) -> _PublicCase:
@@ -45,6 +53,7 @@ _KEY_CASES = (
         "fetch(a[0]||globalThis.safe);",
         _DYNAMIC,
         "low",
+        expected_incomplete=True,
     ),
     _literal_case(
         "d2-key-empty-write-control",
@@ -57,6 +66,7 @@ _KEY_CASES = (
         'const a=["/api/admin-export"];delete a[globalThis.key];fetch(a[0]||globalThis.safe);',
         _DYNAMIC,
         "low",
+        expected_incomplete=True,
     ),
     _literal_case(
         "d2-key-empty-delete-control",
@@ -64,11 +74,19 @@ _KEY_CASES = (
         _DECODED,
         "high",
     ),
-    _literal_case(
+    _PublicCase(
         "d2-key-unknown-update",
         'const a=["/api/admin-export"];a[globalThis.key]++;fetch(a[0]||globalThis.safe);',
-        _DYNAMIC,
-        "low",
+        ((_DYNAMIC, "low"),),
+        (0, 0),
+        expected_incomplete=True,
+    ),
+    _PublicCase(
+        "d2-key-unknown-update-captured-sink",
+        'const send=fetch;const a=["/api/admin-export"];a[globalThis.key]++;send(a[0]||globalThis.safe);',
+        ((_DYNAMIC, "low"),),
+        (0, 0),
+        expected_incomplete=True,
     ),
     _literal_case(
         "d2-key-empty-update-control",
@@ -82,6 +100,7 @@ _KEY_CASES = (
         "fetch(a[globalThis.key]||globalThis.safe);",
         _DYNAMIC,
         "low",
+        expected_incomplete=True,
     ),
     _literal_case(
         "d2-key-empty-read-control",
@@ -89,12 +108,14 @@ _KEY_CASES = (
         _DECODED,
         "high",
     ),
-    _literal_case(
+    _PublicCase(
         "d2-key-unknown-call",
         'let endpoint="/api/admin-export";function writer(){endpoint=globalThis.safe}'
         'const a=[writer];a[""]=()=>{};try{a[globalThis.key]()}catch{}fetch(endpoint);',
-        _DYNAMIC,
-        "low",
+        ((_DECODED, "medium"), (_DYNAMIC, "low")),
+        (0, 0),
+        expected_incomplete=True,
+        expected_extra_reasons=("exposed_array_state_unresolved",),
     ),
     _literal_case(
         "d2-key-empty-call-control",
@@ -259,8 +280,8 @@ _APPLY_CASES = (
 
 def _getter_array(value: str) -> str:
     return (
-        "let getterFirst=true;let getterExact=false;globalThis.getterReads=0;const a=[];"
-        "Object.defineProperty(a,0,{get(){globalThis.getterReads++;"
+        "let getterFirst=true;let getterExact=false;let getterReads=0;const a=[];"
+        "Object.defineProperty(a,0,{get(){getterReads++;"
         f"getterExact=getterFirst;getterFirst=false;return {value}}}}});"
     )
 
@@ -430,7 +451,7 @@ def _snapshot(
     )
     endpoints = tuple(
         (finding.extracted_value, finding.confidence.value)
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     )
     events = [
@@ -441,16 +462,123 @@ def _snapshot(
     return public_ownership, endpoints, events
 
 
-@pytest.mark.parametrize(
-    "case",
-    [pytest.param(case, id=case.case_id) for case in _PUBLIC_CASES],
-)
-def test_sparse_array_public_semantics(case: _PublicCase) -> None:
-    public_ownership, endpoints, events = _snapshot(case.source)
+# Original sources remain above. These profiles distinguish an ambient getter
+# from the array operation being tested; the saved/lexical variants below keep
+# checking the original array values after transport acquisition is explicit.
+_A = "ambient_property_read_unresolved"
+_M = "member_update_semantics_unresolved"
+_I = "implicit_coercion_unresolved"
+_E = "escaped_callback_graph_unresolved"
+_S = "scalar_write_value_unresolved"
+_X = "exposed_array_state_unresolved"
+_RAW_EMPTY = {
+    "d2-key-unknown-write", "d2-key-empty-write-control", "d2-key-unknown-delete",
+    "d2-key-unknown-update", "d2-key-unknown-call",
+    "d2-accessor-index-getter-only-sloppy", "d2-accessor-ordinary-getter-only-sloppy",
+    "d2-apply-append-control", "d2-apply-shrink-removes-stale-node",
+    "d2-apply-fetch-append-control", "d2-get-array-pattern-control",
+    "d2-get-for-of-control", "d2-get-apply-control", "d2-rest-bounded-control",
+    "d2-convert-accessor-to-data-default-nonwritable",
+    "d2-convert-accessor-to-data-writable-control",
+}
+_SETTER_CASES = {"d2-accessor-index-setter-sloppy", "d2-accessor-ordinary-setter-sloppy"}
+_DISTINCT_NUMBER_CASES = {
+    "d2-number-1e6-exponent-distinct", "d2-number-1e7-decimal-distinct",
+    "d2-number-1e21-plus-required", "d2-number-string-negative-zero-distinct",
+    "d2-number-1e20-exponent-distinct", "d2-number-rounded-binary-distinct",
+}
+_RAW_REASONS = {
+    **dict.fromkeys(("d2-key-unknown-write", "d2-key-unknown-delete", "d2-key-unknown-update"), (_A, _M)),
+    **dict.fromkeys(("d2-key-empty-write-control", "d2-key-empty-call-control", "d2-accessor-index-getter-only-sloppy", "d2-accessor-ordinary-getter-only-sloppy", "d2-rest-bounded-control", "d2-convert-accessor-to-data-default-nonwritable", "d2-convert-accessor-to-data-writable-control"), (_A,)),
+    "d2-key-unknown-update-captured-sink": (_A, _M, _I),
+    "d2-key-unknown-read": (_A, _M, _I),
+    "d2-key-unknown-call": (_A, _M, _E, _S, _X),
+    **dict.fromkeys(_DISTINCT_NUMBER_CASES, (_A, _I)),
+    "d2-apply-append-control": (_A, _E, _X),
+    "d2-apply-shrink-removes-stale-node": (
+        _A, _I, "dynamic_caller_arguments_unresolved", "partial_recovery_graph_budget_exhausted",
+    ),
+    "d2-apply-fetch-append-control": (_A, _X),
+    **dict.fromkeys(("d2-get-array-pattern-control", "d2-get-for-of-control", "d2-get-apply-control"), (_S, _A)),
+}
+_LEXICAL_APPLY_CASES = {"d2-apply-shrink-removes-stale-node", "d2-apply-fetch-append-control"}
 
-    assert public_ownership == case.expected_public
-    assert endpoints == case.expected_endpoints
-    assert events == []
+
+def _captured_source(case: _PublicCase) -> str:
+    if case.case_id in _LEXICAL_APPLY_CASES:
+        return "import {safe} from './inputs.js';" + case.source.replace("globalThis.safe", "safe")
+    return "const earlyFetch=fetch;" + re.sub(r"(?<![\w$.])fetch\b", "earlyFetch", case.source)
+
+
+def _expected_public_case(case: _PublicCase, *, captured: bool):
+    name = case.case_id
+    ownership = (0, 0) if name in _SETTER_CASES else case.expected_public
+    endpoints = case.expected_endpoints
+    reasons = _RAW_REASONS.get(name, ())
+    if name in _SETTER_CASES:
+        endpoints = ((_ENCODED, "high"),)
+        return ownership, endpoints, [{
+            "component": "public_config_detector", "rule_id": "public-config-detector",
+            "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+            "partial_results": True, "limit": 256,
+        }]
+    if not captured and name in _RAW_EMPTY:
+        endpoints = ()
+    if captured:
+        if name == "d2-key-unknown-call":
+            endpoints = ((_DECODED, "high"), (_DYNAMIC, "low"))
+        if name in _LEXICAL_APPLY_CASES:
+            reasons = (_I,)
+        elif name in _RAW_EMPTY and endpoints and endpoints[-1][0] == _DYNAMIC:
+            reasons = (*reasons, _I)
+    events = [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason, "partial_results": True,
+        "limit": 512 if reason == "partial_recovery_graph_budget_exhausted" else 0,
+        "coverage_preserved": True,
+    } for reason in reasons]
+    return ownership, endpoints, events
+
+
+@pytest.mark.parametrize("case", [pytest.param(case, id=case.case_id) for case in _PUBLIC_CASES])
+@pytest.mark.parametrize("captured", [False, True], ids=["original", "captured-transport"])
+def test_sparse_array_public_semantics(case: _PublicCase, captured: bool) -> None:
+    source = _captured_source(case) if captured else case.source
+    assert _snapshot(source) == _expected_public_case(case, captured=captured)
+
+
+def test_sparse_array_original_and_control_runtime_values() -> None:
+    payload = {case.case_id: {
+        "original": case.source,
+        "captured": _captured_source(case).replace("import {safe} from './inputs.js';", "const safe='/api/safe';"),
+    } for case in _PUBLIC_CASES}
+    driver = r"""
+const vm=require('node:vm'),fs=require('node:fs'),out={};
+for(const [name,variants] of Object.entries(JSON.parse(fs.readFileSync(0,'utf8')))){
+ out[name]={};
+ for(const [variant,source] of Object.entries(variants)){
+  out[name][variant]=[];
+  for(const key of ['0','','missing']){
+   const calls=[],sandbox={key,safe:'/api/safe',atob,fetch:v=>calls.push(String(v))};
+   try{vm.runInNewContext(source,sandbox,{timeout:1000})}catch{}
+   out[name][variant].push(calls);
+  }
+ }
+}
+process.stdout.write(JSON.stringify(out));
+"""
+    completed = subprocess.run(
+        ["node", "-e", driver], input=json.dumps(payload), text=True,
+        capture_output=True, check=True, timeout=15,
+    )
+    observed = json.loads(completed.stdout)
+    for case in _PUBLIC_CASES:
+        actual = observed[case.case_id]
+        assert actual["original"] == actual["captured"], case.case_id
+        values = {value for calls in actual["original"] for value in calls}
+        for captured in (False, True):
+            _ownership, endpoints, _events = _expected_public_case(case, captured=captured)
+            assert {value for value, confidence in endpoints if confidence == "high"} <= values, case.case_id
 
 
 @pytest.mark.parametrize(
@@ -531,6 +659,7 @@ def _indexed_event() -> dict[str, Any]:
         "reason": "provenance_budget_exhausted",
         "partial_results": True,
         "limit": _INDEXED_LIMIT,
+        "coverage_preserved": True,
     }
 
 
@@ -627,9 +756,9 @@ def test_integrity_preserves_dropped_index_authority(
 
 
 def test_sparse_array_d2_identity_contract() -> None:
-    assert len(_PUBLIC_CASES) == 47
-    assert len({case.case_id for case in _PUBLIC_CASES}) == 47
-    assert len({hashlib.sha256(case.source.encode()).hexdigest() for case in _PUBLIC_CASES}) == 47
+    assert len(_PUBLIC_CASES) == 48
+    assert len({case.case_id for case in _PUBLIC_CASES}) == 48
+    assert len({hashlib.sha256(case.source.encode()).hexdigest() for case in _PUBLIC_CASES}) == 48
     assert [
         len(_KEY_CASES),
         len(_ACCESSOR_CASES),
@@ -639,4 +768,4 @@ def test_sparse_array_d2_identity_contract() -> None:
         len(_REST_CASES),
         len(_LENGTH_CASES),
         len(_CONVERSION_CASES),
-    ] == [10, 4, 12, 5, 6, 2, 6, 2]
+    ] == [11, 4, 12, 5, 6, 2, 6, 2]

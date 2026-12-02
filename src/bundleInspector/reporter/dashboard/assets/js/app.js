@@ -497,17 +497,66 @@
     section.appendChild(el("h3", "bi-sub", msg("completeness.heading", "Coverage & completeness")));
     var coverage = model.coverage || report.completeness || {};
     var status = coverage.status || model.meta.completeness_status || "unknown";
-    var complete = status === "complete" && coverage.is_complete !== false
-      && !(coverage.issues && coverage.issues.length);
+    // CMP-03: the Python view model classifies every issue as coverage loss or analysis note.
+    // `status` keeps its report contract; the signal decides whether coverage was actually lost.
+    var signal = coverage.signal && (coverage.signal.state === "complete"
+      || coverage.signal.state === "loss") ? coverage.signal : null;
+    var complete = signal ? signal.state === "complete"
+      : status === "complete" && coverage.is_complete !== false
+        && !(coverage.issues && coverage.issues.length);
+    // R3-06: findings the configured minimum confidence removed are not "still reported";
+    // their notes get a banner of their own below.
+    var threshold = coverage.confidence_threshold || null;
+    var thresholdNotes = threshold ? (threshold.issue_count || 0) : 0;
+    var notes = signal ? Math.max(0, (signal.note_issue_count || 0) - thresholdNotes) : 0;
+    var losses = signal ? (signal.loss_issue_count || 0) : 0;
+    var bannerText;
+    if (complete && notes) {
+      bannerText = msg("completeness.complete_with_notes",
+        "Coverage: complete - {count} analysis note(s) recorded; every affected item is still reported.",
+        { count: num(notes) });
+    } else if (complete) {
+      bannerText = msg("completeness.complete",
+        "Complete - full analysis coverage; no coverage-loss issues recorded.");
+    } else if (losses) {
+      bannerText = msg("completeness.coverage_loss",
+        "Coverage loss: {count} issue(s) may have dropped findings (status: {status}). Findings may not be a complete inventory.",
+        { count: num(losses), status: status });
+    } else {
+      bannerText = msg("completeness.incomplete",
+        "Coverage is {status}. Findings may not be a complete inventory.", { status: status });
+    }
     var banner = el("div", "bi-banner " + (complete ? "ok" : "warn"));
     banner.setAttribute("role", complete ? "status" : "alert");
+    banner.setAttribute("data-coverage", complete ? "complete" : "loss");
     banner.appendChild(el("span", "bi-banner-dot"));
-    banner.appendChild(el("span", null, complete
-      ? msg("completeness.complete",
-        "Complete - full analysis coverage; no coverage-loss issues recorded.")
-      : msg("completeness.incomplete",
-        "Coverage is {status}. Findings may not be a complete inventory.", { status: status })));
+    banner.appendChild(el("span", null, bannerText));
     section.appendChild(banner);
+    if (threshold && threshold.filtered_count) {
+      var lanes = threshold.by_lane || {};
+      var laneLabels = {
+        lane_a: msg("completeness.threshold_lane_a", "Lane A (requests)"),
+        lane_b: msg("completeness.threshold_lane_b", "Lane B (request-site candidates)"),
+        lane_c: msg("completeness.threshold_lane_c", "Lane C (literal clues)"),
+        other: msg("completeness.threshold_other", "other findings")
+      };
+      var laneParts = [];
+      ["lane_a", "lane_b", "lane_c", "other"].forEach(function (lane) {
+        if (lanes[lane]) {
+          laneParts.push(laneLabels[lane] + " " + num(lanes[lane]));
+        }
+      });
+      var thresholdBanner = el("div", "bi-banner warn");
+      thresholdBanner.setAttribute("role", "status");
+      thresholdBanner.setAttribute("data-threshold", "filtered");
+      thresholdBanner.appendChild(el("span", "bi-banner-dot"));
+      thresholdBanner.appendChild(el("span", null, msg("completeness.threshold_filtered",
+        "{count} finding(s) below the configured minimum confidence ({threshold}) were not reported: {lanes}.",
+        { count: num(threshold.filtered_count),
+          threshold: (threshold.min_confidence || []).join("/") || "-",
+          lanes: laneParts.join(", ") || "-" })));
+      section.appendChild(thresholdBanner);
+    }
     var correlationQuality = model.correlation_quality || {};
     if (correlationQuality.state === "truncated" || correlationQuality.state === "unavailable") {
       var correlationBanner = el("div", "bi-banner warn");
@@ -522,12 +571,17 @@
       section.appendChild(correlationBanner);
     }
     var issues = coverage.issues || [];
+    var issueClasses = coverage.issue_classes || [];
     if (issues.length) {
       section.appendChild(ui.table([
         msg("table.code", "Code"), msg("table.stage", "Stage"),
-        msg("table.message", "Message"), msg("table.affected", "Affected")], issues.map(function (issue) {
+        msg("table.coverage_class", "Coverage effect"),
+        msg("table.message", "Message"), msg("table.affected", "Affected")], issues.map(function (issue, index) {
         var code = issue.code || "-";
-        return [code, issue.stage || "-", enumMsg("issue.code", code, issue.message || "-"),
+        var kind = issueClasses[index];
+        var effect = kind === "analysis_note" ? msg("coverage.class_note", "Analysis note")
+          : kind === "coverage_loss" ? msg("coverage.class_loss", "Coverage loss") : "-";
+        return [code, issue.stage || "-", effect, enumMsg("issue.code", code, issue.message || "-"),
           num(issue.affected_count || 0)];
       }), "", { label: msg("aria.coverage_issues", "Coverage issues") }));
     }
@@ -659,7 +713,7 @@
     kpis.appendChild(ui.kpi(msg("kpi.review_needed", "Review needed"),
       effectiveCandidateOccurrences, false,
       function () { openFilter({ review_state: ["needs_review"] }); }));
-    kpis.appendChild(ui.kpi(msg("table.confirmed", "Confirmed"),
+    kpis.appendChild(ui.kpi(msg("table.confirmed", "Static flow"),
       confirmedOccurrences, false,
       function () { openFilter({ review_state: ["confirmed_signal"] }); }));
     if (typeof occurrences.unique_public_values === "number") {
@@ -863,13 +917,13 @@
       { label: msg("table.provider", "Provider"), value: function (r) { return r.provider_group.replace(/_/g, " "); } },
       { label: msg("table.type", "Type"), value: function (r) { return r.value_type || "-"; } },
       { label: msg("table.severity", "Severity"), value: function (r) { return r.severity || "-"; } },
-      { label: msg("table.masked_value", "Masked value"), value: function (r) { return r.masked_value || "-"; } },
+      { label: msg("table.masked_value", "Value"), value: function (r) { return r.extracted_value != null ? r.extracted_value : (r.masked_value || "-"); } },
       { label: msg("table.location", "Location"), value: function (r) { return (r.file || "-") + (r.line ? ":" + r.line : ""); } },
     ], msg("empty.no_provider_credentials", "No provider-specific credentials identified.")));
     box.appendChild(recordTable(msg("secrets.generic_contextual", "Generic & contextual"), data.generic || [], [
       { label: msg("table.type", "Type"), value: function (r) { return r.value_type || "-"; } },
       { label: msg("table.severity", "Severity"), value: function (r) { return r.severity || "-"; } },
-      { label: msg("table.masked_value", "Masked value"), value: function (r) { return r.masked_value || "-"; } },
+      { label: msg("table.masked_value", "Value"), value: function (r) { return r.extracted_value != null ? r.extracted_value : (r.masked_value || "-"); } },
       { label: msg("table.location", "Location"), value: function (r) { return (r.file || "-") + (r.line ? ":" + r.line : ""); } },
     ], msg("empty.no_generic_credentials", "No generic or contextual credentials identified.")));
     var entropy = data.entropy || [];
@@ -984,7 +1038,7 @@
       { label: msg("table.type", "Type"), width: "150px", cell: function (i) { return textNode("bi-mono bi-truncate", findingType(findings[i])); },
         sort: function (i) { return findings[i].value_type || ""; } },
       { label: msg("table.finding", "Finding"), width: "minmax(220px, 2fr)", cell: function (i) {
-        return textNode("bi-truncate", findingTitle(findings[i]) || findings[i].masked_value || findings[i].extracted_value);
+        return textNode("bi-truncate", findingTitle(findings[i]) || findings[i].extracted_value || findings[i].masked_value);
       }, sort: function (i) { return (findings[i].title || "").toLowerCase(); } },
       { label: msg("table.location", "Location"), width: "minmax(190px, 1fr)", cell: function (i) {
         var evidence = findings[i].evidence || {};
@@ -1012,7 +1066,7 @@
         if (party === "unknown") { return 2; }
         return 2;
       } },
-      { label: msg("table.confirmed", "Confirmed"), width: "92px", cell: function (i) {
+      { label: msg("table.confirmed", "Static flow"), width: "92px", cell: function (i) {
         return (findings[i].metadata || {}).confirmed ? ui.tag("yes", "bi-ok") : "-";
       }, sort: function (i) { return (findings[i].metadata || {}).confirmed ? 0 : 1; } },
     ];

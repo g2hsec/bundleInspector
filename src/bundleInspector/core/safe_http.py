@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import socket
 import weakref
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
@@ -14,6 +15,8 @@ import httpcore
 import httpx
 
 from bundleInspector.core.security import is_host_blocked, is_ip_blocked, is_url_safe
+from bundleInspector.core.text_decode import usv_text
+from bundleInspector.core.web_encoding import decode_html_document, decode_web_document
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _MAX_RESOLVER_WORKERS = 16
@@ -21,10 +24,101 @@ _MAX_RESOLVED_ADDRESSES = 8
 _RESOLVER_SEMAPHORES: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, asyncio.Semaphore
 ] = weakref.WeakKeyDictionary()
+# The raw `charset` parameter of a Content-Type header, for a response object without httpx's
+# parsed `charset_encoding`. The label is resolved by `core.web_encoding` as a browser resolves it.
+_CHARSET_PARAMETER = re.compile(r"""charset\s*=\s*["']?([^"';,\s]{1,64})""", re.IGNORECASE)
+
+
+def _declared_charset(response: Any) -> str | None:
+    """The raw ``charset`` label of the response's Content-Type, if any."""
+    try:
+        label = getattr(response, "charset_encoding", None)
+    except Exception:
+        label = None
+    if isinstance(label, str):
+        return label
+    headers = getattr(response, "headers", None)
+    content_type = headers.get("content-type") if headers is not None else None
+    if not isinstance(content_type, str):
+        return None
+    match = _CHARSET_PARAMETER.search(content_type)
+    return match.group(1) if match else None
+
+
+def response_text(response: Any) -> str:
+    """Text of a fetched page or manifest body; never raises, always Unicode scalar values.
+
+    The server-declared ``charset`` is resolved as a browser resolves it - through the WHATWG
+    Encoding Standard labels (``core.web_encoding``), never as a Python codec name: a label the
+    standard does not define (``rot13``, ``utf-7``, ``cp037``, ``idna``, ...) is ignored and UTF-8
+    applies, a byte order mark wins, and a defined label decodes with that encoding's decoder.
+    Surrogate code points are converted by ``usv_text``.
+    """
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        text = decode_web_document(bytes(content), _declared_charset(response))
+    else:
+        # A response double without a byte body: only its own text exists.
+        try:
+            text = getattr(response, "text", "")
+        except Exception:
+            text = ""
+    return usv_text(str(text or ""))
+
+
+def response_html_text(response: Any) -> tuple[str, str]:
+    """Text and encoding of a fetched HTML document, as the HTML encoding sniffing algorithm decodes it.
+
+    A byte order mark, then the response's ``charset`` (a WHATWG label), then the prescan of the
+    document's first bytes (``<meta charset>``, ``<meta http-equiv=content-type>``), then UTF-8
+    (``core.web_encoding.decode_html_document``). The encoding is the WHATWG name the document was
+    decoded with: its classic scripts inherit it. Never raises; Unicode scalar values only.
+    """
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)):
+        text, encoding = decode_html_document(bytes(content), _declared_charset(response))
+        return usv_text(text), encoding
+    return response_text(response), "UTF-8"
 
 
 class UnsafeNetworkTarget(httpcore.ConnectError):
     """Raised when a connection target violates the SSRF address policy."""
+
+
+# What building an httpx request raises for a URL it cannot carry: InvalidURL (bad port, IDNA
+# hostname httpx rejects), UnicodeError (the `idna` package's codepoint errors, a surrogate code
+# point in the path), ValueError.
+_UNBUILDABLE_URL_ERRORS = (httpx.InvalidURL, UnicodeError, ValueError)
+
+
+def _request_or_none(
+    url: str, headers: Mapping[str, str] | None = None
+) -> httpx.Request | None:
+    """The GET request for ``url``, or None when no HTTP request can carry it.
+
+    That is when httpx cannot build it, or when its port is outside 0-65535: a browser's URL
+    parser fails on such a port, while httpx accepts it and the attempt only fails after name
+    resolution (or, where the resolver accepts the port, with a raw OverflowError on connect).
+    """
+    try:
+        request = httpx.Request("GET", url, headers=dict(headers) if headers else None)
+    except _UNBUILDABLE_URL_ERRORS:
+        return None
+    port = request.url.port
+    if port is not None and not 0 <= port <= 65535:
+        return None
+    return request
+
+
+def can_form_request(url: str, headers: Mapping[str, str] | None = None) -> bool:
+    """True when an HTTP request can be formed for ``url`` (and ``headers``; see ``_request_or_none``)."""
+    return _request_or_none(url, headers) is not None
+
+
+# What a hostile host or port value raises below the transport instead of an OSError: a resolver
+# that accepts a port beyond 65535 hands it to a socket that rejects it (OverflowError), an
+# unencodable host (UnicodeError, a ValueError), a value of the wrong type (TypeError).
+_CONNECT_VALUE_ERRORS = (ValueError, OverflowError, TypeError)
 
 
 class UnsafeRequestTarget(httpx.RequestError):
@@ -35,7 +129,7 @@ class UnsafeRequestTarget(httpx.RequestError):
         self.reason = reason
         super().__init__(
             f"blocked request target: {reason}",
-            request=httpx.Request("GET", url),
+            request=_request_or_none(url),
         )
 
 
@@ -47,7 +141,7 @@ class ResponseTooLarge(httpx.RequestError):
         self.max_bytes = max_bytes
         super().__init__(
             f"response body exceeds configured limit ({max_bytes} bytes)",
-            request=httpx.Request("GET", url),
+            request=_request_or_none(url),
         )
 
 
@@ -98,12 +192,15 @@ async def get_with_safe_redirects(
     headers_for_url: Callable[[str], Mapping[str, str]] | None = None,
     before_request: Callable[[str], Awaitable[None]] | None = None,
     max_response_bytes: int | None = None,
+    redirect_refusal: Callable[[str], str | None] | None = None,
 ) -> httpx.Response:
     """GET one URL with validated manual redirect hops and per-origin credentials.
 
     URL syntax, blocked hostnames and IP literals are rejected before each request. Hostname DNS is
     deliberately validated by ``PinnedNetworkBackend`` at connect time, where the checked address
     is the address actually dialed; a separate preflight resolution would reintroduce a TOCTOU gap.
+    ``redirect_refusal`` judges every redirect hop (not ``url`` itself) before it is requested: a
+    returned reason refuses the hop with ``UnsafeRequestTarget``.
     """
     current_url = url
     redirect_count = 0
@@ -117,16 +214,36 @@ async def get_with_safe_redirects(
             raise UnsafeRequestTarget(current_url, reason)
         if is_allowed is not None and not is_allowed(current_url):
             raise UnsafeRequestTarget(current_url, "URL is outside configured scope")
+        if redirect_count and redirect_refusal is not None:
+            refusal = redirect_refusal(current_url)
+            if refusal:
+                raise UnsafeRequestTarget(current_url, refusal)
+        if _request_or_none(current_url) is None:
+            # A target-chosen page, link or redirect URL that no HTTP request can carry (e.g. a
+            # punycode label the `idna` package rejects while the request reads its host): a policy
+            # refusal like any other, not an exception that ends the caller's collection.
+            raise UnsafeRequestTarget(current_url, "URL cannot form an HTTP request")
         if before_request is not None:
             await before_request(current_url)
 
         request_headers = dict(headers_for_url(current_url)) if headers_for_url else {}
-        response = await _get_response(
-            client,
-            current_url,
-            request_headers,
-            max_response_bytes=max_response_bytes,
-        )
+        try:
+            response = await _get_response(
+                client,
+                current_url,
+                request_headers,
+                max_response_bytes=max_response_bytes,
+            )
+        except (httpx.InvalidURL, UnicodeError):
+            if _request_or_none(current_url, request_headers) is None:
+                raise  # the request itself (e.g. a configured header value) cannot be formed
+            # The request was formed, so this came from the response: httpx builds the follow-up
+            # request of every redirect response, even with redirects disabled
+            # (`response.next_request`), and decodes its host. A target-chosen Location whose host
+            # it cannot decode (an `xn--` label the `idna` package rejects) raised from inside it.
+            raise UnsafeRequestTarget(
+                current_url, "redirect location cannot form an HTTP request"
+            ) from None
         if response.status_code not in _REDIRECT_STATUS_CODES:
             return response
         location = response.headers.get("location")
@@ -167,13 +284,10 @@ async def _get_response(
             if response.status_code in _REDIRECT_STATUS_CODES:
                 # Redirect bodies are deliberately left unread. A detached response preserves the
                 # status and headers after the streaming context closes.
-                return httpx.Response(
-                    response.status_code,
-                    headers=response.headers,
-                    request=httpx.Request("GET", url),
-                )
+                return _response_from_decoded_body(response.status_code, response.headers, b"", url)
             declared_length = response.headers.get("content-length")
-            if declared_length is not None:
+            content_encoding = response.headers.get("content-encoding", "").strip().lower()
+            if declared_length is not None and content_encoding in {"", "identity"}:
                 with suppress(ValueError):
                     if int(declared_length) > limit:
                         raise ResponseTooLarge(url, limit)
@@ -188,12 +302,7 @@ async def _get_response(
                 close_chunks = getattr(chunks, "aclose", None)
                 if callable(close_chunks):
                     await close_chunks()
-            return httpx.Response(
-                response.status_code,
-                headers=response.headers,
-                content=bytes(body),
-                request=httpx.Request("GET", url),
-            )
+            return _response_from_decoded_body(response.status_code, response.headers, bytes(body), url)
 
     # Small test doubles and compatibility clients may only expose ``get``. The post-read check
     # preserves policy correctness, though production AsyncClient instances always stream above.
@@ -209,13 +318,27 @@ async def _get_response(
     return response
 
 
+def _response_from_decoded_body(
+    status: int, headers: Mapping[str, str], body: bytes, url: str,
+) -> httpx.Response:
+    # aiter_bytes() has already decoded Content-Encoding. Supplying the original
+    # encoding to HTTPX's content constructor would decode those bytes again.
+    # Populate the body first, then restore the wire headers just as a fully read
+    # native HTTPX response retains encoded Content-Length/Content-Encoding.
+    result = httpx.Response(status, content=body, request=httpx.Request("GET", url))
+    result.headers = httpx.Headers(headers)
+    return result
+
+
 def _resolve_validated_addresses(host: str, port: int, allow_private_ips: bool) -> list[str]:
     """Resolve once, reject mixed safe/unsafe answers, and return a deterministic pinned set."""
     if is_host_blocked(host, allow_private_ips):
         raise UnsafeNetworkTarget(f"blocked connection host: {host}")
     try:
         answers = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
-    except socket.gaierror as exc:
+    except (socket.gaierror, UnicodeError) as exc:
+        # UnicodeError: the IDNA encoding of a target-chosen host failed before any query was
+        # sent (a label over 63 characters, an empty label, a surrogate code point): unresolvable.
         raise UnsafeNetworkTarget(f"unable to resolve connection host: {host}") from exc
     addresses = sorted({str(answer[4][0]) for answer in answers})
     if not addresses:
@@ -320,6 +443,10 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
             )
         except TimeoutError as exc:
             raise httpcore.ConnectTimeout(f"connection timed out resolving {host}") from exc
+        except _CONNECT_VALUE_ERRORS as exc:
+            # Raw, it would escape every caller that handles httpx request errors and end the
+            # crawl phase or download; it is an unreachable host like any other.
+            raise httpcore.ConnectError(f"unable to resolve connection host: {host}") from exc
         last_error: BaseException | None = None
         for address in addresses:
             try:
@@ -342,6 +469,8 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         if last_error is not None:
             if isinstance(last_error, TimeoutError):
                 raise httpcore.ConnectTimeout(f"connection timed out for {host}") from last_error
+            if isinstance(last_error, _CONNECT_VALUE_ERRORS):
+                raise httpcore.ConnectError(f"connection to {host} failed") from last_error
             raise last_error
         raise UnsafeNetworkTarget(f"no validated address could be connected: {host}")
 

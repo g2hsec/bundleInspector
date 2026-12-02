@@ -18,6 +18,7 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.routes import RouteDetector
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Finding
+from tests.fixtures.wpa_lane_support import authenticated
 
 _FILE_URL = "route-dependency-fact-cache-transitivity.js"
 _PRIVATE_EVENT_KEYS = {
@@ -61,11 +62,25 @@ def _dynamic_event(
 def _canonical_events(events: tuple[dict[str, object], ...]) -> tuple[str, ...]:
     return tuple(
         json.dumps(event, allow_nan=False, separators=(",", ":"), sort_keys=True)
-        for event in events
+        # Rule order may change component order; preserve each component's
+        # diagnostic sequence and every event, including repeated events.
+        for event in sorted(events, key=lambda event: str(event.get("component", "")))
     )
 
 
 _EXACT_DYNAMIC_EVENT = _canonical_events((_dynamic_event("X", "conditional_scalar_assignment", 2),))
+
+
+def _http_events(*reasons: str) -> tuple[dict[str, object], ...]:
+    return tuple(
+        {
+            "component": "endpoint_detector", "rule_id": "endpoint-detector",
+            "phase": "http_provenance", "reason": reason,
+            "partial_results": True, "limit": 0,
+            "coverage_preserved": True,
+        }
+        for reason in reasons
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,7 +437,7 @@ def _engine_snapshot(
     engine.register_defaults()
     if reverse_rule_order:
         engine.rules.reverse()
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
     return _canonical_findings(findings), _canonical_events(_analysis_events(context))
 
 
@@ -460,6 +475,15 @@ def _assert_match_case(case: _MatchCase) -> None:
     assert forward == reverse
     assert first.generic_masks == ()
     assert first.events == case.expected_events
+    if case.case_id == "P1-accessor-over-assign":
+        assert forward[1] == _canonical_events((
+            *_http_events(
+                "escaped_callback_graph_unresolved",
+                "member_update_semantics_unresolved",
+                "ambient_property_read_unresolved",
+            ),
+            _dynamic_event("X", "conditional_scalar_assignment", 2),
+        ))
 
 
 def _prepare_private(
@@ -712,7 +736,12 @@ def test_proxy_set_trap_intercepts_dynamic_source_and_get_stays_transparent() ->
 
     assert rows == _EXPECTED_PROXY_ROUTE_ROWS
     assert events == ()
-    assert forward == reverse == (_EXPECTED_PROXY_ROUTE_ROWS, ())
+    assert forward == reverse == (
+        _EXPECTED_PROXY_ROUTE_ROWS,
+        _canonical_events(_http_events(
+            "member_update_semantics_unresolved", "ambient_property_read_unresolved",
+        )),
+    )
 
 
 def test_accessor_cache_replays_receiver_effect_without_re_evaluation(

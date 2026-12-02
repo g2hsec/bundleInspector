@@ -1,8 +1,8 @@
 /*
  * BundleInspector dashboard - per-finding drill-down drawer (BI.drawer), IA section G.
  * Content is the tested, Python-produced fragment (snippet_html, why/impact/fix, flow) plus the
- * finding's own (already-masked) fields. snippet_html is injected via innerHTML because it is
- * autoescaped + masked at the Python layer; every other raw value goes through textContent.
+ * finding's own fields. snippet_html is injected via innerHTML because it is
+ * autoescaped at the Python layer; every other raw value goes through textContent.
  */
 (function (BI) {
   "use strict";
@@ -117,7 +117,7 @@
     // badges
     var badges = el("div", "bi-dr-badges");
     if (fragment.confirmed) {
-      badges.appendChild(badge(msg("status.confirmed_signal", "CONFIRMED"), "bi-b-confirmed"));
+      badges.appendChild(badge(msg("status.confirmed_signal", "Static flow"), "bi-b-confirmed"));
     }
     if (fragment.likely_fp) {
       badges.appendChild(badge(msg("status.likely_noise", "LIKELY FP"), "bi-b-fp"));
@@ -134,7 +134,7 @@
       }), "bi-b-vendor"));
     }
     if (fragment.download && fragment.download.primary_risk) {
-      badges.appendChild(badge(msg("drawer.download_badge", "DOWNLOAD: {risk}", {
+      badges.appendChild(badge(msg("drawer.download_badge", "DOWNLOAD REVIEW: {risk}", {
         risk: fragment.download.primary_risk,
       }), "bi-b-download"));
     }
@@ -144,6 +144,23 @@
     var grid = el("div", "bi-dr-grid");
     grid.appendChild(meta(msg("field.category", "Category"), label("category", finding.category)));
     grid.appendChild(meta(msg("field.type", "Type"), finding.value_type));
+    var meaning = fragment.meaning || finding.meaning;
+    if (meaning) {
+      grid.appendChild(meta(msg("field.evidence_kind", "Evidence kind"),
+        label("meaning.kind", meaning.kind)));
+      grid.appendChild(meta(msg("field.execution_evidence", "Execution evidence"),
+        label("meaning.execution", meaning.execution)));
+      grid.appendChild(meta(msg("field.security_impact", "Security impact"),
+        label("meaning.impact", meaning.security_impact)));
+      if (meaning.source_context_roles && meaning.source_context_roles.length) {
+        grid.appendChild(meta(msg("field.source_context", "Declared source context"),
+          meaning.source_context_roles.map(function (role) { return label("meaning.context", role); }).join(", ")));
+      }
+      if (meaning.limitations && meaning.limitations.length) {
+        grid.appendChild(meta(msg("field.evidence_limits", "Evidence limits"),
+          meaning.limitations.map(function (limit) { return label("meaning.limit", limit); }).join("; ")));
+      }
+    }
     grid.appendChild(meta(msg("field.confidence", "Confidence"),
       label("confidence", finding.confidence)));
     grid.appendChild(meta(msg("field.effective_severity", "Effective severity"),
@@ -179,7 +196,7 @@
     bodyWrap.appendChild(grid);
 
     // extracted / masked value
-    var value = finding.masked_value != null ? finding.masked_value : finding.extracted_value;
+    var value = finding.extracted_value != null ? finding.extracted_value : finding.masked_value;
     if (value) {
       var vsec = el("div", "bi-dr-sec");
       vsec.appendChild(el("div", "bi-dr-h", msg("field.value", "Value")));
@@ -255,14 +272,15 @@
       dlsec.appendChild(el("div", "bi-dr-h", msg("drawer.download_surface", "Download surface")));
       if (dl.primary_risk) {
         dlsec.appendChild(el("div", "bi-dr-value bi-danger",
-          msg("drawer.risk_value", "risk: {risk}", { risk: dl.primary_risk })));
+          msg("drawer.risk_value", "review target: {risk}", { risk: dl.primary_risk })));
       }
       if (dl.note) { dlsec.appendChild(el("p", "bi-dr-p", dl.note)); }
       bodyWrap.appendChild(dlsec);
     }
 
     // flow steps
-    if (fragment.flow && fragment.flow.length) {
+    var savedPositions = BI.flow.recordedLocations(finding);
+    if (savedPositions !== null && fragment.flow && fragment.flow.length) {
       var fsec = el("div", "bi-dr-sec");
       fsec.appendChild(el("div", "bi-dr-h",
         msg("drawer.data_flow", "Data flow (source -> sink)")));
@@ -273,7 +291,14 @@
         pill.appendChild(el("span", "bi-flow-kind", step.kind));
         pill.appendChild(el("span", null,
           step.label_key ? msg(step.label_key, step.label) : step.label));
-        if (step.line) { pill.appendChild(el("span", null, " @L" + step.line)); }
+        var position = savedPositions && savedPositions[step.kind];
+        if (position) {
+          var open = el("button", "bi-btn", position.text);
+          open.type = "button";
+          bindAttr(open, "aria-label", msg("aria.open_asset", "Open asset {asset}", { asset: position.asset.url }));
+          open.addEventListener("click", function () { D.openAsset(position.asset); });
+          pill.appendChild(open);
+        } else if (step.line) { pill.appendChild(el("span", null, " @L" + step.line)); }
         flow.appendChild(pill);
       });
       fsec.appendChild(flow);
@@ -306,7 +331,7 @@
       bodyWrap.appendChild(osec);
     }
 
-    // highlighted snippet (Python-produced, autoescaped + masked)
+    // highlighted snippet (Python-produced and autoescaped)
     if (fragment.snippet_html) {
       var ssec = el("div", "bi-dr-sec");
       ssec.appendChild(el("div", "bi-dr-h", msg("drawer.snippet", "Snippet")));

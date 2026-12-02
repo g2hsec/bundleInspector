@@ -64,6 +64,29 @@ class AnalysisContext:
         Returns:
             (snippet, (start_line, end_line))
         """
+        lines = self._snippet_lines()
+        start = max(0, line - context_lines - 1)
+        end = min(len(lines), line + context_lines)
+        return self._capped_snippet(lines[start:end]), (start + 1, end)
+
+    def get_snippet_window(self, start_line: int, end_line: int) -> str:
+        """The capped snippet text of lines ``start_line..end_line`` (1-indexed, inclusive)."""
+        lines = self._snippet_lines()
+        return self._capped_snippet(lines[max(0, start_line - 1):max(0, end_line)])
+
+    @staticmethod
+    def _capped_snippet(lines: list[str]) -> str:
+        # Cap per-line length: a minified single-line bundle is ONE multi-MB "line", so an
+        # uncapped snippet is the entire file -- copied into EVERY finding's evidence, that is
+        # O(findings x file-size) memory that OOMs the scan (thousands of findings x MBs).
+        _MAX_SNIPPET_LINE = 500
+        snippet_lines = [
+            ln if len(ln) <= _MAX_SNIPPET_LINE else ln[:_MAX_SNIPPET_LINE] + "..."
+            for ln in lines
+        ]
+        return "\n".join(snippet_lines)
+
+    def _snippet_lines(self) -> list[str]:
         # Cache the line split on the context: get_snippet runs once per finding with the same
         # source_content, so splitting per call is O(findings x file-size) -> quadratic on a
         # single-line minified bundle (thousands of findings each re-splitting the whole file).
@@ -71,22 +94,8 @@ class AnalysisContext:
         if cache is None or cache[0] is not self.source_content:
             cache = (self.source_content, self.source_content.split("\n"))
             self.__dict__["_snippet_lines_cache"] = cache
-        lines = cache[1]
-
-        start = max(0, line - context_lines - 1)
-        end = min(len(lines), line + context_lines)
-
-        # Cap per-line length: a minified single-line bundle is ONE multi-MB "line", so an
-        # uncapped snippet is the entire file -- copied into EVERY finding's evidence, that is
-        # O(findings x file-size) memory that OOMs the scan (thousands of findings x MBs).
-        _MAX_SNIPPET_LINE = 500
-        snippet_lines = [
-            ln if len(ln) <= _MAX_SNIPPET_LINE else ln[:_MAX_SNIPPET_LINE] + "..."
-            for ln in lines[start:end]
-        ]
-        snippet = "\n".join(snippet_lines)
-
-        return snippet, (start + 1, end)
+        lines: list[str] = cache[1]
+        return lines
 
 
 @dataclass

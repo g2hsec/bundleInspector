@@ -11,10 +11,14 @@ import base64
 import hashlib
 import ipaddress
 import logging
+import re
 import sys
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from copy import deepcopy
 from heapq import heappush, heapreplace
 from inspect import isawaitable
+from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlunsplit
 
@@ -28,6 +32,7 @@ from bundleInspector.core.completeness_limits import (
     MAX_HEADLESS_RUNTIME_WEBSOCKET_OBSERVATIONS,
 )
 from bundleInspector.core.dedup import DedupCache
+from bundleInspector.core.performance_metrics import observed_span
 from bundleInspector.core.rate_limiter import RateLimiter
 from bundleInspector.core.runtime_observation import (
     HTTP_REQUEST_EVIDENCE,
@@ -41,9 +46,19 @@ from bundleInspector.core.runtime_observation import (
     runtime_evidence_order_key,
 )
 from bundleInspector.core.safe_http import normalized_origin
-from bundleInspector.core.safe_socks import ValidatingSocksProxy
-from bundleInspector.core.security import is_url_safe
+from bundleInspector.core.safe_socks import SOCKS_PROXY_HOST, ValidatingSocksProxy
+from bundleInspector.core.security import (
+    is_session_ending_label,
+    is_session_ending_target,
+    is_url_safe,
+)
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
+from bundleInspector.parser.bundle_runtime import (
+    RouteScan,
+    expand_route_pattern,
+    extract_route_paths,
+    is_parameterized_route,
+)
 from bundleInspector.storage.models import (
     AssetProvenance,
     JSReference,
@@ -52,6 +67,259 @@ from bundleInspector.storage.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# One page contributes at most this many route candidates (its links first, then the client
+# routes its bundles declare); `max_route_exploration` bounds the actions actually taken.
+_MAX_ROUTE_CANDIDATES = 50
+# Route patterns, and the scripts declaring them, remembered for one collector's lifetime.
+_MAX_SCRIPT_ROUTE_PATTERNS = 500
+_MAX_ROUTE_SCRIPTS = 256
+# Smaller bodies are scanned for routes inline; larger ones in a worker thread so that a
+# multi-megabyte bundle does not stall request interception.
+_ROUTE_SCAN_INLINE_BYTES = 128 * 1024
+_MAX_UNSETTLED_SCRIPTS = 4096
+_ROUTE_REACTION_DELAY = 0.5
+_ROUTE_SETTLE_TIMEOUT = 5.0
+_ROUTE_SETTLE_POLL = 0.1
+# What an interactive element would navigate to or announce (see `_interactive_click_ends_session`;
+# the session-ending policy itself is `core.security.is_session_ending_target` / `_label`).
+_INTERACTIVE_TARGET_SCRIPT = """
+    (element) => {
+        const link = element.closest ? element.closest('a[href], area[href]') : null;
+        const href = link ? String(link.href || '') : '';
+        const action = element.form ? String(element.formAction || element.form.action || '') : '';
+        const label = [
+            element.getAttribute && element.getAttribute('aria-label'),
+            element.getAttribute && element.getAttribute('title'),
+            element.id, element.getAttribute && element.getAttribute('name'),
+            typeof element.value === 'string' ? element.value : '',
+            element.textContent,
+        ].filter(Boolean).join(' ').slice(0, 512);
+        return {href, action, label};
+    }
+"""
+_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+# Redirect chains whose hop count one page's navigation-hop guard remembers at a time.
+_MAX_GUARDED_NAVIGATIONS = 256
+_SCRIPT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_SCRIPT_CACHE_MARKER_HEADER = "x-bundleinspector-replay"
+_UNREPLAYABLE_RESPONSE_HEADERS = frozenset({
+    "connection",
+    "content-encoding",
+    "content-length",
+    "keep-alive",
+    "proxy-authenticate",
+    "set-cookie",
+    "set-cookie2",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+})
+_CONDITIONAL_REQUEST_HEADERS = frozenset({
+    "if-match",
+    "if-modified-since",
+    "if-none-match",
+    "if-range",
+    "if-unmodified-since",
+    "range",
+})
+_REPLAYABLE_VARY_TOKENS = frozenset({"accept-encoding", "origin"})
+_PAGE_LINKS_SCRIPT = """
+    () => {
+        const links = [];
+        document.querySelectorAll('a[href]').forEach(a => {
+            const href = a.href;
+            if (href && !href.startsWith('javascript:') &&
+                !href.startsWith('mailto:') &&
+                !href.startsWith('#')) {
+                links.push(href);
+            }
+        });
+        const unique = [...new Set(links)];
+        return {links: unique.slice(0, 50), discovered: unique.length};
+    }
+"""
+_DOCUMENT_BASE_SCRIPT = """
+    () => {
+        const base = document.querySelector('base[href]');
+        return base ? base.href : '';
+    }
+"""
+# Cheap fingerprint of what the page shows; it changes when a router renders another view.
+_DOM_SIGNATURE = (
+    "[document.getElementsByTagName('*').length,"
+    " document.body ? document.body.textContent.length : 0,"
+    " document.title].join('|')"
+)
+_DOM_SIGNATURE_SCRIPT = "() => " + _DOM_SIGNATURE
+# In-app navigation without a link element. A framework router is used where the application
+# exposes one; otherwise a History API entry plus `popstate` is what client routers listen to.
+# Returns the page fingerprint taken before navigating, or null when nothing was dispatched.
+_IN_APP_NAVIGATION_SCRIPT = (
+    """
+    (target) => {
+        const signature = """
+    + _DOM_SIGNATURE
+    + """;
+        try {
+            const router = window.next && window.next.router;
+            if (router && typeof router.push === 'function') {
+                Promise.resolve(router.push(target)).catch(() => {});
+            } else {
+                window.history.pushState(null, '', target);
+                window.dispatchEvent(new PopStateEvent('popstate', {state: null}));
+            }
+        } catch (error) {
+            return null;
+        }
+        return signature;
+    }
+"""
+)
+
+# Every request policy of a scan context (SSRF check, scope, redirect policy, state-change guard,
+# session filter, credentials scoping) lives in the context route. Playwright continues every
+# request it cannot attribute to a page frame, and every redirect hop, WITHOUT calling routes, and
+# some browser traffic is never an HTTP request of a frame at all. Each such origin is closed below
+# (document redirect hops by `HeadlessCollector._guard_navigation_hops`, WebSockets by the
+# WebSocket route, hosts by the SOCKS proxy) or proven routed by the real-Chromium tests
+# (tests/test_collector/test_fixr4g_real_chromium.py).
+#
+# Blink features removed from every realm of every renderer, because their traffic bypasses the
+# route: shared-worker requests, WebSocketStream connections (not covered by the WebSocket route),
+# fetchLater requests (sent after the document is gone) and the browser-process fetches of shared
+# storage worklets, ad auctions (Protected Audience) and federated identity (FedCM).
+_DISABLED_BLINK_FEATURES = (
+    "SharedWorker",
+    "WebSocketStream",
+    "FetchLaterAPI",
+    "SharedStorageAPI",
+    "Fledge",
+    "FedCm",
+)
+# Chromium switches of the scan browser, besides the features above:
+# - WebRTC may only use proxied transports: no STUN, no TURN over UDP and no host candidates, so no
+#   datagram is ever sent to a page-chosen address (TURN over TCP goes through the SOCKS proxy);
+# - Chromium resolves no name itself. Every connection reaches the validating SOCKS proxy, which
+#   resolves and checks the destination; this stops the lookups Chromium makes on its own behalf
+#   (WebRTC ICE server names, DNS prefetch), which no validator would see. The proxy's own address
+#   stays resolvable.
+_SCAN_BROWSER_ARGS = (
+    "--disable-blink-features=" + ",".join(_DISABLED_BLINK_FEATURES),
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    f"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE {SOCKS_PROXY_HOST}",
+)
+# Installed in every frame of a scan context before any page script runs (Playwright init script,
+# also in a frame or popup created synchronously by page script). It removes the page-level traffic
+# origins that no Chromium switch disables:
+# - RTCPeerConnection (also blocked at the network level by the WebRTC policy switch above);
+# - AudioWorklet, whose module scripts are fetched outside the route;
+# - service-worker registration, whose worker's requests bypass the route (Playwright's own block
+#   only replaces an instance property, so the prototype method would still register);
+# - keepalive requests (sendBeacon, fetch keepalive) a document starts while it, or a document
+#   embedding it, unloads: Chromium sends them after the route can no longer see them.
+# Each step is independent, and the script may run twice in one global (the initial about:blank
+# window is reused by a same-origin navigation).
+_SCAN_CONTEXT_POLICY_SCRIPT = """
+(() => {
+    const own = Object.prototype.hasOwnProperty;
+    const apply = Reflect.apply;
+    const define = Object.defineProperty;
+    const describe = Object.getOwnPropertyDescriptor;
+    const attempt = (step) => { try { step(); } catch (error) { /* keep the other steps */ } };
+    const remove = (owner, name) => {
+        if (owner && own.call(owner, name)) delete owner[name];
+    };
+    attempt(() => remove(globalThis, 'RTCPeerConnection'));
+    attempt(() => remove(globalThis, 'webkitRTCPeerConnection'));
+    attempt(() => {
+        if (typeof BaseAudioContext === 'function') remove(BaseAudioContext.prototype, 'audioWorklet');
+    });
+    attempt(() => {
+        if (typeof ServiceWorkerContainer !== 'function') return;
+        define(ServiceWorkerContainer.prototype, 'register', {
+            value: function register() {
+                return Promise.reject(
+                    new DOMException('Service workers are disabled in this scan', 'SecurityError'));
+            },
+            writable: true, enumerable: true, configurable: true,
+        });
+    });
+    const UNLOADING = Symbol.for('bundleInspector.scanContextPolicy.unloading');
+    let unloading = false;
+    attempt(() => {
+        const markUnloading = () => { unloading = true; };
+        addEventListener('pagehide', markUnloading, true);
+        addEventListener('unload', markUnloading, true);
+        addEventListener('freeze', markUnloading, true);
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') unloading = true;
+        }, true);
+        if (!own.call(globalThis, UNLOADING)) {
+            define(globalThis, UNLOADING, {get: () => unloading, enumerable: false, configurable: false});
+        }
+    });
+    const parentDescriptor = describe(globalThis, 'parent');
+    const parentGetter = parentDescriptor && parentDescriptor.get;
+    const parentOf = (win) => {
+        try {
+            return parentGetter ? apply(parentGetter, win, []) : win.parent;
+        } catch (error) {
+            return win.parent;
+        }
+    };
+    const isUnloading = () => {
+        if (unloading) return true;
+        let current = globalThis;
+        for (let depth = 0; depth < 64; depth += 1) {
+            let next;
+            try { next = parentOf(current); } catch (error) { return false; }
+            if (!next || next === current) return false;
+            current = next;
+            try {
+                if (current[UNLOADING] === true) return true;
+            } catch (error) {
+                /* a cross-origin ancestor: its script cannot reach this realm; keep walking */
+            }
+        }
+        return true;
+    };
+    attempt(() => {
+        if (typeof Navigator !== 'function' || typeof Navigator.prototype.sendBeacon !== 'function') return;
+        const nativeSendBeacon = Navigator.prototype.sendBeacon;
+        define(Navigator.prototype, 'sendBeacon', {
+            value: function sendBeacon(...args) {
+                return isUnloading() ? false : apply(nativeSendBeacon, this, args);
+            },
+            writable: true, enumerable: true, configurable: true,
+        });
+    });
+    attempt(() => {
+        if (typeof globalThis.fetch !== 'function' || typeof Request !== 'function') return;
+        const nativeFetch = globalThis.fetch;
+        const NativeRequest = Request;
+        const keepaliveDescriptor = describe(Request.prototype, 'keepalive');
+        const keepaliveOf = keepaliveDescriptor && keepaliveDescriptor.get;
+        define(globalThis, 'fetch', {
+            value: function fetch(...args) {
+                if (!isUnloading()) return apply(nativeFetch, this, args);
+                let request;
+                try {
+                    request = new NativeRequest(...args);
+                } catch (error) {
+                    return Promise.reject(error);
+                }
+                if (!keepaliveOf || apply(keepaliveOf, request, [])) {
+                    return Promise.reject(new TypeError('Failed to fetch'));
+                }
+                return apply(nativeFetch, this, [request]);
+            },
+            writable: true, enumerable: true, configurable: true,
+        });
+    });
+})();
+"""
 
 _RUNTIME_RESUME_KEY = "runtime_observation"
 _RUNTIME_RESUME_VERSION = RUNTIME_EVIDENCE_VERSION
@@ -184,10 +452,12 @@ def _runtime_resume_payload(
             {
                 "method": method,
                 "url": request_url,
+                # Response facts only: dispatch and block facts travel in `request_evidence`,
+                # and every reader of this field rejects anything but a response fact.
                 "evidence": sorted(
-                    (request_evidence or {}).get(
-                        (method, request_url), frozenset({"response_unknown"})
-                    )
+                    (request_evidence or {}).get((method, request_url), frozenset())
+                    & HTTP_RESPONSE_EVIDENCE
+                    or {"response_unknown"}
                 ),
             }
             for method, request_url in sorted_requests[:_MAX_RESUME_RUNTIME_REQUESTS]
@@ -402,6 +672,282 @@ class _RequestPolicyBlock(Exception):
     """Expected browser request rejection with a telemetry-safe reason."""
 
 
+def _is_main_document_request(request: Any) -> bool:
+    if str(getattr(request, "resource_type", "")) != "document":
+        return False
+    navigation_marker = getattr(request, "is_navigation_request", None)
+    try:
+        if callable(navigation_marker) and not navigation_marker():
+            return False
+        frame = getattr(request, "frame", None)
+        return frame is None or getattr(frame, "parent_frame", None) is None
+    except Exception:
+        return False
+
+
+def _is_navigation_request(request: Any) -> bool:
+    """A document navigation of any frame (main frame, iframe, popup)."""
+    if str(getattr(request, "resource_type", "")) != "document":
+        return False
+    navigation_marker = getattr(request, "is_navigation_request", None)
+    try:
+        return not callable(navigation_marker) or bool(navigation_marker())
+    except Exception:
+        return False
+
+
+class _UnroutedRequest:
+    """The request shape `_record_blocked_request` reads, for traffic the context route never
+    sees: a page's WebSocket and a redirect hop of a document navigation."""
+
+    def __init__(self, method: str, resource_type: str, url: str) -> None:
+        self.method = method
+        self.resource_type = resource_type
+        self.url = url
+
+
+def _log_guard_failure(task: asyncio.Task[None]) -> None:
+    """Consume and log the outcome of a popup's navigation-hop guard installation."""
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.debug("Navigation hop guard could not be installed on a popup", exc_info=error)
+
+
+def _scan_script_routes(body: bytes) -> RouteScan:
+    """Client-route patterns one script body declares (pure; safe to run in a thread)."""
+    return extract_route_paths(
+        body.decode("utf-8", errors="replace"),
+        limit=_MAX_SCRIPT_ROUTE_PATTERNS,
+    )
+
+
+def _is_location_independent(link: str) -> bool:
+    """True when ``link`` names the same URL from every page of an origin."""
+    return link.startswith("/") or _URL_SCHEME.match(link) is not None
+
+
+def _route_mount_from_links(link_paths: list[str], patterns: dict[str, str]) -> str | None:
+    """Directory under which the page's own links expose the routes its bundles declare.
+
+    A link to ``/portal/users`` next to a declared ``/users`` shows that the router is mounted
+    at ``/portal/``. Every link votes once, with the longest route it ends with; the most common
+    mount wins (ties: the shortest). ``None`` when no link matches a declared route.
+    """
+    static_routes = sorted(
+        (
+            pattern
+            for pattern in patterns
+            if pattern != "/" and not is_parameterized_route(pattern)
+        ),
+        key=lambda pattern: (-len(pattern), pattern),
+    )
+    votes: dict[str, int] = {}
+    for path in link_paths:
+        trimmed = path.rstrip("/")
+        for pattern in static_routes:
+            if trimmed.endswith(pattern):
+                mount = trimmed[: len(trimmed) - len(pattern)] + "/"
+                votes[mount] = votes.get(mount, 0) + 1
+                break
+    if not votes:
+        return None
+    return min(votes, key=lambda mount: (-votes[mount], len(mount), mount))
+
+
+def _route_mount_from_base(page_url: str, document_base: str) -> str | None:
+    """Directory named by a same-origin ``<base href>``, else ``None``."""
+    base, page = urlparse(document_base), urlparse(page_url)
+    if (
+        base.scheme not in {"http", "https"}
+        or base.scheme != page.scheme
+        or base.netloc.lower() != page.netloc.lower()
+    ):
+        return None
+    return base.path[: base.path.rfind("/") + 1] or "/"
+
+
+def _route_mount_from_scripts(page_url: str, script_url: str) -> str:
+    """Deployment directory shared by a page and the same-origin script declaring its routes."""
+    page, script = urlparse(page_url), urlparse(script_url)
+    if page.scheme != script.scheme or page.netloc.lower() != script.netloc.lower():
+        return "/"
+    shared: list[str] = []
+    for page_segment, script_segment in zip(
+        page.path.split("/")[1:],
+        script.path.split("/")[1:-1],
+        strict=False,
+    ):
+        if not page_segment or page_segment != script_segment:
+            break
+        shared.append(page_segment)
+    return "/" + "".join(segment + "/" for segment in shared)
+
+
+def _mounted_route(mount: str, path: str) -> str:
+    """``path`` as served below ``mount``; a route already written with its mount is kept."""
+    if mount == "/" or path.startswith(mount) or path == mount.rstrip("/"):
+        return path
+    return mount + path.lstrip("/")
+
+
+class _CachedScript:
+    """One replayable script response: status, headers as received, decoded and sealed body."""
+
+    __slots__ = ("status", "headers", "body", "body_ref")
+
+    def __init__(
+        self,
+        status: int,
+        headers: dict[str, str],
+        body: bytes,
+        body_ref: JSReferenceBodyRef | None,
+    ) -> None:
+        self.status = status
+        self.headers = headers
+        self.body = body
+        self.body_ref = body_ref
+
+
+class _ScriptResponseCache:
+    """Script responses this collector already received, replayed instead of requested again.
+
+    Playwright turns the browser's HTTP cache off while request interception is active, and the
+    security route has to stay installed for the whole collection. Every further document that
+    references the same bundle - the next crawled page, a route opened as a document - would
+    therefore download it from the target again. This cache stands in for the browser's: a
+    plain script GET whose response the server allowed to be stored is answered locally. It is
+    bounded in size and lives as long as its collector. Request policy (scope, SSRF, redirect
+    limits, the state-change guard) is evaluated before a lookup, exactly as for a request that
+    goes out to the network.
+    """
+
+    def __init__(self, max_bytes: int) -> None:
+        self._entries: dict[tuple[str, str], _CachedScript] = {}
+        self._max_bytes = max(0, max_bytes)
+        self._size = 0
+        # Identifies replayed responses so their bodies are not captured and stored again.
+        self._marker = uuid.uuid4().hex
+
+    @staticmethod
+    def _key(request: Any) -> tuple[str, str] | None:
+        """Cache identity of a plain script GET; ``None`` for any other request."""
+        try:
+            if (
+                str(request.resource_type) != "script"
+                or str(request.method).upper() != "GET"
+            ):
+                return None
+            headers = {
+                str(name).lower(): str(value)
+                for name, value in dict(getattr(request, "headers", None) or {}).items()
+            }
+            url = str(request.url).split("#", 1)[0]
+        except Exception:
+            return None
+        if not url.startswith(("http://", "https://")):
+            return None
+        if _CONDITIONAL_REQUEST_HEADERS.intersection(headers):
+            return None
+        # A CORS-mode request carries Origin (a classic script request does not): a response is
+        # replayed only to the origin it was served to, which is what `Vary: Origin` requires.
+        return url, headers.get("origin", "")
+
+    @staticmethod
+    def _storable(headers: dict[str, str]) -> bool:
+        """May a private cache keep this response and reuse it within one scan?
+
+        Required: nothing forbids storing or reuse (``no-store``, ``no-cache``, a zero
+        ``max-age``, cookies, a ``Vary`` on anything the cache key does not cover) and the
+        server described the representation as reusable, either with a freshness lifetime or
+        with a validator. A validator-only response would be revalidated by a browser; within
+        the minutes of one scan the first copy is used instead of asking again.
+        """
+        if "set-cookie" in headers or "set-cookie2" in headers:
+            return False
+        if "no-cache" in headers.get("pragma", "").lower():
+            return False
+        varies_on = {
+            token.strip().lower()
+            for token in headers.get("vary", "").split(",")
+            if token.strip()
+        }
+        if not varies_on <= _REPLAYABLE_VARY_TOKENS:
+            return False
+        fresh = False
+        for directive in headers.get("cache-control", "").lower().split(","):
+            name, _, value = directive.strip().partition("=")
+            if name in {"no-store", "no-cache"}:
+                return False
+            if name == "max-age":
+                try:
+                    if int(value.strip().strip('"')) <= 0:
+                        return False
+                except ValueError:
+                    return False
+                fresh = True
+            elif name == "immutable":
+                fresh = True
+        return fresh or "etag" in headers or "last-modified" in headers
+
+    def lookup(self, request: Any) -> _CachedScript | None:
+        key = self._key(request)
+        return self._entries.get(key) if key is not None else None
+
+    def replay_headers(self, entry: _CachedScript) -> dict[str, str]:
+        """Headers for fulfilling a request from ``entry`` (the body is already decoded)."""
+        headers = {
+            name: value
+            for name, value in entry.headers.items()
+            if name not in _UNREPLAYABLE_RESPONSE_HEADERS
+        }
+        headers[_SCRIPT_CACHE_MARKER_HEADER] = self._marker
+        return headers
+
+    def replayed(self, response: Any) -> _CachedScript | None:
+        """The entry behind a response this cache produced itself, else ``None``."""
+        try:
+            if response.headers.get(_SCRIPT_CACHE_MARKER_HEADER) != self._marker:
+                return None
+            key = self._key(response.request)
+        except Exception:
+            return None
+        return self._entries.get(key) if key is not None else None
+
+    def admit(
+        self,
+        response: Any,
+        body: bytes,
+        body_ref: JSReferenceBodyRef | None,
+    ) -> None:
+        """Keep one captured script response if a browser cache would be allowed to."""
+        try:
+            key = self._key(response.request)
+            status = _response_status(response)
+            headers = {
+                str(name).lower(): str(value)
+                for name, value in dict(response.headers or {}).items()
+            }
+        except Exception:
+            return
+        if (
+            key is None
+            or key in self._entries
+            or status != 200
+            or _SCRIPT_CACHE_MARKER_HEADER in headers
+            or not self._storable(headers)
+            or len(body) > self._max_bytes - self._size
+        ):
+            return
+        self._entries[key] = _CachedScript(status, headers, body, body_ref)
+        self._size += len(body)
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._size = 0
+
+
 try:
     from playwright._impl._api_structures import SetCookieParam
     from playwright.async_api import (
@@ -414,7 +960,11 @@ try:
         Route,
         StorageState,
         WebSocket,
+        WebSocketRoute,
         async_playwright,
+    )
+    from playwright.async_api import (
+        TimeoutError as PlaywrightTimeoutError,
     )
     PLAYWRIGHT_AVAILABLE = True
 except ImportError:
@@ -510,6 +1060,146 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
     )
 
 
+class _ContextLifecycle:
+    """Keep route ownership and admission tied to one browser context."""
+
+    def __init__(self, context: BrowserContext) -> None:
+        self.context = context
+        self.accepting = True
+        # The scope the context was created for; the SOCKS proxy admits a host only while every
+        # accepting context's scope admits it (see HeadlessCollector._socks_host_allowed).
+        self.scope: ScopePolicy | None = None
+        # Pages (by id) whose document redirect hops are judged by `_guard_navigation_hops`.
+        self.guarded_pages: set[int] = set()
+        self.route_tasks: set[asyncio.Task[Any]] = set()
+        self.listeners: list[tuple[Any, str, Callable[..., Any]]] = []
+        self.close_task: asyncio.Task[None] | None = None
+        self.closed = False
+
+
+class _NavigationDocument:
+    """Observe one requested main document without evaluating or navigating it."""
+
+    def __init__(self, page: Page, url: str) -> None:
+        self.page = page
+        self.url = normalize_url(url)
+        self.request: Request | None = None
+        self.response: Response | None = None
+        self.committed = False
+        self.dom_ready = False
+        self._root_seen = False
+        self._active = True
+        self._listeners = (
+            ("request", self._on_request),
+            ("response", self._on_response),
+            ("framenavigated", self._on_frame),
+            ("domcontentloaded", self._on_dom_ready),
+        )
+        page.on("request", self._on_request)
+        page.on("response", self._on_response)
+        page.on("framenavigated", self._on_frame)
+        page.on("domcontentloaded", self._on_dom_ready)
+
+    def _on_request(self, request: Request) -> None:
+        if not self._active:
+            return
+        try:
+            if not request.is_navigation_request() or request.frame is not self.page.main_frame:
+                return
+            self.committed = self.dom_ready = False
+            self.response = None
+            parent = request.redirected_from
+            if not self._root_seen:
+                self._root_seen = True
+                if parent is None and normalize_url(request.url) == self.url:
+                    self.request = request
+            elif self.request is not None and parent is self.request:
+                self.request = request
+            else:
+                # A later, unrelated main-document navigation invalidates the proof.
+                self.request = None
+        except Exception:
+            self.request = None
+            self.committed = self.dom_ready = False
+
+    def _on_response(self, response: Response) -> None:
+        if not self._active:
+            return
+        try:
+            if self.request is not None and response.request is self.request:
+                self.response = response
+        except Exception:
+            self.response = None
+
+    def _on_frame(self, frame: Any) -> None:
+        if not self._active or frame is not self.page.main_frame:
+            return
+        self.dom_ready = False
+        frame_url = normalize_url(frame.url)
+        self.committed = (
+            self.response is not None
+            and bool(frame_url)
+            and frame_url == normalize_url(self.response.url)
+        )
+
+    def _on_dom_ready(self, _page: Page | None = None) -> None:
+        if self._active and self.committed:
+            self.dom_ready = True
+
+    def close(self) -> None:
+        self._active = False
+        remove_listener = getattr(self.page, "remove_listener", None)
+        if callable(remove_listener):
+            for event, callback in self._listeners:
+                remove_listener(event, callback)
+
+
+_PENDING_PLAYWRIGHT_CLEANUPS: set[_PlaywrightStartup] = set()
+_PENDING_CONTEXT_CLOSES: set[asyncio.Task[None]] = set()
+
+
+class _PlaywrightStartup:
+    """Keep startup and its one eventual stop alive beyond a caller's cleanup budget."""
+
+    def __init__(self, manager: Any) -> None:
+        self.manager = manager
+        self.task: asyncio.Task[Playwright] = asyncio.create_task(manager.start())
+        self.cleanup_task: asyncio.Task[None] | None = None
+        self.closed = False
+
+    def begin_cleanup(self) -> asyncio.Task[None]:
+        if self.cleanup_task is None:
+            # asyncio only keeps weak task references. Ownership must survive a failed
+            # __aenter__ even if the caller immediately drops the collector.
+            _PENDING_PLAYWRIGHT_CLEANUPS.add(self)
+            self.cleanup_task = asyncio.create_task(self._stop_after_start())
+            self.cleanup_task.add_done_callback(self._on_cleanup_done)
+        return self.cleanup_task
+
+    async def _stop_after_start(self) -> None:
+        try:
+            playwright = await asyncio.shield(self.task)
+        except asyncio.CancelledError:
+            # An independently cancelled start does not establish that the manager
+            # can exit safely. Retain the owner as incomplete instead of guessing.
+            raise
+        except BaseException:
+            # Startup settled with an error. Best-effort context exit can still close
+            # an initialized connection; a failed exit remains explicitly owned.
+            await self.manager.__aexit__(None, None, None)
+        else:
+            # Calling manager exit before start settles can poison Playwright's exit
+            # flag before its subprocess pipes exist. Never stop a pending startup.
+            await playwright.stop()
+        self.closed = True
+
+    def _on_cleanup_done(self, task: asyncio.Task[None]) -> None:
+        if not task.cancelled():
+            task.exception()
+        if self.closed:
+            _PENDING_PLAYWRIGHT_CLEANUPS.discard(self)
+
+
 class HeadlessCollector(BaseCollector):
     """
     Collect JS references using headless browser.
@@ -526,10 +1216,26 @@ class HeadlessCollector(BaseCollector):
         '.nav-link',
         '.tab',
     ]
-    # Non-idempotent HTTP methods that mutate server state. Requests using these that are
-    # induced by interactive clicking are blocked (or confirmed) so a scan never changes the
-    # target's state.
-    _MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+    # While the state-change guard is armed (route exploration and interactive clicking) only
+    # these methods pass: HTTP defines GET and HEAD as safe. Every other verb - POST, PUT, PATCH,
+    # DELETE, WebDAV (PROPFIND, MKCOL, LOCK, ...), cache (PURGE), custom verbs and an explicit
+    # OPTIONS request - may change server state and is held for confirmation (blocked by
+    # default), so the scan never changes the target's state on its own initiative.
+    # A CORS preflight needs no exception in practice: with this route installed, Chromium
+    # neither sends a preflight nor hands one to the route. `_passes_state_change_guard` still
+    # lets a browser-generated preflight through, should a browser ever route one.
+    # Not covered, by construction: a WebSocket upgrade never reaches an HTTP route (Playwright
+    # routes HTTP only). A page's WebSocket goes through the WebSocket route, which applies the SSRF
+    # and scope decisions of an HTTP request and closes a refused socket, but not this guard: an
+    # admitted socket is observed through the page's `websocket` event, and what the application
+    # sends over it is outside the guard. `navigator.sendBeacon` and `<a ping>` arrive here as POST
+    # requests of resource type "ping" and are held.
+    _SAFE_HTTP_METHODS = frozenset({"GET", "HEAD"})
+    # Request types through which the scanner's own UI driving navigates or calls the application;
+    # while it drives the page, such a request to a session-ending target is held whatever its
+    # method (`_session_ending_block`).
+    _SESSION_GUARDED_RESOURCE_TYPES = frozenset({"document", "xhr", "fetch", "ping"})
+    _CORS_PREFLIGHT_HEADER = "access-control-request-method"
     _LOCAL_SCHEMES = frozenset({"about", "blob", "data"})
     _MAX_BLOCKED_REQUESTS = 100
     _MAX_STATE_CHANGE_ATTEMPTS = 100
@@ -556,6 +1262,7 @@ class HeadlessCollector(BaseCollector):
         self.rate_limiter = rate_limiter
         self._body_sink = body_sink
         self._playwright: Playwright | None = None
+        self._playwright_startup: _PlaywrightStartup | None = None
         self._browser: Browser | None = None
         self._socks_proxy: ValidatingSocksProxy | None = None
         self._proxy_lock = asyncio.Lock()
@@ -594,6 +1301,12 @@ class HeadlessCollector(BaseCollector):
         self._active_page: Page | None = None
         self._resume_loaded: bool = False
         self._collection_finished: bool = False
+        self._admission_closed = False
+        self._navigation_fallback_reason: str | None = None
+        self._response_body_draining = 0
+        self._context_lifecycles: dict[int, _ContextLifecycle] = {}
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+        self._active_cleanup_deadline: float | None = None
         self._progress_tasks: set[asyncio.Task[None]] = set()
         self._response_body_tasks: set[asyncio.Task[None]] = set()
         self._response_body_expected_cancellations: set[asyncio.Task[None]] = set()
@@ -633,6 +1346,25 @@ class HeadlessCollector(BaseCollector):
         self.on_state_change_attempt: (
             Callable[[dict[str, Any]], Awaitable[bool] | bool] | None
         ) = None
+        # Collection state that outlives one page. Like the runtime observations above it is not
+        # part of the per-page resume cursor and survives `reset_resume_state`.
+        self._script_cache = _ScriptResponseCache(_SCRIPT_CACHE_MAX_BYTES)
+        # script URL -> (route patterns it declares, whether its scan stopped at a bound)
+        self._script_routes: dict[str, tuple[tuple[str, ...], bool]] = {}
+        self._script_route_count = 0
+        self._script_routes_overflow = False
+        # Addresses (without a trailing slash) this collector has opened: pages it loaded and
+        # routes it visited. A route is opened once per crawl, not once per crawled page.
+        self._opened_route_keys: set[str] = set()
+        # Per-page route-exploration bookkeeping (reset together with the resume cursor).
+        self._route_document_base: str | None = None
+        self._route_exploration_started = False
+        self._script_request_count = 0
+        self._unsettled_scripts: dict[Any, int] = {}
+        # Set by a multi-page caller that needs this page's links: they are read from the page
+        # `collect` has loaded anyway instead of opening the same URL a second time.
+        self.capture_page_links = False
+        self._captured_page_links: tuple[Any, str | None] | None = None
 
     async def _seal_reference_body(self, ref: JSReference) -> JSReference:
         """Persist a browser body before registering or publishing its cursor."""
@@ -665,48 +1397,156 @@ class HeadlessCollector(BaseCollector):
 
     async def setup(self) -> None:
         """Initialize browser."""
-        playwright = await async_playwright().start()
-        self._playwright = playwright
+        startup = self._playwright_startup
+        if (
+            self._browser is not None
+            or self._playwright is not None
+            or (startup is not None and not startup.closed)
+            or self._has_pending_cleanup()
+        ):
+            raise RuntimeError("headless collector is initialized or has incomplete driver cleanup")
+        self._active_cleanup_deadline = None
+        startup = _PlaywrightStartup(async_playwright())
+        self._playwright_startup = startup
         try:
+            playwright = await asyncio.shield(startup.task)
+            self._playwright = playwright
             self._browser = await playwright.chromium.launch(
                 headless=True,
+                args=list(_SCAN_BROWSER_ARGS),
             )
         except BaseException:
-            # Launch failed (commonly: the browser binary isn't installed). __aenter__ raised,
-            # so __aexit__/teardown() will NOT run -- stop the driver we just started here so
-            # its subprocess + pipes close WITHIN the running loop. Otherwise they leak and
-            # Windows' Proactor loop prints "I/O operation on closed pipe" from transport
-            # __del__ at interpreter shutdown.
+            # __aenter__ failed, so teardown will not run. Bound this caller's wait
+            # without cancelling the owned startup or its one eventual driver stop.
             try:
-                await playwright.stop()
+                await self._await_playwright_cleanup(startup, self._begin_cleanup())
+            except BaseException:
+                logger.debug("Browser driver cleanup after setup failure incomplete", exc_info=True)
             finally:
                 self._playwright = None
+                if startup.closed:
+                    self._playwright_startup = None
             raise
 
     async def teardown(self) -> None:
         """Close browser."""
+        deadline = self._begin_cleanup()
+        failure: BaseException | None = None
+        self._admission_closed = True
+        self._collection_finished = True
+        self._script_cache.clear()
+        for lifecycle in list(self._context_lifecycles.values()):
+            self._seal_context(lifecycle.context)
+        try:
+            await self._cancel_response_body_workers(deadline=deadline)
+        except BaseException as exc:
+            failure = exc
+        try:
+            if await self._cancel_tasks(self._progress_tasks, deadline):
+                raise asyncio.TimeoutError("headless progress callbacks did not stop")
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+        for lifecycle in list(self._context_lifecycles.values()):
+            try:
+                await self._close_context(lifecycle.context, deadline=deadline)
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
         try:
             if self._browser:
-                await asyncio.wait_for(
-                    self._browser.close(),
-                    timeout=self._response_body_drain_timeout(),
-                )
+                await self._await_cleanup(self._browser.close(), deadline)
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
         finally:
             try:
-                await self._close_socks_proxy()
+                await self._await_cleanup(self._close_socks_proxy(), deadline)
+            except BaseException as exc:
+                if failure is None:
+                    failure = exc
             finally:
                 # Always stop the Playwright driver even if browser.close() raised
                 # (e.g. the browser already crashed) -- otherwise the driver
                 # subprocess leaks.
                 try:
-                    if self._playwright:
-                        await asyncio.wait_for(
-                            self._playwright.stop(),
-                            timeout=self._response_body_drain_timeout(),
-                        )
+                    if self._playwright_startup is not None:
+                        await self._await_playwright_cleanup(self._playwright_startup, deadline)
+                    elif self._playwright:
+                        await self._await_cleanup(self._playwright.stop(), deadline)
+                except BaseException as exc:
+                    if failure is None:
+                        failure = exc
                 finally:
                     self._browser = None
                     self._playwright = None
+                    if self._playwright_startup is not None and self._playwright_startup.closed:
+                        self._playwright_startup = None
+        if failure is None and self._has_pending_cleanup():
+            failure = asyncio.TimeoutError("headless cleanup remains incomplete")
+        if failure is not None:
+            raise failure
+        self._active_cleanup_deadline = None
+
+    def _navigation_timeout_ms(self, deadline: float | None) -> float:
+        if deadline is None:
+            return int(self.config.page_timeout * 1000)
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("headless navigation attempt deadline exceeded")
+        if self.config.page_timeout > 0:
+            remaining = min(remaining, self.config.page_timeout)
+        # Playwright interprets zero as unlimited: do not truncate a positive
+        # sub-millisecond remainder to zero.
+        return remaining * 1000
+
+    async def _navigate_page_attempt(self, page: Page, url: str) -> Response | None:
+        budget = self.config.navigation_attempt_timeout
+        deadline = None if budget is None else monotonic() + budget
+        document = None if deadline is None else _NavigationDocument(page, url)
+        try:
+            try:
+                timeout = self._navigation_timeout_ms(deadline)
+                with observed_span("wait", component="headless_navigation_networkidle"):
+                    return await page.goto(url, wait_until="networkidle", timeout=timeout)
+            except Exception as exc:
+                if self._terminal_navigation_block is not None:
+                    raise
+                logger.debug(
+                    "networkidle wait failed for %s, trying domcontentloaded: %s", url, exc
+                )
+                if (
+                    document is not None
+                    and isinstance(exc, (asyncio.TimeoutError, PlaywrightTimeoutError))
+                    and document.committed
+                ):
+                    status = _response_status(document.response)
+                    if document.dom_ready or (status is not None and status >= 400):
+                        with observed_span("wait", component="headless_navigation_reuse_ready"):
+                            return document.response
+                    timeout = self._navigation_timeout_ms(deadline)
+                    with observed_span("wait", component="headless_navigation_domcontentloaded_wait"):
+                        await page.wait_for_load_state("domcontentloaded", timeout=timeout)
+                    if not document.committed or self._terminal_navigation_block is not None:
+                        raise RuntimeError("navigation document changed during fallback wait") from exc
+                    return document.response
+                timed_out = isinstance(exc, (asyncio.TimeoutError, PlaywrightTimeoutError))
+                reason = (
+                    "legacy_timeout" if timed_out else "legacy_error"
+                ) if deadline is None else (
+                    "timeout_without_commit_proof" if timed_out else "navigation_error"
+                )
+                timeout = self._navigation_timeout_ms(deadline)
+                self._navigation_fallback_reason = reason
+                with observed_span("wait", component="headless_navigation_fallback_" + reason):
+                    return await page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+        finally:
+            self._navigation_fallback_reason = None
+            if document is not None:
+                try:
+                    document.close()
+                except Exception:
+                    logger.debug("Failed to remove navigation observer", exc_info=True)
 
     async def collect(
         self,
@@ -723,10 +1563,15 @@ class HeadlessCollector(BaseCollector):
         Yields:
             JSReference for each discovered JS file
         """
+        if self._has_pending_cleanup():
+            raise RuntimeError("Previous headless cleanup has not completed")
+        self._active_cleanup_deadline = None
         if not self._resume_loaded:
             self.reset_resume_state()
         self._resume_loaded = False
         self._collection_finished = False
+        self._admission_closed = False
+        self._captured_page_links = None
 
         if not self._browser:
             await self.setup()
@@ -738,18 +1583,30 @@ class HeadlessCollector(BaseCollector):
         try:
             page = await context.new_page()
             self._active_page = page
+            await self._guard_navigation_hops(context, page, scope)
 
             # Set up response handler
-            page.on("response", lambda res: self._on_response(res, url, scope))
+            self._add_context_listener(
+                context, page, "response", lambda res: self._on_response(res, url, scope)
+            )
             # enh7: capture runtime WebSocket endpoints (pure observation, no state change).
-            page.on("websocket", self._on_websocket)
+            self._add_context_listener(context, page, "websocket", self._on_websocket)
+            if self.config.explore_routes:
+                # Route exploration waits for the script requests its own actions start.
+                self._add_context_listener(context, page, "request", self._on_page_request)
+                self._add_context_listener(
+                    context, page, "requestfinished", self._on_page_request_settled
+                )
+                self._add_context_listener(
+                    context, page, "requestfailed", self._on_page_request_settled
+                )
 
             seen_urls: set[str] = set()
             async for ref in self._drain_discovered_refs(scope, seen_urls):
                 yield ref
 
-            # Navigate to page. Each configured retry gets both wait strategies; policy blocks are
-            # terminal and never retried because no amount of backoff can make them permissible.
+            # Retries preserve policy/backoff. The optional attempt budget is shared
+            # across wait strategies; the default retains legacy per-strategy timeouts.
             navigation_succeeded = False
             resume_url = self._current_page_url or url
             self._terminal_navigation_block = None
@@ -758,16 +1615,13 @@ class HeadlessCollector(BaseCollector):
             attempts = max(0, self.config.max_retries) + 1
             for attempt in range(attempts):
                 try:
-                    navigation_response = await page.goto(
-                        resume_url,
-                        wait_until="networkidle",
-                        timeout=int(self.config.page_timeout * 1000),
-                    )
+                    navigation_response = await self._navigate_page_attempt(page, resume_url)
                     status = _response_status(navigation_response)
                     if status is not None and self._is_transient_http_status(status):
                         transient_http_status = status
                         if attempt + 1 < attempts:
-                            await asyncio.sleep(max(0.0, self.config.retry_delay))
+                            with observed_span("wait", component="headless_retry_backoff"):
+                                await asyncio.sleep(max(0.0, self.config.retry_delay))
                             continue
                         break
                     if status is not None and status >= 400:
@@ -781,42 +1635,13 @@ class HeadlessCollector(BaseCollector):
                         break
                     navigation_succeeded = True
                     break
-                except Exception as e:
+                except Exception as exc:
                     if self._terminal_navigation_block is not None:
                         break
-                    logger.debug(
-                        f"networkidle timeout for {resume_url}, trying domcontentloaded: {e}"
-                    )
-                    try:
-                        navigation_response = await page.goto(
-                            resume_url,
-                            wait_until="domcontentloaded",
-                            timeout=int(self.config.page_timeout * 1000),
-                        )
-                        status = _response_status(navigation_response)
-                        if status is not None and self._is_transient_http_status(status):
-                            transient_http_status = status
-                            if attempt + 1 < attempts:
-                                await asyncio.sleep(max(0.0, self.config.retry_delay))
-                                continue
-                            break
-                        if status is not None and status >= 400:
-                            terminal_http_status = status
-                            self._record_terminal_failure(
-                                resume_url,
-                                f"HTTP {status}",
-                                "headless_navigation_http_terminal",
-                                status,
-                            )
-                            break
-                        navigation_succeeded = True
-                        break
-                    except Exception as e2:
-                        if self._terminal_navigation_block is not None:
-                            break
-                        if attempt + 1 >= attempts:
-                            logger.warning(f"Failed to navigate to {resume_url}: {e2}")
-                        else:
+                    if attempt + 1 >= attempts:
+                        logger.warning("Failed to navigate to %s: %s", resume_url, exc)
+                    else:
+                        with observed_span("wait", component="headless_retry_backoff"):
                             await asyncio.sleep(max(0.0, self.config.retry_delay))
 
             if not navigation_succeeded:
@@ -844,7 +1669,11 @@ class HeadlessCollector(BaseCollector):
             self._current_page_url = str(getattr(page, "url", "") or resume_url)
 
             # Wait a bit for late-loading scripts
-            await asyncio.sleep(self.config.headless_wait_time)
+            with observed_span("wait", component="headless_postload_wait"):
+                await asyncio.sleep(self.config.headless_wait_time)
+
+            if self.capture_page_links:
+                await self._capture_page_links(page)
 
             # Explore routes if enabled
             if self.config.explore_routes:
@@ -859,37 +1688,47 @@ class HeadlessCollector(BaseCollector):
 
         finally:
             active_failure = sys.exc_info()[1]
+            deadline = self._begin_cleanup()
+            self._admission_closed = True
+            lifecycle = self._seal_context(context)
             body_failure: BaseException | None = None
             progress_failure: BaseException | None = None
             cleanup_failure: BaseException | None = None
             try:
                 try:
-                    await self._wait_for_response_bodies()
+                    if await self._cancel_tasks(lifecycle.route_tasks, deadline):
+                        raise asyncio.TimeoutError("headless route callbacks did not stop")
+                except BaseException as exc:
+                    cleanup_failure = exc
+                try:
+                    await self._wait_for_response_bodies(deadline=deadline)
                 except BaseException as exc:
                     body_failure = exc
                 try:
-                    await self._wait_for_progress_notifications()
+                    await self._wait_for_progress_notifications(deadline=deadline)
                 except BaseException as exc:
                     progress_failure = exc
-                if self._runtime_progress_dirty and self.on_progress is not None:
+                if (
+                    self._runtime_progress_dirty or self._ref_progress_dirty
+                ) and self.on_progress is not None:
                     self._runtime_progress_dirty = False
+                    self._ref_progress_dirty = False
                     try:
-                        await self._notify_progress()
+                        await self._await_cleanup(self._notify_progress(), deadline)
                     except BaseException as exc:
                         if progress_failure is None:
                             progress_failure = exc
             finally:
                 self._collection_finished = True
-                self.reset_resume_state()
                 self._active_page = None
                 self._active_context = None
                 try:
-                    await asyncio.wait_for(
-                        context.close(),
-                        timeout=self._response_body_drain_timeout(),
-                    )
+                    await self._close_context(context, deadline=deadline)
                 except BaseException as exc:
-                    cleanup_failure = exc
+                    if cleanup_failure is None:
+                        cleanup_failure = exc
+                if not self._has_pending_cleanup():
+                    self.reset_resume_state()
             if active_failure is None:
                 if body_failure is not None:
                     raise body_failure
@@ -897,6 +1736,9 @@ class HeadlessCollector(BaseCollector):
                     raise progress_failure
                 if cleanup_failure is not None:
                     raise cleanup_failure
+                # A settled page may be followed by further pages or a later teardown.
+                # Interrupted cleanup retains its deadline so teardown cannot renew it.
+                self._active_cleanup_deadline = None
 
     def _record_request_fact(
         self,
@@ -966,8 +1808,10 @@ class HeadlessCollector(BaseCollector):
 
     def _on_websocket(self, ws: WebSocket) -> None:
         """Track request-sent separately from frame-confirmed WebSocket evidence."""
-        if self._collection_finished:
+        if self._collection_finished or self._admission_closed:
             return
+        context = self._active_context
+        lifecycle = self._context_lifecycle(context) if context is not None else None
         try:
             websocket_url = _valid_runtime_url(getattr(ws, "url", None), websocket=True)
             if websocket_url is None:
@@ -976,7 +1820,11 @@ class HeadlessCollector(BaseCollector):
             changed = self._record_websocket_fact(websocket_url, "request_sent")
 
             def _record_frame(fact: str) -> None:
-                if self._collection_finished:
+                if (
+                    self._collection_finished
+                    or self._admission_closed
+                    or (lifecycle is not None and not lifecycle.accepting)
+                ):
                     return
                 changed_frame = self._record_websocket_fact(
                     websocket_url, "handshake_confirmed"
@@ -994,14 +1842,26 @@ class HeadlessCollector(BaseCollector):
                 _record_frame("frame_received")
 
             def _record_error(_error: str) -> None:
-                if not self._collection_finished and self._record_websocket_fact(
+                if (
+                    not self._collection_finished
+                    and not self._admission_closed
+                    and (lifecycle is None or lifecycle.accepting)
+                ) and self._record_websocket_fact(
                     websocket_url, "socket_error"
                 ):
                     self._schedule_runtime_observation_progress()
 
-            ws.on("framesent", _record_sent)
-            ws.on("framereceived", _record_received)
-            ws.on("socketerror", _record_error)
+            if context is None:
+                ws.on("framesent", _record_sent)
+                ws.on("framereceived", _record_received)
+                ws.on("socketerror", _record_error)
+            else:
+                for event, callback in (
+                    ("framesent", _record_sent),
+                    ("framereceived", _record_received),
+                    ("socketerror", _record_error),
+                ):
+                    self._add_context_listener(context, ws, event, callback)
             if changed or self._runtime_observation_truncated != was_truncated:
                 self._schedule_runtime_observation_progress()
         except Exception as e:
@@ -1108,6 +1968,9 @@ class HeadlessCollector(BaseCollector):
         self._interactive_complete = False
         self._browser_storage_state = None
         self._current_page_url = ""
+        self._route_document_base = None
+        self._route_exploration_started = False
+        self._unsettled_scripts = {}
         self._progress_failure = None
         self._logged_progress_task_ids.clear()
         self._ref_progress_event_count = 0
@@ -1136,6 +1999,174 @@ class HeadlessCollector(BaseCollector):
             float(self.config.page_timeout),
         )
 
+    def _cleanup_deadline(self) -> float:
+        timeout = self.config.cleanup_timeout_s
+        if timeout is None:
+            timeout = self._response_body_drain_timeout()
+        return monotonic() + timeout
+
+    def _begin_cleanup(self) -> float:
+        if self.config.cleanup_timeout_s is None:
+            return self._cleanup_deadline()
+        if self._active_cleanup_deadline is None:
+            self._active_cleanup_deadline = self._cleanup_deadline()
+        return self._active_cleanup_deadline
+
+    def _cleanup_remaining(self, deadline: float, *, cancelling: bool = False) -> float:
+        # One shared, short cancellation allowance, never a fresh timeout per task.
+        if cancelling and self.config.cleanup_timeout_s is None:
+            deadline += min(0.1, self._response_body_drain_timeout())
+        return max(0.0, deadline - monotonic())
+
+    def _has_pending_cleanup(self) -> bool:
+        startup = self._playwright_startup
+        return (
+            startup is not None and startup.cleanup_task is not None and not startup.closed
+        ) or any(
+            not task.done()
+            for tasks in (
+                self._cleanup_tasks,
+                self._response_body_tasks,
+                self._progress_tasks,
+                *(state.route_tasks for state in self._context_lifecycles.values()),
+            )
+            for task in tasks
+        ) or any(not state.accepting for state in self._context_lifecycles.values())
+
+    def _on_cleanup_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._cleanup_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    async def _await_playwright_cleanup(
+        self, startup: _PlaywrightStartup, deadline: float,
+    ) -> None:
+        # Playwright marks its manager exited before shutdown finishes. Unlike
+        # ordinary cleanup operations, cancelling this stop cannot safely be retried.
+        task = startup.begin_cleanup()
+        _, pending = await asyncio.wait({task}, timeout=self._cleanup_remaining(deadline))
+        if pending:
+            raise asyncio.TimeoutError("headless driver cleanup deadline exceeded")
+        task.result()
+
+    async def _await_cleanup(self, operation: Awaitable[Any], deadline: float) -> Any:
+        """Bound an await without waiting indefinitely for cancellation acknowledgement."""
+        async def _run() -> Any:
+            return await operation
+
+        task = asyncio.create_task(_run())
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._on_cleanup_task_done)
+        try:
+            _, pending = await asyncio.wait(
+                {task}, timeout=self._cleanup_remaining(deadline)
+            )
+            if pending:
+                raise asyncio.TimeoutError("headless cleanup deadline exceeded")
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait(
+                    {task}, timeout=self._cleanup_remaining(deadline, cancelling=True)
+                )
+
+    async def _cancel_tasks(
+        self, tasks: set[asyncio.Task[Any]], deadline: float
+    ) -> set[asyncio.Task[Any]]:
+        pending = {task for task in tasks if not task.done()}
+        for task in pending:
+            task.cancel()
+        if pending:
+            _, pending = await asyncio.wait(
+                pending, timeout=self._cleanup_remaining(deadline, cancelling=True)
+            )
+        return pending
+
+    def _context_lifecycle(self, context: BrowserContext) -> _ContextLifecycle:
+        key = id(context)
+        lifecycle = self._context_lifecycles.get(key)
+        if lifecycle is None:
+            lifecycle = _ContextLifecycle(context)
+            self._context_lifecycles[key] = lifecycle
+        return lifecycle
+
+    def _add_context_listener(
+        self,
+        context: BrowserContext,
+        emitter: Any,
+        event: str,
+        callback: Callable[..., Any],
+    ) -> None:
+        lifecycle = self._context_lifecycle(context)
+
+        def _while_open(*args: Any, **kwargs: Any) -> Any:
+            if lifecycle.accepting:
+                return callback(*args, **kwargs)
+            return None
+
+        emitter.on(event, _while_open)
+        lifecycle.listeners.append((emitter, event, _while_open))
+
+    def _seal_context(self, context: BrowserContext) -> _ContextLifecycle:
+        lifecycle = self._context_lifecycle(context)
+        lifecycle.accepting = False
+        for emitter, event, callback in lifecycle.listeners:
+            remove_listener = getattr(emitter, "remove_listener", None)
+            if callable(remove_listener):
+                try:
+                    remove_listener(event, callback)
+                except Exception:
+                    logger.debug("Failed to remove headless listener", exc_info=True)
+        lifecycle.listeners.clear()
+        return lifecycle
+
+    def _release_closed_context(self, lifecycle: _ContextLifecycle) -> None:
+        if lifecycle.closed and not any(not task.done() for task in lifecycle.route_tasks):
+            self._context_lifecycles.pop(id(lifecycle.context), None)
+
+    def _on_context_close_done(
+        self, lifecycle: _ContextLifecycle, task: asyncio.Task[None],
+    ) -> None:
+        _PENDING_CONTEXT_CLOSES.discard(task)
+        if not task.cancelled() and task.exception() is None:
+            lifecycle.closed = True
+        self._release_closed_context(lifecycle)
+
+    async def _close_context(
+        self, context: BrowserContext, *, deadline: float | None = None
+    ) -> None:
+        deadline = self._cleanup_deadline() if deadline is None else deadline
+        lifecycle = self._seal_context(context)
+        failure: BaseException | None = None
+        try:
+            pending = await self._cancel_tasks(lifecycle.route_tasks, deadline)
+            if pending:
+                failure = asyncio.TimeoutError("headless route callbacks did not stop")
+        except BaseException as exc:
+            failure = exc
+        try:
+            # Keep the sealed security route installed until close finishes. Removing
+            # it first would allow requests to bypass policy while the page is live.
+            if lifecycle.close_task is None:
+                # Playwright marks a context closing before its first await; retrying
+                # a cancelled close can return without ever closing the context.
+                # Keep one owned close alive while bounding only the caller's wait.
+                task = asyncio.create_task(context.close())
+                lifecycle.close_task = task
+                _PENDING_CONTEXT_CLOSES.add(task)
+                task.add_done_callback(
+                    lambda done: self._on_context_close_done(lifecycle, done)
+                )
+            await self._await_cleanup(asyncio.shield(lifecycle.close_task), deadline)
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+        else:
+            self._release_closed_context(lifecycle)
+        if failure is not None:
+            raise failure
+
     def _start_response_body_workers(self) -> None:
         """Run a fixed number of workers over the bounded response-body queue."""
         self._response_body_tasks = {
@@ -1154,8 +2185,9 @@ class HeadlessCollector(BaseCollector):
 
     async def _response_body_worker(self) -> None:
         """Capture and seal queued bodies without allocating one task per response."""
-        while not self._response_body_queue.empty():
-            response, ref = await self._response_body_queue.get()
+        queue = self._response_body_queue
+        while not queue.empty():
+            response, ref = await queue.get()
             try:
                 await asyncio.wait_for(
                     self._capture_and_register_response(response, ref),
@@ -1178,17 +2210,13 @@ class HeadlessCollector(BaseCollector):
                 if self._response_body_failure is None:
                     self._response_body_failure = exc
             finally:
-                self._response_body_queue.task_done()
+                queue.task_done()
 
-    async def _cancel_response_body_workers(self) -> None:
+    async def _cancel_response_body_workers(self, *, deadline: float | None = None) -> None:
         """Cancel timed-out workers and account for every body not yet captured."""
+        deadline = self._cleanup_deadline() if deadline is None else deadline
         pending = [task for task in self._response_body_tasks if not task.done()]
         self._response_body_expected_cancellations.update(pending)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        self._response_body_tasks.difference_update(pending)
 
         while True:
             try:
@@ -1202,6 +2230,9 @@ class HeadlessCollector(BaseCollector):
                 )
             finally:
                 self._response_body_queue.task_done()
+        if await self._cancel_tasks(set(pending), deadline):
+            raise asyncio.TimeoutError("headless response body workers did not stop")
+        self._response_body_tasks.difference_update(pending)
 
     def _flush_response_body_admission_cap(self) -> None:
         dropped = (
@@ -1238,25 +2269,39 @@ class HeadlessCollector(BaseCollector):
             self._response_body_capture_dropped
         )
 
-    async def _wait_for_response_bodies(self) -> None:
+    async def _wait_for_response_bodies(self, *, deadline: float | None = None) -> None:
+        # Count only captures actually accepted during this drain interval.
+        # This is not a count of every late browser request or unique JS URL.
+        self._response_body_draining += 1
+        try:
+            with observed_span("wait", component="headless_response_body_drain"):
+                await self._drain_response_bodies(deadline=deadline)
+        finally:
+            self._response_body_draining -= 1
+
+    async def _drain_response_bodies(self, *, deadline: float | None = None) -> None:
         """Drain bounded browser-body workers before publishing reference cursors."""
+        # Normal collection retains its existing body-drain budget. Finalization
+        # supplies the shared cleanup deadline explicitly.
+        if deadline is None:
+            deadline = monotonic() + self._response_body_drain_timeout()
         failure = self._response_body_failure
         self._response_body_failure = None
         if not self._response_body_queue.empty():
             self._start_response_body_workers()
         try:
-            await asyncio.wait_for(
-                self._response_body_queue.join(),
-                timeout=self._response_body_drain_timeout(),
-            )
+            await self._await_cleanup(self._response_body_queue.join(), deadline)
         except asyncio.TimeoutError:
             logger.warning("timed out draining browser response bodies")
-            await self._cancel_response_body_workers()
+            await self._cancel_response_body_workers(deadline=deadline)
         while self._response_body_tasks:
             pending = list(self._response_body_tasks)
-            results = await asyncio.gather(*pending, return_exceptions=True)
+            await self._await_cleanup(
+                asyncio.gather(*pending, return_exceptions=True), deadline
+            )
             self._response_body_tasks.difference_update(pending)
-            for result in results:
+            for task in pending:
+                result = None if task.cancelled() else task.exception()
                 if failure is None and isinstance(result, BaseException):
                     failure = result
             if failure is None and self._response_body_failure is not None:
@@ -1482,9 +2527,7 @@ class HeadlessCollector(BaseCollector):
                 state["interactive_pending_element_index"] = self._interactive_pending_element_index
             state["interactive_complete"] = self._interactive_complete
         if self._browser_storage_state:
-            state["browser_storage_state_redacted"] = self._storage_state_summary(
-                self._browser_storage_state
-            )
+            state["browser_storage_state"] = deepcopy(self._browser_storage_state)
         if self._current_page_url:
             state["current_page_url"] = self._current_page_url
         if (
@@ -1684,17 +2727,25 @@ class HeadlessCollector(BaseCollector):
 
     async def _capture_runtime_state(self) -> None:
         """Capture page progress and keep browser credentials in memory only."""
-        if self._active_page is not None:
+        # Route exploration leaves the address bar on whatever route it opened last, possibly a
+        # client-only one the server cannot serve; a resumed collection restarts from the page
+        # as it was loaded.
+        if self._active_page is not None and not self._route_exploration_started:
             page_url = str(getattr(self._active_page, "url", "") or "").strip()
             if page_url:
                 self._current_page_url = page_url
-        if self._active_context is not None and hasattr(self._active_context, "storage_state"):
+        context = self._active_context
+        if context is not None and hasattr(context, "storage_state"):
             try:
-                storage_state = await self._active_context.storage_state()
+                storage_state = await context.storage_state()
             except Exception as e:
                 logger.debug(f"Failed to snapshot browser storage state: {e}")
             else:
-                if isinstance(storage_state, dict):
+                if (
+                    not self._collection_finished
+                    and self._active_context is context
+                    and isinstance(storage_state, dict)
+                ):
                     self._browser_storage_state = storage_state
 
     @staticmethod
@@ -1721,7 +2772,7 @@ class HeadlessCollector(BaseCollector):
 
     @property
     def blocked_requests(self) -> list[dict[str, Any]]:
-        """Return bounded, credential-free telemetry for browser requests blocked by policy."""
+        """Return bounded telemetry with the original URLs of blocked browser requests."""
         return [dict(item) for item in self._blocked_requests]
 
     @property
@@ -1779,17 +2830,12 @@ class HeadlessCollector(BaseCollector):
 
     @staticmethod
     def _telemetry_url(url: str) -> str:
-        """Project a URL without userinfo, query, or fragment into bounded telemetry."""
-        mapped = HeadlessCollector._mapped_network_url(url)
-        if mapped is None:
-            scheme = (urlparse(url).scheme or "invalid").lower()
-            return f"{scheme}:<redacted>"
-        origin = normalized_origin(mapped)
-        if origin is None:
-            return "invalid:<redacted>"
-        return HeadlessCollector._origin_url(origin).rstrip("/")
+        """Keep the original telemetry URL, subject to a scalar size bound."""
+        return url[:2048]
 
-    def _record_blocked_request(self, request: Request, reason: str) -> None:
+    def _record_blocked_request(
+        self, request: Request | _UnroutedRequest, reason: str,
+    ) -> None:
         resource_type = str(getattr(request, "resource_type", "") or "")
         if resource_type in {"xhr", "fetch"}:
             method = _valid_runtime_method(getattr(request, "method", None))
@@ -1822,6 +2868,7 @@ class HeadlessCollector(BaseCollector):
                 allow_private_ips=self.allow_private_ips,
                 connect_timeout=max(0.1, self.config.request_timeout),
                 max_clients=self.config.max_concurrent,
+                is_host_allowed=self._socks_host_allowed,
             )
             try:
                 await proxy.start()
@@ -1840,6 +2887,23 @@ class HeadlessCollector(BaseCollector):
             self._socks_proxy = None
             if proxy is not None:
                 await proxy.close()
+
+    def _socks_host_allowed(self, host: str) -> bool:
+        """Transport backstop for browser traffic the context route never sees.
+
+        A connection is admitted only while some context accepts requests and every accepting
+        context's scope admits its host (`ScopePolicy.is_host_allowed`, a necessary condition of
+        the route's own scope check, so no routed in-scope request is refused here). A sealed or
+        closing context admits nothing, so a request a page starts during teardown cannot leave.
+        """
+        scopes = [
+            lifecycle.scope
+            for lifecycle in self._context_lifecycles.values()
+            if lifecycle.accepting
+        ]
+        return bool(scopes) and all(
+            scope is not None and scope.is_host_allowed(host) for scope in scopes
+        )
 
     async def _create_context(
         self,
@@ -1872,10 +2936,15 @@ class HeadlessCollector(BaseCollector):
             context = await browser.new_context(**context_options)
         except BaseException:
             try:
-                await self._close_socks_proxy()
-            except Exception:
+                await self._await_cleanup(
+                    self._close_socks_proxy(), self._begin_cleanup()
+                )
+            except BaseException:
                 logger.debug("Failed to close SOCKS proxy after context failure", exc_info=True)
             raise
+
+        lifecycle = self._context_lifecycle(context)
+        lifecycle.scope = scope
 
         configured_auth_headers = self.auth.get_auth_headers()
         auth_by_lower: dict[str, tuple[str, str]] = {}
@@ -1889,18 +2958,6 @@ class HeadlessCollector(BaseCollector):
         }
         guard_state_changes = bool(self.config.block_state_changing_requests)
 
-        def _is_main_document_request(request: Request) -> bool:
-            if str(getattr(request, "resource_type", "")) != "document":
-                return False
-            navigation_marker = getattr(request, "is_navigation_request", None)
-            try:
-                if callable(navigation_marker) and not navigation_marker():
-                    return False
-                frame = getattr(request, "frame", None)
-                return frame is None or getattr(frame, "parent_frame", None) is None
-            except Exception:
-                return False
-
         async def _abort_route(route: Route) -> None:
             try:
                 await route.abort()
@@ -1911,7 +2968,16 @@ class HeadlessCollector(BaseCollector):
                 # Playwright settles the route. There is no live route left to abort.
                 return
 
-        async def _route_handler(route: Route, request: Request) -> None:
+        async def _dispatch_route(route: Route, request: Request) -> None:
+            if not lifecycle.accepting:
+                await _abort_route(route)
+                return
+            # Capture the navigation strategy when this route enters, before a
+            # policy wait. Count only confirmed continue_ completions below;
+            # a goto call or an aborted request is not a dispatched request.
+            fallback_reason = (
+                self._navigation_fallback_reason if _is_main_document_request(request) else None
+            )
             request_url = str(getattr(request, "url", "") or "")
             request_headers = {
                 name: value
@@ -1942,6 +3008,9 @@ class HeadlessCollector(BaseCollector):
                     raise _RequestPolicyBlock("SSRF policy rejected request")
                 if not scope.is_allowed(mapped_url):
                     raise _RequestPolicyBlock("URL is outside configured scope")
+                session_block = self._session_ending_block(request, redirect_hops, mapped_url)
+                if session_block is not None:
+                    raise _RequestPolicyBlock(session_block)
             except asyncio.CancelledError:
                 raise
             except _RequestPolicyBlock as exc:
@@ -1961,10 +3030,30 @@ class HeadlessCollector(BaseCollector):
             if (
                 guard_state_changes
                 and self._suppress_mutations
-                and request.method.upper() in self._MUTATING_HTTP_METHODS
+                and not self._passes_state_change_guard(request)
                 and not await self._confirm_state_change(request)
             ):
                 await _abort_route(route)
+                return
+
+            cached_script = self._script_cache.lookup(request)
+            if cached_script is not None:
+                # The target already served this script to this collector under the same
+                # policy: answer locally instead of downloading it again.
+                try:
+                    await route.fulfill(
+                        status=cached_script.status,
+                        headers=self._script_cache.replay_headers(cached_script),
+                        body=cached_script.body,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self._record_blocked_request(
+                        request,
+                        f"request dispatch failed: {type(exc).__name__}",
+                    )
+                    await _abort_route(route)
                 return
 
             if normalized_origin(mapped_url) == target_origin:
@@ -1973,10 +3062,22 @@ class HeadlessCollector(BaseCollector):
             continue_attempted = False
             try:
                 async with self._request_semaphore:
+                    if not lifecycle.accepting:
+                        await _abort_route(route)
+                        return
                     if self.rate_limiter is not None:
-                        await self.rate_limiter.acquire(mapped_url)
+                        with observed_span("wait", component="headless_rate_limit_wait"):
+                            await self.rate_limiter.acquire(mapped_url)
+                    if not lifecycle.accepting:
+                        await _abort_route(route)
+                        return
                     continue_attempted = True
                     await route.continue_(headers=request_headers)
+                if fallback_reason is not None:
+                    with observed_span(
+                        "download", component="headless_fallback_dispatch_" + fallback_reason,
+                    ):
+                        pass
                 if str(getattr(request, "resource_type", "")) in {"xhr", "fetch"}:
                     method = _valid_runtime_method(getattr(request, "method", None))
                     dispatched_url = _valid_runtime_url(request_url, websocket=False)
@@ -1997,7 +3098,65 @@ class HeadlessCollector(BaseCollector):
                 if not continue_attempted:
                     await _abort_route(route)
 
+        async def _route_handler(route: Route, request: Request) -> None:
+            task = asyncio.current_task()
+            if task is not None:
+                lifecycle.route_tasks.add(task)
+            try:
+                await _dispatch_route(route, request)
+            except asyncio.CancelledError:
+                if lifecycle.accepting:
+                    raise
+                # Cancellation of an owned callback during shutdown is expected.
+                # Do not turn it into an unhandled Playwright callback exception.
+                await _abort_route(route)
+            finally:
+                if task is not None:
+                    lifecycle.route_tasks.discard(task)
+                self._release_closed_context(lifecycle)
+
+        async def _dispatch_websocket(websocket: WebSocketRoute) -> None:
+            url = str(getattr(websocket, "url", "") or "")
+            reason = (
+                self._request_policy_block(url, scope)
+                if lifecycle.accepting
+                else "browser context is closing"
+            )
+            if reason is None:
+                # The page's socket connects through Playwright's in-page WebSocket and the
+                # validating SOCKS proxy; messages pass through unchanged.
+                try:
+                    websocket.connect_to_server()
+                except Exception:
+                    # The page or context closed after the decision; the socket stays unconnected.
+                    logger.debug("Admitted WebSocket could not be connected", exc_info=True)
+                return
+            self._record_blocked_request(_UnroutedRequest("GET", "websocket", url), reason)
+            try:
+                await websocket.close(code=1008, reason="blocked by the scan's request policy")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # The page or context closed after the decision; no socket is left to close.
+                return
+
+        async def _websocket_route_handler(websocket: WebSocketRoute) -> None:
+            task = asyncio.current_task()
+            if task is not None:
+                lifecycle.route_tasks.add(task)
+            try:
+                await _dispatch_websocket(websocket)
+            except asyncio.CancelledError:
+                if lifecycle.accepting:
+                    raise
+            finally:
+                if task is not None:
+                    lifecycle.route_tasks.discard(task)
+                self._release_closed_context(lifecycle)
+
         try:
+            # Before any page exists: the policy script runs in every frame of the context.
+            await context.add_init_script(script=_SCAN_CONTEXT_POLICY_SCRIPT)
             if self.auth.cookies:
                 cookie_url = self._origin_url(target_origin)
                 cookies: list[SetCookieParam] = [
@@ -2011,13 +3170,195 @@ class HeadlessCollector(BaseCollector):
                 ]
                 await context.add_cookies(cookies)
             await context.route("**/*", _route_handler)
+            await context.route_web_socket("**/*", _websocket_route_handler)
         except BaseException:
+            deadline = self._begin_cleanup()
             try:
-                await context.close()
+                await self._close_context(context, deadline=deadline)
+            except BaseException:
+                logger.debug("Failed to close partially initialized context", exc_info=True)
             finally:
-                await self._close_socks_proxy()
+                try:
+                    await self._await_cleanup(
+                        self._close_socks_proxy(), deadline
+                    )
+                except BaseException:
+                    logger.debug("Failed to close context proxy", exc_info=True)
             raise
         return context
+
+    def _navigation_hop_block(self, url: str, hop: int, scope: ScopePolicy) -> str | None:
+        """Why a redirect hop of a document navigation must not be followed, or None.
+
+        The route's own decision for a request that continues a redirect (`_dispatch_route`),
+        which Playwright never hands to the route for a hop: the redirect policy, the SSRF check,
+        the scope and the session filter.
+        """
+        if not self.config.follow_redirects:
+            return "redirects are disabled"
+        if hop > self.config.max_redirects:
+            return "redirect limit exceeded"
+        reason = self._request_policy_block(url, scope)
+        if reason is not None:
+            return reason
+        if is_session_ending_target(url):
+            return "redirect target would end the session"
+        return None
+
+    async def _guard_navigation_hops(
+        self, context: BrowserContext, page: Page, scope: ScopePolicy,
+    ) -> None:
+        """Judge every redirect hop of ``page``'s document navigations before it is sent.
+
+        Playwright continues a redirect hop without calling the context route, so a navigation the
+        route admitted could be redirected anywhere - to a logout page, outside the scope. A second
+        request interceptor on the page's own DevTools session pauses its document requests (main
+        frame and in-process frames): a hop the route would refuse fails before it is sent, every
+        other document request continues at once (the route judges first requests). Popups the
+        page opens get the same guard.
+        """
+        lifecycle = self._context_lifecycle(context)
+        guarded = lifecycle.guarded_pages
+        if id(page) in guarded:
+            return
+        guarded.add(id(page))
+        session = await context.new_cdp_session(page)
+        target = await session.send("Target.getTargetInfo")
+        # A page target's id is the id of its main frame.
+        main_frame_id = str(((target or {}).get("targetInfo") or {}).get("targetId") or "")
+        hops: dict[str, int] = {}
+
+        async def _on_paused(event: dict[str, Any]) -> None:
+            task = asyncio.current_task()
+            if task is not None:
+                lifecycle.route_tasks.add(task)
+            request_id = event.get("requestId")
+            settled = False
+            try:
+                if not isinstance(request_id, str):
+                    return
+                reason: str | None = None
+                url = str((event.get("request") or {}).get("url") or "")
+                if not lifecycle.accepting:
+                    reason = "browser context is closing"
+                elif event.get("redirectedRequestId"):
+                    network_id = str(event.get("networkId") or request_id)
+                    if network_id not in hops and len(hops) >= _MAX_GUARDED_NAVIGATIONS:
+                        hops.pop(next(iter(hops)))
+                    hops[network_id] = hops.get(network_id, 0) + 1
+                    reason = self._navigation_hop_block(url, hops[network_id], scope)
+                if reason is None:
+                    settled = True
+                    await session.send("Fetch.continueRequest", {"requestId": request_id})
+                    return
+                method = str((event.get("request") or {}).get("method") or "GET")
+                self._record_blocked_request(_UnroutedRequest(method, "document", url), reason)
+                if (
+                    event.get("redirectedRequestId")
+                    and main_frame_id
+                    and event.get("frameId") == main_frame_id
+                ):
+                    self._terminal_navigation_block = reason
+                settled = True
+                await session.send(
+                    "Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByClient"}
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("Navigation hop guard could not settle a paused request", exc_info=True)
+                if not settled and isinstance(request_id, str):
+                    # No decision was reached: fail closed rather than leave the request paused.
+                    try:
+                        await session.send(
+                            "Fetch.failRequest", {"requestId": request_id, "errorReason": "Failed"}
+                        )
+                    except Exception:
+                        logger.debug("Paused request could not be failed", exc_info=True)
+            finally:
+                if task is not None:
+                    lifecycle.route_tasks.discard(task)
+                self._release_closed_context(lifecycle)
+
+        session.on("Fetch.requestPaused", _on_paused)
+        await session.send(
+            "Fetch.enable",
+            {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]},
+        )
+
+        def _on_popup(popup: Page) -> None:
+            task = asyncio.ensure_future(self._guard_navigation_hops(context, popup, scope))
+            task.add_done_callback(_log_guard_failure)
+
+        self._add_context_listener(context, page, "popup", _on_popup)
+
+    def _session_ending_block(
+        self, request: Request, redirect_hops: int, url: str,
+    ) -> str | None:
+        """Why ``request`` would end the scan's session, or None.
+
+        Navigation candidates are filtered before the scanner opens them; this judges the requests
+        that actually happen. While the scanner drives the page (route exploration, interactive
+        clicks), every navigation and API request it induces is judged, whatever its method, so a
+        control that navigates or calls a logout endpoint from script is held. Scripts and other
+        subresources are not judged: a chunk named after a logout view is code. Playwright never
+        hands a redirect hop to the route (`_guard_navigation_hops` judges the hops of document
+        navigations); a hop of a navigation that does reach the route is refused the same way.
+        """
+        hop_of_navigation = bool(redirect_hops) and _is_navigation_request(request)
+        induced = (
+            self._suppress_mutations
+            and str(getattr(request, "resource_type", "") or "")
+            in self._SESSION_GUARDED_RESOURCE_TYPES
+        )
+        if not (hop_of_navigation or induced) or not is_session_ending_target(url):
+            return None
+        if hop_of_navigation:
+            return "redirect target would end the session"
+        return "request induced by UI exploration would end the session"
+
+    def _request_policy_block(self, url: str, scope: ScopePolicy) -> str | None:
+        """The route's SSRF and scope decisions for a URL the route never sees.
+
+        Used for a page's WebSocket (a ws/wss URL is judged as its HTTP equivalent) and for a
+        redirect hop of a document navigation.
+        """
+        mapped_url = self._mapped_network_url(url)
+        if mapped_url is None:
+            return "unsupported network scheme"
+        try:
+            is_safe, _ = is_url_safe(
+                mapped_url,
+                resolve_dns=False,
+                allow_private_ips=self.allow_private_ips,
+            )
+            if not is_safe:
+                return "SSRF policy rejected request"
+            if not scope.is_allowed(mapped_url):
+                return "URL is outside configured scope"
+        except Exception as exc:
+            return f"request validation failed: {type(exc).__name__}"
+        return None
+
+    @classmethod
+    def _passes_state_change_guard(cls, request: Request) -> bool:
+        """Whether an armed state-change guard lets ``request`` through without confirmation.
+
+        Only the safe methods pass, and an OPTIONS request only when the browser generated it as
+        a CORS preflight: it then carries ``Access-Control-Request-Method``, a forbidden header
+        page script cannot set, and asks for permission without acting. The request the
+        preflight announces is judged on its own method when it arrives.
+        """
+        method = str(getattr(request, "method", "") or "").strip().upper()
+        if method in cls._SAFE_HTTP_METHODS:
+            return True
+        if method != "OPTIONS":
+            return False
+        headers = getattr(request, "headers", None) or {}
+        return any(
+            isinstance(name, str) and name.lower() == cls._CORS_PREFLIGHT_HEADER
+            for name in headers
+        )
 
     async def _confirm_state_change(self, request: Request) -> bool:
         """Decide whether a state-changing request induced by UI driving may proceed.
@@ -2079,7 +3420,7 @@ class HeadlessCollector(BaseCollector):
         scope: ScopePolicy,
     ) -> None:
         """Handle incoming response."""
-        if self._collection_finished:
+        if self._collection_finished or self._admission_closed:
             return
         url = response.url
 
@@ -2152,20 +3493,36 @@ class HeadlessCollector(BaseCollector):
             method=LoadMethod.NETWORK_CAPTURE,
             headers=dict(response.headers),
         )
+        replayed = self._script_cache.replayed(response)
         body_method = getattr(response, "body", None)
-        if callable(body_method):
+        if replayed is not None or callable(body_method):
             self._response_body_capture_discovered += 1
             if (
                 self._response_body_capture_admitted
                 >= self.config.max_js_files
-                or self._response_body_queue.full()
+                or (replayed is None and self._response_body_queue.full())
             ):
                 self._response_body_capture_dropped += 1
                 if not self._response_body_first_dropped_url:
                     self._response_body_first_dropped_url = ref.url
                 return
-            self._response_body_queue.put_nowait((response, ref))
             self._response_body_capture_admitted += 1
+            if replayed is not None:
+                # These exact bytes were captured and sealed when the target served them.
+                self._register_discovered_ref(
+                    ref.model_copy(
+                        update={
+                            "headers": dict(replayed.headers),
+                            "body_ref": replayed.body_ref,
+                            "captured_content": (
+                                None if replayed.body_ref is not None else replayed.body
+                            ),
+                            "captured_status_code": replayed.status,
+                        }
+                    )
+                )
+                return
+            self._response_body_queue.put_nowait((response, ref))
             self._start_response_body_workers()
             return
         self._register_discovered_ref(ref)
@@ -2213,8 +3570,95 @@ class HeadlessCollector(BaseCollector):
         ref: JSReference,
     ) -> None:
         if await self._capture_response_body(response, ref):
+            if self._collection_finished:
+                return
+            body = ref.captured_content or b""
+            await self._note_script_routes(ref.url, body)
+            if self._collection_finished:
+                return
             ref = await self._seal_reference_body(ref)
-            self._register_discovered_ref(ref)
+            if not self._collection_finished:
+                self._script_cache.admit(response, body, ref.body_ref)
+                self._register_discovered_ref(ref)
+                if self._response_body_draining:
+                    with observed_span("receive", component="headless_body_capture_during_drain"):
+                        pass
+
+    async def _note_script_routes(self, script_url: str, body: bytes) -> None:
+        """Remember the client routes one captured script declares, for route exploration."""
+        if (
+            not body
+            or not self.config.explore_routes
+            or self.config.max_route_exploration <= 0
+            or script_url in self._script_routes
+        ):
+            return
+        try:
+            if len(body) <= _ROUTE_SCAN_INLINE_BYTES:
+                scan = _scan_script_routes(body)
+            else:
+                scan = await asyncio.to_thread(_scan_script_routes, body)
+        except Exception as exc:
+            logger.debug("route extraction failed for %s: %s", script_url, exc)
+            return
+        if (not scan.paths and not scan.truncated) or script_url in self._script_routes:
+            return
+        if len(self._script_routes) >= _MAX_ROUTE_SCRIPTS:
+            self._script_routes_overflow = True
+            return
+        kept = scan.paths[: max(0, _MAX_SCRIPT_ROUTE_PATTERNS - self._script_route_count)]
+        if len(kept) < len(scan.paths):
+            self._script_routes_overflow = True
+        self._script_routes[script_url] = (kept, scan.truncated)
+        self._script_route_count += len(kept)
+
+    async def _capture_page_links(self, page: Page) -> None:
+        """Read the loaded page's links, and its markup for resume, for a multi-page caller."""
+        try:
+            payload = await page.evaluate(_PAGE_LINKS_SCRIPT)
+        except Exception as exc:
+            logger.debug("Failed to read the links of the loaded page: %s", exc)
+            return
+        html: str | None = None
+        try:
+            content = await page.content()
+        except Exception as exc:
+            logger.debug("Failed to snapshot the loaded page: %s", exc)
+        else:
+            html = content if isinstance(content, str) else None
+        self._captured_page_links = (payload, html)
+
+    def take_page_links(self) -> tuple[Any, str | None] | None:
+        """Hand over, once, the link payload and markup captured by the last ``collect``."""
+        captured, self._captured_page_links = self._captured_page_links, None
+        return captured
+
+    def _on_page_request(self, request: Request) -> None:
+        """Track the page's script requests so a route action can wait for what it started."""
+        try:
+            if _is_main_document_request(request):
+                # A new top-level document abandons the scripts its predecessor was still
+                # loading; the browser reports neither completion nor failure for those.
+                self._unsettled_scripts.clear()
+                return
+            if str(request.resource_type) != "script":
+                return
+        except Exception:
+            return
+        self._script_request_count += 1
+        if len(self._unsettled_scripts) < _MAX_UNSETTLED_SCRIPTS:
+            self._unsettled_scripts[request] = self._script_request_count
+
+    def _on_page_request_settled(self, request: Request) -> None:
+        self._unsettled_scripts.pop(request, None)
+
+    async def _settle_scripts(self, issued_after: int, timeout: float) -> None:
+        """Wait, bounded, until the scripts requested after ``issued_after`` have arrived."""
+        deadline = monotonic() + timeout
+        while monotonic() < deadline and any(
+            sequence > issued_after for sequence in self._unsettled_scripts.values()
+        ):
+            await asyncio.sleep(_ROUTE_SETTLE_POLL)
 
     async def _capture_response_body(
         self,
@@ -2277,6 +3721,9 @@ class HeadlessCollector(BaseCollector):
         """Publish discovered-ref progress at geometric event boundaries."""
         if self._collection_finished or self.on_progress is None:
             return
+        if self._admission_closed:
+            self._ref_progress_dirty = True
+            return
         self._ref_progress_event_count += 1
         if self._ref_progress_event_count & (self._ref_progress_event_count - 1):
             return
@@ -2286,6 +3733,8 @@ class HeadlessCollector(BaseCollector):
         self._start_ref_progress_task()
 
     def _start_ref_progress_task(self) -> None:
+        if self._collection_finished or self._admission_closed:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -2314,7 +3763,8 @@ class HeadlessCollector(BaseCollector):
             try:
                 await notification
             except BaseException as exc:
-                if self._progress_failure is None:
+                expected_cancel = isinstance(exc, asyncio.CancelledError) and self._admission_closed
+                if self._progress_failure is None and not expected_cancel:
                     self._progress_failure = exc
                 raise
 
@@ -2327,6 +3777,8 @@ class HeadlessCollector(BaseCollector):
         if self._collection_finished or self.on_progress is None:
             return
         self._runtime_progress_dirty = True
+        if self._admission_closed:
+            return
         if (
             self._runtime_progress_scheduled
             or self._runtime_progress_notifications
@@ -2366,11 +3818,18 @@ class HeadlessCollector(BaseCollector):
             logger.warning("headless progress notification error: %s", exc)
         self._logged_progress_task_ids.discard(id(task))
 
-    async def _wait_for_progress_notifications(self) -> None:
+    async def _wait_for_progress_notifications(self, *, deadline: float | None = None) -> None:
         """Drain any in-flight progress callbacks before tearing state down."""
+        deadline = self._cleanup_deadline() if deadline is None else deadline
         while self._progress_tasks:
             tasks = list(self._progress_tasks)
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await self._await_cleanup(
+                    asyncio.gather(*tasks, return_exceptions=True), deadline
+                )
+            except BaseException:
+                await self._cancel_tasks(self._progress_tasks, deadline)
+                raise
             await asyncio.sleep(0)
         self._logged_progress_task_ids.clear()
         failure = self._progress_failure
@@ -2386,10 +3845,10 @@ class HeadlessCollector(BaseCollector):
     ) -> None:
         """Explore SPA routes/UI to trigger lazy-loaded chunks.
 
-        The tool's own UI driving (route-link clicks AND interactive button/tab clicks) can
-        make the app fire state-changing requests. The guard is armed for the ENTIRE
-        exploration phase (not per click) so route-link and interactive clicks are both
-        covered, plus a trailing settle to catch a click's slightly-deferred request before
+        The tool's own UI driving (route-link clicks, in-app route navigation AND interactive
+        button/tab clicks) can make the app fire state-changing requests. The guard is armed
+        for the ENTIRE exploration phase (not per action) so every route action and interactive
+        click is covered, plus a trailing settle to catch a slightly-deferred request before
         disarming. Requests the app fires OUTSIDE this phase (initial page load) are not
         touched, preserving normal rendering and detection.
         """
@@ -2398,8 +3857,169 @@ class HeadlessCollector(BaseCollector):
         # settle below, so disarming here would let that deferred mutation through. It is reset at
         # the start of each new page's _create_context, so the next page's initial load is unaffected.
         self._suppress_mutations = True
+        self._route_exploration_started = True
         await self._explore_routes_impl(page, base_url, scope)
         await asyncio.sleep(0.5)  # settle: catch promptly-deferred click-induced requests
+        # Scripts requested by the last actions, or held back by the rate limiter, are still on
+        # their way; closing the page now would abandon them.
+        await self._settle_scripts(0, self._response_body_capture_timeout())
+
+    async def _document_base(self, page: Page) -> str:
+        """The page's ``<base href>`` as resolved by the browser, or an empty string."""
+        if self._route_document_base is None:
+            try:
+                value = await page.evaluate(_DOCUMENT_BASE_SCRIPT)
+            except Exception as e:
+                logger.debug(f"Failed to read the document base: {e}")
+                value = ""
+            self._route_document_base = value if isinstance(value, str) else ""
+        return self._route_document_base
+
+    async def _script_route_candidates(
+        self,
+        page: Page,
+        base_url: str,
+        scope: ScopePolicy,
+        known_links: list[str],
+    ) -> tuple[list[str], bool]:
+        """Client routes this page's bundles declare that are neither queued nor explored yet.
+
+        Returns the candidates, as root-relative paths in an order that does not depend on
+        network timing, and whether a route scan stopped at a bound (more routes exist than are
+        known here). A parameterized route is used only when ``route_param_placeholder`` is
+        configured. The root route, a route that ends the session and anything outside the
+        page's origin or the scope are never candidates.
+        """
+        # Bodies still in the capture queue belong to scripts the page has already loaded.
+        await self._wait_for_response_bodies()
+        try:
+            return await self._declared_route_candidates(page, base_url, scope, known_links)
+        except Exception as e:
+            # Declared routes are an addition to link exploration; failing to derive them
+            # must not cost the page its links or its scripts.
+            logger.debug(f"Failed to derive client routes for {base_url}: {e}")
+            return [], False
+
+    async def _declared_route_candidates(
+        self,
+        page: Page,
+        base_url: str,
+        scope: ScopePolicy,
+        known_links: list[str],
+    ) -> tuple[list[str], bool]:
+        declared: dict[str, str] = {}
+        truncated = self._script_routes_overflow
+        for script_url in sorted({ref.url for ref in self._discovered_refs}):
+            patterns, scan_truncated = self._script_routes.get(script_url, ((), False))
+            truncated = truncated or scan_truncated
+            for pattern in patterns:
+                declared.setdefault(pattern, script_url)
+        if not declared:
+            return [], truncated
+
+        page_url = self._current_page_url or base_url
+        base_netloc = urlparse(base_url).netloc.lower()
+        known = set(self._opened_route_keys)
+        link_paths: list[str] = []
+        for link in known_links:
+            resolved = normalize_url(link, base_url)
+            if not resolved:
+                continue
+            known.add(resolved.rstrip("/"))
+            parsed = urlparse(resolved)
+            if parsed.netloc.lower() == base_netloc:
+                link_paths.append(parsed.path)
+        # Where the router is mounted: where the page's own links point, else the declared
+        # document base, else the directory the page shares with the declaring script.
+        mount = _route_mount_from_links(link_paths, declared)
+        if mount is None:
+            mount = _route_mount_from_base(page_url, await self._document_base(page))
+
+        candidates: list[str] = []
+        for pattern in sorted(declared, key=lambda item: (item.count("/"), item)):
+            path = expand_route_pattern(pattern, self.config.route_param_placeholder)
+            if path is None or path == "/" or is_session_ending_target(path):
+                continue
+            candidate = _mounted_route(
+                mount
+                if mount is not None
+                else _route_mount_from_scripts(page_url, declared[pattern]),
+                path,
+            )
+            full_url = normalize_url(candidate, base_url)
+            if not full_url or full_url.rstrip("/") in known:
+                continue
+            if (
+                urlparse(full_url).netloc.lower() != base_netloc
+                or not scope.is_allowed(full_url)
+            ):
+                continue
+            known.add(full_url.rstrip("/"))
+            candidates.append(candidate)
+        return candidates, truncated
+
+    async def _navigate_in_app(self, page: Page, full_url: str) -> bool:
+        """Ask the application's own router for ``full_url``; report whether the page reacted.
+
+        A reaction is a script request (the route's lazy chunk) or a changed DOM (a view
+        rendered from code that was already loaded).
+        """
+        issued_before = self._script_request_count
+        try:
+            signature = await page.evaluate(_IN_APP_NAVIGATION_SCRIPT, full_url)
+        except Exception as e:
+            logger.debug(f"In-app navigation to {full_url} failed: {e}")
+            return False
+        if not isinstance(signature, str):
+            return False
+        await asyncio.sleep(_ROUTE_REACTION_DELAY)
+        await self._settle_scripts(issued_before, _ROUTE_SETTLE_TIMEOUT)
+        if self._script_request_count != issued_before:
+            return True
+        try:
+            return bool(await page.evaluate(_DOM_SIGNATURE_SCRIPT) != signature)
+        except Exception as e:
+            logger.debug(f"Failed to inspect the page after in-app navigation: {e}")
+            return False
+
+    async def _open_route(self, page: Page, full_url: str, base_url: str) -> None:
+        """Open a same-origin route that has no usable link on the current page.
+
+        In-app navigation comes first: the router loads the route's lazy chunks into the
+        current document, so nothing that is already loaded is requested again. Only when the
+        page does not react at all - no router, one that ignores foreign history entries, or a
+        document outside the application - is the route loaded as a document.
+        """
+        if await self._navigate_in_app(page, full_url):
+            return
+
+        issued_before = self._script_request_count
+        status: int | None = None
+        try:
+            response = await page.goto(full_url, wait_until="domcontentloaded", timeout=5000)
+        except Exception as e:
+            logger.debug(f"Failed to load route {full_url}: {e}")
+            loaded = False
+        else:
+            loaded = True
+            status = _response_status(response)
+            await asyncio.sleep(0.3)
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5000)
+            except Exception as e:
+                logger.debug(f"Network idle timeout after loading route {full_url}: {e}")
+            await self._settle_scripts(issued_before, _ROUTE_SETTLE_TIMEOUT)
+        if not loaded or (status is not None and status >= 400):
+            # The route is not served as a document. Reopen the application so that this and
+            # the following candidates are tried inside it instead of on an error page; the
+            # earlier in-app attempt may have run on a document that is not the application.
+            try:
+                await page.goto(base_url, wait_until="domcontentloaded", timeout=5000)
+            except Exception as e:
+                logger.debug(f"Failed to navigate back to {base_url}: {e}")
+                return
+            await asyncio.sleep(0.3)
+            await self._navigate_in_app(page, full_url)
 
     async def _explore_routes_impl(
         self,
@@ -2407,6 +4027,13 @@ class HeadlessCollector(BaseCollector):
         base_url: str,
         scope: ScopePolicy,
     ) -> None:
+        # The page itself is open already: neither a link back to it nor a route with its
+        # address is worth an action.
+        self._opened_route_keys.update(
+            url.rstrip("/")
+            for url in (normalize_url(base_url), normalize_url(self._current_page_url or base_url))
+            if url
+        )
         if self._route_return_pending and self._route_current_url:
             await self._resume_pending_route(page, base_url)
 
@@ -2430,96 +4057,160 @@ class HeadlessCollector(BaseCollector):
             except Exception as e:
                 logger.debug(f"Failed to extract links from page: {e}")
                 return
-            raw_links, discovered_count = _decode_link_payload(raw_payload, 50)
-            self._route_links = raw_links
+            raw_links, discovered_count = _decode_link_payload(raw_payload, _MAX_ROUTE_CANDIDATES)
             self._record_cap_event(
                 code="headless_route_discovery_limit",
                 url=base_url,
                 discovered=discovered_count,
-                retained=len(self._route_links),
-                dropped=max(0, discovered_count - len(self._route_links)),
+                retained=len(raw_links),
+                dropped=max(0, discovered_count - len(raw_links)),
                 resumable=False,
             )
+            # The page's own links come first; client routes its bundles declare fill the
+            # remaining room (what does not fit is accounted for when exploration ends). A link
+            # that would end the session is never a candidate; it still tells where the router
+            # is mounted.
+            script_routes, _ = await self._script_route_candidates(
+                page, base_url, scope, raw_links
+            )
+            navigable_links = [link for link in raw_links if not is_session_ending_target(link)]
+            self._route_links = [*navigable_links, *script_routes][:_MAX_ROUTE_CANDIDATES]
             self._route_index = min(self._route_index, len(self._route_links))
             self._route_links_complete = True
             await self._notify_progress()
 
         base_parsed = urlparse(base_url)
+        left_start_page = False
 
-        for link in self._route_links[self._route_index:]:
-            if self._route_explored_count >= self.config.max_route_exploration:
-                remaining = max(0, len(self._route_links) - self._route_index)
-                self._record_cap_event(
-                    code="headless_route_exploration_limit",
-                    url=base_url,
-                    discovered=len(self._route_links),
-                    retained=self._route_explored_count,
-                    dropped=remaining,
-                    resumable=False,
-                )
-                break
+        while True:
+            budget_exhausted = False
+            while self._route_index < len(self._route_links):
+                link = self._route_links[self._route_index]
+                if self._route_explored_count >= self.config.max_route_exploration:
+                    budget_exhausted = True
+                    break
 
-            # Only internal links
-            full_url = normalize_url(link, base_url)
-            link_parsed = urlparse(full_url)
+                # Only internal links
+                full_url = normalize_url(link, base_url)
+                link_parsed = urlparse(full_url)
 
-            if link_parsed.netloc.lower() != base_parsed.netloc.lower():
-                self._route_index += 1
-                await self._notify_progress()
-                continue
+                if link_parsed.netloc.lower() != base_parsed.netloc.lower():
+                    self._route_index += 1
+                    await self._notify_progress()
+                    continue
 
-            if not scope.is_allowed(full_url):
-                self._route_index += 1
-                await self._notify_progress()
-                continue
+                if not scope.is_allowed(full_url) or is_session_ending_target(full_url):
+                    # A session-ending target can still be queued by a resumed state.
+                    self._route_index += 1
+                    await self._notify_progress()
+                    continue
 
-            try:
-                # Try to click the link (for SPA navigation)
-                # Escape quotes in href to prevent CSS selector injection
-                escaped_link = link.replace("\\", "\\\\").replace('"', '\\"')
-                link_selector = f'a[href="{escaped_link}"]'
-                element = await page.query_selector(link_selector)
+                if full_url.rstrip("/") in self._opened_route_keys:
+                    # Opened before - from an earlier page of this crawl, or it is that page.
+                    # Its scripts are collected; a second visit costs requests and budget only.
+                    self._route_index += 1
+                    await self._notify_progress()
+                    continue
 
-                if element:
+                try:
+                    # Try to click the link (for SPA navigation). Once the page has moved, a
+                    # relative href would resolve against the new location, so only a link
+                    # that means the same URL everywhere is looked up there.
+                    element = None
+                    if not left_start_page or _is_location_independent(link):
+                        # Escape quotes in href to prevent CSS selector injection
+                        escaped_link = link.replace("\\", "\\\\").replace('"', '\\"')
+                        link_selector = f'a[href="{escaped_link}"]'
+                        element = await page.query_selector(link_selector)
+
                     self._route_explored_count += 1
                     self._route_current_url = full_url
                     self._route_return_pending = True
+                    self._opened_route_keys.add(full_url.rstrip("/"))
+                    left_start_page = True
                     await self._notify_progress()
-                    # Click and wait for any new JS to load
-                    await element.click()
-                    await asyncio.sleep(0.5)
+                    if element:
+                        issued_before = self._script_request_count
+                        # Click and wait for any new JS to load
+                        await element.click()
+                        await asyncio.sleep(0.5)
 
-                    # Wait for network to settle
-                    try:
-                        await page.wait_for_load_state(
-                            "networkidle",
-                            timeout=5000
-                        )
-                    except Exception as e:
-                        logger.debug(f"Network idle timeout after clicking {link}: {e}")
-
-                    # Navigate back to base URL for next link
-                    # Using goto instead of go_back for reliability in SPA contexts
-                    try:
-                        await page.goto(base_url, wait_until="domcontentloaded", timeout=5000)
-                    except Exception as e:
-                        logger.debug(f"Failed to navigate back to {base_url}: {e}")
-                    await asyncio.sleep(0.3)
+                        # Wait for network to settle
+                        try:
+                            await page.wait_for_load_state(
+                                "networkidle",
+                                timeout=5000
+                            )
+                        except Exception as e:
+                            logger.debug(f"Network idle timeout after clicking {link}: {e}")
+                        await self._settle_scripts(issued_before, _ROUTE_SETTLE_TIMEOUT)
+                    else:
+                        await self._open_route(page, full_url, base_url)
+                    # The page deliberately stays where the action left it. The next candidate
+                    # is reached from there (its link, or an in-app navigation), so no route
+                    # costs a reload of the start page and all of its scripts.
                     self._route_current_url = ""
                     self._route_return_pending = False
                     await self._notify_progress()
 
-            except Exception as e:
-                logger.debug(f"Failed to explore route {link}: {e}")
-            finally:
-                self._route_index += 1
-                await self._notify_progress()
+                except Exception as e:
+                    logger.debug(f"Failed to explore route {link}: {e}")
+                finally:
+                    self._route_index += 1
+                    await self._notify_progress()
+
+            # Chunks loaded by the routes just visited can declare further (nested) routes.
+            additional, scan_truncated = await self._script_route_candidates(
+                page, base_url, scope, self._route_links
+            )
+            unlisted = len(additional) + int(scan_truncated)
+            if budget_exhausted:
+                # Queued candidates that were opened earlier in this crawl, or that are never
+                # opened by policy (session-ending), are not a loss.
+                remaining = sum(
+                    1
+                    for pending in self._route_links[self._route_index:]
+                    if normalize_url(pending, base_url).rstrip("/")
+                    not in self._opened_route_keys
+                    and not is_session_ending_target(normalize_url(pending, base_url))
+                )
+                self._record_cap_event(
+                    code="headless_route_exploration_limit",
+                    url=base_url,
+                    discovered=len(self._route_links) + unlisted,
+                    retained=self._route_explored_count,
+                    dropped=remaining + unlisted,
+                    resumable=False,
+                )
+                break
+            room = _MAX_ROUTE_CANDIDATES - len(self._route_links)
+            if not additional or room <= 0:
+                # A truncated scan counts as one more route: at least that many exist.
+                self._record_cap_event(
+                    code="headless_route_discovery_limit",
+                    url=base_url,
+                    discovered=len(self._route_links) + unlisted,
+                    retained=len(self._route_links),
+                    dropped=unlisted,
+                    resumable=False,
+                    unit="script-routes",
+                )
+                break
+            self._route_links.extend(additional[:room])
+            await self._notify_progress()
 
         # Also try clicking common UI elements (buttons/tabs) that might trigger lazy loads.
         # OFF by default: these clicks are the highest-risk driver of app state changes. The
         # network guard is armed for the whole exploration phase by _explore_routes (below),
-        # so any non-idempotent request these clicks induce is blocked/confirmed, not sent.
+        # so any request other than GET/HEAD these clicks induce is blocked/confirmed, not sent.
         if self.config.interactive_clicking and not self._interactive_complete:
+            if left_start_page:
+                # The elements to click are those of the start page, not of the last route.
+                try:
+                    await page.goto(base_url, wait_until="domcontentloaded", timeout=5000)
+                except Exception as e:
+                    logger.debug(f"Failed to navigate back to {base_url}: {e}")
+                await asyncio.sleep(0.3)
             try:
                 await self._click_interactive_elements(page)
             except Exception as e:
@@ -2555,6 +4246,8 @@ class HeadlessCollector(BaseCollector):
                         self._interactive_pending_selector_index = selector_index
                         self._interactive_pending_element_index = element_index
                         await self._notify_progress()
+                        if await self._interactive_click_ends_session(element):
+                            continue
                         await element.click()
                         await asyncio.sleep(0.3)
                     except Exception as e:
@@ -2572,6 +4265,31 @@ class HeadlessCollector(BaseCollector):
             await self._notify_progress()
         self._interactive_complete = True
         await self._notify_progress()
+
+    @staticmethod
+    async def _interactive_click_ends_session(element: Any) -> bool:
+        """Whether clicking ``element`` would open, or trigger, a session-ending action.
+
+        Read once per element: the link it activates, the form target it submits and its
+        accessible name / text. An element the browser cannot inspect any more is not clicked
+        either; a handle without an inspection API (no browser behind it) is judged by its
+        click alone.
+        """
+        evaluate = getattr(element, "evaluate", None)
+        if not callable(evaluate):
+            return False
+        try:
+            target = await evaluate(_INTERACTIVE_TARGET_SCRIPT)
+        except Exception as e:
+            logger.debug(f"Interactive element could not be inspected, not clicking it: {e}")
+            return True
+        if not isinstance(target, dict):
+            return False
+        return (
+            is_session_ending_target(str(target.get("href") or ""))
+            or is_session_ending_target(str(target.get("action") or ""))
+            or is_session_ending_label(str(target.get("label") or ""))
+        )
 
     async def _resume_pending_interactive_element(self, page: Page) -> None:
         """Replay an interrupted interactive click before continuing the selector queue."""
@@ -2592,7 +4310,9 @@ class HeadlessCollector(BaseCollector):
         try:
             elements = await page.query_selector_all(selector)
             limited_elements = elements[:5]
-            if element_index < len(limited_elements):
+            if element_index < len(limited_elements) and not await self._interactive_click_ends_session(
+                limited_elements[element_index]
+            ):
                 await limited_elements[element_index].click()
                 await asyncio.sleep(0.3)
         except Exception as e:
@@ -2614,6 +4334,9 @@ class HeadlessCollector(BaseCollector):
             return
 
         try:
+            if is_session_ending_target(pending_url):
+                # Saved by an earlier run; such a route is never opened.
+                return
             await page.goto(pending_url, wait_until="domcontentloaded", timeout=5000)
             await asyncio.sleep(0.5)
             try:
@@ -2822,6 +4545,10 @@ class HeadlessMultiPageCollector(BaseCollector):
                     return
                 page_url, depth = self._pending_pages[self._pending_page_index]
                 self._pending_page_index += 1
+                if depth > 0 and is_session_ending_target(page_url):
+                    # Only a state saved by an earlier run can still queue such a linked page;
+                    # it is never opened (the seed itself is the user's explicit choice).
+                    continue
                 self._inflight_page = (page_url, depth)
                 if not self._inflight_refs:
                     self._inflight_ref_index = 0
@@ -3195,6 +4922,12 @@ class HeadlessMultiPageCollector(BaseCollector):
                     await result
 
         if not self._inflight_refs_complete:
+            # The page about to be rendered is also the source of its outgoing links.
+            self._collector.capture_page_links = (
+                depth < self.config.max_depth
+                and not self._inflight_links_complete
+                and not self._inflight_html
+            )
             inner_iterator = self._collector.collect(url, scope)
             try:
                 async for ref in inner_iterator:
@@ -3219,14 +4952,15 @@ class HeadlessMultiPageCollector(BaseCollector):
                     result = close()
                     if isawaitable(result):
                         await result
+                self._collector.capture_page_links = False
             self._inflight_refs_complete = True
             await self._notify_page_complete()
 
-        # Find links and crawl sub-pages
-        # NOTE: Known performance issue - _find_page_links creates a separate
-        # browser context and navigates to the same URL again. Refactoring to
-        # share a single page load would require major architectural changes to
-        # the collector/response-handler design.
+        # Find links and crawl sub-pages. The links normally come from the page the collector
+        # has just rendered; loading the URL a second time (_find_page_links) is only the
+        # fallback for a page whose links could not be read then, e.g. a resumed page whose
+        # scripts were already collected.
+        captured_links = self._collector.take_page_links()
         if depth < self.config.max_depth:
             links = list(self._inflight_links)
             if not self._inflight_links_complete:
@@ -3236,6 +4970,20 @@ class HeadlessMultiPageCollector(BaseCollector):
                         url,
                         scope,
                     )
+                elif captured_links is not None:
+                    payload, html = captured_links
+                    if html:
+                        self._inflight_html = html
+                    browser_links, discovered_count = _decode_link_payload(payload, 50)
+                    self._record_cap_event(
+                        code="headless_browser_link_limit",
+                        url=url,
+                        discovered=discovered_count,
+                        retained=len(browser_links),
+                        dropped=max(0, discovered_count - len(browser_links)),
+                        resumable=False,
+                    )
+                    discovered_links = self._filter_page_links(browser_links, url, scope)
                 else:
                     discovered_links = await self._find_page_links(url, scope)
                 links = discovered_links[:20]
@@ -3282,6 +5030,7 @@ class HeadlessMultiPageCollector(BaseCollector):
         context = await self._collector._create_context(url, scope)
         try:
             page = await context.new_page()
+            await self._collector._guard_navigation_hops(context, page, scope)
             self._collector._terminal_navigation_block = None
             try:
                 navigation_response = await page.goto(
@@ -3328,21 +5077,7 @@ class HeadlessMultiPageCollector(BaseCollector):
                 logger.debug(f"Failed to snapshot page HTML for link extraction {url}: {e}")
 
             try:
-                payload = await page.evaluate("""
-                    () => {
-                        const links = [];
-                        document.querySelectorAll('a[href]').forEach(a => {
-                            const href = a.href;
-                            if (href && !href.startsWith('javascript:') &&
-                                !href.startsWith('mailto:') &&
-                                !href.startsWith('#')) {
-                                links.push(href);
-                            }
-                        });
-                        const unique = [...new Set(links)];
-                        return {links: unique.slice(0, 50), discovered: unique.length};
-                    }
-                """)
+                payload = await page.evaluate(_PAGE_LINKS_SCRIPT)
             except Exception as e:
                 logger.debug(f"Failed to extract links from {url}: {e}")
                 if self._inflight_html:
@@ -3360,7 +5095,12 @@ class HeadlessMultiPageCollector(BaseCollector):
             )
             return self._filter_page_links(links, url, scope)
         finally:
-            await context.close()
+            active_failure = sys.exc_info()[1]
+            try:
+                await self._collector._close_context(context)
+            except BaseException:
+                if active_failure is None:
+                    raise
 
     def _extract_links_from_html(
         self,
@@ -3384,7 +5124,11 @@ class HeadlessMultiPageCollector(BaseCollector):
         base_url: str,
         scope: ScopePolicy,
     ) -> list[str]:
-        """Filter discovered links down to in-scope HTML pages."""
+        """Filter discovered links down to in-scope HTML pages the crawl may open.
+
+        A page whose load would end the scan's session (logout, revocation, account deletion)
+        is never crawled.
+        """
         base_parsed = urlparse(base_url)
         result = []
         for link in links:
@@ -3393,7 +5137,7 @@ class HeadlessMultiPageCollector(BaseCollector):
             link_parsed = urlparse(link)
             if link_parsed.netloc.lower() != base_parsed.netloc.lower():
                 continue
-            if not scope.is_allowed(link):
+            if not scope.is_allowed(link) or is_session_ending_target(link):
                 continue
             resource_exts = (".js", ".css", ".png", ".jpg", ".gif", ".svg", ".pdf", ".woff", ".woff2", ".ttf", ".ico")
             if any(link_parsed.path.endswith(ext) for ext in resource_exts):

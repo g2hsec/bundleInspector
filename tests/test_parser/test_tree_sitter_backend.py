@@ -431,6 +431,62 @@ def test_estree_reserved_fields_and_hashbang_are_projected_without_false_partial
     assert "TreeSitterUnknownNode" not in _node_types(result.ast)
 
 
+@pytest.mark.parametrize("language", tree_sitter_backend.SUPPORTED_LANGUAGE_HINTS)
+def test_statement_labels_keep_names_positions_and_jump_targets(
+    language: tree_sitter_backend.LanguageHint,
+) -> None:
+    source = (
+        "바깥: while (running) {\n"
+        "  inner: { if (ready) break inner; }\n"
+        "  if (again) continue 바깥;\n"
+        "  break;\n"
+        "}"
+    )
+    result = parse_js(source, language_hint=language)
+    assert result.completeness == "complete" and result.ast is not None
+    jumps = sorted(
+        (n for n in _iter_nodes(result.ast)
+         if n.get("type") in {"LabeledStatement", "BreakStatement", "ContinueStatement"}),
+        key=lambda n: n["range"][0],
+    )
+    assert [(n["type"], n["label"] and n["label"]["name"]) for n in jumps] == [
+        ("LabeledStatement", "바깥"), ("LabeledStatement", "inner"),
+        ("BreakStatement", "inner"), ("ContinueStatement", "바깥"), ("BreakStatement", None),
+    ]
+    for statement in jumps[:-1]:
+        label = statement["label"]
+        start, end = label["range"]
+        assert label["type"] == "Identifier" and source[start:end] == label["name"]
+        assert label["loc"]["start"] == {
+            "line": source.count("\n", 0, start) + 1, "column": start - source.rfind("\n", 0, start) - 1,
+        }
+    assert jumps[0]["body"]["type"] == "WhileStatement"
+
+
+@pytest.mark.parametrize(("declaration", "reference", "name"), [
+    (r"\u006Futer", r"out\u{65}r", "outer"),
+    (r"\u{10400}$", "\U00010400$", "\U00010400$"),
+    ("$row\u200c", r"\u0024row\u200c", "$row\u200c"),
+])
+def test_escaped_statement_label_uses_its_spelling_only_for_the_source_range(
+    declaration: str, reference: str, name: str,
+) -> None:
+    source = f"{declaration}: while (active) {{ continue {reference}; }}"
+    result = parse_js(source, language_hint="javascript")
+    assert result.completeness == "complete" and result.ast is not None
+    for kind, spelling in (("LabeledStatement", declaration), ("ContinueStatement", reference)):
+        label = _first_node(result.ast, kind)["label"]
+        assert label["type"] == "Identifier" and label["name"] == name
+        assert source[slice(*label["range"])] == spelling
+
+
+@pytest.mark.parametrize("label", [r"\u0030x", r"x\u{110000}", r"\uD801\uDC00", r"\u0069f"])
+def test_invalid_statement_label_escape_retains_an_explicit_gap(label: str) -> None:
+    result = parse_js(label + ": {}", language_hint="javascript")
+    assert result.partial and result.ast is not None
+    assert result.ast["parse_completeness"]["unsupported_runtime_nodes"] == ["statement_identifier"]
+
+
 def test_string_decoder_combines_surrogates_and_never_raises_for_invalid_codepoints() -> None:
     converter = tree_sitter_backend._ESTreeConverter("")
 
@@ -724,6 +780,25 @@ def test_static_modifier_ignores_comment_text() -> None:
         if node.get("type") == "MethodDefinition" and (node.get("key") or {}).get("name") == "z"
     )
     assert getter["kind"] == "get"
+
+
+@pytest.mark.parametrize("source", [
+    "const object={method(){return method},[makeKey()](){return 1},get value(){return 1}};",
+    "class C{method(){return method}[makeKey()](){return 1}get value(){return 1}}",
+])
+def test_method_keys_do_not_become_function_expression_names(source: str) -> None:
+    parsed = tree_sitter_backend.parse_tree_sitter(source, language_hint="javascript")
+    assert parsed is not None and parsed.ast is not None and not parsed.partial
+    methods = [node for node in _iter_nodes(parsed.ast)
+               if node.get("type") in {"Property", "MethodDefinition"}]
+    assert len(methods) == 3
+    assert all(method["value"]["id"] is None for method in methods)
+    calls = [node for node in _iter_nodes(parsed.ast)
+             if node.get("type") == "CallExpression"]
+    assert len(calls) == 1
+    assert calls[0]["callee"]["name"] == "makeKey"
+    if source.startswith("const"):
+        assert [method["kind"] for method in methods].count("init") == 2
 
 
 def test_custom_jsx_components_do_not_become_intrinsic_dom_sinks() -> None:

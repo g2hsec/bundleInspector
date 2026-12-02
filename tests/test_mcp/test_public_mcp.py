@@ -285,6 +285,9 @@ def test_public_pages_are_opaque_join_stable_and_revision_bound() -> None:
         "title",
         "description",
         "value_type",
+        "meaning",
+        "extracted_value",
+        "value_truncated",
         "masked_value",
         "risk_tier",
         "risk_score",
@@ -305,12 +308,10 @@ def test_public_pages_are_opaque_join_stable_and_revision_bound() -> None:
     payload += json.dumps(correlation_page.model_dump(mode="json"))
     payload += json.dumps(cluster_page.model_dump(mode="json"))
     assert not any(canary in payload for canary in canaries)
-    assert "sk_live_" not in payload
-    assert "user:pass" not in payload
-    assert "?token=" not in payload
-    assert "C:/Users/alice" not in payload
-    assert r"server\\share\\alice" not in payload
-    assert "[local-resource]" in json.dumps(
+    assert "sk_live_" in payload
+    assert "user:pass" in payload
+    assert "?token=" in payload
+    assert "C:/Users/alice/secret/app.js" in json.dumps(
         projector.project(report, page_kind="findings", limit=100).model_dump(mode="json")
     )
 
@@ -437,7 +438,7 @@ def test_frozen_public_v1_report_cursor_is_rejected_by_v4_projection() -> None:
     assert restarted.next_cursor is not None
 
 
-def test_public_projection_masks_arbitrary_discovered_secret_in_all_text_fields() -> None:
+def test_public_projection_preserves_original_selected_values() -> None:
     secret = "ARBITRARY_CANARY_CREDENTIAL_93af750bc1"
     report = _report()
     secret_finding = report.findings[-1]
@@ -483,10 +484,10 @@ def test_public_projection_masks_arbitrary_discovered_secret_in_all_text_fields(
         }
     )
 
-    assert secret not in payload
-    assert secret.lower() not in payload.lower()
+    assert secret in payload
+    assert secret.lower() in payload.lower()
     assert "ARBI***0bc1" not in payload
-    assert "***redacted***" in payload
+    assert "***redacted***" not in payload
 
 
 def test_public_summary_ignores_stale_internal_cache_and_arbitrary_keys() -> None:
@@ -853,81 +854,8 @@ def test_public_projection_rejects_negative_scores_and_optional_positions(
         PublicReportProjector(b"k" * 32).project(report, limit=1)
 
 
-def test_public_secret_index_is_linear_in_distinct_input_bytes() -> None:
-    count = 100
-    findings = []
-    secrets: list[str] = []
-    for index in range(count):
-        secret = f"UNIQUE_SECRET_{index:05d}_abcdefghijklmnopqrstuvwxyz"
-        secrets.append(secret)
-        findings.append(Finding(
-            rule_id="secret",
-            category=Category.SECRET,
-            severity=Severity.HIGH,
-            confidence=Confidence.HIGH,
-            title=f"Secret {secret}",
-            evidence=Evidence(
-                file_url="https://example.com/app.js",
-                file_hash="h",
-                line=index + 1,
-            ),
-            extracted_value=secret,
-            masked_value="[MASKED]",
-        ))
-    report = Report(id="report-many-secrets", job_id="job-1", findings=findings)
-    report.compute_summary()
-    projector = PublicReportProjector(b"k" * 32)
-
-    replacements = projector._secret_replacements(report)
-    assert not isinstance(replacements, tuple)
-    indexed_secrets = secrets + [secret.lower() for secret in secrets]
-    assert len(replacements._patterns) == len(indexed_secrets)
-    assert len(replacements._transitions) <= 1 + sum(map(len, indexed_secrets))
-    replaced = replacements.replace(f"{secrets[0]}|{secrets[-1]}")
-    assert replaced == "[MASKED]|[MASKED]"
-
-    payload = projector.project(report, page_kind="findings", limit=1).model_dump_json()
-    assert secrets[0] not in payload
-    assert secrets[-1] not in payload
 
 
-def test_public_secret_index_handles_overlap_untrusted_masks_and_reconstruction() -> None:
-    def finding(raw: str, masked: str) -> Finding:
-        return Finding(
-            rule_id="secret",
-            category=Category.SECRET,
-            severity=Severity.HIGH,
-            confidence=Confidence.HIGH,
-            title="Secret",
-            evidence=Evidence(file_url="https://example.com/app.js", file_hash="h", line=1),
-            extracted_value=raw,
-            masked_value=masked,
-        )
-
-    projector = PublicReportProjector(b"k" * 32)
-    overlap = projector._secret_replacements(Report(findings=[
-        finding("abcd", "MASK-LONG"),
-        finding("bc", "MASK-SHORT"),
-        finding("X", "abcd"),
-    ]))
-    assert not isinstance(overlap, tuple)
-    projected = overlap.replace("zabcd X tail")
-    assert projected == "z***redacted*** ***redacted*** tail"
-    assert not overlap.contains(projected)
-
-    reconstruction = projector._secret_replacements(Report(findings=[
-        finding("ab", "MASK-AB"),
-        finding("X", "a"),
-    ]))
-    assert not isinstance(reconstruction, tuple)
-    assert reconstruction.replace("Xb") == "b"
-
-    marker_collision = projector._secret_replacements(Report(findings=[
-        finding("redacted", "MASK"),
-        finding("X", "redacted"),
-    ]))
-    assert not isinstance(marker_collision, tuple)
-    assert marker_collision.replace("X") == ""
 
 
 @pytest.mark.parametrize(
@@ -953,7 +881,7 @@ def test_public_secret_index_handles_overlap_untrusted_masks_and_reconstruction(
         ),
     ),
 )
-def test_public_projection_never_trusts_unproven_mask_fields_or_shapes(
+def test_public_projection_ignores_legacy_masks_and_retains_original_fields(
     category: Category,
     extracted_value: str,
     masked_value: str | None,
@@ -1007,7 +935,9 @@ def test_public_projection_never_trusts_unproven_mask_fields_or_shapes(
         )
     )
 
-    assert canary.encode() not in payload
+    assert canary.encode() in payload
+    assert direct.findings[0].extracted_value == extracted_value
+    assert direct.findings[0].masked_value == extracted_value
 
 
 def test_public_header_and_nested_collections_are_bounded() -> None:
@@ -1171,7 +1101,7 @@ def test_prepared_public_pages_preserve_direct_dto_cursor_and_exact_weight(
     )
     retained_blob = b"".join(retained)
     assert b"report-1" not in retained_blob
-    assert b"sk_live_0123456789abcdefghij0123" not in retained_blob
+    assert b"sk_live_0123456789abcdefghij0123" in retained_blob
     assert principal_id.encode() not in retained_blob
     assert principal_id not in repr(prepared)
     with pytest.raises(FrozenInstanceError):
@@ -1191,12 +1121,12 @@ def test_prepared_public_revision_matches_the_pre_refactor_framing_exactly() -> 
     replacements = projector._secret_replacements(report)
     revision_key = hmac.new(
         signing_key,
-        b"bundle-inspector-public-report-revision-key-v4\0",
+        b"bundle-inspector-public-report-revision-key-v5\0",
         hashlib.sha256,
     ).digest()
     digest = hmac.new(
         revision_key,
-        b"bundle-inspector-public-report-snapshot-v4\0",
+        b"bundle-inspector-public-report-snapshot-v5\0",
         hashlib.sha256,
     )
 
@@ -1367,7 +1297,7 @@ def test_prepared_public_10k_full_drain_runs_one_prepare_and_limit_bounded_pages
     }
 
 
-def test_public_http_paths_are_opaque_for_plain_and_percent_encoded_canaries() -> None:
+def test_public_http_paths_preserve_plain_and_percent_encoded_values() -> None:
     secret = "CANARY_TENANT_ALICE_SK_live_1234567890123456"
     encoded = "%43%41%4E%41%52%59%5F%54%45%4E%41%4E%54"
     report = _report()
@@ -1385,11 +1315,10 @@ def test_public_http_paths_are_opaque_for_plain_and_percent_encoded_canaries() -
         }
     )
 
-    assert secret not in payload
-    assert encoded not in payload
-    assert "/users/alice/" not in payload
-    assert "?token=" not in payload
-    assert "/[resource]" in payload
+    assert secret in payload
+    assert encoded in payload
+    assert "/users/alice/" in payload
+    assert "?token=" in payload
 
     shared = f"https://example.com/users/alice/{secret}/shared.js?token={secret}"
     report.seed_urls = [shared]
@@ -1401,7 +1330,7 @@ def test_public_http_paths_are_opaque_for_plain_and_percent_encoded_canaries() -
     assert finding_page.targets[0] == asset_page.assets[0].uri
 
 
-def test_public_uri_path_tokens_do_not_preserve_candidate_equality() -> None:
+def test_public_uri_preserves_original_path_spellings() -> None:
     local_candidates = (
         "file:///C:/Users/alice/private/app.js",
         "file:///C:/Users/bob/private/app.js",
@@ -1410,12 +1339,8 @@ def test_public_uri_path_tokens_do_not_preserve_candidate_equality() -> None:
         "https://example.com/tenant/alice/private.js?token=one",
         "https://example.com/tenant/bob/private.js?token=two",
     )
-    assert {sanitize_uri(value, public=True) for value in local_candidates} == {
-        "[local-resource]"
-    }
-    assert {sanitize_uri(value, public=True) for value in route_candidates} == {
-        "https://example.com/[resource]"
-    }
+    assert {sanitize_uri(value, public=True) for value in local_candidates} == set(local_candidates)
+    assert {sanitize_uri(value, public=True) for value in route_candidates} == set(route_candidates)
     encoded = json.dumps(
         [
             *(sanitize_uri(value, public=True) for value in local_candidates),
@@ -1423,11 +1348,11 @@ def test_public_uri_path_tokens_do_not_preserve_candidate_equality() -> None:
         ]
     )
     for candidate in (*local_candidates, *route_candidates):
-        assert candidate not in encoded
+        assert candidate in encoded
         assert hashlib.sha256(candidate.encode()).hexdigest()[:16] not in encoded
 
 
-def test_public_uri_redacts_token_hostnames_and_preserves_ipv6_netloc() -> None:
+def test_public_uri_preserves_token_hostnames_and_ipv6_components() -> None:
     token = "sk_live_0123456789abcdefghij0123"
     report = Report(seed_urls=[
         f"https://{token}.example.com/private.js",
@@ -1436,22 +1361,20 @@ def test_public_uri_redacts_token_hostnames_and_preserves_ipv6_netloc() -> None:
 
     page = PublicReportProjector(b"k" * 32).project(report)
 
-    assert token not in page.model_dump_json()
-    assert page.targets[0] == "[invalid-uri]"
+    assert token in page.model_dump_json()
+    assert page.targets == report.seed_urls
     assert page.targets[1].startswith("https://[2001:db8::1]:8443/")
-    assert "?" not in page.targets[1]
+    assert "?token=value" in page.targets[1]
 
 
-def test_public_uri_rejects_encoded_hosts_and_never_encodes_discarded_surrogate_query() -> None:
-    assert sanitize_uri("https://%73ecret.example/path", public=True) == "[invalid-uri]"
-    assert sanitize_uri("https://example.com/?\ud800=value", public=True) == "https://example.com/"
-    assert sanitize_uri("https://bücher.example/path", public=True).startswith(
-        "https://xn--bcher-kva.example/"
-    )
-    assert "%3F=" in sanitize_uri("https://example.com/?\ud800=value", public=False)
+def test_public_uri_keeps_original_encoded_host_and_unicode_spelling() -> None:
+    values = ("https://%73ecret.example/path", "https://example.com/?token=value", "https://bücher.example/path")
+    for value in values:
+        assert sanitize_uri(value, public=True) == value
+        assert sanitize_uri(value, public=False) == value
 
 
-@pytest.mark.parametrize("field", ["title", "description", "rule_id", "value_type"])
+@pytest.mark.parametrize("field", ["title", "description", "rule_id", "value_type", "extracted_value"])
 def test_public_text_normalizes_unpaired_surrogates_before_json(field: str) -> None:
     report = _report()
     setattr(report.findings[0], field, "before\ud800after")
@@ -1480,8 +1403,8 @@ def test_public_projection_bounds_oversized_scalar_processing() -> None:
     page = PublicReportProjector(b"k" * 32).project(report, limit=1)
 
     assert oversized not in page.model_dump_json()
-    assert page.targets == ["[oversized-uri]"]
-    assert page.findings[0].title == "[oversized-redacted]"
+    assert page.targets == [report.seed_urls[0][:500] + "..."]
+    assert page.findings[0].title == oversized[:300] + "..."
     issue = page.completeness.issues[0]
     assert issue.code == "analysis_incomplete"
     assert issue.stage == "analyze"
@@ -1655,7 +1578,7 @@ async def test_mcp_in_memory_protocol_is_public_read_only_and_cache_immutable(tm
         assert resource_payload["job_id"] == public_job_id
         encoded_resource = json.dumps(resource_payload, sort_keys=True)
         assert "job-1" not in _leak_surface(resource_payload)
-        assert "sk_live_" not in encoded_resource
+        assert "sk_live_" not in encoded_resource  # Status DTO selects no finding values.
         assert "SERVICE_PRIVATE_" not in encoded_resource
         with pytest.raises(McpError) as raw_error:
             await client.read_resource("bundleinspector://jobs/job-1")
@@ -1667,7 +1590,7 @@ async def test_mcp_in_memory_protocol_is_public_read_only_and_cache_immutable(tm
         })
         assert not result.isError
         text = "".join(item.text for item in result.content if hasattr(item, "text"))
-        assert "sk_live_" not in text
+        assert "sk_live_" in text
         assert "SERVICE_PRIVATE_" not in text
         decoded = _decode_tool_result(result)
         assert decoded["schema_version"] == PUBLIC_PROJECTION_SCHEMA_VERSION

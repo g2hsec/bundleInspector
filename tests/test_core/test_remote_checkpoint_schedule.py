@@ -742,11 +742,14 @@ async def test_remote_descriptor_download_bounds_tasks_and_exact_reads(
     ],
     ids=["generic", "size-limit"],
 )
-async def test_remote_checkpoint_writer_failure_is_primary_once_without_ack(
+async def test_remote_checkpoint_writer_failure_is_a_disclosed_resumability_loss(
     failure: Exception,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # FIX-R4T (R4-01): a checkpoint that cannot be stored no longer ends the scan. The stored
+    # checkpoint stays the resume point, the stage completes, the loss is an issue, and the unstored
+    # checkpoint is the in-memory merge base of the next one.
     orchestrator = Orchestrator(
         _config(tmp_path, "remote-writer-primary", max_js_files=3)
     )
@@ -805,30 +808,48 @@ async def test_remote_checkpoint_writer_failure_is_primary_once_without_ack(
 
     caught: BaseException | None = None
     try:
-        await orchestrator._stage_download(refs)
+        assets = await orchestrator._stage_download(refs)
     except BaseException as exc:
         caught = exc
+        assets = []
 
+    losses = [
+        issue for issue in orchestrator._completeness_issues
+        if issue.code == "checkpoint_persistence_failed"
+    ]
     assert {
-        "same_failure": caught is failure,
-        "writer_calls": writer_calls,
-        "acknowledge_calls": acknowledge_calls,
-        "same_snapshot": orchestrator._checkpoint_snapshot is previous,
+        "caught": caught,
+        "assets": len(assets),
+        "writer_called": writer_calls >= 1,
+        "every_due_publication_acknowledged": acknowledge_calls >= 1,
+        "snapshot_stage": orchestrator._checkpoint_snapshot.stage
+        if orchestrator._checkpoint_snapshot is not None else None,
+        "snapshot_assets": len(orchestrator._checkpoint_snapshot.asset_hashes)
+        if orchestrator._checkpoint_snapshot is not None else None,
         "same_bytes": previous_path.read_bytes() == previous_bytes,
+        "loss_reasons": sorted({issue.details["reason"] for issue in losses}),
+        "retryable": [issue.retryable for issue in losses],
     } == {
-        "same_failure": True,
-        "writer_calls": 1,
-        "acknowledge_calls": 0,
-        "same_snapshot": True,
+        "caught": None,
+        "assets": 3,
+        "writer_called": True,
+        "every_due_publication_acknowledged": True,
+        "snapshot_stage": PipelineStage.DOWNLOAD.value,
+        "snapshot_assets": 3,
         "same_bytes": True,
+        "loss_reasons": [
+            "size_limit" if isinstance(failure, CheckpointSizeLimitError) else "store_error"
+        ],
+        "retryable": [False] * len(losses),
     }
 
 
 @pytest.mark.asyncio
-async def test_remote_checkpoint_failure_aborts_before_report_finalization(
+async def test_remote_checkpoint_failure_still_finalizes_the_report(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # FIX-R4T (R4-01): unstorable checkpoints cost resumability, never the report.
     orchestrator = Orchestrator(
         _config(tmp_path, "remote-writer-stops-report", max_js_files=1)
     )
@@ -868,13 +889,18 @@ async def test_remote_checkpoint_failure_aborts_before_report_finalization(
         caught = exc
 
     assert {
-        "same_failure": caught is failure,
-        "writer_calls": writer_calls,
+        "caught": caught,
+        "writer_called": writer_calls >= 1,
         "report_calls": report_calls,
+        "loss_recorded": any(
+            issue.code == "checkpoint_persistence_failed"
+            for issue in orchestrator._completeness_issues
+        ),
     } == {
-        "same_failure": True,
-        "writer_calls": 1,
-        "report_calls": 0,
+        "caught": None,
+        "writer_called": True,
+        "report_calls": 1,
+        "loss_recorded": True,
     }
 
 
@@ -1562,12 +1588,16 @@ async def test_remote_parallel_fallback_failure_is_not_completed(
             return None
 
     loop = asyncio.get_running_loop()
+    real_run_in_executor = loop.run_in_executor
 
     def _run_in_executor(
         _pool: Any,
         _function: Any,
-        payload: tuple[Any, ...],
+        *args: Any,
     ) -> asyncio.Future[Any]:
+        if _pool is None:
+            return real_run_in_executor(_pool, _function, *args)
+        payload = args[0]
         index = payload[0]
         asset = payload[1]
         future = loop.create_future()
@@ -1671,12 +1701,16 @@ async def test_remote_parallel_analyze_remains_one_atomic_batch_checkpoint(
             self.shutdown_calls += 1
 
     loop = asyncio.get_running_loop()
+    real_run_in_executor = loop.run_in_executor
 
     def _run_in_executor(
         _pool: Any,
         _function: Any,
-        payload: tuple[Any, ...],
+        *args: Any,
     ) -> asyncio.Future[Any]:
+        if _pool is None:
+            return real_run_in_executor(_pool, _function, *args)
+        payload = args[0]
         index = payload[0]
         asset = payload[1]
         future = loop.create_future()
@@ -1695,6 +1729,8 @@ async def test_remote_parallel_analyze_remains_one_atomic_batch_checkpoint(
                     )
                 ],
                 [],
+                {},
+                (),
             )
         )
         return future

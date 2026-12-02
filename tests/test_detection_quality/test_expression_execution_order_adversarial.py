@@ -218,7 +218,14 @@ def test_unresolved_direct_eval_blocks_unproven_http_identity_claims() -> None:
     )
     assert "/api/not-http-unresolved-eval" not in _api_endpoints(endpoints)
     assert "/api/qualified-after-unresolved-eval" not in _api_endpoints(endpoints)
-    assert not flows
+    # Taint flows behind the unresolved eval are never CONFIRMED, but they are surfaced as
+    # PROBABLE with the eval assumption instead of being erased (TNT-05).
+    assert flows
+    assert all(flow.metadata["confirmed"] is False for flow in flows)
+    assert all(
+        flow.metadata["provenance_assumptions"] == ["eval_preserves_bindings"]
+        for flow in flows
+    )
 
 
 @pytest.mark.parametrize(

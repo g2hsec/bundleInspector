@@ -639,13 +639,11 @@ async def test_remote_target_rejects_port_zero_and_scopes_query_commitments(
         path_secret_report,
         AnalysisKind.REMOTE,
     )
-    with pytest.raises(CollaborationServiceUnavailable):
-        await _handoff(
-            path_secret_service,
-            path_secret_report,
-            AnalysisKind.REMOTE,
-            finding_refs=(path_secret_refs[0],),
-        )
+    path_handoff = await _handoff(
+        path_secret_service, path_secret_report, AnalysisKind.REMOTE,
+        finding_refs=(path_secret_refs[0],),
+    )
+    assert path_handoff.subjects[0].asset_binding.target.normalized_path == f"/reset/{secret_value}/app.js"
 
 
 async def test_asset_revisions_are_scoped_to_their_analysis_and_asset(

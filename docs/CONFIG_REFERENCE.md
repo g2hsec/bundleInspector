@@ -1,5 +1,8 @@
 # Config Reference
 
+> Reviewed against current source on 2026-12-01 (per-work-item deadlines and source-map source items, unstorable checkpoints and the analysis record limit, frontier resolution bounds, the source-map redirect policy, the scan-browser traffic policy, text decoding, the hinted-parse fallback and the confidence-threshold note; on 2026-11-30: collection options `crawler.route_param_placeholder`, `crawler.probe_chunk_directories`, `parser.probe_sourcemaps`; the legacy-masking warning; `--fail-on-tier`). In this document, legacy names such as `sanitize` and `redaction revision` refer to structural projection and compatibility identifiers, not value masking.
+
+
 This document describes the shipped `Config` model in
 `src/bundleInspector/config.py` and the CLI behavior in
 `src/bundleInspector/cli.py`. Configuration files are UTF-8/UTF-8-SIG JSON,
@@ -20,11 +23,12 @@ therefore fails closed instead of being silently ignored.
 | `parser` | `ParserConfig()` | Normalization, parsing, and IR extraction |
 | `rules` | `RuleConfig()` | Built-in and custom detection behavior |
 | `output` | `OutputConfig()` | CLI report rendering and destination |
+| `performance` | `PerformanceConfig()` | Opt-in isolated execution and resource reservations |
 | `log_level` | `info` | `debug`, `info`, `warning`, or `error` |
 | `verbose` | `false` | Verbose CLI output |
 | `quiet` | `false` | Minimal CLI output |
 | `cache_dir` | `~/.bundleInspector/cache` | Persistent jobs, checkpoints, reports, ownership, and MCP projection metadata |
-| `temp_dir` | `null` | Optional native-parser handoff directory, including process workers |
+| `temp_dir` | `null` | Optional native-parser handoff directory, including process workers; also the private area of report spools (default: `cache_dir`) |
 | `job_id` | `null` | Optional portable persistent job identifier |
 | `resume` | `false` | Reuse compatible report/checkpoint state |
 
@@ -37,6 +41,894 @@ or `lpt1`.
 current workspace only when creating the configured cache directory raises
 `PermissionError`. Use the resulting effective path, not an assumed default,
 when attaching MCP to that run.
+
+## Report publication and output recovery
+
+`render` writes an already committed report to a new output file. It authenticates
+the local owner and one exact/latest native report commit, preserves its identities
+and completeness, and does not collect, analyze, refresh annotations, or store the
+report again. Existing read locks and keys are required; missing or legacy
+unauthenticated state is not adopted or repaired by this command.
+
+```text
+bundleInspector render --job-id my-job --report-id my-report --format html --output recovered.html
+```
+
+Omit `--report-id` to select the latest commit at read time. The selected commit
+is pinned for rendering. `--cache-dir`, `--locale`, and `--quiet` are also accepted.
+Output preserves available original values with full asset bytes disabled and does not inherit
+finding filters or secret visibility options from persisted configuration.
+
+For an authenticated report package, `render --format json` reads ordered pages
+and recomputes summary counters without reconstructing all result arrays.
+`render --format sarif` also streams package records. A disposable SQLite index
+preserves duplicate finding-ID fingerprints, ambiguous asset versions and
+first-seen custom rules. Its database is limited to 256 MiB with a 2 MiB page
+cache target; quota or disk failure aborts output. The index closes on completion,
+interruption or writer failure. Header, page and largest-record memory remain.
+`render --format html` builds its groups, facets, catalogs, search, API map and
+graphs in a disposable SQLite workspace. Nested result lists replay rows rather
+than accumulating whole Report or dashboard arrays. It preserves stored evidence,
+record order, duplicate-ID rules and the complete-or-unavailable private join
+labels. The database has a 256 MiB ceiling, a 2 MiB page-cache target and an 8 MiB
+encoded-value ceiling; the header, current records and SQLite working state remain.
+The database quota does not cap auxiliary SQLite sorting files, total temporary
+storage or process memory. Sorting compares rows in read-only queries and stores
+integer ranks; failed derived sections do not depend on database rollback.
+The temporary index contains already sanitized presentation fields, grants no
+source access and closes when output finishes, fails or is explicitly closed.
+Page changes or missing data fail the atomic output attempt and preserve an
+existing output file. Other consumers that require a full `Report` retain the
+64 MiB materialization ceiling. They do not select an older V1 report when a
+package is too large or corrupt. These package readers do not expand
+MCP/source disclosure grants or sanitizer admission limits.
+
+`publish` can create the first stored report from a terminal analysis checkpoint
+when the original publication failed. Local and remote producers capture final
+findings, correlations, clusters, report configuration, timing, completeness, and
+ordered body-free asset descriptors after finalization and before report storage.
+Duplicate-content assets retain their distinct IDs, URLs and provenance. These
+inputs are authenticated by the existing encrypted schema-v2 checkpoint; ordinary
+stage checkpoints remain compatible. A failed terminal checkpoint write stops
+publication and retains the prior checkpoint. Cancellation settles its writer.
+
+```text
+bundleInspector publish --job-id my-job --from-checkpoint latest-terminal-analysis --attempt-id recovery-one --format html --output recovered.html
+bundleInspector publish --job-id my-job --attempt-id recovery-one --resume-attempt --format html --output retried.html
+```
+
+The command uses existing job ownership, checkpoint and artifact keys. It does
+not require original input paths, website credentials or network access, and does
+not run collectors, parsers, rules, correlation, classification, or finalization.
+Authenticated artifact references are checked against exact body hashes and sizes;
+missing, changed, corrupt, or replaced-key sources abort publication. A source
+reader retains at most one body and revalidates sources before the report commit.
+The existing 64 MiB checkpoint limit still applies. Default publication also
+retains the V1/64 MiB report path. Initial checkpoint reconstruction and raw
+report preparation remain whole-report operations.
+
+For JSON/HTML/SARIF, `--report-package-quota-mib` explicitly enables the existing
+large-report package writer. It accepts 1–1,048,576 MiB as the retained per-job
+package quota, including older exact generations and orphan pages. It does not
+force a small report into a package, increase checkpoint limits, or set a memory
+limit. Package page/record limits and precommit cleanup rules remain unchanged.
+
+```text
+bundleInspector publish --job-id my-job --attempt-id large-one --format json --report-package-quota-mib 8192 --output recovered.json
+bundleInspector publish --job-id my-job --attempt-id large-one --resume-attempt --format json --report-package-quota-mib 8192 --output retried.json
+```
+
+The package policy revision and exact quota join the authenticated attempt
+binding. Repeat the same option on retry; adding, removing or changing it fails
+before checkpoint reconstruction or another report write. With the option off,
+legacy binding bytes, report-ID derivation and journal payloads are unchanged.
+HTML uses the same package policy and exact-attempt retry rules.
+
+After a package commit, publication reauthenticates its exact report ID and all
+HEAD fields, then issues the same package capability used by stored JSON/HTML/SARIF
+rendering. Output and committed retries consume pages without materializing a
+whole Report or repeating sanitization. Ownership authorization and native reads
+run off the attempt-lock thread. The Python API exposes this through optional
+`report_package_max_bytes` (1 byte–1 TiB); a result contains exactly one of
+`report` or `package`. The default API continues to return `report`. The API's
+explicit principal is retained during package admission; the CLI uses `local`.
+
+Each attempt has a separate deterministic report ID. An authenticated bounded
+journal in `<job>/publication-attempts/` retains the original report ID, analysis
+revision, owner reference, checkpoint generation, completeness digest, redaction
+revision, format/locale, partial-acceptance option and any explicit package policy.
+It contains no source bodies,
+URLs, output paths or exception messages. A new attempt uses a new report identity
+and commit nonce; `--resume-attempt` requires the original explicit attempt ID.
+One attempt lease spans preparation and commit, including cancellation settlement.
+Before native report mutation, the journal records the prior visible HEAD and
+prospective exact commit. A retry recovers an authenticated matching commit even
+if stable output projections or the final journal acknowledgement failed.
+
+Committed retries do not require the checkpoint or original source files to remain
+available and do not sanitize or store raw analysis again. Their existing owner,
+checkpoint key and authenticated report must still be available. An uncommitted
+retry requires the original checkpoint generation and unchanged publication
+options/revisions. A captured generation remains selected if a producer later
+writes another checkpoint with the same key; publication does not promise to use
+the latest generation at commit time. A conflicting or missing commit fails
+closed instead of creating a second commit for that attempt.
+
+Incomplete terminal analysis requires `--allow-partial-analysis`. That option also
+allows older nonterminal checkpoints with authenticated local asset descriptors,
+or empty asset inventories, to produce an explicitly incomplete report. Existing
+loss counts and failed/cancelled states are preserved; missing correlation and
+classification results are not recomputed. Hash-only remote legacy checkpoints
+cannot use unauthenticated metadata to reconstruct assets and are rejected.
+
+Both commands require `--output` outside the cache directory, checked again before
+atomic replacement. They support JSON, HTML and SARIF. A file-output failure keeps
+canonical storage intact; the journal records output status independently. Retry
+with the same attempt and options, or use `render` for another stored-report
+presentation. These recovery commands do not change `scan/analyze --resume`,
+which can still re-enter analysis when its stored state is incompatible.
+
+## Bounded command execution
+
+`bounded` explicitly runs one `scan` or `analyze` command under a Windows
+Job Object or Linux cgroup-v2 memory limit. The ordinary commands and performance configuration
+defaults are unchanged. For example:
+
+```powershell
+python -m bundleInspector bounded --memory-limit-mib 2048 --job-id local-run-1 --status run-status.json -- analyze ./dist --format json --output report.json
+```
+
+The memory limit (1–65,536 MiB), stable job ID and new status-file path are required.
+The wrapper
+injects the job ID into the child command; a second child `--job-id` is rejected.
+Existing child configuration, analysis options and `--resume` retain their normal
+meaning. The status parent must already exist, and the path must be outside the
+effective, default and fallback caches at preflight. The configuration preflight
+accepts at most 1 MiB. Configuration can change after preflight; exclusive
+initial creation and conditional owned updates protect an existing file from
+being overwritten by the supervisor.
+
+CLI metadata and configuration load inside the capped child. The supervisor
+validates only wrapper arguments before launching it. Two private inherited
+anonymous pipes carry a maximum 32 KiB preflight frame and a one-byte
+acknowledgement. The child makes the endpoints non-inheritable before loading
+CLI/configuration, reports the three cache roots, and waits. The supervisor
+validates those roots, creates the diagnostic record, rechecks the owned process
+boundary and acknowledges; only then does the same child run analysis.
+The startup exchange has a 30-second deadline. Invalid frames, failed status
+creation, cancellation or a boundary failure stop the owned child without
+authorizing analysis. Import/configuration failures before valid roots arrive
+leave the status file absent; fixed failure codes are returned on stderr.
+
+On Windows, the child joins the job as part of process creation, before its initial thread
+runs. Its interpreter bootstrap, controller, ordinary browser descendants and
+worker descendants share the aggregate committed-memory cap. The supervising
+process and its minimal wrapper bootstrap remain outside the cap; this is not an RSS limit
+or an untrusted-code sandbox. This mode requires the Windows JobList process
+creation API and fails without starting an unrestricted child when unavailable.
+macOS command envelopes remain unsupported.
+[Windows process-creation job assignment](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
+
+The existing per-worker limits can still apply inside the outer job. The outer
+monitor checks its own aggregate committed-memory peak, with an early stop above
+90% of the requested limit. A nested worker's memory notification alone does not
+stop the command. The operating system enforces the full committed-memory cap;
+an allocation can fail before the monitor observes an early-stop threshold.
+After exit or interruption, the supervisor terminates remaining owned descendants
+and confirms empty membership and direct-process exit before reporting cleanup.
+It never terminates a process by an unverified PID. Existing console streams are
+preserved, and a launch without a console does not open a new window.
+[Windows nested limits, accounting and notifications](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs)
+
+Linux additionally requires an explicit, already delegated cgroup-v2 parent:
+
+```bash
+python -m bundleInspector bounded --memory-limit-mib 2048 --cgroup-parent /sys/fs/cgroup/delegated --job-id local-run-1 --status run-status.json -- analyze ./dist --format json --output report.json
+```
+
+The Linux backend creates a fresh leaf, joins and verifies it before executing
+the analysis interpreter, and keeps the controller, browser and worker descendants
+in that leaf. The supervisor, guardian and short fork-to-join bootstrap remain
+outside this limit. This is cgroup memory accounting, not RSS or Windows committed
+memory. Startup requires one actual OS thread, the default SIGCHLD handler and
+the existing cgroup/pidfd/guardian prerequisites. Missing prerequisites fail closed.
+Nested bounded commands and `performance.worker_memory_limit_mib` are rejected
+under this leaf; the inherited runtime guard also catches a configuration changed
+after preflight. Ordinary worker processes inherit the command leaf. Existing
+Windows nested worker limits remain supported. Local WSL2 Ubuntu 24.04 native
+observations exist; broader Linux platform
+acceptance remains pending.
+[Linux cgroup accounting and inheritance](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+and [Python fork constraints](https://docs.python.org/3.12/library/os.html#os.fork)
+describe the underlying platform boundaries.
+
+Linux can additionally verify a service boundary that already covered the
+supervisor from its initial service exec. Pass `--host-systemd-unit NAME.service`
+and, for a user service, `--host-systemd-user`. This does not create or join an
+outer group. The service must directly launch the Python command with `Type=exec`,
+`Delegate=memory`, `DelegateSubgroup=supervisor`, `MemoryMax=N`,
+`StartupMemoryMax=N`, `MemorySwapMax=0`, `StartupMemorySwapMax=0`,
+`OOMPolicy=kill`, `KillMode=control-group`, `SendSIGKILL=yes` and
+`NotifyAccess=none`. Both memory maxima must equal the requested MiB limit in
+bytes. The explicit `--cgroup-parent` must be the service's delegated cgroup or
+one of its descendants with the memory controller enabled.
+[systemd resource controls](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
+and [service execution](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)
+define these host prerequisites; `DelegateSubgroup` requires systemd 254 or newer.
+
+The verifier checks the service's actual main PID and invocation, pins the
+outer/supervisor/delegated directories and validates kernel limits before its
+bounded service-manager query. Monitoring rechecks membership, limits and outer
+memory counters. The outer cgroup covers the supervisor, guardian and inner
+fork-to-join startup as well as analysis descendants. Its memory metric remains
+cgroup accounting, not RSS. The OS service manager owns outer-group termination;
+the wrapper only closes its query handles. An outer OOM kill can prevent a final
+status write. A scope or current membership alone is insufficient creation
+evidence. macOS strict host verification is unavailable and fails closed.
+This strict mode has local WSL2 Ubuntu 24.04 native observations, including host
+and controller death and kernel OOM. That evidence does not establish support
+across the full Linux platform matrix.
+
+Windows strict host source is provided in
+[`native/windows_host`](../native/windows_host/README.md). A separate native
+provider creates the outer Job before creating the Python supervisor with
+`JOB_LIST` and retains its sole Job handle. The adapter requires all of
+`--host-windows-provider`, `--host-windows-sha256` and
+`--host-windows-channel`: an independently provisioned trusted path/digest and
+the provider's private inherited channel. The provider forwards the operator's
+pins; it cannot declare its own executable trusted. Verification binds the
+pipe's server, pinned executable, process creation times, supervisor identity,
+current membership, limits and lifetime observations. An arbitrary PID, status
+record or current Job membership does not establish creation-time containment.
+
+The native provider remains outside the limit, as the external service manager
+does on Linux. Its trusted installation and configuration are prerequisites.
+The supplied C source has not been built or tested on Windows; no executable or
+approved digest is distributed. Python protocol and integration tests are
+offline. Ordinary bounded Windows mode keeps its existing boundary when these
+options are absent. This strict mode reports committed memory, not RSS. The
+provider retains ownership after the observer channel closes so that the
+supervisor can publish status, then settles residual descendants after the
+supervisor exits. The native launcher's final exit status is also required to
+assess outer cleanup.
+
+`CommandStatus/v1` is a separate diagnostic record. It contains an attempt ID,
+job ID, command kind, configured limit, fixed state/reason codes, numeric child
+PID/exit code, observed committed-memory peak and cleanup confirmation. It
+contains no command arguments, source, paths or exception text. `process_exited`
+describes the child process only; it does not assert complete analysis or a
+successful publication. A supervisor killed before its final write can leave a
+`starting` or `running` record whose terminal outcome is unknown.
+Linux uses `CommandStatus/v2` with `backend=linux-cgroup-v2`,
+`memory_metric=cgroup_memory_bytes` and `peak_memory_bytes`; its
+`peak_committed_bytes` remains null. These quantities must not be compared as
+the same metric. The Windows v1 record is unchanged.
+Verified host mode uses `CommandStatus/v3`, adding only
+`host_boundary_backend`, `host_memory_metric`, `host_memory_limit_bytes` and
+`host_peak_memory_bytes`. The Linux pair is `linux-systemd-service` /
+`cgroup_memory_bytes`; the Windows pair is `windows-native-host` /
+`committed_bytes`. The ordinary child peak and outer host peak remain separate.
+Provider paths/digests, channel handles, service names, invocation IDs and
+cgroup paths are not written to status.
+
+The supervisor does not rewrite a checkpoint, mint a partial report or alter an
+existing canonical report after a kill. Resume the same job through the existing
+analysis/checkpoint recovery commands. A status write failure stops the child;
+an uncertain cleanup remains explicit and retains native ownership. The status
+record itself supplies no checkpoint or publication authority.
+
+## Performance execution
+
+`performance.execution` defaults to `legacy`; `isolated` opts into bounded worker
+slots, resource reservations, and streaming report output. Reservation amounts
+are estimates, not whole-application RSS limits. `workers` accepts 1–64 or `auto`.
+
+Isolated execution resolves the worker ceiling from the requested count, effective
+CPU availability, and configured memory reservations. `auto` requests at most four
+workers. Effective CPU availability includes process affinity and visible Linux
+cgroup CPU quotas, including ancestor quotas; fractional quotas round up. This
+selects concurrency and does not enforce a CPU usage limit. The startup summary
+shows requested and effective workers, the applicable per-asset timeout and worker
+memory limit, and eligibility for the parse, IR and static caches. Cache eligibility
+does not prove a cache hit. Legacy local analysis remains single-process; legacy
+remote `BUNDLEINSPECTOR_PARALLEL=auto` uses the same effective CPU count.
+
+Native remote isolated analysis consumes completed worker results immediately,
+stores each originating asset's findings in encrypted journal pages, and releases
+the slot after its callback and lease cleanup. A slow earlier asset therefore does
+not prevent a completed later slot from accepting another input. Checkpoints and
+the final analysis sequence assemble these groups in original input order, including
+findings from virtual sources. Custom storage callbacks retain ordered delivery.
+Input admission, result sizes, outcome metadata and the complete Report remain
+separate memory costs; this is not a whole-process byte or RSS limit.
+
+Native isolated local and remote analysis writes completed findings into encrypted
+job-owned pages. Progress checkpoints store authenticated page references instead
+of copying the accumulated findings. Resume verifies those pages before reusing
+completed assets; legacy checkpoints remain readable. Original finding values and declared source provenance survive this storage boundary. Individual
+records are limited to 8 MiB and retained journal pages, including older and orphan
+pages, share a 32 GiB quota. Pages are not automatically deleted. Native correlation
+reads lightweight journal views and releases temporary builder state after use;
+the graph's indexes, edges and clusters remain in memory. Terminal checkpoints and
+native output retain journal references, including presentation-only output after
+a recoverable save failure. Custom storage hooks keep their native-list contract.
+
+Remote isolated retry also retains successful sibling groups after a partial
+report. Reuse requires the authenticated job/configuration/engine signature, exact
+asset order, and matching original source, normalized source, asset metadata and
+source-map inputs after recovery. Original group page references survive report
+transformation and are authenticated before reuse. Failed groups are replaced;
+changed, missing or older unbound inputs are reanalyzed conservatively. Retained
+raw pages share the existing journal quota.
+
+`performance.worker_memory_limit_mib` defaults to `null`; an integer from 1 to
+65,536 requests a native limit for each isolated worker tree. Windows uses Job
+Object committed-memory accounting. The Linux implementation requires an
+existing cgroup-v2 parent explicitly delegated to the current user, selected by
+`performance.worker_cgroup_parent` (default `null`). That value must be an
+absolute POSIX path without root-only, symlink, dot-component, or alias spelling.
+Config validation checks the spelling; backend setup verifies the actual path,
+filesystem, delegation and required kernel controls. For example:
+
+```yaml
+performance:
+  execution: isolated
+  worker_memory_limit_mib: 512
+  worker_cgroup_parent: /sys/fs/cgroup/my-delegated-scan
+```
+
+The Linux backend creates one exclusive leaf per slot, sets `memory.max`,
+disables swap in that leaf, enables group OOM handling, and prevents nested
+cgroups. It does not configure ancestors or move the controller. A separate
+guardian is armed before worker admission and monitors the controller through a
+pidfd. The worker joins before the user initializer; the parent then binds its
+exact owned process. A limit event, lifetime peak above the 90% early-stop
+threshold, changed controls, missing monitor, or remaining descendants prevents
+successful publication. Timestamped heartbeats and a fresh guardian reply at
+binding and quiescence checks prevent a queued old pulse from proving current
+health. Lifecycle exchanges run outside the event loop and settle before cleanup
+after cancellation. Cleanup requires kill, confirmed empty membership, leaf
+removal and direct-process/guardian reaping. Uncertain cleanup blocks admission
+and retains owned spill, including when cancellation overlaps setup or shutdown.
+
+Local WSL2 Ubuntu 24.04 native tests observed delegation, OOM, descendants and
+cleanup. Broader Linux acceptance remains pending; offline contract tests alone
+do not establish kernel enforcement or support on another host. Missing delegation or
+capabilities returns `asset_os_memory_limit_unavailable`; macOS remains
+unsupported. The cgroup path is ignored when no cap is requested and is omitted
+from uncapped resume identity; changing it for a capped isolated run invalidates
+that identity. Windows does not use the path. Bootstrap allocations, controller,
+guardian and browser memory remain outside the worker cap. Linux cgroup charges
+are not RSS, and a kernel memory maximum can temporarily overshoot.
+See the [kernel cgroup-v2 accounting contract](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+and [pidfd lifetime semantics](https://man7.org/linux/man-pages/man2/pidfd_open.2.html).
+
+For native JSON, HTML, and SARIF CLI output without raw asset content, isolated
+execution keeps successfully stored source bodies out of the final report model.
+A command-scoped reader supplies one authenticated source at a time when an
+explicitly requested source operation needs it. An unchanged report can reuse the privately
+prepared sanitized storage snapshot. After successful storage, filtered native
+output can retain up to four policy-specific generations per stored generation.
+Each is first sanitized against its selected findings and then reused only for
+the same policy and unchanged source, journal binding and redaction revision.
+Mutation, expiry, eviction and session exit retire them; active leases delay
+cleanup. Failed-save output uses disposable generations. If a required source disappears during
+that preparation, output publication fails and preserves the prior output file.
+The reader context is cleared when the command ends. Raw-content output, custom
+reporters/stores, and the default programmatic API retain their existing source
+body behavior. The caller's complete Report and source-reader state still remain.
+
+Native raw-asset-off `scan`/`analyze` output in isolated execution applies the
+severity/tier thresholds and snippet/AST options before sanitization. It captures
+one private raw snapshot and writes completed sanitized records into an encrypted
+temporary spool, then releases that snapshot before producing JSON, SARIF or
+HTML. It does not create the separate filtered deep copy or complete sanitized
+Report used by the compatibility path. HTML keeps the stable opaque secret
+group identifiers and uses the same disposable indexes as stored-package output.
+Both preparation spools share the existing 32 GiB encrypted-byte ceiling and
+8 MiB record ceiling; these are not process-memory limits. The header, largest
+record, source reader and renderer working state remain.
+Unsupported graphs, custom copy/renderer hooks and preparation limits close
+temporary files before using the existing output path. Source loss, integrity,
+cleanup and output failures prevent atomic publication. Raw-asset output and
+programmatic consumers retain their existing copy behavior. No stored-package
+or source-disclosure authority is issued by this transient presentation source.
+
+Outside that CLI spool path, native raw-asset-off JSON/SARIF/HTML renderers can share a
+completed sanitization for the same report and exact filtering/recordwise policy.
+Filtered reports prepare their own generation. Full input fingerprints, source
+reader identity and failure state, and sanitizer revisions invalidate reuse.
+The command retains at most four sanitized generations; this is a count limit,
+not a byte limit on those copies. Public preparation APIs and renderer paths
+that need a mutable model receive a separate copy.
+Storage preparation keeps its existing commit and fixed-policy requirements.
+
+Native raw-asset-off JSON output can project an admitted sanitized generation
+without copying all of its assets, findings, correlations and clusters again.
+It copies the header separately for summary and completeness normalization;
+each record produces an independent JSON dictionary. This fixed path binds
+native serializers before iteration and preserves the public copy-returning
+APIs. Customized reporters, model hooks and serializers retain the existing
+copying path. A computed record property changed during active iteration fails
+before the custom getter receives a shared record, preserving atomic output
+publication. Sanitized records, the header, the largest projected record and
+active iterators still consume memory; this is not a process-memory bound.
+
+With native streaming storage, preparation can use its own newly captured
+snapshot for sanitization without cloning that whole graph again. Admission is
+private and single-use. Temporary metadata, evidence and body changes are
+restored before authority preparation and render-cache capture continue. The
+caller report is never used as scratch. Custom store/snapshot/sanitizer hooks
+and values outside the existing fingerprint contract keep the copying path;
+this includes some decoded timestamp types. This removes one intermediate
+copy for eligible inputs, but still retains the storage snapshot and sanitized
+Report and does not establish a process-memory bound.
+
+`performance.report_package_enabled` defaults to `false`. With isolated native
+storage, enabling it allows a report exceeding the existing 64 MiB V1 envelope
+to use an additive authenticated record package. Smaller reports retain their
+exact V1 bytes. Existing HEAD authentication, sequence and key rules also remain
+unchanged: the HEAD authenticates a small manifest whose ordered descriptors
+bind each page's kind, ordinal range, size, digest, schema and commit nonce.
+Pages become durable before HEAD activation. This storage format is separate
+from the version of source-redaction authority contained in the report.
+
+`performance.report_package_quota_mib` defaults to `8192` and accepts integer
+values from `1` to `1048576`. It bounds retained package files per job, including
+older generations and orphan pages; it is separate from worker spill accounting
+and does not cap the job's other files. Generations are not automatically removed.
+Each package has at most 4,096 pages and a 1 MiB manifest. Pages target 4 MiB and
+are limited to 8 MiB / 8,192 records. The metadata header is one bounded record;
+a header or individual record that does not fit fails explicitly. Unknown or
+unsafe retained files prevent new package publication instead of being ignored.
+
+With this option enabled, eligible native preparation stores provisional
+sanitized records in an encrypted temporary spool instead of retaining all
+sanitized result arrays. Preparation retains the existing raw snapshot, inert structural checks,
+traversal budgets and record order. It does not build a secret-replacement plan. Complete traversal and header validation
+precede finding handoffs, the all-or-none join decision and proof completion.
+The closed inert codec invokes no model serializer while collecting provisional
+records. Repeated reads authenticate kind and ordinal and yield fresh records;
+only native final wire projection invokes the ordinary serializers.
+
+After structural preparation, completed records move into a separate
+encrypted spool. The captured raw Report and provisional preparation state are released, and the provisional spool closes before payload
+staging, signing-key reselection and commit. Consumed snapshot holders and the
+awaiting storage frame also relinquish their extra raw references. Authenticated
+final replay reconstructs only the existing process-local finding proofs.
+
+Both spools share a total ciphertext ceiling of
+`min(report_package_quota_mib, 32768)` MiB, with an 8 MiB encoded-record ceiling.
+The final spool receives the remaining quota while the sealed provisional spool
+is still live, so preparation can reach this limit earlier than with one spool.
+Keys remain in memory and owned temporary files close after success or failure.
+Unsupported codec values, unsupported snapshot fingerprints and spool limits use the existing
+aggregate preparation path; integrity, ownership and disk errors fail the attempt.
+These compatibility fallbacks preserve valid small V1 reports and do not establish
+a universal preparation-memory bound. The spool does not create source authority.
+New profile-3 reports do not generate masking authority or require the old
+4,096-finding masking-authority admission for source access. Legacy authority
+structures remain readable under their historical format limits. Current record,
+source, integrity and disclosure budgets are independent of that compatibility reader. A semantic rejection
+still drains assets followed by findings so a late spool/count/integrity failure
+cannot be hidden by an earlier ineligible record. The spool path does not retain
+a full sanitized graph for prepared renderer-cache reuse.
+
+The package writer reuses completed preparation after the V1 size check; it does
+not repeat analysis or sanitization. Before activation, a rejected attempt removes
+only its own unchanged files. An ambiguous activation failure preserves pages
+needed for exact-HEAD recovery. The caller's original Report, source-reader inline
+bodies, header and largest record can remain
+resident. Compatibility fallbacks still retain full Report graphs. Package persistence
+and stored JSON/HTML/SARIF iteration therefore do not establish bounded memory for the
+entire pipeline.
+Publication-only recovery can explicitly enable this writer for JSON/HTML/SARIF with
+`publish --report-package-quota-mib`. The terminal checkpoint and initial raw
+reconstruction remain on their existing 64 MiB path; only the committed package
+result and its output/retry avoid whole-report reconstruction.
+
+Completed native output is also reusable within that command. Format, locale,
+output options, and projection revisions select separate entries. Only a fully
+consumed successful stream is retained; interruption, source mutation, or a
+changed policy prevents publication. The encoded cache charges retained Python
+strings and fragment pointers against a shared 8 MiB ceiling, with at most four
+entries and 4,096 fragments. In-progress miss collectors share this budget;
+oversized output continues uncached. An active consumer of a cache hit can keep
+an evicted tuple alive until it finishes, as with other consumer-owned output.
+Custom reporters/projections, raw output, and ownership-canary output retain
+their compatibility paths. Both caches are cleared at command exit, including
+closed contexts copied to workers. No persisted report authority is created,
+and these limits do not bound the complete Report or dashboard working memory.
+
+Native HTML under isolated execution writes completed finding fragments
+to an encrypted temporary spool instead of retaining their complete dictionary.
+Its ordinal index also stays on disk; each lookup decodes a fresh fragment for
+the existing revision, size and JSON passes. The default total quota is 256 MiB
+including framing and index bytes, with an 8 MiB encoded limit per fragment.
+Keys exist only in memory. Completion, explicit iterator closure and writer
+failure close the spool and remove only its unchanged owned files.
+Unsupported fragment shapes or exhausted quotas select the existing aggregate
+builder before output begins, after successful cleanup. Disk, authentication
+and cleanup errors fail output instead. Public/custom builders, default legacy
+rendering, raw output and canary rendering keep their existing behavior.
+The raw/prepared Report, groups, facets, catalogs (including retained endpoint
+PoCs), graphs, join context, largest fragment and consumer-owned output remain
+resident. This is not a bounded package-to-HTML reader or a whole-process memory
+limit, and fallback may retain the full fragment dictionary.
+
+Native JSON/SARIF output and the HTML dashboard's embedded JSON use incremental
+string escaping and record projection. Dashboard revision and encoded-size
+checks consume the same fragments before atomic publication. String-returning
+APIs still collect the final output. Native streaming report persistence stages
+the sanitized candidate in a private temporary file and replays bounded chunks
+through the existing authenticated commit protocol. The worker owns that file
+until commit exits, including after its awaiting caller is cancelled. Custom
+storage hooks retain the bytes interface. Normal active-report recovery also
+authenticates and copies the previous payload in chunks of at most 64 KiB.
+Historical-format repair candidates use private disk staging after validation;
+their schema validation still loads one bounded full report at a time. Legacy
+manifest checks and exceptional unlink readback retain their existing bounded
+reads. The complete Report, individual records and derived indexes remain in
+memory; these changes do not impose a process-memory limit.
+
+Isolated execution also runs JS decoding, beautification, and line mapping in
+the bounded worker pool. The parent validates result identity and persists the
+normalized source before marking it complete. Worker failures retain the raw
+source and a retryable partial result; a successful replay invalidates only that
+asset's earlier fallback analysis before saving new normalization progress.
+Local `beautify: false` keeps the original bytes. Remote normalization retains
+its existing UTF-8 identity-output behavior. Native local source-map discovery,
+inline decoding and parsing also run in bounded workers when an artifact store
+is available. Results bind the current asset and authenticated map artifact;
+custom resolvers/stores retain their existing path. Native remote preparation
+uses workers for discovery, inline decoding, parsing, provenance-map selection,
+supplemental-source merging and snapshot encoding. External acquisition stays
+in the parent with the same scope, auth, rate, redirect and retry policies;
+acquired maps are stored as encrypted artifacts and admitted lazily by reference.
+
+The parent accepts a parsed snapshot receipt only for its exact current asset
+and descriptor, and still authenticates and hashes the current stored bytes at
+every metadata commit. Restored snapshots obtain a fresh worker validation
+receipt. Custom or unsupported paths retain full validation. Bounded fetched
+text, raw artifact encryption, normalized-body metadata hydration and snapshot
+verification bytes remain in the parent; up to the existing provenance-candidate
+limit can remain as encrypted artifacts. Historical full-map checkpoints and
+ordinary storage-failure fallback may still parse in the parent. Final Report
+aggregation, the controller and browser remain outside this worker boundary.
+
+`performance.checkpoint_interval_s` defaults to `null`. With isolated execution,
+a finite positive value up to 3,600 seconds adds an elapsed-time checkpoint
+boundary to the existing power-of-two progress schedule. For example:
+
+```yaml
+performance:
+  execution: isolated
+  checkpoint_interval_s: 30.0
+```
+
+The next completed work item can publish when the interval has elapsed; this is
+not a background timer or a deadline on unfinished work. A successful durable
+write resets the interval. Failed or cancelled writes do not advance the
+acknowledged frontier. Legacy execution ignores this option, and changing it
+invalidates the isolated resume configuration signature.
+
+`performance.parse_cache_enabled` defaults to `false`. When enabled with
+isolated execution, authorized job workers may reuse authenticated parse results
+from that job's encrypted artifact store. Keys bind the exact source bytes,
+language, parser implementation/options, engine revision, and work budgets.
+Missing, incompatible, or invalid entries fall back to normal parsing. The
+cache does not reuse findings or grant access to another job's source.
+
+| Cache field | Default | Accepted range |
+|---|---|---|
+| `parse_cache_entry_mib` | `16` | Integer 1–64 |
+| `parse_cache_quota_mib` | `256` | Integer 1–8,192 |
+| `parse_cache_max_entries` | `512` | Integer 1–65,536 |
+
+These are cache admission limits, not process-memory limits. Legacy execution
+ignores these settings. Changing any of them changes isolated resume identity.
+
+`performance.ir_cache_enabled` also defaults to `false` and is independent of
+`parse_cache_enabled`. In isolated workers it enables protected reuse of complete
+source-neutral IR extraction facts. Current asset URL/hash and AST references
+are rebound when reading an entry; rules, source maps, contextual static
+analysis authority, findings, and publication still run for the current asset.
+IR and parse entries share the existing entry, quota, and entry-count limits.
+Custom builders, non-integer extraction caps, partial IR, unsupported graph shapes, or a changed source,
+parser/builder identity, extraction option, or budget bypass reuse. The switch
+participates in isolated resume identity and is ignored by legacy execution.
+
+`performance.static_cache_enabled` defaults to `false` and independently enables
+protected reuse of complete native static-string extraction facts. Every use
+first checks the current source/AST binding and full analysis authority. Keys
+bind exact source bytes, ordered AST structure and aliases, parser and producer
+implementation, and work budgets. The cache stores source-neutral producer
+facts; current source hashes are rebound, and public matching, rules, grants,
+source maps and finding construction still run for the current input. Partial
+or diagnostic-bearing analysis, custom storage/producers and unsupported
+identities bypass reuse. Cached data cannot supply analysis authority.
+
+Parse, IR and static facts share the existing encrypted cache quota. Concurrent
+same-key builds use an OS-held lease and repeat the authenticated lookup after
+acquiring it; completed cached results can then serve waiting workers. The
+lease uses 64 fixed shards, so hash collisions can also serialize unrelated
+builds. It does not hold the artifact-generation lock while building or waiting.
+Process exit releases the lease. All three reuse switches remain off by default.
+
+`performance.admission_profile` defaults to `null`, retaining the existing input
+multiplier. An explicit profile contains `evidence_sha256`,
+`fixed_worker_overhead_bytes`, and up to 64 ordered `buckets`. Each bucket declares
+`input_max_bytes`, `observed_peak_bytes`, `samples`, and optional `ast_nodes_max`
+and `virtual_sources_max`. Matching measurements use
+`ceil(observed_peak_bytes * 1.25) + fixed_worker_overhead_bytes`; unknown required
+dimensions use the multiplier fallback. The evidence digest identifies externally
+supplied calibration; this run does not produce or attest that calibration.
+An observed child RSS exceedance raises the later estimate for that bucket and
+preserves the completed result. Entry/exit samples do not establish a peak bound.
+RSS feedback and the serialized native task body are independent of optional
+performance observation. An observation reference travels separately in the
+control envelope, so enabling a receipt does not change the task's input-size
+bucket or add another serialization pass.
+
+Available AST counts are unique native AST dictionaries with a string `type`
+field, observed during the parser's existing bounded structural-seal walk.
+Remote analysis accepts that count only with matching source, persisted AST,
+parser backend, language hint, options and native environment. Fresh local
+pre-parse work and cache hits without that observation keep the AST count
+unknown. A complete, flat source map can supply the number of nonblank virtual
+source candidates before expansion budgets; indexed, supplemental, ambiguous,
+oversized or unbound metadata remains unknown. This observation inspects at
+most 4,096 entries and a 1,024-character content prefix per entry. Unknown
+dimensions use the existing fallback instead of an assumed zero.
+
+Both `scan` and `analyze` accept `--performance-receipt`. Remote receipts bind the
+collected workload, preserve separate analysis/publication/output outcomes, and
+advance checkpoint generation only after durable storage succeeds.
+Performance receipts distinguish `resource_reservations` from observed live worker
+and queue counts, retained inline IPC bytes and sampled sealed spill bytes.
+These boundary observations exclude transport framing, temporary copies and
+filesystem allocation; whole-tree memory sampling remains separate. Executor
+spans are parent-observed boundaries, not child CPU or wire-only transfer time.
+Unobserved measurements remain unavailable.
+An ordinary receipt starts the native process-tree sampler unless an external
+observer is already installed. Sampler import, startup or sampling failures
+leave measurements incomplete and preserve the command's result or exception.
+Sampled RSS is not an OS-enforced bound or a complete lifetime peak. Fresh
+execution records `cache_mode: non-resume`; it does not claim that pre-existing
+caches or the operating-system cache were cold.
+Local observation setup and terminal cleanup also preserve the native return
+value or original exception when observation-only allocation or context hooks
+fail. Native analysis runs once; an observation failure does not retry it.
+The receipt is marked `incomplete_instrumentation` where recording is still
+possible, and the enclosing observation context is restored where possible.
+This protection also covers failures while constructing the optional collection
+iterator, publication wrapper, or their observation bookkeeping.
+Failed or cancelled transport cleanup retains its reservation and wakes blocked
+candidates to reject further admission. A cleanup failure takes precedence over
+overlapping cancellation. Only successful cleanup releases the reservation;
+successful whole-run cleanup can discharge reservations retained by earlier
+errors after the executor has settled every worker. The blocked-run observation
+remains recorded even when that final cleanup succeeds.
+
+`transport_observations` separately counts successfully packed input and
+authenticated, successfully decoded output payloads. It records serialized
+payload bytes, inline payload bytes, encrypted chunk bytes and chunk counts.
+Encrypted file bytes include nonce/tag overhead; they exclude temporary copies,
+filesystem allocation and process-pool IPC framing. Failed or incomplete
+transfers are outside these subtotals, and these counts do not fill RSS or
+concurrent resource peaks.
+
+Cache receipts keep `protected_parse_cache.cache`, `protected_ir_cache.cache`
+and `protected_static_cache.cache` as separate observed subtotals. Each records hits,
+misses, bypasses, accepted reuses and evictions; unknown whole-pipeline cache
+coverage is not inferred from those counts. Observed workers return validated
+numeric subtotals from completed calls. Configured native isolated slots also
+return validated observations when a task raises and its failure reply reaches
+the parent; the task remains failed and its slot is retired. The private
+observation contains no exception text, traceback, payload or result and is
+consumed before the user result callback. Initializer and output-packing failures
+preserve observations that reach the parent. Bounded attempt rows distinguish
+references, stages, retries and terminal states; lost replies remain unknown.
+Generic ProcessPool exception behavior is unchanged. Uncaptured child threads
+do not contribute fabricated zeroes.
+
+In-process analysis receipts join detector spans and pass counts/bytes to an
+analyzed source through a per-run HMAC identity. The identity does not expose raw
+asset IDs, URLs or content hashes and cannot be joined across runs. Retention is
+bounded to 4,096 source identities and 4,096 source/component pairs; overflow
+marks the observation incomplete. Child-process detail and resume-skipped assets
+are not inferred from these in-process rows.
+
+`cache.entries` is the maximum sampled retained inventory in any one
+instrumented cache scope, not the sum of all caches or a simultaneous global
+total. Native static contexts and protected-cache quota enumeration provide
+these observations without a second inventory walk. `budget.checks` and
+`budget.rejections` count executed hard-cap comparisons and refusals at the
+isolated slot, worker-memory and spill/transport boundaries. Waiting for
+capacity and checks that never ran are excluded. Scope-specific counts remain
+available; a missing producer leaves coverage incomplete instead of supplying
+a zero.
+
+Observed calls also return a fixed-size execution summary for `pass` and
+`virtual_source` counts and source-byte totals. The parent merges those rows
+without repeating its asset accounting. A producer's completed scope is required
+before absent terminal rows can become zero; missing, malformed or unfinished
+child observations preserve known subtotals and leave coverage incomplete.
+`worker_execution_observations.phases` stores child phase wall and current-thread
+CPU sums separately from the parent's spans and elapsed-wall attribution. Nested
+phase totals may overlap, and these are not whole-process CPU measurements.
+Child capture retains no event/component detail or source labels. Instrumentation
+faults discard the affected execution summary while preserving the native result
+or exception. Successful and returned-failure calls use the same observation
+contract; initializer, crash, timeout and transport-loss gaps remain unobserved.
+
+`transport_write_observations` separately retains observed preparation sizes and
+successfully published encrypted chunk bytes, including observations available
+before failure or cancellation. Failed and uncertain publications are separate
+counts. A lost worker observation remains unavailable or a known subtotal with
+`complete: false`; it is not filled from reservation estimates. These cumulative
+counts exclude filesystem allocation, temporary copies and process-pool framing.
+
+### External comparison witness verification
+
+`scripts/compare_tools.py` can validate signed execution and independent label
+review statements in addition to replaying the frozen adapters and statistics:
+
+```text
+python scripts/compare_tools.py --manifest <manifest.json> --evidence <attempts.json> --artifacts <artifact-directory> --trust-policy <operator-trust.json> --attestations <signed-statements.json>
+```
+
+Both optional trust arguments are required together. The operator supplies a
+`comparison-trust-policy-v1` document independently of the evidence pack. It pins
+the exact manifest digest and distinct Ed25519 public keys, principal IDs and
+roles. No key supplied only by an artifact is trusted. `--artifact-schemas`
+prints the closed trust and statement schemas. External witnesses sign the bytes
+returned by `comparison_statement_signing_bytes()`; these include a fixed domain
+prefix and canonical JSON, binding the manifest, complete attempt ledger, trust
+policy and label review. Lowercase hexadecimal keys and signatures are required.
+
+Exactly one trusted execution observer attests actual execution of the complete
+frozen schedule, exact tool/input/environment/flags/profile bindings, actual
+staged inputs, preserved outputs and observer records, and measurement
+calibration. Every reviewer named by the independent label review separately
+attests the adjudicated labels and complete author/contributor role inventory.
+The observer, reviewers, authors and tool/adapter contributors must satisfy the
+checked role separation. These factual statements are the witnesses'
+responsibility: signature verification authenticates them; it does not itself
+observe the original runtime or independently establish their honesty.
+
+Only a trusted pack with no remaining adapter, support, completeness, synthetic,
+measurement or statistical blockers can use its statistical result as the final
+scoped comparison status. Missing trust retains the previous descriptive result;
+invalid or mismatched supplied trust is rejected. Receipts record the trust-policy
+and attestation hashes and this trust boundary. Test signatures exercise this
+validation path only. The command never executes a vendor tool, authorizes a new
+execution, or approves a release.
+
+The frozen resource budget applies to warmup and measured attempts. A completed
+attempt above its wall-time budget or a known process-tree memory peak above its
+budget blocks a claim, including when that peak was sampled incompletely.
+Warmups remain excluded from statistical estimators. Missing warmup memory alone
+does not add a completeness requirement; measured attempts retain their existing
+sampling requirements.
+
+### Local real-corpus diagnostics
+
+`scripts/profile_real_corpus.py` runs one Windows diagnostic against an existing
+local corpus manifest and JSON configuration. It freezes input, source,
+configuration and environment hashes, creates private cache/temp directories,
+and uses the owned Job boundary for the child and its descendants.
+
+```text
+python -m scripts.profile_real_corpus --corpus-manifest <manifest.json> --config <config.json> --output-dir <new-private-directory> --deadline 120 --memory-limit-mib 4096 --no-profile
+```
+
+The output directory must be new. `--deadline` accepts 1–600 seconds; its default
+is 120. `--no-profile` disables cProfile while retaining diagnostic telemetry and
+isolated memory sampling. A single Python sampler captures private frame
+metadata at `min(90, deadline * 0.75)` seconds, bounded to 32 threads, 100 frames
+per thread and 128 KiB. It does not include source lines or local variables.
+
+Retain failed, timed-out and crashed attempts. `process_exited` and confirmed
+cleanup do not establish analysis completion; inspect `analysis_complete` and
+the native observation. Job committed-memory peaks are not RSS. Function timing,
+output counts and matching input hashes do not establish full Report parity or
+reference performance acceptance. The diagnostic does not acquire target files.
+
+### Release evidence and fixture rollback
+
+`scripts/validate_release.py` observes artifact identity and assembles release
+evidence without changing execution defaults. It verifies wheel `RECORD` hashes
+and binds packaged files to their exact `src/bundleInspector` bytes when
+`--source-root` is supplied. Keep the separate distribution-manifest checks.
+
+Use an authentic candidate wheel and a distinct authentic prior wheel with known
+provenance; the current checkout does not establish a historical artifact's
+identity. Prepare a private workspace directory, offline compatible dependency
+wheels, and existing parent directories for new output paths. Existing evidence
+is never overwritten. Replace the path and SHA256 placeholders below.
+
+```text
+<installed-python> -I -B <repo>/scripts/validate_release.py identity --wheel <candidate.whl> --source-root <repo> --output <private>/identity.json
+python scripts/validate_release.py fixture-probe --output <private>/probe.py
+python scripts/validate_release.py rollback --candidate-wheel <candidate.whl> --candidate-sha256 <sha256> --prior-wheel <prior.whl> --prior-sha256 <sha256> --probe-script <private>/probe.py --probe-sha256 <printed-probe-sha256> --workspace <private> --wheelhouse <offline-wheelhouse> --output <private>/rollback.json
+python scripts/validate_release.py receipt --wheel <candidate.whl> --source-root <repo> --plan <private>/plan.json --identity <private>/identity.json --rollback <private>/rollback.json --output <private>/release.json
+```
+
+Run `identity` from outside the checkout in a fresh installed interpreter after
+installing with `pip install --no-compile`. The observer rejects preloaded package
+modules, editable/source imports, extra installed package files, and bytecode;
+`-I -B` keeps the observation isolated and prevents bytecode writes. The identity
+records the Python/platform, wheel/package hashes, installed `RECORD`, and import
+origin. It does not establish the complete supported Python/OS matrix.
+
+`fixture-probe` exports the native synthetic report writer/reader and prints its
+SHA256. `rollback` creates separate private virtual environments and a new
+synthetic cache, runs prior seed/read, candidate append/read, and prior read again,
+and compares report-field digests and cache inventories. It retains separate
+baseline/candidate copies and failed attempts; it never accepts a user cache.
+`--timeout` is a per-process limit of 1–60 seconds, default 60. Installation uses
+offline wheels and Python audit guards; this is not an OS sandbox. Readability
+of candidate-created reports by prior code remains explicitly `NOT_RUN`.
+
+`plan.json` is a closed `ReleasePlan/v2` object with `schema`, `candidate_sha256`,
+`package_sha256`, `configurations`, `gates`, `performance_metrics`,
+`migration_procedure`, and `rollback_procedure`. Version 1 plans are rejected
+because their global configuration digest and feature labels were unbound.
+Historical version 1 receipts remain historical evidence; they are not rewritten.
+
+Each configuration has a unique `id`, `resolved_config` and `runtime_receipt`
+path/hash references, `semantic_config_sha256`, `configured_features`, and
+`activated_features`. Supply the complete `Config.to_dict()` snapshot actually
+used by the run, including defaults. Sparse input configuration and the stored
+report configuration are not substitutes. The validator compares canonical
+resolved JSON with the declared digest and the runtime receipt's
+`metadata.config_fingerprint`. It also validates the complete snapshot with the
+native Config schema and rejects coercion or inserted defaults. The schema's
+project module bytes must match the candidate wheel; configured paths are not
+opened or created. Canonical serialized Path strings from either Windows or POSIX
+are preserved across hosts. Runtime receipt hashes must be distinct across
+configurations. Configuration values are not copied into the assembled receipt.
+
+`metadata.engine_revision` must match the native analysis-engine fingerprint
+computed from the candidate wheel's verified Python payload, including when the
+runtime receipt is incomplete. This digest is distinct from the wheel hash and
+the installed-distribution inventory fingerprint. Only `receipt` loads the
+matching local native schema; `identity` and `rollback` retain their standalone
+observer behavior. These checks establish consistency of supplied evidence,
+not proof that the stated execution occurred.
+
+Configured features are derived from the snapshot. Observed activation is
+separate: a complete runtime receipt can establish isolated execution through
+worker and executor observations, and protected parse/IR/static cache use through
+positive native hit/miss/reuse subtotals. Incomplete telemetry leaves activation
+`UNKNOWN`. A package, worker limit, checkpoint interval or admission-profile flag
+alone cannot prove that feature ran; these have no accepted activation producer.
+Requested `activated_features` must match the observed active set exactly.
+
+Use the candidate identity's wheel and package hashes. Each gate has `gate`,
+`status`, and `evidence` entries containing relative `path`, `sha256`, and required
+`configuration_id`; `null` explicitly marks configuration-independent evidence.
+Evidence paths resolve beneath the plan directory. Metrics contain `metric`,
+numeric `value`, `unit`, `evidence_sha256`, and `configuration_id`, bound to the
+same hash/configuration pair in the final gate evidence after any `--identity`
+or `--rollback` replacement. Evidence removed by replacement cannot support a
+metric unless another final gate retains it. Supplied observations use `null`
+configuration bindings. Their candidate version, wheel/RECORD/package hashes,
+and package file count must match the verified wheel. Installed identity also
+requires source binding `PASS`; rollback's own `PASS` or `NOT_RUN` source binding
+is independent of the source check performed during receipt assembly.
+Procedure entries remain path/hash
+references or `null`. Configuration binding is a consistency check over supplied
+runtime evidence, not authentication of execution provenance. The module's
+`REQUIRED_GATES` names and API docstrings define the accepted contract.
+
+`--identity` and `--rollback` are optional for `receipt`; absent gates remain
+`NOT_RUN`. Supplied successful observations and external PASS declarations remain
+`UNAPPROVED` pending review, and unmet criteria are retained. A successfully written
+release receipt therefore returns exit 1 with `UNAPPROVED`; an observed identity
+or rollback PASS returns 0. Fixture success does not approve quality, performance,
+Linux-native acceptance, release publication, or a default transition.
 
 ## Scope
 
@@ -55,9 +947,19 @@ Each of `allowed_domains`, `denied_domains`, and `cdn_patterns` accepts at
 most 100 entries. Every entry must be a non-empty string of at most 256
 characters and may contain at most two `*` characters.
 
-`allow_private_ips` is a narrow SSRF opt-in. Loopback, cloud metadata
-(`169.254.169.254`), multicast/reserved ranges, and blocked hostnames such as
-`localhost` remain blocked. The CLI equivalent is `--allow-private-ips`.
+`allow_private_ips` is a narrow SSRF opt-in. Loopback, link-local,
+multicast/reserved ranges, blocked hostnames such as `localhost`, and these cloud
+metadata and workload-credential addresses remain blocked, also where they lie inside
+a range the opt-in admits or in public space: `169.254.169.254` (AWS, Azure, GCP,
+OCI, DigitalOcean and other instance metadata), `169.254.170.2` (AWS ECS task
+metadata and credentials), `169.254.170.23` and `fd00:ec2::23` (AWS EKS Pod Identity
+Agent), `fd00:ec2::254` (AWS instance metadata over IPv6), `fd20:ce::254` (Google
+Cloud metadata over IPv6), `100.100.100.200` (Alibaba Cloud, CGNAT space),
+`169.254.0.23` (Tencent Cloud), `192.0.0.192` (Oracle Cloud legacy metadata) and
+`168.63.129.16` (Azure WireServer). An IPv6 address embedding one of the IPv4
+addresses (NAT64, 6to4, Teredo, ISATAP, IPv4-mapped or -compatible) and a name
+resolving to one of them are refused the same way. The CLI equivalent is
+`--allow-private-ips`.
 
 ## Auth
 
@@ -92,18 +994,139 @@ in-place mutation bypasses the normal assignment boundary.
 | `max_concurrent` | `10` | Concurrent request cap, integer >= 1 |
 | `request_timeout` | `30.0` | HTTP timeout seconds, finite and >= 0 |
 | `page_timeout` | `60.0` | Browser navigation timeout seconds, finite and >= 0 |
+| `navigation_attempt_timeout` | `null` | Optional shared timeout seconds for each initial headless navigation attempt; finite number > 0 |
+| `cleanup_timeout_s` | `null` | Optional shared asynchronous cleanup budget; finite number > 0 and <= 10 seconds |
 | `max_redirects` | `10` | Redirect cap, integer >= 0 |
 | `follow_redirects` | `true` | Follow redirects within the policy limits |
 | `use_headless` | `true` | Enable the Playwright collector |
 | `headless_wait_time` | `2.0` | Post-load wait seconds, finite and >= 0 |
-| `explore_routes` | `true` | Explore route links to discover lazy assets |
-| `max_route_exploration` | `20` | Route/click exploration cap, integer >= 0 |
+| `explore_routes` | `true` | Explore the page's same-origin links and the client routes declared by its captured bundles to discover lazy assets |
+| `max_route_exploration` | `20` | Cap on route/click exploration actions per page (link clicks, in-app route changes, route document loads), integer >= 0 |
+| `route_param_placeholder` | `null` | Route exploration skips parameterized client routes (`/reports/:id`, `/users/[id]`); set one path segment (1-64 characters of `[A-Za-z0-9._~-]`, not `.` or `..`) to substitute for every parameter |
+| `probe_chunk_directories` | `true` | Manifest phase also requests the conventional chunk directories (`/static/js/`, `/static/chunks/`, `/_next/static/chunks/`, `/assets/`, `/js/`, `/dist/`, `/build/static/js/`) hoping for a directory listing; `false` sends only the fixed build-manifest paths |
 | `interactive_clicking` | `false` | Click button/tab/role elements; highest-risk UI driving and off by default |
-| `block_state_changing_requests` | `true` | Once route/click exploration begins, record induced `POST`/`PUT`/`PATCH`/`DELETE` as blocked-attempt safety telemetry and block them for the remaining page lifetime unless a low-level confirmation handler approves |
+| `block_state_changing_requests` | `true` | Once route/click exploration begins, record every induced request whose method is not `GET` or `HEAD` (a browser-generated CORS preflight passes) as blocked-attempt safety telemetry and block it for the remaining page lifetime unless a low-level confirmation handler approves; WebSockets are outside this guard |
 | `max_retries` | `3` | Retry count for retryable collection failures, integer >= 0 |
 | `retry_delay` | `1.0` | Retry delay seconds, finite and >= 0 |
 | `user_agent` | Chrome-compatible UA | Remote-scan User-Agent |
 | `max_file_size` | `10485760` | Maximum remote/local JavaScript body bytes; integer satisfying `0 <= max_file_size <= 67,108,864` (64 MiB) |
+
+With `navigation_attempt_timeout: null`, each navigation wait strategy retains
+its own `page_timeout`; `page_timeout: 0` retains Playwright's unlimited timeout.
+A configured attempt timeout gives `networkidle` and its `domcontentloaded`
+fallback one shared monotonic budget. Each call also respects a positive
+`page_timeout`, and each configured retry starts a fresh attempt budget after
+the existing retry delay. A timed-out `networkidle` wait can reuse the same
+document only after its request, response, and main-frame commit are observed;
+the fallback then waits for that document instead of navigating again. The
+budget excludes post-load waits and route exploration. JavaScript responses
+already accepted during an unsuccessful attempt remain available for analysis.
+
+`cleanup_timeout_s: null` preserves the existing derived cleanup wait. An explicit
+budget is shared by final body/progress/route cleanup and context/browser/proxy/
+driver closes; interrupted or unsettled cleanup carries its remaining budget
+into teardown. Successful settled page cleanup resets it for subsequent pages.
+Normal in-collection body waits remain unchanged. Completed body evidence and
+unfinished-task tracking are retained. This bounds asynchronous waits, not OS
+process termination or memory usage.
+
+Driver startup is owned before awaiting Playwright initialization. If setup is
+cancelled or fails, cleanup waits within the same budget while retaining one
+disposal task. A pending start is allowed to settle before stopping the driver;
+expiring the caller's wait does not cancel or repeat that stop. Incomplete or
+failed disposal prevents reuse, while a fresh setup after confirmed disposal
+starts a new cleanup budget. A permanently hung startup or failed stop remains
+owned and incomplete; this does not guarantee process termination at event-loop
+shutdown.
+
+**Runtime references followed by the collection frontier.** Besides static
+`import`/`export`/dynamic `import()` specifiers, a collected script's runtime
+references are requested: webpack 5 chunk-filename functions (`X.u`, with the
+public path `X.p`) and webpack 4 `jsonpScriptSrc` / inline `script.src`
+assignments, evaluated statically for the chunk-table keys plus the ids of
+`X.e(<id>)` calls; `new Worker`/`new SharedWorker` (string or
+`new URL(x, import.meta.url)`), `navigator.serviceWorker.register`,
+`importScripts(...)`; Vite `__vite__mapDeps` / `__vite__fileDeps` /
+`__vitePreload`; and the Next.js build manifest. The Next.js
+`_buildManifest.js` URL is derived from the document
+(`__NEXT_DATA__.buildId` or a sibling `_ssgManifest.js`, with `assetPrefix`);
+the earlier fixed probes `/_buildManifest.js`, `/_ssgManifest.js` and
+`/_next/static/chunks/webpack.js` were removed. Every such URL passes the same
+scope, SSRF, redirect, size and rate-limit path as any download and counts
+against `max_js_files`. A chunk URL whose base the bundle does not state is an
+inference: at most three URLs of such a set are requested until one of them is
+actually collected, which means served at one URL identity with a script body
+(not empty and not an HTML document, so a fallback page that a server returns
+for every path confirms nothing). Bounds (20,000 chunk ids, 16 chunk rules,
+5,000 references per asset, 20,000 chunk-filename evaluations per script shared
+by all of its chunk rules, resolution bases limited by work - bases times the
+per-base work at most 8 x 20,000, never fewer than 8 bases, every base for a
+script whose resolution costs nothing - and `max_js_files`) record
+`dependency_frontier_truncated` when hit; candidates beyond `max_js_files` are
+counted, not materialized, and the URL-ordered selection is unchanged; a
+failure to evaluate an asset's runtime references records
+`dependency_frontier_ir_failed` and its imports are still followed. A chunk
+table that lists files no longer deployed produces ordinary 404 download
+issues.
+
+**Text decoding.** Collected pages and scripts are decoded with the WHATWG
+Encoding Standard. An HTML page uses its byte-order mark, then the transport
+`charset`, then a prescan of its first 1,024 bytes for `<meta charset>` or an
+`http-equiv` content charset, then UTF-8. A classic script uses its byte-order
+mark, then its HTTP `charset`, then the referring element's `charset` attribute
+or the document's encoding; module scripts, `import()` targets and module
+preloads are UTF-8. Labels resolve through the standard's label table
+(`latin1`, `iso-8859-1` and `ascii` are windows-1252, `shift_jis` and `euc-kr`
+use the standard's decoders, an unknown label is UTF-8), and invalid bytes are
+replaced instead of failing the asset. `JSAsset.script_encoding` records a
+non-UTF-8 script encoding and is omitted for UTF-8. Local files have no
+transport or document; they keep byte-order-mark detection and otherwise UTF-8.
+
+**Route-driven exploration.** With `use_headless` and `explore_routes`, each
+loaded page contributes at most 50 candidates: its same-origin links first,
+then the client routes its captured bundles declare (router records, Next.js
+manifest keys), shallowest first. The root route, targets that would end the
+scan's session or account and anything outside the page origin or the scope are
+never candidates; a parameterized route is skipped unless
+`route_param_placeholder` is set. A target ends the session when, read as words
+across path segments, query names and values and the fragment (percent-decoded
+and NFKC-normalized), it names a logout / sign-off / de-authentication
+(`logout`, `log-out`, `logoff`, `signout`, `sign-off`, `endsession`, `revoke`,
+`deauth`, `deauthenticate`, `deauthorize`), a session, authentication or token
+that is ended, destroyed, terminated, killed, deleted, invalidated, cleared,
+expired, closed or removed (`session/end`, `clear-session`, `auth/invalidate`,
+`tokens/7/invalidate`), or an account, profile or user that is deleted,
+destroyed, removed, closed, deactivated or terminated (`account/delete`,
+`profile/delete`, `users/me/delete`); a target longer than 16,384 characters
+counts as session-ending. The same filter refuses every redirect hop of a static
+crawl request and of a headless navigation, and, while the guard below is armed,
+every navigation, `fetch`/XHR and beacon the exploration induces, whatever its
+method (scripts and other subresources are not judged). A candidate is opened by a link
+click when the page still has a usable link, otherwise in-app
+(`window.next.router.push`, or `history.pushState` plus `popstate`), and by a
+document load only when the page shows no reaction. Each route action waits up
+to 5 seconds for the scripts it requests. `max_route_exploration` bounds the
+actions taken; `headless_route_exploration_limit` counts known routes that were
+not opened and `headless_route_discovery_limit` reports candidates beyond the
+50-candidate list or a truncated route scan. The state-change guard below is
+armed for this exploration exactly as for link exploration. A headless scan of a
+single-page application can therefore perform up to `max_route_exploration`
+route actions per page even when the page has no links; `explore_routes: false`
+restores link-free behavior.
+
+**Repeated script downloads.** Playwright disables the browser HTTP cache while
+request interception is active, so the collector replays, after every scope,
+SSRF, redirect and state-change check, a plain script `GET` whose earlier
+response the server allowed to be stored (no `no-store`, `no-cache`,
+`max-age=0`, cookies or uncovered `Vary`; a freshness lifetime or validator
+present). The replay key is the URL plus the `Origin` request header, the cache
+holds at most 64 MiB per collector and is cleared at teardown, and `xhr`/`fetch`
+responses are never replayed, so runtime evidence is unchanged. A crawled page
+is loaded once, and a route already opened in the crawl is not opened again.
+Replay follows HTTP cache semantics only: a server that varies a script by
+cookie without `Vary`/`no-store` is replayed as a browser cache would. Opened
+route keys and the replay cache are process-local, so a resumed crawl may open a
+route or download a script again.
 
 The state-change guard is not a guarantee that a target cannot mutate.
 Initial page-load traffic is intentionally untouched, a configured low-level
@@ -115,6 +1138,44 @@ mutation guard is disabled. The public high-level `BundleInspector`
 constructor and CLI do not expose the low-level confirmation handler. An
 attempted-and-blocked request is not dispatched and is never counted as a
 response-observed runtime endpoint.
+
+**Scan-browser traffic policy.** Every request policy of a headless scan (SSRF
+check, scope, redirect policy, session filter, state-change guard) lives in the
+context route, and Playwright continues any request it cannot attribute to a page
+frame without consulting it. Browser traffic that would bypass the route is
+therefore closed, independently of the mutation guard:
+- Chromium runs without `SharedWorker`, `WebSocketStream`, `fetchLater`, shared
+  storage, ad auctions (`runAdAuction`) and FedCM (`IdentityCredential`);
+- an init script that runs before any page script - also in a frame or popup
+  that page script creates synchronously - removes `RTCPeerConnection`,
+  `AudioWorklet` and service-worker registration (Playwright's own block only
+  replaces an instance property), and refuses `sendBeacon` / keepalive `fetch`
+  started while a document or a same-origin document embedding it unloads;
+- WebRTC may use proxied transports only (no STUN, no TURN over UDP, no host
+  candidates: no datagram leaves for a page-chosen address), and Chromium
+  resolves no name itself: the validating SOCKS proxy resolves and checks every
+  destination, including ICE server names, and no DNS prefetch happens;
+- Playwright never hands a redirect hop to the route; every redirect hop of a
+  document navigation (main frame, same-process frames, popups) gets the route's
+  decision - `follow_redirects` / `max_redirects`, SSRF check, scope, session
+  filter - from a second request interceptor before it is sent, and a refused hop
+  fails the navigation (recorded as a blocked `document` request);
+- a page's WebSocket gets the SSRF and scope decisions of an HTTP request and is
+  closed when refused (recorded as a blocked `websocket` request). WebSockets stay
+  outside the state-change guard: an admitted socket is observed, and what the
+  application sends over it is not held;
+- the SOCKS proxy itself refuses, before any DNS lookup, a host outside the scope's
+  domain rules (denied domains, allowed domains with `third_party_policy: skip`)
+  and every connection while no context is accepting requests. Paths
+  (`denied_paths`, `allowed_paths`) of a WebSocket opened by a worker, or by a page
+  that drives Playwright's in-page WebSocket hook itself, and of a redirect hop of a
+  subresource request (script, `fetch`, image), are outside what a proxy can see;
+  such traffic still gets the SSRF policy and the host scope there.
+
+Dedicated-worker `fetch` and `importScripts`, paint worklets, CSP reports,
+prefetch / prerender, iframes, `EventSource`, XHR and dynamic `import()` reach
+the route; WebTransport, PaymentRequest and DNS-prefetch / preconnect hints send
+nothing through a scan browser.
 
 ## Parser
 
@@ -128,8 +1189,36 @@ response-observed runtime endpoint.
 | `build_call_graph` | `true` | Build call edges used by detection and correlation |
 | `beautify` | `true` | Attempt safe JS beautification before parsing |
 | `resolve_sourcemaps` | `true` | Resolve available inline/external source maps |
+| `probe_sourcemaps` | `true` | For a first-party script without a `sourceMappingURL` directive or `SourceMap`/`X-SourceMap` response header, request `<script>.map` once; only effective while `resolve_sourcemaps` is `true` |
 | `beautify_max_bytes` | `1000000` | For a positive value, use identity normalization above this byte count; `0` disables the size cap; integer >= 0 |
-| `analysis_worker_timeout` | `30.0` | Per-asset process-worker deadline; finite and in `[0.1, 600]` |
+| `analysis_worker_timeout` | `30.0` | Base per-asset process-worker deadline in seconds; finite and in `[0.1, 600]` |
+| `analysis_worker_timeout_per_mib` | `90.0` | Size allowance in seconds per MiB of asset input added to the base deadline; finite and in `[0, 600]`; `0` keeps a flat deadline. Omitted from the resolved configuration at its default |
+
+**Per-asset work deadline.** Isolated execution and the legacy process pool analyze one asset
+inside a window: the effective deadline is
+`max(base, min(600, base + per_mib x size_in_MiB, 4 x base))` (base = `analysis_worker_timeout`,
+per_mib = `analysis_worker_timeout_per_mib`); it never exceeds 600 s or four times the base. The
+size counts the script. Each original source of its source map that analysis covers as a virtual
+source (its nonblank `sourcesContent`, within the 512-source / 20 MiB limit per map) is a work item
+of its own, with the same rule applied to that source's size, run before the scripts on any
+worker; the script's item merges their results in the same order, so its findings do not change.
+At most 4096 sources (256 MiB) per analyze stage become their own items; the script's item
+analyzes any others itself and its size counts them. The window starts
+when the worker begins the asset: the start-up of a fresh legacy pool (spawn, import, worker
+initializer) is not charged to it, and an asset whose worker has not started yet waits at most
+`performance.worker_start_timeout_s` beyond its window. A source whose own window ends is reported
+like a source the script's deadline left unanalyzed (one `virtual_source` / `analysis_deadline`
+event with `skipped_sources`); the results of the others are checkpointed as they arrive, so a
+resumed job does not analyze a finished source again. The analysis sees the same window. No rule starts after 75 % of it (the remaining 25 %, at least 3 s
+and at most 60 s, is kept for the rules already running, annotation and the result transfer); the
+endpoint provenance walk stops 15 % earlier through its work-bound path; file-level metadata
+annotation stops at 95 %. The worker then returns everything that completed: each rule that did
+not complete is named in a non-retryable `rule_analysis_incomplete` issue (reason
+`analysis_deadline`, coverage loss) and the asset counts as analyzed, so a resumed job does not
+repeat it. Only a worker that has not returned by the effective deadline is stopped
+(`asset_analysis_timeout`, retryable, nothing returned). To analyze such an asset completely,
+raise `analysis_worker_timeout` or `analysis_worker_timeout_per_mib` (a different configuration
+starts a fresh analysis). Local `analyze` without isolated execution has no deadline.
 
 All four IR extraction flags are active. Disabling one removes that data from
 the IR and can reduce detector/correlator coverage.
@@ -142,11 +1231,55 @@ preserve the raw static-literal multiset. Accepted beautification carries a
 line mapping back to raw evidence. Source-map resolution enriches original
 locations separately and can itself be incomplete.
 
+**Source-map discovery order.** A `sourceMappingURL` directive in the script
+body wins. Without one, a `SourceMap` response header (or its deprecated
+`X-SourceMap` spelling) of a downloaded or browser-captured script links the
+map; only a bounded, whitespace-free relative or `http(s)` reference is
+accepted, and the header is kept with the asset so it also survives resume.
+Without either, and only when both `resolve_sourcemaps` and `probe_sourcemaps`
+are `true`, the conventional sibling `<script path>.map` is requested once. The
+probe applies only to first-party `.js`/`.mjs`/`.cjs` scripts that this job
+fetched over HTTP with status 200, never to inline scripts, and a directory with
+8 probe misses and no hit is not probed again for the rest of the job (every
+dependency-frontier round shares that budget, and `--resume` continues it). A
+probe miss is recorded as a `not_found` source-map diagnostic, never as a
+completeness issue.
+Probes and header-linked maps use the same scope, SSRF, redirect, size and
+rate-limit path as other downloads, and the map feeds the same bounded
+virtual-source analysis in legacy and isolated execution. Every map request
+(directive, header or probe) follows `crawler.follow_redirects` and
+`max_redirects`, never more than 5 hops, and checks every hop for scope and
+SSRF; a redirect that is not followed or exceeds the limit is the source-map
+failure `redirect_not_followed` or `redirect_limit`. Map JSON is first
+decoded strictly; only if that fails, a leading BOM or the `)]}'` guard line
+that the source-map specification tells consumers to skip is removed and raw
+control characters inside strings are accepted (`json.loads(strict=False)`).
+Anything else remains `malformed_sourcemap`.
+
+`route_param_placeholder`, `probe_chunk_directories` and `probe_sourcemaps` are
+serialized into `Config.to_dict()` only when they differ from their defaults, so
+the default configuration document, resume and performance fingerprints and the
+parse-cache identity are unchanged by their introduction. Release-evidence
+plans admit the three keys as optional resolved settings; an explicitly supplied
+default value is still rejected there because the native serializer omits it.
+The shipped `ultra-safe.yml` and `conservative.yml` profiles set
+`probe_chunk_directories: false` and `probe_sourcemaps: false`; `standard.yml`,
+`deep.yml` and `fast.yml` keep the defaults (`fast.yml` and the two
+conservative profiles already disable `resolve_sourcemaps`, so they send no
+`.map` probes).
+
 An explicit JavaScript/JSX/TypeScript/TSX `language_hint` selects the matching
 required Tree-sitter grammar first. Optional Node.js/Acorn is an opt-in ESTree
 path for unhinted input; Esprima and lexical parsing are legacy/recovery
 paths. Parser backend, completeness, capability gaps, and truncation reasons
-are recorded instead of presenting recovery as a complete structural parse.
+are recorded instead of presenting recovery as a complete structural parse. A
+`javascript` or `jsx` hint whose Tree-sitter tree has a syntax error falls back
+to the unhinted chain and uses its result only when it is complete (analysis
+note `hinted_syntax_fallback`; under a work deadline the attempt may use half of
+the time left before the soft instant, and a cut keeps the hinted partial with
+`hinted_syntax_fallback_cut`). A partial parse is still
+analyzed, and the flag, route and taint detectors replay on the runs of
+statements that did parse (tag `partial-parse`).
 
 ## Rules
 
@@ -154,9 +1287,9 @@ are recorded instead of presenting recovery as a complete structural parse.
 |---|---|---|
 | `enabled_categories` | all 8 categories | `endpoint`, `secret`, `config`, `domain`, `flag`, `debug`, `sink`, `upload`; normalized, deduplicated, unknown values rejected |
 | `custom_rules_file` | `null` | JSON/YAML file, rule directory, or ruleset `meta.yml` path |
-| `min_confidence` | `low` | `low`, `medium`, or `high`; normalized and validated |
-| `mask_secrets` | `true` | Sanitize report outputs; `false` intentionally retains raw secret values and is only for trusted local artifacts |
-| `secret_visible_chars` | `4` | Requested visible characters per side, integer in `[0, 1024]`; actual masking also caps each side to 25% of value length, and `0` masks the full value |
+| `min_confidence` | `low` | `low`, `medium`, or `high`; normalized and validated. Findings below it are not reported, but never silently: each file whose findings it removes records one analysis note (issue `rule_analysis_incomplete`, component `rule_engine`, reason `confidence_threshold_filtered`, not coverage loss) with `filtered_count` and the counts per rule, category and lane (`lane_a` requests, `lane_b` request-site candidates, `lane_c` literal clues including `graphql_document`, `other`). JSON completeness issues, the CLI summary (`Threshold` row) and the dashboard coverage section show it. The note is informational: no status counts it (`completeness.status`, `is_complete`, the public and privileged MCP completeness, SARIF `executionSuccessful`, per-asset statuses, `--resume` reuse of a stored report), so a run whose only issue is the note is `complete`. A finding the partial-parse replay recovers and the threshold removes is counted in the same note. Lane-B candidates are LOW, so `medium` and `high` hide them; a hidden candidate's path literal keeps its own `api_path` clue. `graphql_document` clues are LOW as well and are counted in `lane_c` when hidden |
+| `mask_secrets` | `false` | Legacy compatibility option; ignored. All outputs preserve original values, even when this is `true`; `true` produces the legacy-masking warning below |
+| `secret_visible_chars` | `4` | Legacy compatibility option, integer in `[0, 1024]`; no effect on output; a value other than `4` produces the legacy-masking warning below |
 | `entropy_threshold` | `3.5` | Generic-secret entropy threshold, finite and >= 0 |
 | `extract_headers` | `true` | Extract request headers in endpoint detection |
 | `extract_parameters` | `true` | Extract request parameters in endpoint detection |
@@ -165,12 +1298,36 @@ are recorded instead of presenting recovery as a complete structural parse.
 | `dormant_endpoint_detection_enabled` | `true` | Only a complete response-observed runtime baseline may mark unobserved static endpoints dormant. A partial baseline may annotate observed positives but never dormant negatives; without collection the dashboard reports `not_measured` |
 | `runtime_endpoint_surfacing_enabled` | `true` | Surface first-party HTTP/WebSocket calls with observed responses that static analysis missed; scan-only. Attempted, blocked, or merely dispatched requests do not qualify |
 
-`mask_secrets` is honored by JSON, HTML, and SARIF CLI reporters, and all three
-receive the same configured `secret_visible_chars` value for canonical
-redaction. A normal engine-produced secret finding already carries the
-configured `masked_value`; reporters additionally sanitize snippets and
-metadata. Cache contents remain a private trust boundary and must not be
-treated as a public redacted export.
+Masking has been removed from analysis, custom-rule fields, report/checkpoint storage, artifact
+metadata, JSON/HTML/SARIF, CLI display, generated request examples, and public/privileged MCP.
+Credentials, headers, query values, available body literals, and local paths remain unchanged within
+the existing field and output limits. `mask_secrets` and `secret_visible_chars` remain accepted for
+configuration compatibility and do not change output. `masked_value` is a legacy alias; new clients
+should read `extracted_value`. Already overwritten values in older masked reports cannot be recovered
+by changing an option: reanalysis of the original source is required.
+
+**Legacy-masking warning.** When `rules.mask_secrets: true`, a non-default
+`rules.secret_visible_chars`, or a custom-rule `extract.fields.<name>.mask`
+setting (evidenced on the findings it produced) is present, the report carries
+one warning and the console prints it, also under `--quiet`:
+`Legacy masking options are no longer supported and were ignored (<options>):
+reports contain original values; do not upload SARIF/JSON/HTML to shared systems
+without review`. The warning appears in JSON `warnings`, in SARIF
+`toolExecutionNotifications`, in the dashboard warnings table, in stored reports
+and in renders of them, including persisted isolated (journal) reports. It is
+idempotent: a re-render replaces it instead of adding a second entry. The
+options still have no masking effect. A `JSONReporter`, `SARIFReporter` or
+`DashboardReporter` constructed directly with a truthy `mask_secrets` or a
+`secret_visible_chars` other than `4` emits one Python warning
+`LegacyMaskingOptionWarning` (a `UserWarning` subclass in
+`bundleInspector.core.report_finalizer`) with the same text; its output is
+unchanged, and the CLI does not print it a second time.
+
+**Original values in every output.** Without any of these options the same
+holds: JSON, SARIF, HTML, stored reports and MCP projections contain original
+credential, header, query and body values. Review a report before uploading it
+to a shared system (GitHub Code Scanning, ticketing, chat or a shared drive);
+SARIF repeats a credential value in several result fields.
 
 The separate `config` category represents intentionally public client
 identifiers such as publishable keys, OAuth client IDs, provider hosts/DSNs,
@@ -184,13 +1341,16 @@ and direct `bind`/`call`/`apply` invocation. These flows recover provider creden
 endpoint literals, and computed DOM sink keys. Unrelated raw literals remain findings; dynamic,
 encrypted, ambiguous, and unsupported flows abstain and stay outside this typed closure.
 Encoded-origin findings carry `static-transform-atob` and
-`encoded-source`, while decoded plaintext, raw decoded match text, encoded credential subjects, and
-reconstruction recipes remain absent from public and privileged MCP projections. The reproduced
+`encoded-source`. Public and privileged MCP preserve selected original values, including
+encoded credential subjects and decoded plaintext used as request URLs. Internal evidence
+witnesses and reconstruction recipes remain outside the typed projections. The reproduced
 locally shadowed `location` case now abstains. Canonical flag-key classification retains the 25
 genuine flag findings without secret-category duplicates.
 
-Route detection emits `client_route`, `route_path`, `chunk_route`, and `nextjs_page` inventory,
-including bounded unused TypeScript enums, static catalogs, transpiled enums, and supported aliases.
+Route definitions use `client_route`, including bounded unused TypeScript enums, static catalogs,
+transpiled enums, framework manifests and supported aliases. `route_path` and legacy `chunk_route`
+remain location clues; `nextjs_page` is a module reference. They do not receive route-definition
+summaries.
 It preserves route `?/#` identity and reports `execution_state=not_assessed`; inventory is not
 reachability or request evidence. Route/import/GraphQL/`ws_message` findings stay out of HTTP replay,
 API-map, download, static/runtime, and taint projections absent a separate positive request.
@@ -199,17 +1359,18 @@ gating, but is not replayable HTTP. Dynamic/encrypted/unsupported transforms, ru
 and typed parser/evaluator/route cap losses remain residuals. These bounded results are not a
 universal zero-FP/FN claim.
 
-Privileged analysis-v7 represents each route with a closed `RouteInventorySummary` containing only
+Privileged analysis-v9 represents each route with a closed `RouteInventorySummary` containing only
 `path`, `kind`, and `execution_state`. `kind` is exactly one of `framework_declaration`,
-`static_catalog`, `static_enum`, `next_file`, `route_pattern`, or `chunk_inference`; the only
+`static_catalog`, `static_enum`, `next_file`, `route_pattern`, or `chunk_inference`; the last two
+are reserved legacy vocabulary, not emitted for generic path clues. The only
 execution state is `not_assessed`. Route loss uses one of eight typed reason codes with its exact
 bounded counters: `route_ast_node_budget_exhausted`, `route_catalog_depth_exhausted`,
 `route_catalog_item_budget_exhausted`, `route_collection_depth_exhausted`,
 `route_finding_budget_exhausted`, `route_static_resolution_budget_exhausted`,
 `route_static_resolution_depth_exhausted`, or `route_static_value_length_exhausted`.
 
-For HTML, the setting applies to both embedded JSON islands. Mask-on mode is covered by a whole-file
-secret canary; mask-off mode still deep-copies the report but deliberately does not redact it.
+Both HTML JSON islands preserve original values. Rendering uses an isolated report copy and
+HTML/JSON escaping; legacy mask options do not alter either island.
 
 See [Custom Rules](CUSTOM_RULES.md) for the supported DSL, loader failure
 semantics, and regex resource limits.
@@ -239,8 +1400,10 @@ bypasses only the tier test.
 `include_ast` does not serialize a full AST.
 
 Output filtering does not mutate the analyzed or persisted report. Console
-triage and `--fail-on` use effective severity. Wordlists independently admit eligible
-replayable-HTTP and client-route path inventory; API maps admit replayable HTTP only. HTML and SARIF use their fixed schemas;
+triage and `--fail-on` use effective severity; `--fail-on-tier {P0,P1,P2}` gates
+on the effective risk tier instead (exit code 2), and either gate can fail a run
+when both are given. Wordlists independently admit eligible
+replayable-HTTP and client-route path inventory; the `api_map.json` route tree admits replayable HTTP only, and `--api-map` writes `request_site_candidate` rows to a separate `api_map_unverified.json` and a separately headed `UNVERIFIED REQUEST SITES` section of `api_map.txt`. HTML and SARIF use their fixed schemas;
 asset analysis-input bytes, which may be an accepted normalized derivative,
 are available only through JSON with `include_raw_content: true`.
 
@@ -266,31 +1429,33 @@ used for the generated default name when neither explicit path is present.
 - The public surface contains `list_jobs`, `get_job_status`, and
   `get_report_page`, plus the `application/json`
   `bundleinspector://jobs/{job_id}` resource template. It exposes bounded,
-  allowlisted, redacted DTOs and opaque public identifiers, not raw cache IDs,
-  local paths, ASTs, source payloads, credentials, or private diagnostics.
-- The current worktree selects an unreleased public-v4 payload contract while
+  allowlisted DTOs with original values and opaque public identifiers, not raw cache IDs, complete ASTs, unrestricted source payloads, or private diagnostics.
+  Credentials and paths present in selected fields are retained.
+- The current worktree selects an unreleased public-v6 payload contract while
   keeping that three-tool/one-resource surface unchanged. Every direct DTO uses
-  numeric `schema_version: 4`. Finding DTOs expose effective `severity`,
+  numeric `schema_version: 6`. Finding DTOs expose effective `severity`,
   `risk_tier`, and `risk_score` for operations, plus `raw_severity`,
   `raw_risk_tier`, `raw_risk_score`, and exact `is_noise`, `confirmed`, and
   `likely_false_positive` booleans for audit. They also expose exact
+  `meaning` with evidence kind, basis, execution state, unverified impact, limitations and
+  bounded credential-use roles. Legacy `confirmed` describes static flow only. They expose
   `tags_total`/`tags_truncated`; report headers carry closed runtime-observation
   state/reason/HTTP(S)-only request count and raw-free correlation-quality counters. Runtime count
   is `null` only when observation is unavailable, zero when it was not collected, and otherwise a
   strict nonnegative integer. Correlation counters are all `null` only when unavailable; other
   states require every counter and the closed arithmetic invariants. Runtime/correlation/tag
-  count and cardinality fields used by public-v4/analysis-v7 are strict nonnegative I-JSON
+  count and cardinality fields used by public-v6/analysis-v9 are strict nonnegative I-JSON
   integers capped at `9,007,199,254,740,991`; boolean/coercible/oversized/non-finite inputs fail
   rather than lose precision. Public completeness retains stable
   allowlisted issue/reason codes plus closed event/failure,
   discovered/retained/dropped, resumable-frontier, HTTP-status, and
   exact/lower-bound/unknown graph-loss telemetry.
-- Public-v4 is a separately versioned breaking migration, not byte or semantic
-  compatibility with v3. There is no older-version selector, negotiation, fallback, or
-  dual serve; pre-v4 cursors must restart pagination. FastMCP continues to
+- Public-v6 is a separately versioned breaking migration, not byte or semantic
+  compatibility with earlier versions. There is no older-version selector, negotiation, fallback, or
+  dual serve; pre-v6 cursors must restart pagination. FastMCP continues to
   advertise a generic object `outputSchema` with `additionalProperties: true`,
   so consumers discriminate the direct payload by `schema_version`.
-- New signed job/report cursor payloads carry numeric `schema_version: 4` and
+- New signed job/report cursor payloads carry numeric `schema_version: 6` and
   `kind: "jobs"` or `kind: "report"`. Limits are strict nominal integers
   from 1 through 100; booleans, coercible numerics, and out-of-range integers
   are invalid. Request-known-invalid schema/kind/page-kind/limit/cursor context
@@ -304,10 +1469,9 @@ used for the generated default name when neither explicit path is present.
   key signs cursors and derives opaque IDs plus principal-scoped report/job
   revisions; keep it private and stable. Offline key replacement invalidates
   existing cursors, revisions, and public IDs.
-- Public URI paths are non-linkable fixed tokens: local resources become
-  `[local-resource]`, and non-root HTTP paths become `/[resource]`. Privileged
-  free-text local paths also become `[local-resource]`; opaque object refs,
-  not path-derived fingerprints, provide supported joins.
+- Public and privileged selected URI/text fields preserve original path spellings,
+  userinfo, query values, and fragments. Opaque object references continue to provide joins.
+
 - Public cursors are signed and bound to the page kind, limit, report/job
   context, and current content revision. Report and job-list revisions are
   keyed, principal-scoped, lowercase 64-hex values. Stale, malformed, or
@@ -343,26 +1507,14 @@ used for the generated default name when neither explicit path is present.
   Cold first-page/restart/continuation work may enumerate every authorized job
   and authorize/parse each latest legacy report again. HEAD-less report pages
   likewise re-prepare on every request.
-- Candidate construction early-aborts deterministic encoded-material and
-  secret-pattern work that cannot fit the logical budgets. This is not a
+- Candidate construction early-aborts deterministic encoded-material work that cannot fit the logical budgets. This is not a
   64 MiB process RSS guarantee and excludes an already-loaded Pydantic
   `Report`, repository job-ID list, Python/container overhead, and the combined
   cache + candidate + concurrent in-flight footprint.
-- Public secret-matcher construction independently caps deduplicated retained
-  semantic patterns at 4,096 and combined pattern + normalized selected-mask
-  UTF-8 logical work at 16 KiB. Retained forms include raw/lower/casefold,
-  NFC/NFD/NFKC/NFKD, reversible IDNA, and compressed/exploded IP spellings; every
-  variant consumes the same shared budgets. Injected snapshot-cache limits can
-  only lower them:
-  `min(max_items, 4,096)` patterns and `min(max_bytes, 16 KiB)` work bytes.
-  This deterministic accounting is not matcher/container heap or process RSS.
-- Public projection accepts only canonical or raw-compatible `masked_value`
-  forms. Arbitrary, incompatible, partial/near-raw, or oversized masks become
-  fixed `***redacted***`; the rejected mask is also removed from public text.
-  Known-secret replacement runs before URI sanitization and is the final
-  operation after URI clipping. Text receives the same final closure after
-  sanitization/truncation, so NUL removal, URL canonicalization, or `...` cannot
-  reconstruct a known secret. Nonsecret IDNs retain ordinary IDNA projection.
+- Public projection no longer builds a secret matcher or honors old display masks.
+  It exposes the original value through `extracted_value` and the legacy `masked_value` alias.
+  Values remain bounded to 300 characters with `value_truncated`; URLs retain userinfo, paths,
+  query values, and fragments under their existing length limits.
 - Repository-backed public ID resolution has a separate process-local,
   positive-only LRU capped at 32 entries and 64 KiB logical key+ciphertext.
   Injected `max_entries`, `max_items`, and `max_bytes` only reduce it. An HMAC
@@ -391,7 +1543,8 @@ used for the generated default name when neither explicit path is present.
 
 ### Storage Key Domains, Encryption, and Redaction
 
-Five stored top-level key domains protect different state and are not interchangeable:
+Five stored top-level key domains protect different state and are not interchangeable;
+never copy one domain's key into another.
 
 | Key domain | Location and protected state | Loss, replacement, and migration effect |
 |---|---|---|
@@ -401,7 +1554,8 @@ Five stored top-level key domains protect different state and are not interchang
 | Public projection | Cache root, `<cache_dir>/.public-view-key`; derives public opaque IDs and keyed principal-scoped revisions, and signs public MCP cursors | This key does not encrypt reports. Offline replacement changes opaque job/report/finding IDs and lowercase 64-hex report/job-list revisions, and invalidates every existing public cursor. Back it up with the cache whenever stable joins or in-flight pagination must survive a move. |
 | Privileged startup | Separately supplied `--config-key` file, outside the cache by default; authenticates the startup envelope and derives the projector, source-anchor, disclosure-ledger, audit-journal, and collaboration keys | The privileged server never substitutes another cache key. Replacement changes privileged opaque IDs and makes existing sealed privileged sidecars unreadable. Preserve the old key and state until an explicit offline migration has completed; deleting and recreating it is not rotation. |
 
-Artifact metadata is `redact_tree`-sanitized plaintext JSON, so it has neither encryption
+Artifact metadata passes the inert `redact_tree` compatibility projection and is
+structurally validated plaintext JSON with original values, so it has neither encryption
 confidentiality nor authenticated integrity. Writable payload and metadata access shares the
 per-root `.artifact-key` generation lease for namespace serialization. Metadata reads use an 8 MiB
 (8,388,608-byte) bound plus model validation, and writes use the same symmetric read/write
@@ -440,8 +1594,14 @@ work/time bound. Hostile namespace replacement is outside the cooperative threat
 Remote and local stages publish full-state checkpoints after completed work-attempt counts
 `1, 2, 4, ...` and one ordinary terminal residual snapshot when newer progress remains. A schedule
 exists only with a real writer. It is acknowledged only after the awaited durable write succeeds;
-an exact serialization/storage failure remains unacknowledged and preserves the prior snapshot and
-sealed checkpoint. Ordinary item failures reach a fresh terminal snapshot, while hard process death
+a serialization/storage failure remains unacknowledged, keeps the sealed checkpoint and the durable
+generation (the next write reuses its number), and becomes the non-retryable analysis note
+`checkpoint_persistence_failed` (one per stage, `details.reason` `size_limit` or `store_error`,
+`details.error_type`) while the run continues on its in-memory state and reports every finding.
+`AtomicCommitError` and `UnsafePathError` from the store and cancellation still end the run. If the
+terminal checkpoint cannot be stored, the report is returned presentation-only and unpublished
+(`report_persistence_failed`), because publication never passes an unstored terminal checkpoint.
+Ordinary item failures reach a fresh terminal snapshot, while hard process death
 does not force a checkpoint flush and the non-durable suffix is replayed. This is only an
 `O(N log N)` serialization-work upper bound, not a speedup, an `O(N)` guarantee, or an
 unlimited-scale claim.
@@ -454,85 +1614,52 @@ checkpoint envelope limit, and complete serialized persisted report limit are th
 64 MiB (67,108,864-byte) admissions.
 
 Body externalization closes only body-driven checkpoint overflow. Findings, provenance, line maps,
-source maps, stage state, completeness, and the whole report remain materialized. Non-body
-checkpoint/report overflow fails closed with the exact size/storage error; there is no sharding,
-silent truncation, or arbitrary-scale guarantee. The 4,096-finding admission is solely for
-source-disclosure authority construction and is not a finding/report/dashboard/MCP cap. A
-4,097-finding report is valid if its serialized envelope fits, but source-disclosure authority is
-unavailable.
+stage state, completeness, and the whole report remain materialized; parsed source maps are stored
+once each as encrypted, digest-bound artifacts and referenced from legacy and isolated checkpoints
+(a map that cannot be stored as an artifact stays inline), and resume verifies each referenced map
+before normalization or replays that asset's normalization.
+A non-body checkpoint over the envelope limit is not stored (`checkpoint_persistence_failed`, reason
+`size_limit`; the run continues), and a report over the persisted-report limit is presentation-only
+(`report_persistence_failed`); there is no sharding, silent truncation, or arbitrary-scale guarantee. The former 4,096-finding masking-authority
+admission no longer controls source access; disclosure remains constrained by its grants and budgets.
+A 4,097-finding report remains valid when its complete serialized envelope fits.
 
 Final report serialization/storage failure produces a partial presentation-only output with
 retryable `report_persistence_failed`, no dashboard/MCP join references, and no new canonical/exact
 report. The prior authenticated report payload, exact/latest HEADs, report key state, membership,
 and latest selection remain unchanged.
 
-`BICP1` protects checkpoints and `BIC1` protects JS/AST/source-map payloads at rest. Encryption
-does not sanitize output. Artifact metadata is the separately bounded, redacted plaintext contract
-described above. Report HEAD authentication does not encrypt report content. Persisted report JSON
-remains a separate, sanitized-but-plaintext
-contract, and JSON/HTML/SARIF plus public/privileged
-MCP still apply their own allowlists, masking, and redaction. Conversely,
-redaction does not make checkpoint/artifact-payload encryption optional. Stop every
-BundleInspector and MCP process before moving or rotating any domain, and
-restore each key only with the exact state it protects; never copy one domain's
-key into another domain's filename.
+`BICP1` protects checkpoints and `BIC1` protects JS/AST/source-map payloads at rest.
+Report HEAD authentication does not encrypt report content. Encryption does not sanitize output. Artifact metadata and report JSON
+retain original values in plaintext; output projections retain their field/page limits.
+Encryption, authenticated report membership, grant checks, source binding, disclosure accounting,
+and HTML escaping remain active.
 
-For a canonical generation-aware report containing `SECRET` findings, the
-report commit path stores raw-free `SourceRedactionAuthorityV2` under the
-excluded internal `source_redaction_authority` field and authenticates it with
-the exact `.report-head-key` commit context. V2 contains no credential and no
-SHA-256 of the raw credential. It carries bounded non-secret subject/asset
-identity and ordered, multiplicity-preserving recipes whose
-`utf8_identity_v1`, `js_string_escape_v1`, and `js_template_escape_v1`
-segments map complete decoded-value coverage to normalized-UTF-8 artifact
-bytes. Domain-separated keyed pattern, recipe, subject, asset, and outer
-authentication values bind the report/job, exact content hash and size,
-decode profile, recipe order, and segment modes.
+New report commits use `_redaction_profile_version: 3` (the stored key name is retained for
+compatibility) and do not generate `source_redaction_authority`. Profile-2 reports/packages remain
+readable as stored; removed values are not reconstructed. Legacy `SourceRedactionAuthorityV2`
+structures can still be decoded, but masking recovery is no longer a source-access prerequisite,
+including generationless compatibility sources. An authorized source slice
+returns the selected original bytes as UTF-8 text under its byte budget. Source availability, exact
+content/generation matching, principal grants, and disclosure reservations are still required.
 
-An authenticated report read validates that internal field. Recovery reopens
-the exact content family, replays and authenticates every recipe, and produces
-only request-local replacements plus canonical merged protected intervals
-keyed by normalized content hash. It never writes a recovered raw value to a
-report, audit log, disclosure/collaboration journal, public MCP result, or
-privileged DTO. A missing family, malformed/tampered/ambiguous recipe,
-unsupported mode, budget overflow, content mismatch, or unrecoverable
-artifact makes privileged source unavailable before provider/ledger effects
-while the ordinary sanitized report remains readable. Sidecar-free legacy
-reports cannot claim v2 authority.
-
-Security remediation status is **REMEDIATED in the current repository
-implementation and repository-tested within the named matrices**. The former
-`VAL-039` **percent-encoded partial-slice** and
-**form-urlencoded plus full-slice** paths are covered by bounded
-transform-aware decoding with original-byte provenance, protected-interval
-masking, exact/+1 work limits, and final fixed-point output closure. There is
-no setting that disables or weakens this closure.
-
-Generationless direct/custom compatibility has no authenticated recipe plane.
-It denies source before anchor resolution, provider read, reservation, or
-commit for actual RuleEngine `static_composed=true`, a present ill-typed
-`static_composed` value, or an exact/subclass v2 authority that cannot be
-recovered there. Missing/`false` remains compatible only for legacy contiguous
-raw secrets and verified single cooked literals. Custom integrations must
-fail closed for composed or ambiguous provenance.
-
-Canonical persisted assets retain deterministic full discovery provenance for
-static, manifest, and manifest-only attribution. Public MCP emits a sanitized
-summary; privileged analysis-v7 emits only a closed bounded redacted
-projection with explicit availability/truncation. The internal source
-authority and raw stored paths, headers, and credentials are not MCP fields.
-Dashboard copies use finding-aware decoded provenance to sanitize cooked
-JavaScript, static concatenation, template, repeated/reversed, and
-noncontiguous composition evidence. The dashboard remains one self-contained
-`file://` artifact; 32 MiB is telemetry only and never starts a server.
+Canonical assets preserve discovery provenance. Public MCP and privileged analysis-v9 expose bounded
+original scalar values with explicit availability/truncation. Their specialized DTOs retain their
+existing field selection; this does not imply arbitrary cache or source access. The dashboard remains
+one self-contained `file://` artifact; 32 MiB is telemetry only and never starts a server.
 
 The maintained operational pipeline gate is repository-tested PASS for the same
-53 committed cases: 2,765 adjudicated predictions plus 383 unadjudicated
-findings, 3,148 total findings, shard counts 1,228 / 780 / 537 / 603, four
-shards x two discovery orders, and eight local plus eight real-loopback remote
-persisted reports. All 16 lanes completed in 190.38 seconds with direct/local/remote semantic
+53 committed cases after the reviewed 2026-12-01 re-freeze of its frozen profile:
+2,815 adjudicated predictions
+plus 437 unadjudicated findings, 3,252 total findings, shard counts 991 / 917 / 588 / 756,
+four shards x two discovery orders, and eight local plus eight real-loopback remote
+persisted reports. All 16 lanes completed in 515.59 seconds with direct/local/remote semantic
+SHA-256 `5f37c9d4060dda011be22e4c3740aec7d537fd409ef493df1d9c3a72c205524b` (canonicalizer 3).
+The historical run recorded 2,765 adjudicated predictions plus 383 unadjudicated findings,
+3,148 total findings, shard counts 1,228 / 780 / 537 / 603, and 16 lanes in 190.38 seconds with
 SHA-256 `e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717`.
-The 383 are outside the labeled FP/FN denominator and do not support a precision/recall percentage.
+Unadjudicated findings are outside the labeled FP/FN denominator and do not support a
+precision/recall percentage.
 The PASS checks finding/provenance/completeness/correlation-quality
 parity, discovery, authenticated repeated persistence, sanitized `Report`
 payload equality, and trusted `dashboard_join_context` structure. It does not
@@ -663,20 +1790,16 @@ subset:
 `query_findings` filters `is_noise`, `confirmed`, and
 `likely_false_positive` as exact booleans. Severity/risk filters and sorting
 use effective operational values while summaries retain raw values. The
-service has its own prepared, redacted immutable-byte weighted LRU with the
+service has its own prepared immutable-byte weighted LRU with the
 same 32-entry, 100,000-row, and 64 MiB logical ceilings as the public cache.
 Authenticated HEAD checks bracket preparation; admission is atomic, semantic
 revision changes stale cursors, cold restart can rebuild an unchanged snapshot
 once, and the genuine HEAD-less legacy compatibility path is uncached.
 
-Privileged replacement-index construction reuses the public semantic variants
-and compatible-mask rule under fixed 4,096-pattern/16-KiB logical work hard
-ceilings. A crossing fails with the fixed non-reflective privileged projection
-error instead of dropping a matcher pattern. Known-secret replacement receives
-each scalar field's forward output ceiling. Source-slice replacement receives
-the candidate `max_utf8_bytes` ceiling before the final UTF-8 clip, whose `...`
-marker remains inside the ceiling. These are deterministic work/output bounds,
-not matcher/container heap or process-RSS guarantees.
+Privileged selected fields preserve original values. Scalar and UTF-8 output ceilings
+remain enforced, and truncation markers remain inside those ceilings. `get_source_slice.text`
+contains the selected original UTF-8 text with `redacted=false`; source grants, exact content
+binding, and disclosure reservations still apply. No secret-pattern matcher is constructed.
 
 Analysis manifests derive runtime-observation availability from
 `runtime-observation-marker-v2` and evidence version 2 as `available`,
@@ -716,29 +1839,23 @@ cross-component, duplicate, or noncanonical substitutions fail closed.
 | `runtime` | `loaded in the same runtime context` |
 | `taint` | `connected by a taint data-flow` |
 
-The public tools use the direct public-v4 DTO response shape described above. Privileged tool calls
+The public tools use the direct public-v6 DTO response shape described above. Privileged tool calls
 instead return canonical-equivalent JSON text and `structuredContent` under a
 closed, tool-specific `mcp-ai-1` success or `mcp-ai-error-1` error envelope;
 the static capabilities resource remains a direct document. The capability
-document advertises `mcp-ai-analysis-7` (analysis-v7), `passive-privileged.v7`, and
-collaboration-v2 data-contract families. Analysis-v7 projects persisted parser backends, closed
+document advertises `mcp-ai-analysis-9` (analysis-v9), `passive-privileged.v9`, and
+collaboration-v2 data-contract families. Analysis-v9 projects persisted parser backends, closed
 correlation-quality telemetry, truthful aggregate provenance availability, and
 tag cardinality/loss while filtering the complete canonical tag set. Its runtime feature exposes a
-closed state/reason pair but not public-v4's `observed_request_count`; absence is not a count.
-Request-contract structural header/query/body names use name-aware sanitization: ordinary names
-retain their typed slot, but detected secrets embedded in names are masked before projection. Every
-material analysis claim has a typed `EvidenceRef`
-bound to the exact analysis/projection revisions and a scoped evidence digest,
-with optional finding, asset, coordinate-space, and span subjects. It is a
-non-authorizing inline citation, not a separate resolver or access handle.
-Every nested output string value and mapping key must be a credential- and
-local-path-redaction fixed point before that envelope is emitted. Only the
-approved `get_source_slice.text` path may retain a deliberately disclosed
-local path, and it remains subject to credential redaction. The path classifier
-preserves complete HTTP(S) and protocol-relative URLs atomically. Replayable-HTTP
-canonicalization may remove query/fragment components, while client-route inventory preserves
-`?/#` route identity. Ambiguous generic-scheme `abcD:/...` forms and case-insensitive macOS
-`/users/...` aliases that collide with valid routes are explicit precision residuals.
+closed state/reason pair but not public-v6's `observed_request_count`; absence is not a count.
+Request-contract structural header/query/body names and available literal values are retained, including
+credential values. Typed `credential_slot` describes the field role without removing its value.
+`RequestContractBody.raw_preview` exposes an available resolved body, bounded to 2,048 characters
+with `raw_preview_truncated`. Finding summaries expose `extracted_value` and `value_truncated`.
+Every material analysis claim has a typed `EvidenceRef` bound to exact analysis/projection revisions
+and a scoped evidence digest, with optional finding, asset, coordinate-space, and span subjects.
+It is a non-authorizing inline citation, not an access handle. Local paths and credential-like text
+are preserved; wire validation still enforces structure, Unicode validity, and output limits.
 Canonical tool data is preflighted at 128 KiB before host result construction.
 The complete host-visible `CallToolResult`, including canonical text plus
 `structuredContent`, has a 256 KiB hard limit and fails closed rather than
@@ -784,7 +1901,7 @@ count-filled pages may be smaller. Graph cursors advance by the actual node-firs
 then edge prefix. Initial page truncation must agree with the exact total, and a
 nonempty initial flow page starts at order zero.
 Request field selectors contain at most 200 unique bounded names and match the
-exact redacted projected name before the 200 combined header/query-name and 50
+exact projected name before the 200 combined header/query-name and 50
 body-field source caps. Unfiltered cap loss, detector-provided upstream loss,
 and first-100-note loss are independent; upstream `notes_truncated=true` is
 preserved even if the currently visible notes do not exceed the local cap.
@@ -860,8 +1977,8 @@ per-anchor byte cap, purpose, and TTL. Plan IDs are CSPRNG-backed opaque
 identities. Across a plan response, distinct accepted plus rejected anchors
 remain within 1-20 and output item count cannot exceed distinct accepted
 anchors; an accepted anchor may repeat only as a reference across legitimate
-overlap-partition items. The raw reserved interval and the serialized redacted text are
-each independently capped at 16,384 UTF-8 bytes. Post-redaction clipping sets
+overlap-partition items. The raw reserved interval and the serialized original text are
+each independently capped at 16,384 UTF-8 bytes. UTF-8 clipping sets
 the slice truncation flag while coordinates and durable accounting continue
 to describe the raw interval. The returned scoped digest is a
 domain-separated keyed token, not a public source hash.
@@ -870,7 +1987,7 @@ asset, coordinate space, and raw byte span. Exact replay and same-key restart
 preserve this subject; tampering and asset/finding tuple drift fail before
 disclosure. Direct engine use without an asset retains `asset_ref=null`.
 Each candidate's `max_utf8_bytes` caps both its raw interval and its
-post-redaction UTF-8 result; a merged item uses the minimum cap of every
+projected UTF-8 result; a merged item uses the minimum cap of every
 contributing candidate. JSON Schema independently limits `text` to 16,384
 characters, while the served runtime limits its UTF-8 encoding to 16,384
 bytes. Rejected anchors use exactly `INVALID_SPAN`, `PER_CALL_LIMIT`, or

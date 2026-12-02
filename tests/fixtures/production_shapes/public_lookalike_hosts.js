@@ -1,0 +1,1 @@
+var links={about:"https://corporate.com/about",programs:"https://international.org/programs",news:"https://www.who.int/news",careers:"https://careers.internationalpaper.com/jobs"};document.getElementById("about").href=links.about;fetch(links.news);

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -14,6 +15,7 @@ from bundleInspector.rules.detectors.endpoints import (
     _FlowExpressionEvaluation,
     _FlowExpressionExit,
 )
+from tests.fixtures.wpa_lane_support import authenticated
 
 _ENCODED_ENDPOINT = "L2FwaS9hZG1pbi1leHBvcnQ="
 
@@ -29,7 +31,22 @@ def _analyze(source: str) -> tuple[list[RuleResult], AnalysisContext]:
         file_hash="fixture-hash",
         source_content=source,
     )
-    return list(EndpointDetector().match(ir, context)), context
+    return list(authenticated(EndpointDetector().match(ir, context), context.source_content)), context
+
+
+def _controlled_cfg_source(source: str) -> str:
+    """Give CFG choices lexical identities without ambient getter side effects."""
+    pattern = r"globalThis\.(mode|alternate|path\d+|memberPath\d+|constructorPath\d+|constructorChoice|opaqueTransport)\b"
+    controls = sorted(set(re.findall(pattern, source)))
+    assert controls and "eval(" not in source
+    imports = ",".join(f"{control} as fixture_{control}" for control in controls)
+    return f'import{{{imports}}}from"fixture-controls";' + re.sub(
+        pattern, lambda match: f"fixture_{match[1]}", source,
+    )
+
+
+def _analyze_cfg(source: str) -> tuple[list[RuleResult], AnalysisContext]:
+    return _analyze(_controlled_cfg_source(source))
 
 
 def _endpoints(findings: list[RuleResult]) -> set[str]:
@@ -246,7 +263,7 @@ def test_constructor_this_native_write_remains_positive() -> None:
 
 def test_divergent_native_and_custom_constructor_receiver_is_medium() -> None:
     endpoint = "/api/conditional-http-after-divergent-constructor-write"
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         class Client {{
           constructor() {{
@@ -465,7 +482,7 @@ def test_derived_constructor_preserves_object_replacement_paths(
     replacement: str,
     expected: set[str],
 ) -> None:
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         class Base {{}}
         class Derived extends Base {{
@@ -614,7 +631,7 @@ def test_constructor_returned_bound_custom_callable_stays_non_http() -> None:
     ids=["immediate", "alias", "parameter", "array", "destructure"],
 )
 def test_conditional_native_callable_shapes_are_medium(source: str) -> None:
-    findings, _ = _analyze(source)
+    findings, _ = _analyze_cfg(source)
     matches = [
         finding
         for finding in findings
@@ -641,7 +658,7 @@ def test_conditional_native_callable_wrappers_are_medium(
     suffix: str,
 ) -> None:
     endpoint = f"/api/conditional-wrapper-{suffix}"
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         const transport = globalThis.mode ? window.fetch : value => value;
         const endpoint = "{endpoint}";
@@ -700,7 +717,8 @@ def test_native_bind_preserves_prebound_url(
 ) -> None:
     findings, _ = _analyze(
         f"""
-        const request = {transport}.bind(null, "{endpoint}");
+        const nativeBind = Function.prototype.bind;
+        const request = nativeBind.call({transport}, null, "{endpoint}");
         request();
         """
     )
@@ -742,7 +760,7 @@ def test_optional_conditional_native_callable_partitions_nullish_paths(
     endpoint: str,
     expected_confidence: str,
 ) -> None:
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         const transport = {initializer};
         transport?.("{endpoint}");
@@ -776,7 +794,7 @@ def test_optional_null_call_short_circuits_argument_side_effects() -> None:
 
 def test_conditional_native_websocket_constructor_is_medium() -> None:
     endpoint = "wss://example.test/conditional-native-constructor"
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         function CustomSocket(value) {{ this.value = value; }}
         const Socket = globalThis.mode ? window.WebSocket : CustomSocket;
@@ -870,7 +888,7 @@ def test_ordinary_constructor_object_and_primitive_returns_remain_distinct(
     endpoint: str,
     expected_confidence: str,
 ) -> None:
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         {constructor}
         new Client(globalThis.mode).fetch("{endpoint}");
@@ -938,7 +956,7 @@ def test_path_value_cap_is_order_invariant_and_exactly_disclosed(
     native_position: str,
 ) -> None:
     endpoint = f"/api/path-cap-{alternative_count}-native-{native_position}"
-    findings, context = _analyze(_path_cap_source(alternative_count, native_position, endpoint))
+    findings, context = _analyze_cfg(_path_cap_source(alternative_count, native_position, endpoint))
     _assert_http_confidence(findings, endpoint, "medium")
     events = [
         event
@@ -1251,7 +1269,7 @@ def test_path_value_member_resolution_distinguishes_callable_alternatives(
     expect_path: bool,
     expected_confidence: str | None,
 ) -> None:
-    findings, _ = _analyze(source)
+    findings, _ = _analyze_cfg(source)
     marker = next(
         value
         for value in {
@@ -1527,12 +1545,30 @@ def test_non_string_or_absent_direct_eval_is_noop(argument: str) -> None:
 
 
 def test_exact_direct_eval_shadows_only_declared_name() -> None:
-    findings, _ = _analyze(
-        """
+    source = """
         function run() {
           eval("var fetch=value=>value");
           fetch("/api/not-http-after-exact-direct-eval");
           window.fetch("/api/qualified-after-exact-direct-eval");
+        }
+        run();
+        """
+    findings, context = _analyze(source)
+    # The declared name is known, but the new callable's body is not interpreted.
+    # Invoking it may affect the later global property; retain that boundary.
+    assert _endpoints(findings) == set()
+    assert context.metadata.get("analysis_incomplete", []) == [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": "exposed_callable_capture_unresolved",
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    }]
+    findings, _ = _analyze(
+        """
+        function run() {
+          eval("var fetch=value=>value");
+          window.fetch("/api/qualified-after-exact-direct-eval");
+          fetch("/api/not-http-after-exact-direct-eval");
         }
         run();
         """
@@ -1643,6 +1679,7 @@ def _assert_exact_prototype_depth_event(context: AnalysisContext) -> None:
             "reason": "prototype_chain_budget_exhausted",
             "partial_results": True,
             "limit": 32,
+            "coverage_preserved": True,
         }
     ]
 
@@ -1826,7 +1863,7 @@ def test_optional_member_partitions_nullish_receiver_paths(
     endpoint: str,
     expected_confidence: str,
 ) -> None:
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         const holder = {initializer};
         holder?.fetch("{endpoint}");
@@ -2014,7 +2051,7 @@ def test_callable_wrapper_inside_path_union_preserves_invocable_paths(
     endpoint: str,
     expected_confidence: str,
 ) -> None:
-    findings, context = _analyze(source)
+    findings, context = _analyze_cfg(source)
     _assert_http_confidence(findings, endpoint, expected_confidence)
     assert _contract(findings, endpoint)["method"] == "GET"
     assert context.metadata.get("analysis_incomplete", []) == []
@@ -2023,7 +2060,7 @@ def test_callable_wrapper_inside_path_union_preserves_invocable_paths(
 def test_nullish_wrapper_path_skips_arguments_before_member_throw() -> None:
     inner_endpoint = "/api/native-wrapper-before-poison"
     suffix_endpoint = "/api/after-nullish-wrapper-partition"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         const nativeFetch = window.fetch;
         function poison() {{
@@ -2043,7 +2080,7 @@ def test_nullish_wrapper_path_skips_arguments_before_member_throw() -> None:
 def test_noncallable_wrapper_path_evaluates_arguments_before_call_throw() -> None:
     inner_endpoint = "/api/native-wrapper-before-noncallable-throw"
     suffix_endpoint = "/api/not-http-after-noncallable-wrapper-argument"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         const nativeFetch = window.fetch;
         function poison() {{
@@ -2078,7 +2115,9 @@ def test_noncallable_wrapper_path_evaluates_arguments_before_call_throw() -> Non
         ),
         (
             """
-            const send = axios.post.bind(
+            const nativeBind = Function.prototype.bind;
+            const send = nativeBind.call(
+              axios.post,
               axios,
               "/api/prebound-axios-body",
               {name: "bundle"}
@@ -2105,7 +2144,7 @@ def test_native_bind_preserves_prebound_request_contract(
 
 def test_heterogeneous_native_callable_union_preserves_method_variants() -> None:
     endpoint = "/api/heterogeneous-native-methods"
-    findings, _ = _analyze(
+    findings, _ = _analyze_cfg(
         f"""
         const send = globalThis.mode ? window.fetch : axios.post;
         send("{endpoint}");
@@ -2193,7 +2232,7 @@ def test_bound_arrow_remains_nonconstructible() -> None:
 
 
 def test_opaque_apply_argument_list_never_crashes_detector() -> None:
-    findings, _ = _analyze(
+    findings, context = _analyze(
         """
         const args = globalThis.args;
         fetch.apply(null, args);
@@ -2201,7 +2240,16 @@ def test_opaque_apply_argument_list_never_crashes_detector() -> None:
         """
     )
     assert all(isinstance(finding, RuleResult) for finding in findings)
-    assert _endpoints(findings) == {"/api/live-after-opaque-apply"}
+    assert _endpoints(findings) == set()
+    # The later call is no bare literal clue any more: it is a request published under
+    # the external-code assumption (pinned for this source in the assumed-lane record).
+    assert "/api/live-after-opaque-apply" not in _paths(findings)
+    assert context.metadata.get("analysis_incomplete", []) == [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": "ambient_property_read_unresolved",
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    }]
 
 
 @pytest.mark.parametrize(
@@ -2217,7 +2265,7 @@ def test_conditional_new_executes_custom_constructor_effects_before_join(
 ) -> None:
     endpoint = "/api/after-conditional-new"
     websocket_url = "wss://example.test/conditional-new-side-effect"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         let transport = value => value;
         function CustomSocket() {{ transport = window.fetch; }}
@@ -2241,7 +2289,7 @@ def test_conditional_new_executes_custom_constructor_effects_before_join(
 
 def test_conditional_websocket_or_nonconstructible_remains_high() -> None:
     websocket_url = "wss://example.test/conditional-nonconstructible"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         const Socket = globalThis.mode ? window.WebSocket : (() => null);
         try {{ new Socket("{websocket_url}"); }} catch {{}}
@@ -2307,7 +2355,7 @@ def test_object_member_path_cap_is_order_invariant_and_disclosed(
     native_position: str,
 ) -> None:
     endpoint = f"/api/member-path-cap-{alternative_count}-native-{native_position}"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         _member_path_cap_source(
             alternative_count,
             native_position,
@@ -2364,7 +2412,7 @@ def test_conditional_constructor_result_preserves_distinct_instance_values(
     confidence: str,
 ) -> None:
     endpoint = f"/api/conditional-constructor-result-{confidence}"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         function NativeClient() {{ this.send = window.fetch; }}
         function AlternateClient() {{ {alternate_assignment} }}
@@ -2381,7 +2429,7 @@ def test_conditional_constructor_result_preserves_distinct_instance_values(
 
 def test_conditional_constructor_missing_member_keeps_completing_native_path_high() -> None:
     endpoint = "/api/conditional-constructor-native-or-missing"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         function NativeClient() {{ this.send = window.fetch; }}
         function MissingClient() {{}}
@@ -2433,7 +2481,7 @@ def test_bound_constructor_preargument_preserves_live_object_reference(
 def test_conditional_new_callee_throw_skips_argument_effects() -> None:
     endpoint = "/api/after-conditional-new-callee-throw"
     websocket_url = "wss://example.test/callee-before-argument"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         let transport = window.fetch;
         function poison() {{
@@ -2477,7 +2525,7 @@ def _truncated_constructor_union_source(endpoint: str) -> str:
 
 def test_truncated_constructor_union_retains_unknown_normal_successor() -> None:
     endpoint = "/api/after-truncated-constructor-union"
-    findings, context = _analyze(_truncated_constructor_union_source(endpoint))
+    findings, context = _analyze_cfg(_truncated_constructor_union_source(endpoint))
     assert _endpoints(findings) == {endpoint}
     _assert_http_confidence(findings, endpoint, "high")
     assert _contract(findings, endpoint)["method"] == "GET"
@@ -2490,13 +2538,14 @@ def test_truncated_constructor_union_retains_unknown_normal_successor() -> None:
             "reason": "provenance_budget_exhausted",
             "partial_results": True,
             "limit": 32,
+            "coverage_preserved": True,
         }
     ]
 
 
 def test_optional_wrapper_missing_path_skips_argument_effects() -> None:
     endpoint = "/api/after-optional-wrapper-missing"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         let transport = value => value;
         function poison() {{
@@ -2515,9 +2564,9 @@ def test_optional_wrapper_missing_path_skips_argument_effects() -> None:
     assert context.metadata.get("analysis_incomplete", []) == []
 
 
-def test_native_or_unknown_callable_wrapper_is_medium() -> None:
+def test_native_or_unknown_callable_wrapper_retains_uncertain_property_boundary() -> None:
     endpoint = "/api/native-or-unknown-wrapper"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         const target = globalThis.mode
           ? window.fetch
@@ -2525,16 +2574,19 @@ def test_native_or_unknown_callable_wrapper_is_medium() -> None:
         target.call(null, "{endpoint}");
         """
     )
-    assert _endpoints(findings) == {endpoint}
-    _assert_http_confidence(findings, endpoint, "medium")
-    assert _contract(findings, endpoint)["method"] == "GET"
-    assert endpoint not in _paths(findings)
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert _endpoints(findings) == set()
+    assert endpoint in _paths(findings)
+    assert context.metadata.get("analysis_incomplete", []) == [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": "ambient_property_read_unresolved",
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    }]
 
 
-def test_optional_wrapper_unknown_path_retains_short_circuit_effects() -> None:
+def test_optional_wrapper_unknown_getter_cannot_authenticate_later_transport() -> None:
     endpoint = "/api/after-optional-wrapper-unknown"
-    findings, context = _analyze(
+    findings, context = _analyze_cfg(
         f"""
         let transport = value => value;
         function poison() {{
@@ -2548,11 +2600,14 @@ def test_optional_wrapper_unknown_path_retains_short_circuit_effects() -> None:
         transport("{endpoint}");
         """
     )
-    assert _endpoints(findings) == {endpoint}
-    _assert_http_confidence(findings, endpoint, "medium")
-    assert _contract(findings, endpoint)["method"] == "GET"
-    assert endpoint not in _paths(findings)
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert _endpoints(findings) == set()
+    assert endpoint in _paths(findings)
+    assert context.metadata.get("analysis_incomplete", []) == [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": "ambient_property_read_unresolved",
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    }]
 
 
 def test_direct_missing_wrapper_evaluates_arguments_then_definitely_throws() -> None:

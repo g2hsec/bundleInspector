@@ -59,18 +59,17 @@ from bundleInspector.core.semantic_sarg import (
 )
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
-from bundleInspector.reporter.redaction import sanitize_report_copy
 from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.secrets import SecretDetector
 from bundleInspector.rules.semantic_evidence import (
     SemanticOccurrenceEvidence,
     SemanticOccurrenceIdentity,
 )
-from bundleInspector.storage.models import JSAsset, Report, SourceRedactionAuthorityV2
+from bundleInspector.storage.models import JSAsset, Report
 from bundleInspector.storage.source_redaction_authority import (
-    build_source_redaction_authority,
     validate_source_redaction_authority,
 )
+from tests.fixtures.legacy_source_authority import legacy_shadow_report
 
 _SOURCE = r'post(this._url, "v2/payment-methods/\x63onfirm");'
 _VALUE = "v2/payment-methods/confirm"
@@ -208,10 +207,8 @@ def _fixture(
         findings=[raw_finding],
     )
     raw_report.compute_summary()
-    source_authority = build_source_redaction_authority(raw_report, _SOURCE_KEY)
-    assert type(source_authority) is SourceRedactionAuthorityV2
-    stored_report = sanitize_report_copy(raw_report)
-    stored_report.source_redaction_authority = source_authority
+    # The canary consumes historical proof material; current reports remain unmasked.
+    stored_report = legacy_shadow_report("suppression", _SOURCE_KEY)
     assert validate_source_redaction_authority(stored_report, _SOURCE_KEY)
     stored_finding = stored_report.findings[0]
 

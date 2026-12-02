@@ -264,7 +264,7 @@ def test_dqo07_config_rejects_out_of_range_values():
 
 # ---------------------------------------------------------------- DQ-O13 config secret redaction
 
-def test_dqo13_config_secrets_redacted():
+def test_dqo13_config_originals_preserved_in_independent_snapshot():
     from bundleInspector.config import AuthConfig, redact_config_secrets
     d = Config(auth=AuthConfig(
         bearer_token="SECRETTOKEN123", cookies={"session": "SECRETCOOKIE"},
@@ -272,7 +272,7 @@ def test_dqo13_config_secrets_redacted():
     )).to_dict()
     red = redact_config_secrets(d)
     blob = json.dumps(red)
-    assert "SECRETTOKEN123" not in blob and "SECRETCOOKIE" not in blob and "Bearer XYZ" not in blob
+    assert "SECRETTOKEN123" in blob and "SECRETCOOKIE" in blob and "Bearer XYZ" in blob
     assert red["auth"]["headers"]["X-Custom"] == "ok"       # non-sensitive header preserved
     assert "SECRETTOKEN123" in json.dumps(d)                # the raw dict is untouched (resume sig stable)
 

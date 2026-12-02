@@ -50,15 +50,15 @@ _PASSIVE_TOOLS: tuple[tuple[str, str], ...] = (
     ("get_finding_context", "One finding summary plus typed availability links to its evidence."),
     ("get_completeness", "Report/stage completeness so reduced coverage is never a clean result."),
     ("plan_source_disclosure", "Atomically reserve bounded spans from opaque AEAD source anchors."),
-    ("get_source_slice", "Fetch one reserved, credential-redacted UTF-8 source slice."),
+    ("get_source_slice", "Fetch one reserved, original UTF-8 source slice."),
     ("cancel_source_disclosure_plan", "Release a disclosure plan's uncommitted reservations."),
-    ("get_provenance", "Collector/parser/sourcemap/load-context records (no absolute paths)."),
+    ("get_provenance", "Collector/parser/sourcemap/load-context records with bounded original fields."),
     ("get_correlation_neighborhood", "Bounded correlation-graph expansion around finding/correlation refs."),
     (
         "get_request_contract",
-        "Credential-free reconstructed request contract for a replayable HTTP finding.",
+        "Original-value reconstructed request contract for a replayable HTTP finding.",
     ),
-    ("get_flow_path", "Ordered credential-free source->sink data-flow path for a taint finding."),
+    ("get_flow_path", "Ordered source->sink data-flow path for a taint finding."),
 )
 
 _COLLABORATION_TOOLS: tuple[tuple[str, str], ...] = (
@@ -164,7 +164,7 @@ def build_capability_document() -> CapabilityDocument:
                 name="get_report_page",
                 tier=CapabilityTier.PUBLIC,
                 state=TierState.SHIPPED,
-                summary="Read one allowlisted, redacted, revision-bound report page.",
+                summary="Read one allowlisted, original-value, revision-bound report page.",
             ),
             ToolDescriptor(
                 name="get_job_status",

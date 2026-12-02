@@ -1,0 +1,1 @@
+"use strict";(self.webpackChunkstorefront=self.webpackChunkstorefront||[]).push([[77],{4410:(e,t,n)=>{n.d(t,{Z:()=>a});const r={stripe:{publishableKey:"pk_live_51QzX7mK2vN8rT4wY6uP0sL3d",secretKey:"sk_live_zSf1kMJPKXskKVZX3CtdMefc"},github:{token:"ghp_dm5ujiwLp4rNNPHSyMbqrlWi3vrM6jI6nLri"},smtp:{password:"Vq7#mR2xLp9wZt"}},a=()=>r}}]);

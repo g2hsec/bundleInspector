@@ -21,11 +21,12 @@ from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.routes import RouteDetector
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Finding
+from tests.fixtures.wpa_lane_support import authenticated
 
 _FILE_URL = "route-dependency-fact-composition-regressions.js"
 _MANIFEST_DIGEST = "284B86C7EC9548334949F8D250D3EF31E97AECB9E09D18FC3921BCBF5147D450"
 _FINDING_AUTHORITY_DIGEST = (
-    "E05AA350724055F69960B994FEC297CD1B09A27A314C964473621C3460F319CD"
+    "EC008CD1A20C69697E48D8EB2F5DADC0DF9A2AEF8D88DCD8F67B2CB516C9DA10"
 )
 _PUBLIC_WORK_CAP = 128
 _PRIVATE_EVENT_KEYS = {
@@ -287,7 +288,9 @@ def _assert_raw_free(value: object, source: str) -> None:
         separators=(",", ":"),
         sort_keys=True,
     )
-    assert len(serialized.encode("utf-8")) <= 192
+    # 192 bytes for the event itself, plus the additive completeness key of an
+    # endpoint provenance abstention.
+    assert len(serialized.encode("utf-8")) <= 192 + len(',"coverage_preserved":true')
     assert source not in serialized
     for route_literal in _ROUTE_LITERAL.findall(source):
         assert route_literal not in serialized
@@ -296,11 +299,23 @@ def _assert_raw_free(value: object, source: str) -> None:
 def _validated_event_tuples(
     context: AnalysisContext,
     source: str,
+    *,
+    expected_http_reasons: tuple[str, ...] = (),
 ) -> tuple[tuple[object, ...], ...]:
     events = _analysis_events(context)
     for event in events:
         _assert_raw_free(event, source)
-    return _event_tuples(events)
+    http_events = tuple(event for event in events if event.get("component") == "endpoint_detector")
+    assert http_events == tuple(
+        {
+            "component": "endpoint_detector", "rule_id": "endpoint-detector",
+            "phase": "http_provenance", "reason": reason,
+            "partial_results": True, "limit": 0,
+            "coverage_preserved": True,
+        }
+        for reason in expected_http_reasons
+    )
+    return _event_tuples(tuple(event for event in events if event.get("component") != "endpoint_detector"))
 
 
 def _canonical_json(value: object) -> str:
@@ -349,6 +364,12 @@ def _expected_finding_payload(
         "impact_score": 0.0,
         "likelihood_score": 0.0,
         "masked_value": None,
+        "meaning": {
+            "schema_version": 1, "kind": "route_definition", "basis": "syntax",
+            "execution": "not_applicable", "security_impact": "not_assessed",
+            "source_context_roles": [], "source_context_basis": "none",
+            "limitations": ["runtime_route_availability_unverified"],
+        },
         "metadata": {
             "catalog_size": 2,
             "chunk": None,
@@ -437,12 +458,17 @@ def _engine_snapshot(case: _Case, *, reverse_rule_order: bool) -> _AnalysisSnaps
         engine.rules.reverse()
     route_detector = next(rule for rule in engine.rules if isinstance(rule, RouteDetector))
     findings = tuple(
-        finding for finding in engine.analyze(ir, context) if finding.rule_id == "route-detector"
+        finding for finding in authenticated(engine.analyze(ir, context), context.source_content) if finding.rule_id == "route-detector"
     )
     return _AnalysisSnapshot(
         findings=tuple(sorted(_canonical_finding(finding) for finding in findings)),
         routes=tuple(sorted(_route_tuple_from_finding(finding) for finding in findings)),
-        events=_validated_event_tuples(context, case.source),
+        events=_validated_event_tuples(
+            context, case.source,
+            expected_http_reasons=(
+                "implicit_iteration_unresolved", "member_update_semantics_unresolved",
+            ) if case.case_id == "V4-runtime-spread-before-final-exact" else (),
+        ),
         work=route_detector._static_work,
     )
 
@@ -519,7 +545,7 @@ def test_manifest_identity_parse_node_and_resource_contract_is_frozen() -> None:
             canonical = _canonical_json(payload)
             evidence = cast(dict[str, object], payload["evidence"])
             metadata = cast(dict[str, object], payload["metadata"])
-            assert len(payload) == 19
+            assert len(payload) == 20
             assert len(evidence) == 12
             assert len(metadata) == 14
             finding_authority.append(

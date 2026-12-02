@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
+from bundleInspector.core.admission_dimensions import current_ast_count_capture
 from bundleInspector.parser.lexical_context import (
     LexicalGoal,
     is_line_terminator,
@@ -34,6 +37,63 @@ MAX_AST_STRUCTURAL_DIGEST_WORK = 4_000_000
 MAX_JS_LITERAL_SOURCE_CHARACTERS = 262_144
 MAX_JS_LITERAL_PROVENANCE_SPANS = 16_384
 MAX_JS_LITERAL_SCAN_RESULTS = 4096
+
+_LOG10_2 = math.log10(2)
+
+
+def int_has_decimal_text(value: int) -> bool:
+    """Return whether Python converts ``value`` to decimal text.
+
+    CPython refuses ``str()``/``repr()`` of an int with more decimal digits than
+    ``sys.get_int_max_str_digits()`` (ValueError, the CVE-2020-10735 guard; 4300 by default).
+    Target code can spell such a value as a short hex/octal/binary literal (``0x`` followed by
+    5,000 digits: the int itself is built in linear time). ``js_numeric_literal_value`` uses this
+    to decide whether a BigInt literal's exact int can stay in the AST.
+    """
+    limit_of = getattr(sys, "get_int_max_str_digits", None)
+    limit = limit_of() if limit_of is not None else 0
+    if not limit:
+        return True
+    bits = abs(value).bit_length()
+    # A `bits`-bit value has between floor((bits - 1) * log10 2) + 1 and floor(bits * log10 2) + 1
+    # decimal digits. One extra bit of margin on each side absorbs float rounding; only the narrow
+    # band between the two bounds is decided by the conversion itself.
+    if math.floor((bits + 1) * _LOG10_2) + 1 <= limit:
+        return True
+    if bits >= 2 and math.floor((bits - 2) * _LOG10_2) + 1 > limit:
+        return False
+    try:
+        str(value)
+    except ValueError:
+        return False
+    return True
+
+
+def js_numeric_literal_value(value: int | float, *, bigint: bool = False) -> int | float:
+    """Return the AST ``value`` of a numeric literal: never an int no double or text can hold.
+
+    A Number literal is an IEEE double: an integer whose value rounds beyond the largest double
+    (about 1.8e308; ``float()`` raises OverflowError) is Infinity in JavaScript, and an exact int
+    of that size makes every ``float()`` / ``repr()`` consumer of the AST raise. A BigInt literal
+    is exact, so its int is kept unless Python cannot even print it (``int_has_decimal_text``);
+    then its exact digits stay in the ``bigint`` field and ``value`` gets an infinite stand-in,
+    which keeps truthiness and ordering. Every int within those bounds is returned unchanged.
+    """
+    if type(value) is not int:
+        return value
+    if bigint:
+        if int_has_decimal_text(value):
+            return value
+    elif abs(value).bit_length() < 1024:
+        return value
+    else:
+        try:
+            float(value)
+        except OverflowError:
+            pass
+        else:
+            return value
+    return -math.inf if value < 0 else math.inf
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +128,12 @@ def canonical_ast_structural_digest(
     root_identity = id(ast)
     work = 0
     stack: list[tuple[str, Any]] = [("value", ast)]
+    # Reuse only the serialization of small, immutable field names within this call.
+    # Every occurrence is still charged; no AST identity, traversal or seal is cached.
+    key_tokens: dict[str, tuple[bytes, int]] = {}
+    count_capture = current_ast_count_capture()
+    counted_nodes = 0
+    count_exact = type(ast) is dict
 
     def charge(units: int) -> bool:
         nonlocal work
@@ -75,37 +141,100 @@ def canonical_ast_structural_digest(
         return max_work is None or work <= max_work
 
     while stack:
-        action, current = stack.pop()
+        # Keep each lazy container iterator in place until exhausted. Its next
+        # child is processed directly, without two temporary frames per value.
+        action, current = stack[-1]
         if action == "dict_next":
             iterator, identity = current
             try:
                 key, value = next(iterator)
             except StopIteration:
+                stack.pop()
                 active.remove(identity)
                 digest.update(b"}")
                 continue
-            if not charge(_ast_structural_scalar_work(key)):
-                return ASTStructuralDigest(None, work, "work_cap")
-            encoded_key = key.encode("utf-8", errors="surrogatepass")
-            digest.update(b"K" + str(len(encoded_key)).encode("ascii") + b":")
-            digest.update(encoded_key)
-            stack.append(("dict_next", (iterator, identity)))
-            stack.append(("value", value))
-            continue
-        if action == "list_next":
+            cached_key = key_tokens.get(key) if type(key) is str else None
+            if count_capture is not None:
+                if type(key) is not str:
+                    count_exact = False
+                elif key == "type" and type(value) is str:
+                    counted_nodes += 1
+            if cached_key is not None:
+                token, key_work = cached_key
+                if not charge(key_work):
+                    return ASTStructuralDigest(None, work, "work_cap")
+                digest.update(token)
+            else:
+                # Subclasses retain the original two-call encode behavior and order.
+                encoded_key = key.encode("utf-8", errors="surrogatepass") if type(key) is str else None
+                key_work = (
+                    1 + len(encoded_key) // 64
+                    if encoded_key is not None
+                    else _ast_structural_scalar_work(key)
+                )
+                if not charge(key_work):
+                    return ASTStructuralDigest(None, work, "work_cap")
+                if encoded_key is None:
+                    encoded_key = key.encode("utf-8", errors="surrogatepass")
+                prefix = b"K" + str(len(encoded_key)).encode("ascii") + b":"
+                if type(key) is str and len(encoded_key) <= 256 and len(key_tokens) < 128:
+                    token = prefix + encoded_key
+                    key_tokens[key] = (token, key_work)
+                    digest.update(token)
+                else:
+                    digest.update(prefix)
+                    digest.update(encoded_key)
+            current = value
+        elif action == "list_next":
             iterator, identity = current
             try:
                 index, value = next(iterator)
             except StopIteration:
+                stack.pop()
                 active.remove(identity)
                 digest.update(b"]")
                 continue
             digest.update(f"I{index};".encode("ascii"))
-            stack.append(("list_next", (iterator, identity)))
-            stack.append(("value", value))
+            current = value
+        else:
+            stack.pop()
+
+        current_type = type(current)
+        if count_capture is not None and current_type not in (dict, list, str, int, float, bool, type(None)):
+            count_exact = False
+        if current_type is str:
+            encoded = current.encode("utf-8", errors="surrogatepass")
+            if not charge(1 + len(encoded) // 64):
+                return ASTStructuralDigest(None, work, "work_cap")
+            digest.update(f"S{len(encoded)}:".encode("ascii"))
+            digest.update(encoded)
             continue
 
-        if not charge(_ast_structural_scalar_work(current)):
+        # Exact built-ins have fixed work rules. Keep subclasses on the generic
+        # path so their encode/repr hooks and cap-check ordering stay unchanged.
+        if current_type is dict or current_type is list:
+            scalar_work = 1
+        elif current_type is int or current_type is float:
+            try:
+                representation = repr(current)
+            except ValueError:
+                # Only an int without decimal text (`int_has_decimal_text`) gets here; parsers
+                # never emit one (`js_numeric_literal_value`), so this keeps the seal total for any
+                # other AST-shaped mapping. Decimal text never contains "x": no collision.
+                representation = "x" + format(current, "x")
+            if not charge(1 + len(representation) // 64):
+                return ASTStructuralDigest(None, work, "work_cap")
+            prefix = b"Z" if current_type is int else b"F"
+            digest.update(prefix + representation.encode("ascii") + b";")
+            continue
+        elif current is None or current_type is bool:
+            if not charge(1):
+                return ASTStructuralDigest(None, work, "work_cap")
+            digest.update(b"N;" if current is None else b"B1;" if current else b"B0;")
+            continue
+        else:
+            scalar_work = _ast_structural_scalar_work(current)
+        if not charge(scalar_work):
             return ASTStructuralDigest(None, work, "work_cap")
         if isinstance(current, dict):
             identity = id(current)
@@ -179,7 +308,14 @@ def canonical_ast_structural_digest(
         else:
             return ASTStructuralDigest(None, work, "invalid_structure")
     digest.update(f"W{work};".encode("ascii"))
-    return ASTStructuralDigest(digest.hexdigest(), work, None)
+    fingerprint = digest.hexdigest()
+    result = ASTStructuralDigest(fingerprint, work, None)
+    if count_capture is not None and count_exact:
+        try:
+            count_capture.record(ast, counted_nodes, fingerprint)
+        except BaseException:
+            count_capture.close()
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,7 +507,7 @@ def attach_ast_source_coordinate_metadata(
     if coordinate_space not in {"unicode_code_point", "utf16_code_unit"}:
         raise ValueError("unsupported AST source coordinate space")
     codepoint_length = len(source)
-    utf16_length = len(source.encode("utf-16-le")) // 2
+    utf16_length = len(source.encode("utf-16-le", "surrogatepass")) // 2
     program_range = ast.get("range")
     recorded_program_range = (
         list(program_range)
@@ -713,7 +849,9 @@ def iter_js_literal_decodes(
                     else 2
                 )
                 continue
-            if is_line_terminator(current):
+            if current in "\r\n":
+                # Since ES2019 (JSON superset) U+2028/U+2029 may appear raw inside a string
+                # literal; only CR and LF still end it unterminated.
                 raise JSStringCodecLimitError("javascript literal scan unterminated_string")
             if current == quote:
                 cursor += 1
@@ -841,7 +979,9 @@ def _decode_body(
         char = body[index]
         char_width = _source_width(char, source_offset_kind)
         if char != "\\":
-            if not template and char in "\r\n\u2028\u2029":
+            # ES2019 (JSON superset): a raw U+2028/U+2029 is a valid string literal character and
+            # stays in the value as itself; a raw CR or LF is still a syntax error.
+            if not template and char in "\r\n":
                 valid = False
             if template and char in "\r\n":
                 consumed = 1

@@ -130,7 +130,7 @@ class NeighborhoodEdge(ContractModel):
 class CorrelationNeighborhoodView(ContractModel):
     """A bounded, deterministically ordered slice of the correlation graph (doc 09 sec. 9.2)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     evidence_ref: EvidenceRef
     seed_refs: tuple[_BoundedSeedRef, ...] = Field(min_length=1, max_length=20)

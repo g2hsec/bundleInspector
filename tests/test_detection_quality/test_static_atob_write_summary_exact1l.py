@@ -13,12 +13,19 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
+from tests.test_detection_quality.atob_summary_support import (
+    assert_callback_oracles,
+    opaque_callback_source,
+    source_owned_atob_facts,
+    summary_events,
+)
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
 _WRITER = "function writer(){intrinsic=x=>x}"
-_CANONICAL_SEMANTIC_SHA256 = "412959D5679E3E46A5C78E3EDD42328525FA01CB86A18E454E9815498DC264B4"
+_CANONICAL_SEMANTIC_SHA256 = "7616FA713F50678A0D612579D0003CC4F5129AD0CD44970640BB471ED074DD05"
 
 _EMPTY_RUN = "globalThis.run=callback=>callback();"
 _TOP_HOF_RUN = "globalThis.run=callback=>callback(fn=>fn());"
@@ -482,15 +489,18 @@ _PRESERVE_CASES = tuple(case for case in _CASES if not case.node_write)
 _REACHABLE_CASES = tuple(case for case in _CASES if case.node_write)
 
 
+def _expected_summary_events(case: _Case) -> list[dict[str, object]]:
+    # Arbitrary reentry has no finite iteration count. Its shared state reaches
+    # the unchanged 64-path bound; reaching a write does not erase that marker.
+    if case.case_id not in {"1l-seq-r01-same-callback-twice", "1l-seq-r02-two-callback-shared-state"}:
+        return []
+    return [{"component": "endpoint_detector", "rule_id": "endpoint-detector",
+             "phase": "http_provenance", "reason": "callable_summary_budget_exhausted",
+             "partial_results": True, "limit": 64, "coverage_preserved": True}]
+
+
 def _opaque_callback(case: _Case) -> str:
-    return (
-        "let intrinsic=atob;"
-        "const decode=value=>intrinsic(value);"
-        f"function mutate({case.parameters}){{{case.body}}}"
-        "globalThis.run(mutate);"
-        "window.atob=value=>value;"
-        f'fetch(decode("{_ENCODED}"));'
-    )
+    return opaque_callback_source(case.body, parameters=case.parameters)
 
 
 def _snapshot(
@@ -506,22 +516,18 @@ def _snapshot(
         file_hash="fixture-hash",
         source_content=source,
     )
-    atob_candidates = public_static_analysis(ir, context).atob_candidates
-    public_ownership = (
+    atob_candidates = source_owned_atob_facts(public_static_analysis(ir, context))
+    source_ownership = (
         len(atob_candidates),
         sum(candidate.decoded_value == _DECODED for candidate in atob_candidates),
     )
     endpoints = [
         (finding.extracted_value, finding.confidence.value)
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
-    incomplete_events = [
-        dict(event)
-        for event in context.metadata.get("analysis_incomplete", [])
-        if isinstance(event, dict)
-    ]
-    return public_ownership, endpoints, incomplete_events
+    incomplete_events = summary_events(context)
+    return source_ownership, endpoints, incomplete_events
 
 
 @pytest.mark.parametrize(
@@ -529,11 +535,11 @@ def _snapshot(
     [pytest.param(case, id=case.case_id) for case in _PRESERVE_CASES],
 )
 def test_exact1l_preserves_unmodified_capture(case: _Case) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case))
+    source_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case))
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DECODED, "high")]
-    assert incomplete_events == []
+    assert incomplete_events == _expected_summary_events(case)
 
 
 @pytest.mark.parametrize(
@@ -541,14 +547,18 @@ def test_exact1l_preserves_unmodified_capture(case: _Case) -> None:
     [pytest.param(case, id=case.case_id) for case in _REACHABLE_CASES],
 )
 def test_exact1l_retains_reachable_capture_write(case: _Case) -> None:
-    public_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case))
+    source_ownership, endpoints, incomplete_events = _snapshot(_opaque_callback(case))
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DYNAMIC, "low")]
-    assert incomplete_events == []
+    assert incomplete_events == _expected_summary_events(case)
 
 
 def test_exact1l_oracle_shape_identity_and_node_contract() -> None:
+    assert_callback_oracles([
+        (_opaque_callback(case), case.node_setup, case.node_write)
+        for case in (*_PRESERVE_CASES, *_REACHABLE_CASES)
+    ])
     assert len(_PRESERVE_CASES) == 28
     assert len(_REACHABLE_CASES) == 32
 
@@ -575,8 +585,8 @@ def test_exact1l_oracle_shape_identity_and_node_contract() -> None:
 
 def test_exact1l_deterministic_output_and_event_privacy() -> None:
     expected = {
-        **{case.case_id: ((1, 1), [(_DECODED, "high")], []) for case in _PRESERVE_CASES},
-        **{case.case_id: ((1, 1), [(_DYNAMIC, "low")], []) for case in _REACHABLE_CASES},
+        **{case.case_id: ((1, 1), [(_DECODED, "high")], _expected_summary_events(case)) for case in _PRESERVE_CASES},
+        **{case.case_id: ((1, 1), [(_DYNAMIC, "low")], _expected_summary_events(case)) for case in _REACHABLE_CASES},
     }
 
     forward = {case.case_id: _snapshot(_opaque_callback(case)) for case in _CASES}

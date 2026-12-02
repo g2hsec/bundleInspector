@@ -15,6 +15,7 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Category, Finding
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
@@ -131,6 +132,7 @@ _CASES = (
         ),
         (),
         False,
+        expected_event_reasons=('ambient_property_read_unresolved', 'member_update_semantics_unresolved', 'exposed_array_state_unresolved'),
     ),
     _CallableCase(
         "M08-computed-prototype-call-assignment",
@@ -228,6 +230,7 @@ _CASES = (
         ),
         (_ENCODED,),
         False,
+        expected_event_reasons=('callable_summary_semantics_unresolved',),
     ),
     _CallableCase(
         "I01-object-held-native-reflect-apply",
@@ -259,6 +262,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "T01-call-mutation-after-acquisition-control",
@@ -309,6 +313,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "T06-reflect-computed-key-mutation-before-acquisition",
@@ -395,6 +400,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "A02-reflect-apply-argument-sequence-mutation",
@@ -405,6 +411,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "A03-argument-mutation-affects-only-next-call",
@@ -417,7 +424,6 @@ _CASES = (
         (_DECODED, _ENCODED),
         True,
         candidate_count=1,
-        endpoint_count=1,
         potential_count=1,
     ),
     _CallableCase(
@@ -442,7 +448,6 @@ _CASES = (
         (_DECODED, _ENCODED),
         True,
         candidate_count=1,
-        endpoint_count=1,
         potential_count=1,
     ),
     _CallableCase(
@@ -476,6 +481,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "P05-custom-apply-before-capture",
@@ -589,6 +595,7 @@ _CASES = (
         ),
         (),
         False,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "P16-sequence-atob-receiver",
@@ -661,38 +668,42 @@ _CASES = (
     _CallableCase(
         "P23-unknown-if-invocation-control",
         (
-            "const invoke=atob.apply;"
+            "const send=fetch,invoke=atob.apply;"
             f'const decode=invoke.bind(atob,null,["{_ENCODED}"]);'
-            "if(globalThis.pick){fetch(decode())}"
+            "if(globalThis.pick){send(decode())}"
         ),
         (),
         False,
         candidate_count=1,
-        expected_endpoints=(_DYNAMIC,),
+        # An unknown activation does not make the URL unknown on the taken path.
+        expected_endpoints=(_DECODED,),
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "P24-unknown-logical-invocation-control",
         (
-            "const invoke=atob.apply;"
+            "const send=fetch,invoke=atob.apply;"
             f'const decode=invoke.bind(atob,null,["{_ENCODED}"]);'
-            "globalThis.pick&&fetch(decode());"
+            "globalThis.pick&&send(decode());"
         ),
         (),
         False,
         candidate_count=1,
-        expected_endpoints=(_DYNAMIC,),
+        expected_endpoints=(_DECODED,),
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "P25-unknown-conditional-invocation-control",
         (
-            "const invoke=atob.apply;"
+            "const send=fetch,invoke=atob.apply;"
             f'const decode=invoke.bind(atob,null,["{_ENCODED}"]);'
-            "globalThis.pick?fetch(decode()):void 0;"
+            "globalThis.pick?send(decode()):void 0;"
         ),
         (),
         False,
         candidate_count=1,
-        expected_endpoints=(_DYNAMIC,),
+        expected_endpoints=(_DECODED,),
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "P26-mutated-reflect-apply-alias-control",
@@ -750,6 +761,7 @@ _CASES = (
         expected_candidates=(_DECODED_OTHER,),
         expected_endpoints=(_DECODED_OTHER,),
         expected_potentials=(_ENCODED,),
+        expected_event_reasons=('exposed_array_state_unresolved',),
     ),
     _CallableCase(
         "V04-post-bind-nonempty-push-control",
@@ -799,9 +811,9 @@ _CASES = (
         (_DECODED,),
         True,
         expected_candidates=(),
-        expected_endpoints=(_DYNAMIC,),
-        expected_potentials=(_ENCODED_OTHER, _ENCODED),
-        expected_event_reasons=("static_atob_origin_ambiguous",),
+        expected_endpoints=(),
+        expected_potentials=(_ENCODED, _ENCODED_OTHER),
+        expected_event_reasons=('static_atob_origin_ambiguous', 'ambient_property_read_unresolved'),
     ),
     _CallableCase(
         "V08-post-bind-statically-true-assignment",
@@ -971,7 +983,9 @@ _CASES = (
         ),
         (_DECODED,),
         True,
-        expected_potentials=(_ENCODED_OTHER,),
+        # Returning the whole receiver is a separate raw carrier use. The
+        # native decoder's occurrence proof cannot erase that custom return.
+        expected_potentials=(_ENCODED_OTHER, _ENCODED),
     ),
     _CallableCase(
         "V22-prototype-custom-fill-control",
@@ -986,7 +1000,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
-        expected_potentials=(_ENCODED_OTHER,),
+        expected_potentials=(_ENCODED_OTHER, _ENCODED),
     ),
     _CallableCase(
         "V23-own-custom-push-control",
@@ -1025,7 +1039,8 @@ _CASES = (
         ),
         (_DECODED,),
         True,
-        expected_potentials=(_ENCODED_OTHER,),
+        # This custom method also reads and returns the encoded cell itself.
+        expected_potentials=(_ENCODED_OTHER, _ENCODED),
     ),
     _CallableCase(
         "V26-prototype-custom-shift-control",
@@ -1040,7 +1055,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
-        expected_potentials=(_ENCODED_OTHER,),
+        expected_potentials=(_ENCODED_OTHER, _ENCODED),
     ),
     _CallableCase(
         "V27-opaque-vector-escape-control",
@@ -1052,9 +1067,9 @@ _CASES = (
         (_DECODED,),
         True,
         expected_candidates=(),
-        expected_endpoints=(_DYNAMIC,),
+        expected_endpoints=(),
         expected_potentials=(_ENCODED,),
-        expected_event_reasons=("static_atob_origin_ambiguous",),
+        expected_event_reasons=('static_atob_origin_ambiguous', 'ambient_property_read_unresolved', 'exposed_array_state_unresolved'),
     ),
     _CallableCase(
         "G01-computed-global-function-prototype",
@@ -1065,6 +1080,8 @@ _CASES = (
         ),
         (_ENCODED,),
         False,
+        expected_event_reasons=('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved', 'member_update_semantics_unresolved', 'exposed_array_state_unresolved'),
+        expected_endpoints=(),
     ),
     _CallableCase(
         "C01-post-call-mutation-control",
@@ -1075,6 +1092,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
     _CallableCase(
         "C02-dormant-mutation-control",
@@ -1110,6 +1128,7 @@ _CASES = (
         ),
         (_DECODED,),
         True,
+        expected_event_reasons=('ambient_property_read_unresolved',),
     ),
 )
 
@@ -1158,7 +1177,7 @@ def _scanner_snapshot(
     engine.register_defaults()
     if reverse_rule_order:
         engine.rules.reverse()
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
     endpoints = tuple(
         finding.extracted_value for finding in findings if finding.value_type == "api_endpoint"
     )
@@ -1191,9 +1210,6 @@ def test_callable_method_scanner_matches_runtime(
     candidate_count = (
         int(case.executes_native_atob) if case.candidate_count is None else case.candidate_count
     )
-    endpoint_count = (
-        int(case.executes_native_atob) if case.endpoint_count is None else case.endpoint_count
-    )
     potential_count = (
         int(not case.executes_native_atob) if case.potential_count is None else case.potential_count
     )
@@ -1203,7 +1219,11 @@ def test_callable_method_scanner_matches_runtime(
         else case.expected_candidates
     )
     expected_endpoints = (
-        (_DECODED,) * endpoint_count if case.expected_endpoints is None else case.expected_endpoints
+        case.expected_endpoints
+        if case.expected_endpoints is not None
+        else case.runtime_fetched
+        if case.endpoint_count is None
+        else (_DECODED,) * case.endpoint_count
     )
     expected_potentials = (
         (_ENCODED,) * potential_count
@@ -1215,3 +1235,15 @@ def test_callable_method_scanner_matches_runtime(
     assert potentials == expected_potentials
     assert all(isinstance(event, dict) for event in events)
     assert tuple(event.get("reason") for event in events) == case.expected_event_reasons
+
+
+@pytest.mark.parametrize("case", tuple(case for case in _CASES if case.name.startswith(("P23-", "P24-", "P25-"))), ids=lambda case: case.name)
+def test_ambient_condition_cannot_keep_an_uncaptured_global_transport(case: _CallableCase) -> None:
+    # The conditional controls save fetch before the host Get. Keep the
+    # original unsaved variants as negative tests of that distinct authority.
+    source = case.source.replace("const send=fetch,invoke=atob.apply;", "const invoke=atob.apply;").replace("send(", "fetch(")
+    candidates, endpoints, potentials, events = _scanner_snapshot(source, reverse_rule_order=False)
+    assert candidates == (_DECODED,)
+    assert endpoints == ()
+    assert potentials == (_ENCODED,)
+    assert any(event.get("reason") == "ambient_property_read_unresolved" for event in events)

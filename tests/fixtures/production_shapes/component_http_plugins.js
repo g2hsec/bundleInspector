@@ -1,0 +1,2 @@
+var o={name:"ProfileCard",methods:{load:function(){return this.$http.get("/api/v1/profile/summary")},save:function(e){return this.$axios.post("/api/v1/orders/checkout",e)}}};window.__ProfileCard=o;
+angular.module("legacy").controller("ItemsCtrl",["$scope","$http",function(s,$http){$http.get("/api/v1/legacy/items").then(function(r){s.items=r.data});s.add=function(i){return $http.post("/api/v1/legacy/items",i)}}]);

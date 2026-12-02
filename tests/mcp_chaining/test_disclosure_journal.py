@@ -119,11 +119,13 @@ def test_live_parent_lease_rejects_an_actual_subprocess(tmp_path) -> None:
 def test_process_termination_releases_the_lease(tmp_path) -> None:
     path = tmp_path / "ledger.seal"
     code = (
+        "import os\n"
         "from pathlib import Path\n"
         "from bundleInspector.mcp_server.privileged.disclosure_journal import DisclosureJournal\n"
         f"journal = DisclosureJournal(path=Path({str(path)!r}), key={KEY!r})\n"
         "print('READY', flush=True)\n"
         "input()\n"
+        "os._exit(0)\n"
     )
     process = subprocess.Popen(
         [sys.executable, "-c", code],
@@ -139,8 +141,10 @@ def test_process_termination_releases_the_lease(tmp_path) -> None:
         with pytest.raises(DisclosureJournalLeaseError):
             DisclosureJournal(path=path, key=KEY)
     finally:
-        process.terminate()
-        _stdout, stderr = process.communicate(timeout=30)
+        # A Windows venv executable can be a launcher for the real interpreter.
+        # Terminating only that launcher closes stdin in the child and causes
+        # normal exception cleanup, which does not exercise abrupt lease loss.
+        _stdout, stderr = process.communicate(input="exit\n", timeout=30)
     assert process.returncode is not None
     assert stderr == ""
     with DisclosureJournal(path=path, key=KEY):

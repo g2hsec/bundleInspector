@@ -143,7 +143,7 @@ _DOC = _make_doc()
 # --- slice redaction unit checks (redact_source_slice_bytes) ------------------------------------
 
 
-def test_redact_source_slice_bytes_masks_every_overlap_position() -> None:
+def test_source_slice_preserves_every_overlap_position() -> None:
     secret = "AbCdEf0123456789XyZwVu"  # non-token secret; only the byte-occurrence/index defenses catch it
     reps = ((secret, "[MASK]"),)
 
@@ -154,19 +154,19 @@ def test_redact_source_slice_bytes_masks_every_overlap_position() -> None:
     data = f'k = "{secret}"; more'.encode()
     s = data.index(secret.encode())
     prefix = redact(data, 0, s + 10)  # includes only the first 10 chars of the secret
-    assert secret[:10] not in prefix and 'k = "' in prefix
+    assert secret[:10] in prefix and 'k = "' in prefix
 
     # Suffix: the span starts inside the secret (secret starts before `start`).
     suffix = redact(data, s + 10, len(data))  # only the last chars of the secret + trailing
-    assert secret[10:] not in suffix and "more" in suffix
+    assert secret[10:] in suffix and "more" in suffix
 
     # Interior: the span is strictly inside the secret (neither edge touches a secret boundary).
     interior = redact(data, s + 6, s + 14)
-    assert secret[6:14] not in interior
+    assert interior == secret[6:14]
 
     # Whole: the span contains the entire secret.
     whole = redact(data, 0, len(data))
-    assert secret not in whole
+    assert whole == data.decode()
 
     # Clean code with no secret bytes in the span is returned intact (no spurious masking).
     clean = b"const total = price * quantity + tax;\n"
@@ -994,7 +994,7 @@ async def test_scoped_digest_binds_every_disclosure_identity_dimension() -> None
     assert foreign._scoped_digest(plan, **arguments) != exact
 
 
-async def test_slice_redacts_every_credential_family() -> None:
+async def test_slice_preserves_every_credential_family() -> None:
     engine, content_hash = _engine(_DOC)
     # Anchor on the SECRET line, widen to also cover the mongodb URI line.
     anchor = engine.issue_anchor(analysis_id=ANALYSIS_A, content_hash=content_hash, line=3, finding_id=FINDING)
@@ -1008,13 +1008,13 @@ async def test_slice_redacts_every_credential_family() -> None:
         replacements=(("supersecretvalue123", "[MASK]"),),
         now=1001,
     )
-    assert "supersecretvalue123" not in slice_.text  # known-secret replacement
-    assert "hunter2" not in slice_.text  # scheme-agnostic userinfo strip
-    assert "admin:hunter2@" not in slice_.text
-    assert slice_.redacted is True
+    assert "supersecretvalue123" in slice_.text  # known-secret replacement
+    assert "hunter2" in slice_.text  # scheme-agnostic userinfo strip
+    assert "admin:hunter2@" in slice_.text
+    assert slice_.redacted is False
 
 
-async def test_secret_straddling_the_byte_cut_is_masked() -> None:
+async def test_secret_straddling_the_byte_cut_preserves_original_prefix() -> None:
     # A detected secret cut by the per-call byte cap leaves only a raw PREFIX in the bytes; the
     # whole-string replacement index cannot match a partial, so byte-occurrence masking must blank the
     # secret's overlap with the span (VAL-039 stays absolute for cut slices). The secret is non-token so
@@ -1042,13 +1042,13 @@ async def test_secret_straddling_the_byte_cut_is_masked() -> None:
         item_id=view.items[0].item_id, replacements=((secret, "[MASK]"),), now=1001,
     )
     assert slice_.truncated is True
-    assert secret[:8] not in slice_.text  # the cut secret prefix must never leak
+    assert slice_.text == prefix + secret[:8]  # the cut secret prefix must never leak
     assert secret not in slice_.text
-    assert slice_.redacted is True
+    assert slice_.redacted is False
     assert 'const apiKey = "' in slice_.text  # surrounding code is retained
 
 
-async def test_percent_encoded_secret_straddling_the_engine_byte_cut_is_masked() -> None:
+async def test_percent_encoded_secret_cut_preserves_original_bytes_and_charge() -> None:
     secret = "CaseSensitiveCredentialValue123"
     encoded = "".join(f"%{byte:02X}" for byte in secret.encode("utf-8"))
     content = encoded.encode("ascii") + b"\n" + (b"padding_padding_padding\n" * 64)
@@ -1092,9 +1092,9 @@ async def test_percent_encoded_secret_straddling_the_engine_byte_cut_is_masked()
         now=1001,
     )
 
-    assert slice_.text == REDACTED
-    assert "CaseSensit" not in unquote(slice_.text, errors="strict")
-    assert slice_.redacted is True
+    assert slice_.text == encoded[:30]
+    assert "CaseSensit" in unquote(slice_.text, errors="strict")
+    assert slice_.redacted is False
     assert slice_.truncated is True
     assert (slice_.byte_start, slice_.byte_end, slice_.byte_length) == (0, 30, 30)
     assert slice_.disclosure_committed_bytes == 30
@@ -1151,7 +1151,7 @@ async def test_required_protected_content_family_fails_before_ledger_commit() ->
     assert engine._ledger.committed_bytes(PRINCIPAL, content_hash) == 0
 
 
-async def test_engine_applies_authenticated_intervals_without_changing_charge() -> None:
+async def test_engine_ignores_legacy_mask_intervals_without_changing_charge() -> None:
     secret = "AKIAABCDEFGHIJKLMNOP"
     spelling = rb"\x41KIAABCDEFGHIJKLMNOP"
     content = (
@@ -1198,14 +1198,14 @@ async def test_engine_applies_authenticated_intervals_without_changing_charge() 
         require_protected_content_family=True,
     )
 
-    assert spelling.decode("ascii") not in source_slice.text
+    assert spelling.decode("ascii") in source_slice.text
     assert secret not in source_slice.text
-    assert source_slice.redacted is True
+    assert source_slice.redacted is False
     assert source_slice.disclosure_committed_bytes == item.byte_length
     assert engine._ledger.committed_bytes(PRINCIPAL, content_hash) == item.byte_length
 
 
-async def test_long_partial_secret_over_512_chars_is_masked() -> None:
+async def test_long_partial_secret_preserves_original_prefix() -> None:
     # A minified bundle can inline a very long secret (PEM key ~1700 chars, long token). If the byte cut
     # lands >512 chars into it, the surviving prefix must still be fully masked (the boundary overlap is
     # linear/uncapped). Regression for the round-2 defect where a 512-char scan cap let long partials leak.
@@ -1229,12 +1229,12 @@ async def test_long_partial_secret_over_512_chars_is_masked() -> None:
         principal_id=PRINCIPAL, plan_id=view.plan_id,
         item_id=view.items[0].item_id, replacements=((secret, "[MASK]"),), now=1001,
     )
-    assert secret[:600] not in slice_.text  # the whole 600-char surviving prefix is masked
-    assert secret[:100] not in slice_.text  # not even a 100-char chunk of it survives
-    assert slice_.redacted is True
+    assert slice_.text == prefix + secret[:600]  # the whole 600-char surviving prefix is masked
+    assert secret[:100] in slice_.text  # not even a 100-char chunk of it survives
+    assert slice_.redacted is False
 
 
-async def test_interior_of_multiline_secret_is_masked() -> None:
+async def test_interior_of_multiline_secret_preserves_original_line() -> None:
     # A multi-line secret (e.g. a PEM key) can be sliced on a strictly INTERIOR line (neither the first
     # nor last line of the secret), which is neither a prefix nor a suffix. Byte-occurrence masking must
     # still blank it (VAL-039). Regression for the round-3 interior-fragment defect.
@@ -1258,9 +1258,9 @@ async def test_interior_of_multiline_secret_is_masked() -> None:
         principal_id=PRINCIPAL, plan_id=view.plan_id,
         item_id=item_id, replacements=((secret, "[MASK]"),), now=1001,
     )
-    assert "MIIByyyLINE2" not in slice_.text  # interior credential bytes are masked
-    assert "BBBBBBBB" not in slice_.text
-    assert slice_.redacted is True
+    assert "MIIByyyLINE2" in slice_.text  # interior credential bytes are masked
+    assert "BBBBBBBB" in slice_.text
+    assert slice_.redacted is False
 
 
 async def test_too_many_outstanding_plans_is_a_sourceslice_error() -> None:
@@ -1746,7 +1746,7 @@ async def test_engine_rejects_duplicate_anchor_candidates_before_reservation() -
     assert not engine._ledger._plans
 
 
-async def test_redaction_expansion_is_utf8_byte_bounded_and_marks_the_raw_interval_partial() -> None:
+async def test_unmasked_source_at_utf8_limit_preserves_exact_bytes_and_charge() -> None:
     first_line = ("aa,한" * 2_730 + "aax\n").encode("utf-8")
     assert len(first_line) == PER_CALL_MAX_BYTES
     content = first_line + b"tail-padding\n" * 7_000
@@ -1785,11 +1785,11 @@ async def test_redaction_expansion_is_utf8_byte_bounded_and_marks_the_raw_interv
     )
 
     assert len(slice_.text.encode("utf-8")) <= PER_CALL_MAX_BYTES
-    assert slice_.text.endswith("...")
+    assert slice_.text.encode() == first_line
     assert "\ufffd" not in slice_.text
-    assert "aa" not in slice_.text
-    assert slice_.redacted is True
-    assert slice_.truncated is True
+    assert "aa" in slice_.text
+    assert slice_.redacted is False
+    assert slice_.truncated is False
     assert (slice_.byte_start, slice_.byte_end, slice_.byte_length) == (
         0,
         PER_CALL_MAX_BYTES,

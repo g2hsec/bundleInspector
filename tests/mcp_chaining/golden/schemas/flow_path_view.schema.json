@@ -216,7 +216,7 @@
     },
     "FlowStep": {
       "additionalProperties": false,
-      "description": "One ordered step along the data-flow path (a redacted human-readable description).",
+      "description": "One ordered step along the data-flow path (an original human-readable description).",
       "properties": {
         "description": {
           "title": "Description",
@@ -280,8 +280,8 @@
       "type": "integer"
     },
     "schema_version": {
-      "const": "mcp-ai-analysis-7",
-      "default": "mcp-ai-analysis-7",
+      "const": "mcp-ai-analysis-9",
+      "default": "mcp-ai-analysis-9",
       "title": "Schema Version",
       "type": "string"
     },

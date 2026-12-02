@@ -8301,8 +8301,11 @@ _D1Q_PROXY_SEMANTIC_CASES = [
             "const P=new Proxy(ROUTES,{set(){return true}});"
             "Object.assign(P,{Admin:'/private-new'});"
         ),
-        None,
-        ("/private-home", "/private-admin", "/private-new"),
+        [
+            ("ROUTES", "Home", "/private-home", "'/private-home'"),
+            ("ROUTES", "Admin", "/private-admin", "'/private-admin'"),
+        ],
+        ("/private-new",),
         (),
         id="set-invariant",
     ),

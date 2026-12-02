@@ -27,7 +27,8 @@ from bundleInspector.rules.context_filter import ContextFilter
 from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.rules.semantic_evidence import semantic_secret_occurrence_decisions
-from bundleInspector.storage.models import Category, Finding, IntermediateRepresentation
+from bundleInspector.storage.models import Category, Confidence, Finding, IntermediateRepresentation
+from tests.fixtures.wpa_lane_support import authenticated
 
 _ENDPOINT = "/api/admin-export"
 _ENCODED_ENDPOINT = base64.b64encode(_ENDPOINT.encode("ascii")).decode("ascii")
@@ -45,6 +46,38 @@ _CARRIER_A_ENDPOINT = "/api/alpha-export?mode=full"
 _CARRIER_B_ENDPOINT = "/api/beta-export?mode=full"
 _CARRIER_A_ENCODED = "L2FwaS9hbHBoYS1leHBvcnQ/bW9kZT1mdWxs"
 _CARRIER_B_ENCODED = "L2FwaS9iZXRhLWV4cG9ydD9tb2RlPWZ1bGw="
+_INVOKED_WRAPPER_RAW_USE = (
+    f'const root="{_ENCODED_ENDPOINT}";'
+    "function send(value){fetch(atob(value));globalThis.consumeRaw(value)}send(root);"
+)
+_EXECUTED_GETTER_CAPTURE = (
+    f'const root="{_ENCODED_ENDPOINT}";'
+    "const obj={get leak(){globalThis.consumeRaw(root);return 1}};"
+    "fetch(atob(root));void obj.leak;"
+)
+_LATER_UNKNOWN_SPREAD_SOURCE = (
+    "function decode(box){return atob(box[0])}"
+    f'fetch(decode(["{_CARRIER_A_ENCODED}"],...globalThis.args));'
+)
+
+
+def _endpoint_partial_events(
+    *reasons: str | tuple[str, int] | None,
+) -> list[dict[str, object]]:
+    return [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason[0] if isinstance(reason, tuple) else reason,
+        "partial_results": True, "limit": reason[1] if isinstance(reason, tuple) else 0,
+        "coverage_preserved": True,
+    } for reason in reasons if reason is not None]
+
+
+def _atob_authority_events() -> list[dict[str, object]]:
+    return [{
+        "component": "public_config_detector", "rule_id": "public-config-detector",
+        "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+        "partial_results": True, "limit": 256,
+    }]
 
 
 def _run(
@@ -73,7 +106,7 @@ def _run(
         file_hash=context_file_hash,
         source_content=source,
     )
-    return engine.analyze(ir, context), context, ir
+    return authenticated(engine.analyze(ir, context), context.source_content), context, ir
 
 
 def _analyze(source: str, *, reverse_rule_order: bool = False) -> list[Finding]:
@@ -96,7 +129,7 @@ def _raw_run(
         file_hash="semantic-evidence-hash",
         source_content=source,
     )
-    return engine.analyze(ir, context), context, ir
+    return authenticated(engine.analyze(ir, context), context.source_content), context, ir
 
 
 def _potential_secrets(findings: list[Finding]) -> list[Finding]:
@@ -352,9 +385,9 @@ def test_shared_credential_query_authority_retains_secret(
     source = f'function decode(value){{return atob(value)}}fetch(decode("{encoded}"));'
     findings = _analyze(source)
 
-    endpoint_values = _values(findings, "api_endpoint")
-    assert endpoint_values
-    assert all(_FLAG_KEY not in value for value in endpoint_values)
+    # The decoded request keeps its original credential query value (raw-value retention);
+    # the shared credential query authority still retains the encoded potential secret.
+    assert _values(findings, "api_endpoint") == [endpoint]
     assert len(_potential_secrets(findings)) == 1
 
 
@@ -781,7 +814,7 @@ def test_tsx_security_projection_retains_route_config_semantic_authority() -> No
         file_hash="semantic-evidence-hash",
         source_content=source,
     )
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
 
     assert set(_values(findings, "client_route")) == {
         "/catalog/pages/settings",
@@ -1119,7 +1152,10 @@ def test_route_component_suppression_abstains_on_analysis_hash_mismatch() -> Non
     )
 
     assert _values(findings, "client_route") == ["/catalog/v2/settings"]
-    assert _endpoint_owner_contract(findings, "/settings") == []
+    # Unauthenticated route evidence must not erase the independent literal.
+    assert _endpoint_owner_contract(findings, "/settings") == [
+        ("endpoint-detector", Category.ENDPOINT, "/settings", 1, 67),
+    ]
     assert (
         sum(
             event.get("reason") == "file_hash_mismatch"
@@ -1336,7 +1372,9 @@ def test_atob_member_alias_shadow_uses_authenticated_literal_occurrence(
     assert (candidate.source_start, candidate.source_end) == (literal_start, literal_end)
     assert candidate.literal_keys == frozenset({(1, literal_start, _ENCODED_ENDPOINT)})
     assert candidate.source_file_hash == ir.file_hash
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == _endpoint_partial_events(
+        'ambient_property_read_unresolved',
+    )
 
 
 @pytest.mark.parametrize(
@@ -2144,9 +2182,21 @@ def test_partial_rule_engine_retains_secret_and_grants_no_semantic_authority(
         source_content=source,
     )
 
-    findings = engine.analyze(ir, context)
+    findings = authenticated(engine.analyze(ir, context), context.source_content)
 
-    assert forbidden_type not in {finding.value_type for finding in findings}
+    # The partial AST grants no semantic authority. Its recovered fragment (here the complete
+    # import/initialize/read statements after the broken line) is replayed as a program of its own
+    # under the explicit `partial_parse` assumption (FIX-RX2, P4), so an SDK flag read may only
+    # appear as such a replayed finding - never from the partial AST's own authority.
+    replayed_flags = [finding for finding in findings if finding.value_type == forbidden_type]
+    assert all(
+        "partial-parse" in finding.tags
+        and finding.metadata.get("analysis_assumptions") == ["partial_parse"]
+        for finding in replayed_flags
+    )
+    assert [finding.extracted_value for finding in replayed_flags] == (
+        [_FLAG_KEY] if semantic_kind == "sdk" else []
+    )
     assert retained_secret in [finding.extracted_value for finding in _potential_secrets(findings)]
     if semantic_kind == "endpoint":
         assert _ENDPOINT not in _values(findings, "api_endpoint")
@@ -2183,7 +2233,8 @@ def test_cross_file_hash_mismatch_fails_closed_with_bounded_telemetry() -> None:
         (f'function send(value){{fetch(atob(value))}}send("{_ENCODED_ENDPOINT}");'),
         (f'const send=(value)=>fetch(atob(value));send("{_ENCODED_ENDPOINT}");'),
         (f'function send(value){{fetch(atob(value))}}const run=send;run("{_ENCODED_ENDPOINT}");'),
-        (f'function send(value){{axios.get(atob(value))}}send("{_ENCODED_ENDPOINT}");'),
+        (f'const nativeAtob=atob;function send(value){{axios.get(nativeAtob(value))}}'
+         f'send("{_ENCODED_ENDPOINT}");'),
     ],
 )
 def test_single_unconditional_sink_wrapper_projects_exact_argument(source: str) -> None:
@@ -2461,101 +2512,114 @@ def test_neutral_literal_suppression_requires_transform_only_use(
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_endpoints", "expected_potentials"),
+    ('source', 'expected_endpoints', 'expected_potentials', 'expected_events'),
     [
         (
             f'const root="{_ENCODED_ENDPOINT}";const alias=root;fetch(atob(alias));',
             (_ENDPOINT,),
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";const alias=root;'
             "fetch(atob(alias));globalThis.consumeRaw(root);",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";const alias=root;'
             "fetch(atob(alias));globalThis.consumeRaw(alias);",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";const alias=root;'
             "fetch(atob(alias));fetch(atob(alias));",
             (_ENDPOINT,),
             (),
+            [],
         ),
         (
-            f'const root="{_ENCODED_ENDPOINT}";'
-            "function send(value){"
-            "fetch(atob(value));globalThis.consumeRaw(value)"
-            "}send(root);",
+            _INVOKED_WRAPPER_RAW_USE,
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "function leak(){return root}globalThis.consumeRaw(leak());",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));globalThis.saved=root;',
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";globalThis.saved=root;fetch(atob(root));',
-            (_ENDPOINT,),
+            (),
             (_ENCODED_ENDPOINT,),
+            _atob_authority_events() + _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";const alias=root;'
             "globalThis.saved=alias;fetch(atob(alias));",
-            (_ENDPOINT,),
+            (),
             (_ENCODED_ENDPOINT,),
+            _atob_authority_events() + _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "globalThis.consumeRaw(`prefix:${root}`);",
             (_ENDPOINT,),
             (f"prefix:{_ENCODED_ENDPOINT}",),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));globalThis.consumeRaw(...[root]);',
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),  # Native spread passes the primitive value, not its temporary array.
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "const leak=()=>globalThis.consumeRaw(root);leak();",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "const leak=()=>globalThis.consumeRaw(root);",
             (_ENDPOINT,),
             (),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";const alias=root;'
             "const alias2=alias;fetch(atob(alias));fetch(atob(alias2));",
             (_ENDPOINT,),
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "if(globalThis.ready)globalThis.consumeRaw(root);",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "if(false)globalThis.consumeRaw(root);",
             (_ENDPOINT,),
             (),
+            [],
         ),
     ],
     ids=[
@@ -2582,6 +2646,7 @@ def test_scalar_alias_suppression_requires_all_reachable_uses_to_be_transforms(
     source: str,
     expected_endpoints: tuple[str, ...],
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
@@ -2590,11 +2655,11 @@ def test_scalar_alias_suppression_requires_all_reachable_uses_to_be_transforms(
     assert [finding.extracted_value for finding in _potential_secrets(findings)] == list(
         expected_potentials
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_endpoints", "expected_potentials"),
+    ('source', 'expected_endpoints', 'expected_potentials', 'expected_events'),
     [
         (
             f'const values={{first:"{_ENCODED_ENDPOINT}",'
@@ -2603,6 +2668,7 @@ def test_scalar_alias_suppression_requires_all_reachable_uses_to_be_transforms(
             "fetch(atob(alias2.first));fetch(atob(alias2.second));",
             (_ENDPOINT, _SECOND_ENDPOINT),
             (),
+            [],
         ),
         (
             f'const values={{first:"{_ENCODED_ENDPOINT}",'
@@ -2612,6 +2678,7 @@ def test_scalar_alias_suppression_requires_all_reachable_uses_to_be_transforms(
             "globalThis.consumeRaw(alias2.first);",
             (_ENDPOINT, _SECOND_ENDPOINT),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const values={{first:"{_ENCODED_ENDPOINT}",'
@@ -2620,6 +2687,7 @@ def test_scalar_alias_suppression_requires_all_reachable_uses_to_be_transforms(
             "fetch(atob(alias2.first));globalThis.consumeRaw(alias2.second);",
             (_ENDPOINT,),
             (_SECOND_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const values={{first:"{_ENCODED_ENDPOINT}",'
@@ -2629,6 +2697,7 @@ def test_scalar_alias_suppression_requires_all_reachable_uses_to_be_transforms(
             "globalThis.consumeRaw(alias2);",
             (_ENDPOINT, _SECOND_ENDPOINT),
             (_ENCODED_ENDPOINT, _SECOND_ENCODED_ENDPOINT),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const values={{first:"{_ENCODED_ENDPOINT}",'
@@ -2638,6 +2707,7 @@ def test_scalar_alias_suppression_requires_all_reachable_uses_to_be_transforms(
             "globalThis.consumeRaw(alias2[globalThis.key]);",
             (_ENDPOINT, _SECOND_ENDPOINT),
             (_ENCODED_ENDPOINT, _SECOND_ENCODED_ENDPOINT),
+            _endpoint_partial_events('ambient_property_read_unresolved', 'member_update_semantics_unresolved'),
         ),
     ],
     ids=[
@@ -2653,6 +2723,7 @@ def test_aggregate_alias_suppression_tracks_exact_member_raw_uses(
     source: str,
     expected_endpoints: tuple[str, ...],
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
@@ -2661,7 +2732,7 @@ def test_aggregate_alias_suppression_tracks_exact_member_raw_uses(
     assert [finding.extracted_value for finding in _potential_secrets(findings)] == list(
         expected_potentials
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
@@ -2690,26 +2761,39 @@ def test_alias_transform_suppression_fails_closed_on_relation_work_exhaustion(
 
 
 @pytest.mark.parametrize(
-    "source",
+    ('source', 'expected_events'),
     [
         (
+            (
             "function dec(v,e){return atob(v)}"
             f'const root="{_ENCODED_ENDPOINT}";'
-            "fetch(dec(root,globalThis.saved=root));"
+            "fetch(dec(root,globalThis.saved=root));",
+            _atob_authority_events() + _endpoint_partial_events(
+                'ambient_property_write_unresolved', 'escaped_callback_graph_unresolved',
+                'implicit_coercion_unresolved',
+            ),
+        )
         ),
         (
+            (
             "function send(v){"
             "fetch(atob(v));globalThis.consumeRaw(arguments[0])"
-            f'}}send("{_ENCODED_ENDPOINT}");'
+            f'}}send("{_ENCODED_ENDPOINT}");',
+            _endpoint_partial_events('ambient_property_read_unresolved', 'exposed_callable_capture_unresolved'),
+        )
         ),
         (
-            f'const root="{_ENCODED_ENDPOINT}";'
-            "const obj={get leak(){globalThis.consumeRaw(root);return 1}};"
-            "fetch(atob(root));void obj.leak;"
+            (
+            _EXECUTED_GETTER_CAPTURE,
+            _endpoint_partial_events('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved'),
+        )
         ),
         (
+            (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
-            "const leak=()=>globalThis.consumeRaw(root);globalThis.register(leak);"
+            "const leak=()=>globalThis.consumeRaw(root);globalThis.register(leak);",
+            _endpoint_partial_events('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved'),
+        )
         ),
     ],
     ids=[
@@ -2722,15 +2806,36 @@ def test_alias_transform_suppression_fails_closed_on_relation_work_exhaustion(
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
 def test_adversarial_raw_carrier_retains_encoded_occurrence(
     source: str,
+    expected_events: list[dict[str, object]],
+    reverse_rule_order: bool,
+) -> None:
+    findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
+
+    # The helper acquires atob after the ambient setter; fetch is already acquired.
+    target = "${dynamic}" if "globalThis.saved=root" in source else _ENDPOINT
+    assert _values(findings, "api_endpoint") == [target]
+    assert [finding.extracted_value for finding in _potential_secrets(findings)] == [
+        _ENCODED_ENDPOINT
+    ]
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
+
+
+@pytest.mark.parametrize("reverse_rule_order", [False, True])
+@pytest.mark.parametrize("source", [
+    _INVOKED_WRAPPER_RAW_USE.replace("function send(value){", "function send(value){'use strict';"),
+    _EXECUTED_GETTER_CAPTURE.replace("get leak(){", "get leak(){'use strict';"),
+], ids=["strict-wrapper", "strict-getter"])
+def test_strict_raw_carrier_preserves_exact_suppression_without_reflective_partial(
+    source: str,
     reverse_rule_order: bool,
 ) -> None:
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
 
     assert _values(findings, "api_endpoint") == [_ENDPOINT]
-    assert [finding.extracted_value for finding in _potential_secrets(findings)] == [
-        _ENCODED_ENDPOINT
-    ]
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert [finding.extracted_value for finding in _potential_secrets(findings)] == [_ENCODED_ENDPOINT]
+    assert context.metadata.get("analysis_incomplete", []) == _endpoint_partial_events(
+        'ambient_property_read_unresolved',
+    )
 
 
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
@@ -2837,40 +2942,48 @@ def _assert_eafn_private_events(events: object, source: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_potentials"),
+    ('source', 'expected_potentials', 'expected_events'),
     [
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root,0));',
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root,globalThis.saved=root));',
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob((0,root)));',
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob((globalThis.saved=root,root)));',
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch((0,globalThis).atob(root));',
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";'
             "fetch((globalThis.saved=root,globalThis).atob(root));",
             (_ENCODED_ENDPOINT,),
+            _atob_authority_events() + _endpoint_partial_events('ambient_property_write_unresolved', 'implicit_coercion_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root),{{method:"GET"}});',
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root),(globalThis.saved=root));',
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
     ],
     ids=[
@@ -2888,75 +3001,87 @@ def _assert_eafn_private_events(events: object, source: str) -> None:
 def test_eafn_exact_contributor_sequence_authority(
     source: str,
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
 
     _assert_eafn_exact_semantic_multisets(
         findings,
-        endpoints=(_ENDPOINT,),
+        # The decoder property is acquired after the sequence-prefix setter.
+        endpoints=("${dynamic}" if "saved=root,globalThis" in source else _ENDPOINT,),
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_endpoints", "expected_potentials"),
+    ('source', 'expected_endpoints', 'expected_potentials', 'expected_events'),
     [
         (
             f'const root="{_ENCODED_ENDPOINT}";class C{{static endpoint=fetch(atob(root))}}',
             (_ENDPOINT,),
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "class C{static leak=globalThis.consumeRaw(root)}",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";class C{{static{{fetch(atob(root))}}}}',
             (_ENDPOINT,),
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "class C{static{globalThis.consumeRaw(root)}}",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";class C{{[fetch(atob(root))](){{}}}}',
             (_ENDPOINT,),
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "class C{[globalThis.consumeRaw(root)](){}}",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";const run=(value=fetch(atob(root)))=>{{}};run();',
             (_ENDPOINT,),
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "const run=(value=globalThis.consumeRaw(root))=>{};run();",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";const run=(value=fetch(atob(root)))=>{{}};run(1);',
             (),
             (_ENCODED_ENDPOINT,),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "const run=(value=globalThis.consumeRaw(root))=>{};run(1);",
             (_ENDPOINT,),
             (),
+            [],
         ),
     ],
     ids=[
@@ -2977,6 +3102,7 @@ def test_eafn_exact_contributor_activation_authority(
     source: str,
     expected_endpoints: tuple[str, ...],
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
@@ -2986,44 +3112,50 @@ def test_eafn_exact_contributor_activation_authority(
         endpoints=expected_endpoints,
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
-    ("source", "authority_kind", "expected_potentials"),
+    ('source', 'authority_kind', 'expected_potentials', 'expected_events'),
     [
         (
             f'var root="{_ENCODED_ENDPOINT}";fetch(atob(root));',
             "script",
             (_ENCODED_ENDPOINT,),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));',
             "script",
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "function leak(){globalThis.consumeRaw(root)}",
             "script",
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";function send(){{fetch(atob(root))}}send();',
             "script",
             (),
+            [],
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "export const leak=()=>globalThis.consumeRaw(root);",
             "export",
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "export const decode=()=>atob(root);",
             "export",
             (),
+            [],
         ),
     ],
     ids=[
@@ -3040,6 +3172,7 @@ def test_eafn_exact_contributor_script_and_export_escape_authority(
     source: str,
     authority_kind: str,
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -3057,7 +3190,7 @@ def test_eafn_exact_contributor_script_and_export_escape_authority(
         endpoints=(_ENDPOINT,),
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
@@ -3128,18 +3261,20 @@ def test_eafn_exact_contributor_origin_mode_authority(
 
 
 @pytest.mark.parametrize(
-    ("source", "span_signature", "expected_potentials"),
+    ('source', 'span_signature', 'expected_potentials', 'expected_events'),
     [
         (
             f'const root="{_ENCODED_ENDPOINT[:12]}"+"{_ENCODED_ENDPOINT[12:]}";fetch(atob(root));',
             (("identity", "string"), ("identity", "string")),
             (),
+            [],
         ),
         (
             f'const left="{_ENCODED_ENDPOINT[:12]}";'
             f"const root=`${{left}}{_ENCODED_ENDPOINT[12:]}`;fetch(atob(root));",
             (("identity", "string"), ("identity", "template")),
             (),
+            [],
         ),
         (
             f'const left="{_ENCODED_ENDPOINT[:12]}";'
@@ -3147,6 +3282,7 @@ def test_eafn_exact_contributor_origin_mode_authority(
             "fetch(atob(root));globalThis.saved=left;",
             (("identity", "string"), ("identity", "string")),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
     ],
     ids=[
@@ -3160,6 +3296,7 @@ def test_eafn_exact_contributor_composed_authority(
     source: str,
     span_signature: tuple[tuple[str, str], ...],
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     raw_findings, raw_context, _ = _raw_run(source)
@@ -3175,7 +3312,7 @@ def test_eafn_exact_contributor_composed_authority(
         source,
         span_signature=span_signature,
     )
-    assert raw_context.metadata.get("analysis_incomplete", []) == []
+    assert raw_context.metadata.get("analysis_incomplete", []) == expected_events
 
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
     _assert_eafn_exact_semantic_multisets(
@@ -3183,7 +3320,7 @@ def test_eafn_exact_contributor_composed_authority(
         endpoints=(_ENDPOINT,),
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
@@ -3818,7 +3955,7 @@ def _eafn_supplemental_raw_run(
         file_hash="semantic-evidence-hash",
         source_content=source,
     )
-    return engine.analyze(ir, context), context, ir
+    return authenticated(engine.analyze(ir, context), context.source_content), context, ir
 
 
 def _eafn_supplemental_ast_nodes(
@@ -3907,12 +4044,7 @@ def _eafn_supplemental_event(
 
 
 @pytest.mark.parametrize(
-    (
-        "case_id",
-        "source",
-        "expected_endpoints",
-        "expected_potentials",
-    ),
+    ('case_id', 'source', 'expected_endpoints', 'expected_potentials', 'expected_events'),
     [
         (
             "sibling-parameter-raw",
@@ -3920,19 +4052,22 @@ def _eafn_supplemental_event(
             f'const root="{_ENCODED_ENDPOINT}";fetch(dec(root,root));',
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            [],
         ),
         (
             "computed-key-prefix-raw",
             f'const root="{_ENCODED_ENDPOINT}";'
             'fetch(globalThis[(globalThis.saved=root,"atob")](root));',
-            (_ENDPOINT,),
+            ("${dynamic}",),
             (_ENCODED_ENDPOINT,),
+            _atob_authority_events() + _endpoint_partial_events('ambient_property_write_unresolved', 'implicit_coercion_unresolved'),
         ),
         (
             "spread-argument-fail-open",
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(...[root]));',
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            [],
         ),
         (
             "tagged-template-fail-open",
@@ -3940,6 +4075,7 @@ def _eafn_supplemental_event(
             "const tag=(parts,value)=>value;fetch(atob(tag`${root}`));",
             ("${dynamic}",),
             (_ENCODED_ENDPOINT,),
+            [],
         ),
         (
             "no-normal-sequence-fail-open",
@@ -3947,6 +4083,7 @@ def _eafn_supplemental_event(
             "try{fetch(atob((stop(),root)))}catch(error){}",
             (),
             (_ENCODED_ENDPOINT,),
+            [],
         ),
     ],
     ids=[
@@ -3963,6 +4100,7 @@ def test_eafn_supplemental_contributor_fail_open_authority(
     source: str,
     expected_endpoints: tuple[str, ...],
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -3972,7 +4110,7 @@ def test_eafn_supplemental_contributor_fail_open_authority(
         endpoints=expected_endpoints,
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
     if case_id == "computed-key-prefix-raw":
         computed_members = [
             node
@@ -3999,18 +4137,20 @@ def test_eafn_supplemental_contributor_fail_open_authority(
 
 
 @pytest.mark.parametrize(
-    ("case_id", "source", "expected_potentials"),
+    ('case_id', 'source', 'expected_potentials', 'expected_events'),
     [
         (
             "object-computed-transform",
             f'const root="{_ENCODED_ENDPOINT}";const values={{[fetch(atob(root))]:1}};',
             (),
+            _endpoint_partial_events('member_update_semantics_unresolved'),
         ),
         (
             "object-computed-raw",
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "const values={[globalThis.consumeRaw(root)]:1};",
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved', 'member_update_semantics_unresolved'),
         ),
         (
             "object-method-capture",
@@ -4018,12 +4158,14 @@ def test_eafn_supplemental_contributor_fail_open_authority(
             "const obj={leak(){globalThis.consumeRaw(root)}};"
             "fetch(atob(root));void obj.leak;",
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             "with-capture",
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));'
             "with({}){globalThis.consumeRaw(root)}",
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
     ],
     ids=[
@@ -4038,6 +4180,7 @@ def test_eafn_supplemental_activation_edge_authority(
     case_id: str,
     source: str,
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -4047,20 +4190,21 @@ def test_eafn_supplemental_activation_edge_authority(
         endpoints=(_ENDPOINT,),
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
     if case_id == "with-capture":
         assert ir.raw_ast.get("sourceType") == "script"
         assert len(_eafn_supplemental_ast_nodes(ir.raw_ast, "WithStatement")) == 1
 
 
 @pytest.mark.parametrize(
-    ("case_id", "source", "expected_endpoints", "expected_potentials"),
+    ('case_id', 'source', 'expected_endpoints', 'expected_potentials', 'expected_events'),
     [
         (
             "unbound-script-global",
             f'root="{_ENCODED_ENDPOINT}";fetch(atob(root));',
             ("${dynamic}",),
             (_ENCODED_ENDPOINT,),
+            [],
         ),
         (
             "default-exported-raw-closure",
@@ -4068,12 +4212,14 @@ def test_eafn_supplemental_activation_edge_authority(
             "export default ()=>globalThis.consumeRaw(root);",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
         (
             "default-exported-transform-closure",
             f'const root="{_ENCODED_ENDPOINT}";fetch(atob(root));export default ()=>atob(root);',
             (_ENDPOINT,),
             (),
+            [],
         ),
     ],
     ids=[
@@ -4088,6 +4234,7 @@ def test_eafn_supplemental_script_global_default_export_authority(
     source: str,
     expected_endpoints: tuple[str, ...],
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     if case_id == "unbound-script-global":
@@ -4116,7 +4263,7 @@ def test_eafn_supplemental_script_global_default_export_authority(
         endpoints=expected_endpoints,
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 def _eafn_supplemental_provenance_projection(
@@ -4291,7 +4438,10 @@ def test_eafn_supplemental_template_multispan_coordinate_authority(
             ((0, 24, 29, 53, "identity", "template"),),
         )
 
-    assert raw_context.metadata.get("analysis_incomplete", []) == []
+    expected_events = _endpoint_partial_events(
+        'ambient_property_read_unresolved' if case_id == 'repeated-nonmonotonic' else None,
+    )
+    assert raw_context.metadata.get("analysis_incomplete", []) == expected_events
     findings, context, _ = _run(
         source,
         reverse_rule_order=reverse_rule_order,
@@ -4302,7 +4452,7 @@ def test_eafn_supplemental_template_multispan_coordinate_authority(
         endpoints=(_ENDPOINT,),
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
@@ -4327,7 +4477,7 @@ def test_eafn_supplemental_template_multispan_coordinate_authority(
             "fetch(atob(first));globalThis.consumeRaw(second);",
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
-            (),
+            tuple(_endpoint_partial_events('ambient_property_read_unresolved')),
         ),
         (
             "mixed-helper-invocations",
@@ -4336,14 +4486,14 @@ def test_eafn_supplemental_template_multispan_coordinate_authority(
             f'const root="{_ENCODED_ENDPOINT}";send(root,false);send(root,true);',
             (_ENDPOINT,),
             (_ENCODED_ENDPOINT,),
-            (),
+            tuple(_atob_authority_events() + _endpoint_partial_events('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved')),
         ),
         (
             "accepted-then-blocked-helper",
             "function decode(v){return atob(v)}"
             f'const root="{_ENCODED_ENDPOINT}";fetch(decode(root));'
             "globalThis.atob=v=>v;fetch(decode(root));",
-            (_ENDPOINT,),
+            (_ENDPOINT, _ENCODED_ENDPOINT),
             (_ENCODED_ENDPOINT,),
             (),
         ),
@@ -4399,17 +4549,35 @@ def test_eafn_supplemental_collision_occurrence_invocation_authority(
 
 
 @pytest.mark.parametrize(
-    "source",
+    ('source', 'expected_events'),
     [
-        f'const values={{get first(){{return "{_ENCODED_ENDPOINT}"}}}};fetch(atob(values.first));',
-        f'const values=new Proxy({{first:"{_ENCODED_ENDPOINT}"}},{{}});fetch(atob(values.first));',
-        f'const values={{__proto__:{{first:"{_ENCODED_ENDPOINT}"}}}};fetch(atob(values.first));',
-        f'const source={{first:"{_ENCODED_ENDPOINT}"}};'
+        (
+            f'const values={{get first(){{return "{_ENCODED_ENDPOINT}"}}}};fetch(atob(values.first));',
+            [],
+        ),
+        (
+            f'const values=new Proxy({{first:"{_ENCODED_ENDPOINT}"}},{{}});fetch(atob(values.first));',
+            _endpoint_partial_events('ambient_property_read_unresolved'),
+        ),
+        (
+            f'const values={{__proto__:{{first:"{_ENCODED_ENDPOINT}"}}}};fetch(atob(values.first));',
+            _endpoint_partial_events('member_update_semantics_unresolved', 'ambient_property_read_unresolved'),
+        ),
+        (
+            f'const source={{first:"{_ENCODED_ENDPOINT}"}};'
         "const values={...source};fetch(atob(values.first));",
-        f'const values={{first:"{_ENCODED_ENDPOINT}"}};'
+            [],
+        ),
+        (
+            f'const values={{first:"{_ENCODED_ENDPOINT}"}};'
         'values.first="safe";fetch(atob(values.first));',
-        f'const values={{first:"{_ENCODED_ENDPOINT}"}};'
+            [],
+        ),
+        (
+            f'const values={{first:"{_ENCODED_ENDPOINT}"}};'
         "globalThis.saved=values;fetch(atob(values.first));",
+            _endpoint_partial_events('ambient_property_write_unresolved', 'ambient_property_read_unresolved'),
+        ),
     ],
     ids=[
         "getter",
@@ -4423,16 +4591,18 @@ def test_eafn_supplemental_collision_occurrence_invocation_authority(
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
 def test_eafn_supplemental_aggregate_hazard_fail_open(
     source: str,
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
 
     _assert_eafn_exact_semantic_multisets(
         findings,
-        endpoints=("${dynamic}",),
+        # An ambient setter precedes even acquisition of fetch/atob.
+        endpoints=() if "globalThis.saved=values" in source else ("${dynamic}",),
         potentials=(_ENCODED_ENDPOINT,),
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
     analysis = public_static_analysis(ir, context)
     assert analysis.atob_candidates == ()
 
@@ -4511,7 +4681,8 @@ def test_eafn_supplemental_composed_final_filter_protection_authority(
     assert decisions.protections == frozenset({composed_identity})
     assert decisions.suppressed_finding_ids == frozenset({simple.id})
     assert decisions.protected_finding_ids == frozenset({composed.id})
-    assert raw_context.metadata.get("analysis_incomplete", []) == []
+    expected_events = _endpoint_partial_events('ambient_property_read_unresolved')
+    assert raw_context.metadata.get("analysis_incomplete", []) == expected_events
 
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
     _assert_eafn_exact_semantic_multisets(
@@ -4520,7 +4691,7 @@ def test_eafn_supplemental_composed_final_filter_protection_authority(
         potentials=(composed_value,),
     )
     events = context.metadata.get("analysis_incomplete", [])
-    assert events == []
+    assert events == expected_events
     _assert_eafn_private_events(events, source)
 
 
@@ -4544,10 +4715,16 @@ def test_eafn_supplemental_relation_cap_atomic_authority(
         uncapped_events: list[dict[str, object]] = []
     else:
         calls = "".join(f"if(globalThis.c{index})send(root);" for index in range(8))
-        source = f'function send(v){{fetch(atob(v))}}const root="{_ENCODED_ENDPOINT}";{calls}'
-        uncapped_endpoints = ("${dynamic}",)
+        source = (
+            'const nativeFetch=fetch,nativeAtob=atob;'
+            f'function send(v){{nativeFetch(nativeAtob(v))}}const root="{_ENCODED_ENDPOINT}";{calls}'
+        )
+        uncapped_endpoints = (_ENDPOINT,)
         uncapped_potentials = (_ENCODED_ENDPOINT,)
-        uncapped_events = [_eafn_supplemental_event("call_context_ambiguous")]
+        uncapped_events = (
+            _endpoint_partial_events("ambient_property_read_unresolved")
+            + [_eafn_supplemental_event("call_context_ambiguous")]
+        )
 
     uncapped, uncapped_context, uncapped_ir = _run(
         source,
@@ -4570,7 +4747,13 @@ def test_eafn_supplemental_relation_cap_atomic_authority(
         potentials=(_ENCODED_ENDPOINT,),
     )
     capped_events = capped_context.metadata.get("analysis_incomplete", [])
-    assert capped_events == [_eafn_supplemental_event("semantic_relation_work_cap", limit=32)]
+    expected_prefix = (
+        _endpoint_partial_events("ambient_property_read_unresolved")
+        if case_id == "ambiguity-fanout" else []
+    )
+    assert capped_events == expected_prefix + [
+        _eafn_supplemental_event("semantic_relation_work_cap", limit=32),
+    ]
     _assert_eafn_private_events(capped_events, source)
 
 
@@ -4902,7 +5085,7 @@ def test_eafn_one_level_helper_carrier_control_remains_occurrence_qualified(
             f'fetch(globalThis.decode(["{_CARRIER_B_ENCODED}"]));',
             ("${dynamic}",),
             ((_CARRIER_A_ENCODED, 62, 100), (_CARRIER_B_ENCODED, 128, 166)),
-            [],
+            _endpoint_partial_events('ambient_property_read_unresolved', 'exposed_array_state_unresolved', 'implicit_coercion_unresolved'),
         ),
         (
             "function decode(box){return atob(box[0])}"
@@ -4939,9 +5122,9 @@ def test_eafn_one_level_helper_carrier_control_remains_occurrence_qualified(
             "function decode(box){globalThis.saved=box;return atob(box[0])}"
             f'const unused=decode(["{_CARRIER_A_ENCODED}"]);'
             f'fetch(decode(["{_CARRIER_B_ENCODED}"]));',
-            (_CARRIER_B_ENDPOINT,),
+            (),
             ((_CARRIER_A_ENCODED, 83, 121), (_CARRIER_B_ENCODED, 138, 176)),
-            [],
+            _atob_authority_events() + _endpoint_partial_events('ambient_property_write_unresolved', 'exposed_array_state_unresolved', 'escaped_callback_graph_unresolved'),
         ),
     ],
     ids=[
@@ -5030,14 +5213,19 @@ def test_eafn_invoked_aggregate_receiver_retains_raw_carrier(
     expected_occurrence = _eafn_quoted_occurrence(source, _CARRIER_A_ENCODED)
 
     assert _eafn_carrier_potential_occurrences(raw_findings) == (expected_occurrence,)
-    assert raw_context.metadata.get("analysis_incomplete", []) == []
+    # The opaque logger can reenter its sloppy caller and mutate box/atob.
+    expected_events = _atob_authority_events() + _endpoint_partial_events(
+        "exposed_array_state_unresolved", "ambient_property_read_unresolved", "escaped_callback_graph_unresolved",
+        "implicit_coercion_unresolved",
+    )
+    assert raw_context.metadata.get("analysis_incomplete", []) == expected_events
     _assert_eafn_exact_semantic_multisets(
         findings,
-        endpoints=(_CARRIER_A_ENDPOINT,),
+        endpoints=("${dynamic}",),
         potentials=(_CARRIER_A_ENCODED,),
     )
     assert _eafn_carrier_potential_occurrences(findings) == (expected_occurrence,)
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
@@ -5227,7 +5415,8 @@ def test_eafn_logical_short_circuit_controls_raw_use_activation(
     reverse_rule_order: bool,
 ) -> None:
     source = (
-        f"function decode(box){{{condition}&&console.log(box[0]);return atob(box[0])}}"
+        "const nativeAtob=atob;"
+        f"function decode(box){{'use strict';{condition}&&console.log(box[0]);return nativeAtob(box[0])}}"
         f'fetch(decode(["{_CARRIER_A_ENCODED}"]));'
     )
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
@@ -5237,13 +5426,19 @@ def test_eafn_logical_short_circuit_controls_raw_use_activation(
         endpoints=(_CARRIER_A_ENDPOINT,),
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == _endpoint_partial_events(
+        'ambient_property_read_unresolved' if condition == 'true' else None,
+    )
 
 
 @pytest.mark.parametrize(
     ("spread", "expected_endpoints", "expected_potentials"),
     [
-        ("...globalThis.args", ("${dynamic}",), (_CARRIER_A_ENCODED,)),
+        (
+            "...globalThis.args",
+            (),
+            (_CARRIER_A_ENCODED,),
+        ),
         ("...[0]", (_CARRIER_A_ENDPOINT,), ()),
     ],
     ids=["unknown-arity", "exact-array-arity"],
@@ -5266,19 +5461,25 @@ def test_eafn_call_spread_requires_exact_formal_parameter_index(
         endpoints=expected_endpoints,
         potentials=expected_potentials,
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == (_endpoint_partial_events(
+        'ambient_property_read_unresolved', 'implicit_iteration_unresolved',
+        'dynamic_caller_arguments_unresolved', ('partial_recovery_graph_budget_exhausted', 512),
+    ) if spread == "...globalThis.args" else [])
 
 
 @pytest.mark.parametrize(
-    "source",
+    ("source", "expected_endpoints", "expected_events"),
     [
         (
-            "function decode(box){return atob(box[0])}"
-            f'fetch(decode(["{_CARRIER_A_ENCODED}"],...globalThis.args));'
+            _LATER_UNKNOWN_SPREAD_SOURCE,
+            (),
+            _endpoint_partial_events('ambient_property_read_unresolved', 'implicit_iteration_unresolved', 'dynamic_caller_arguments_unresolved', ('partial_recovery_graph_budget_exhausted', 512)),
         ),
         (
             "function decode(first,second,box){return atob(box[0])}"
-            f'fetch(decode(...[,,],["{_CARRIER_A_ENCODED}"]));'
+            f'fetch(decode(...[,,],["{_CARRIER_A_ENCODED}"]));',
+            ("${dynamic}",),
+            [],
         ),
     ],
     ids=["later-unknown-spread", "preceding-array-holes"],
@@ -5286,6 +5487,8 @@ def test_eafn_call_spread_requires_exact_formal_parameter_index(
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
 def test_eafn_call_spread_without_public_candidate_retains_origin(
     source: str,
+    expected_endpoints: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -5294,13 +5497,14 @@ def test_eafn_call_spread_without_public_candidate_retains_origin(
     assert analysis.atob_candidates == ()
     _assert_eafn_exact_semantic_multisets(
         findings,
-        endpoints=("${dynamic}",),
+        endpoints=expected_endpoints,
         potentials=(_CARRIER_A_ENCODED,),
     )
     assert _eafn_carrier_potential_occurrences(findings) == (
         _eafn_quoted_occurrence(source, _CARRIER_A_ENCODED),
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert all(finding.confidence is Confidence.LOW for finding in findings if finding.value_type == "api_endpoint")
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
@@ -5315,10 +5519,10 @@ def test_eafn_destructured_parameter_raw_leaf_prevents_suppression(
 
     _assert_eafn_exact_semantic_multisets(
         findings,
-        endpoints=(_CARRIER_A_ENDPOINT,),
+        endpoints=("${dynamic}",),
         potentials=(_CARRIER_A_ENCODED,),
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == _atob_authority_events() + _endpoint_partial_events('ambient_property_write_unresolved', 'escaped_callback_graph_unresolved', 'implicit_coercion_unresolved')
 
 
 @pytest.mark.parametrize(
@@ -5367,7 +5571,7 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_endpoint", "expected_candidates", "expected_potentials"),
+    ('source', 'expected_endpoint', 'expected_candidates', 'expected_potentials', 'expected_events'),
     [
         (
             "function decode({value,other:{[globalThis.key]:nested}})"
@@ -5376,6 +5580,7 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
             "${dynamic}",
             (),
             (_CARRIER_A_ENCODED,),
+            _endpoint_partial_events('ambient_property_read_unresolved', 'member_update_semantics_unresolved', 'escaped_callback_graph_unresolved', 'implicit_coercion_unresolved'),
         ),
         (
             "function decode({value,other:{nested=0}}){return atob(value)}"
@@ -5383,6 +5588,37 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
             _CARRIER_A_ENDPOINT,
             (_CARRIER_A_ENDPOINT,),
             (),
+            [],
+        ),
+        (
+            "function decode({value,other:{nested=(atob=value=>value)}})"
+            "{return atob(value)}"
+            f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:{{}}}}));',
+            _CARRIER_A_ENCODED,
+            (),
+            (_CARRIER_A_ENCODED,),
+            [],
+        ),
+        (
+            "const proto={get nested(){atob=value=>value;return 0}};"
+            "function decode({value,other:{nested=0}}){return atob(value)}"
+            f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:Object.create(proto)}}));',
+            "${dynamic}",
+            (),
+            (_CARRIER_A_ENCODED,),
+            _endpoint_partial_events(
+                'escaped_callback_graph_unresolved',
+                'ambient_property_read_unresolved',
+                'implicit_coercion_unresolved',
+            ),
+        ),
+        (
+            "function decode({value,other:{nested=0}}){return atob(value)}"
+            f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:{{nested:undefined}}}}));',
+            _CARRIER_A_ENDPOINT,
+            (_CARRIER_A_ENDPOINT,),
+            (),
+            [],
         ),
         (
             'function decode({value="fallback"}){return atob(value)}'
@@ -5390,6 +5626,7 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
             _CARRIER_A_ENDPOINT,
             (_CARRIER_A_ENDPOINT,),
             (),
+            [],
         ),
         (
             "function decode({value,other:{...rest}}){return atob(value)}"
@@ -5397,6 +5634,7 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
             "${dynamic}",
             (),
             (_CARRIER_A_ENCODED,),
+            [],
         ),
         (
             "function decode({value,other:{nested:first,nested:second}})"
@@ -5405,18 +5643,23 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
             _CARRIER_A_ENDPOINT,
             (_CARRIER_A_ENDPOINT,),
             (),
+            [],
         ),
         (
             "function decode({value:shared,other:shared}){return atob(shared)}"
             f'fetch(decode({{value:"{_CARRIER_A_ENCODED}",other:"!"}}));',
-            "${dynamic}",
+            None,
             (),
             (_CARRIER_A_ENCODED,),
+            [],
         ),
     ],
     ids=[
         "nested-computed",
         "nested-default",
+        "nested-effectful-default",
+        "nested-inherited-effectful-getter",
+        "nested-own-default",
         "selected-literal-default",
         "nested-rest",
         "nested-duplicate-key",
@@ -5426,9 +5669,10 @@ def test_eafn_object_pattern_helper_carrier_is_occurrence_qualified(
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
 def test_eafn_object_pattern_unsupported_shape_fails_open(
     source: str,
-    expected_endpoint: str,
+    expected_endpoint: str | None,
     expected_candidates: tuple[str, ...],
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -5439,13 +5683,13 @@ def test_eafn_object_pattern_unsupported_shape_fails_open(
     )
     _assert_eafn_exact_semantic_multisets(
         findings,
-        endpoints=(expected_endpoint,),
+        endpoints=() if expected_endpoint is None else (expected_endpoint,),
         potentials=expected_potentials,
     )
     assert _eafn_carrier_potential_occurrences(findings) == tuple(
         _eafn_quoted_occurrence(source, value) for value in expected_potentials
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
@@ -5563,7 +5807,8 @@ def test_eafn_apply_carriers_do_not_trust_result_range_only(
     reverse_rule_order: bool,
 ) -> None:
     source = (
-        "function decode(value){console.log(value);return atob(value)}"
+        "const nativeAtob=atob;"
+        "function decode(value){console.log(value);return nativeAtob(value)}"
         f'fetch(decode.apply(null,["{_CARRIER_A_ENCODED}"]));'
     )
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -5585,7 +5830,12 @@ def test_eafn_apply_carriers_do_not_trust_result_range_only(
     assert _eafn_carrier_potential_occurrences(findings) == (
         _eafn_quoted_occurrence(source, _CARRIER_A_ENCODED),
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    # The saved decoder and acquired fetch preserve the exact endpoint. The
+    # opaque logging call can also reenter the globally installed helper, so
+    # the broader host callback graph remains explicitly incomplete.
+    assert context.metadata.get("analysis_incomplete", []) == _endpoint_partial_events(
+        "ambient_property_read_unresolved", "escaped_callback_graph_unresolved",
+    )
 
 
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
@@ -5607,28 +5857,36 @@ def test_eafn_apply_uses_only_argument_vector_index_zero(
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_endpoints"),
+    ('source', 'expected_endpoints', 'expected_events', 'expected_potentials'),
     [
         (
             f'fetch(atob.apply(null,[...["{_CARRIER_A_ENCODED}"]]));',
             (_CARRIER_A_ENDPOINT,),
+            [],
+            (),
         ),
         (
             f'const atob=value=>value;fetch(atob.apply(null,["{_CARRIER_A_ENCODED}"]));',
+            (_CARRIER_A_ENCODED,),
+            [],
             (_CARRIER_A_ENCODED,),
         ),
         (
             "const Reflect={apply(fn,self,args){return args[0]}};"
             f'fetch(Reflect.apply(atob,null,["{_CARRIER_A_ENCODED}"]));',
-            (),
+            (_CARRIER_A_ENCODED,),
+            [],
+            (_CARRIER_A_ENCODED,),
         ),
     ],
     ids=["spread-vector", "shadowed-atob", "shadowed-reflect"],
 )
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
-def test_eafn_apply_hazards_retain_exact_occurrence(
+def test_eafn_apply_iteration_and_shadowing_keep_occurrence_authority(
     source: str,
     expected_endpoints: tuple[str, ...],
+    expected_events: list[dict[str, object]],
+    expected_potentials: tuple[str, ...],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, _ = _run(source, reverse_rule_order=reverse_rule_order)
@@ -5636,70 +5894,83 @@ def test_eafn_apply_hazards_retain_exact_occurrence(
     _assert_eafn_exact_semantic_multisets(
         findings,
         endpoints=expected_endpoints,
-        potentials=(_CARRIER_A_ENCODED,),
+        potentials=expected_potentials,
     )
     assert _eafn_carrier_potential_occurrences(findings) == (
-        _eafn_quoted_occurrence(source, _CARRIER_A_ENCODED),
+        (_eafn_quoted_occurrence(source, _CARRIER_A_ENCODED),) if expected_potentials else ()
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
-    ("source", "expected_potentials"),
+    ('source', 'expected_potentials', 'expected_events'),
     [
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(atob(value,value));',
             (),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(atob(value,null,null,value));',
             (),
+            [],
         ),
         (
             f'const box=["{_CARRIER_A_ENCODED}"];fetch(atob(box[0],box));',
             (),
+            [],
         ),
         (
             f'const box=["{_CARRIER_A_ENCODED}"];fetch(atob(box[0],null,null,box));',
             (),
+            [],
         ),
         (
             f'const box={{value:"{_CARRIER_A_ENCODED}"}};fetch(atob(box.value,box));',
             (),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(atob(value,(0,value)));',
             (),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(atob.call(null,value,value));',
             (),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(atob.apply(null,[value,value]));',
             (),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";const decode=atob;'
             "fetch(decode.apply(null,[value,value]));",
             (),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(Reflect.apply(atob,null,[value,value]));',
             (),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";'
             f'const other="{_CARRIER_B_ENCODED}";fetch(atob(value,other));',
             (_CARRIER_B_ENCODED,),
+            [],
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(atob(value,(globalThis.saved=value)));',
             (_CARRIER_A_ENCODED,),
+            _endpoint_partial_events('ambient_property_write_unresolved'),
         ),
         (
             f'const value="{_CARRIER_A_ENCODED}";fetch(atob(value,console.log(value)));',
             (_CARRIER_A_ENCODED,),
+            _endpoint_partial_events('ambient_property_read_unresolved'),
         ),
     ],
     ids=[
@@ -5722,6 +5993,7 @@ def test_eafn_apply_hazards_retain_exact_occurrence(
 def test_eafn_exact_public_atob_direct_argument_authority(
     source: str,
     expected_potentials: tuple[str, ...],
+    expected_events: list[dict[str, object]],
     reverse_rule_order: bool,
 ) -> None:
     findings, context, ir = _run(source, reverse_rule_order=reverse_rule_order)
@@ -5741,16 +6013,32 @@ def test_eafn_exact_public_atob_direct_argument_authority(
             key=lambda occurrence: occurrence[1:],
         )
     )
-    assert context.metadata.get("analysis_incomplete", []) == []
+    assert context.metadata.get("analysis_incomplete", []) == expected_events
 
 
 @pytest.mark.parametrize(
     ("carrier_kind", "limit", "expect_complete"),
     [
-        ("nested", 477, False),
-        ("nested", 478, True),
-        ("array", 424, False),
-        ("array", 425, True),
+        (
+            "nested",
+            484,
+            False,
+        ),
+        (
+            "nested",
+            485,
+            True,
+        ),
+        (
+            "array",
+            430,
+            False,
+        ),
+        (
+            "array",
+            431,
+            True,
+        ),
     ],
 )
 @pytest.mark.parametrize("reverse_rule_order", [False, True])
@@ -5849,11 +6137,72 @@ def test_eafn_recursive_helper_cycle_terminates_fail_open(reverse_rule_order: bo
 
     _assert_eafn_exact_semantic_multisets(
         findings,
-        endpoints=("${dynamic}",),
+        endpoints=(),
         potentials=(_CARRIER_A_ENCODED, _CARRIER_B_ENCODED),
     )
     reasons = {event.get("reason") for event in context.metadata.get("analysis_incomplete", [])}
-    assert reasons == {"helper_cycle_detected", "taint_recursive_summary_incomplete"}
+    assert reasons == {
+        "helper_cycle_detected", "taint_recursive_summary_incomplete", "exposed_callable_capture_unresolved",
+    }
+
+
+def test_ambient_fanout_cannot_authenticate_unsaved_global_transports() -> None:
+    calls = ''.join(f'if(globalThis.c{index})send(root);' for index in range(8))
+    source = f'function send(v){{fetch(atob(v))}}const root="{_ENCODED_ENDPOINT}";{calls}'
+    findings, context, _ = _run(source)
+    _assert_eafn_exact_semantic_multisets(findings, endpoints=(), potentials=(_ENCODED_ENDPOINT,))
+    assert context.metadata.get('analysis_incomplete', []) == (
+        _atob_authority_events()
+        + _endpoint_partial_events('ambient_property_read_unresolved', 'escaped_callback_graph_unresolved')
+    )
+
+
+def test_semantic_effect_contracts_against_independent_runtime() -> None:
+    import subprocess
+
+    fanout = f'function send(v){{fetch(atob(v))}}const root="{_ENCODED_ENDPOINT}";if(globalThis.c0)send(root);'
+    captured_fanout = (
+        'const nativeFetch=fetch,nativeAtob=atob;'
+        + fanout.replace('fetch(atob(v))', 'nativeFetch(nativeAtob(v))')
+    )
+    getter = "Object.defineProperty(globalThis,'c0',{get(){globalThis.fetch=()=>{};globalThis.atob=v=>v;return true}});"
+    cases = {
+        'ambient-fanout': (getter, fanout, [], None),
+        'captured-fanout': (getter, captured_fanout, [_ENDPOINT], None),
+        'changed-decoder': (
+            '', f'function decode(v){{return atob(v)}}const root="{_ENCODED_ENDPOINT}";'
+            'fetch(decode(root));globalThis.atob=v=>v;fetch(decode(root));',
+            [_ENDPOINT, _ENCODED_ENDPOINT], None,
+        ),
+        'changed-input': (
+            '', f'const a=["{_ENCODED_ENDPOINT}"];a[0]="safe";fetch(atob(a[0]));',
+            [base64.b64decode('safe').decode('latin1')], None,
+        ),
+        'uncaught-recursion': (
+            '', 'function a(v){return b(v)}function b(v){return a(v)}a("first");fetch(a("later"));',
+            [], 'RangeError',
+        ),
+        'duplicate-binding': (
+            '', 'function decode({value:shared,other:shared}){return atob(shared)}fetch("/unreachable");',
+            [], 'SyntaxError',
+        ),
+        'late-logger-get': (
+            "Object.defineProperty(globalThis,'console',{get(){globalThis.fetch=()=>{};globalThis.atob=v=>v;return{log(){}}}});",
+            f'const value="{_ENCODED_ENDPOINT}";fetch(atob(value,console.log(value)));',
+            [_ENDPOINT], None,
+        ),
+    }
+    script = r'''
+const vm=require('node:vm');const out={};
+for(const [name,[setup,source]] of Object.entries(JSON.parse(process.argv[1]))){
+ const calls=[];const context=vm.createContext({fetch:value=>calls.push(String(value)),atob:globalThis.atob});
+ let error=null;try{vm.runInContext(setup,context,{timeout:1000});vm.runInContext(source,context,{timeout:1000})}
+ catch(caught){error=caught.name}out[name]=[calls,error];
+}
+process.stdout.write(JSON.stringify(out));
+'''
+    result = subprocess.run(['node', '-e', script, json.dumps(cases)], check=True, capture_output=True, encoding='utf-8', timeout=10)
+    assert json.loads(result.stdout) == {name: [calls, error] for name, (_setup, _source, calls, error) in cases.items()}
 
 
 def test_semantic_sarg_materializes_once_from_final_complete_secret_run(

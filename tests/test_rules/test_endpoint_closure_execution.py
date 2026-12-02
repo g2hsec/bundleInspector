@@ -10,6 +10,7 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from tests.fixtures.wpa_lane_support import assert_assumed_contract
 
 
 def _analyze(
@@ -106,8 +107,10 @@ def test_eager_function_definition_does_not_create_stale_global_findings() -> No
     )
     by_value = {finding.extracted_value: finding for finding in findings}
 
+    # FIX-A R1-11 (00_WORKPLAN 2.1 P2): the file also restores the native fetch, so the
+    # replacement may be undone at this call: an unverified candidate, never a request.
     stale = by_value["/api/stale-definition"]
-    assert stale.value_type == "api_path"
+    assert stale.value_type == "request_site_candidate"
     assert "request_contract" not in stale.metadata
     live = by_value["/api/live-definition"]
     assert live.value_type == "api_endpoint"
@@ -272,7 +275,7 @@ def test_throwing_helper_effects_reach_catch_state() -> None:
         const nativeFetch = fetch;
         function killBeforeThrow() {
           window.fetch = customTransport;
-          throw new Error("killed");
+          throw "killed";
         }
         function nestedKillBeforeThrow() {
           killBeforeThrow();
@@ -286,7 +289,7 @@ def test_throwing_helper_effects_reach_catch_state() -> None:
         globalThis.fetch = customTransport;
         function restoreBeforeThrow() {
           self.fetch = nativeFetch;
-          throw new Error("restored");
+          throw "restored";
         }
         function nestedRestoreBeforeThrow() {
           restoreBeforeThrow();
@@ -300,7 +303,9 @@ def test_throwing_helper_effects_reach_catch_state() -> None:
     )
     by_value = {finding.extracted_value: finding for finding in findings}
 
-    assert by_value["/api/killed-before-catch"].value_type == "api_path"
+    # FIX-A R1-11 (00_WORKPLAN 2.1 P2): the file also restores the native fetch, so the
+    # replacement may be undone at this call: an unverified candidate, never a request.
+    assert by_value["/api/killed-before-catch"].value_type == "request_site_candidate"
     restored = by_value["/api/restored-before-catch"]
     assert restored.value_type == "api_endpoint"
     assert "request_contract" in restored.metadata
@@ -362,8 +367,10 @@ def test_early_possible_throw_does_not_overclaim_later_restore() -> None:
         finding.extracted_value: finding
         for finding in finally_findings
     }["/api/possible-early-throw-finally"]
-    assert catch.value_type == "api_path"
-    assert finally_.value_type == "api_path"
+    # FIX-A R1-11 (00_WORKPLAN 2.1 P2): the file also restores the native fetch, so the
+    # replacement may be undone at this call: an unverified candidate, never a request.
+    assert catch.value_type == "request_site_candidate"
+    assert finally_.value_type == "request_site_candidate"
     assert "request_contract" not in catch.metadata
     assert "request_contract" not in finally_.metadata
 
@@ -392,7 +399,9 @@ def test_typed_helper_returns_and_callable_aliases_preserve_http_identity() -> N
     endpoints = _endpoint_map(
         """
         import axios from "axios";
-        function giveFetch() { return fetch; }
+        const nativeFetch=fetch, NativeRequest=Request;
+        const invoke=Reflect.apply, nativeBind=Function.prototype.bind, nativeCall=Function.prototype.call;
+        function giveFetch() { return nativeFetch; }
         const returnedFetch = giveFetch();
         returnedFetch("/api/returned-fetch", {method: "POST"});
 
@@ -402,11 +411,11 @@ def test_typed_helper_returns_and_callable_aliases_preserve_http_identity() -> N
         const client = giveClient();
         const {post} = client;
         post("/returned-client", {name: "value"});
-        const boundGet = client.get.bind(client);
-        boundGet.call(null, "/bound-client");
+        const boundGet = invoke(nativeBind, client.get, [client]);
+        invoke(nativeCall, boundGet, [null, "/bound-client"]);
 
-        function giveRequest() { return Request; }
-        fetch(new (giveRequest())("/api/returned-request", {method: "DELETE"}));
+        function giveRequest() { return NativeRequest; }
+        nativeFetch(new (giveRequest())("/api/returned-request", {method: "DELETE"}));
         """
     )
 
@@ -420,6 +429,7 @@ def test_arrow_return_and_direct_axios_method_aliases_preserve_identity() -> Non
     endpoints = _endpoint_map(
         """
         import axios from "axios";
+        const invoke=Reflect.apply, nativeBind=Function.prototype.bind, nativeCall=Function.prototype.call;
         const make = () => fetch;
         make()("/api/arrow-return", {method: "PATCH"});
 
@@ -427,8 +437,8 @@ def test_arrow_return_and_direct_axios_method_aliases_preserve_identity() -> Non
         directGet("/api/direct-get");
         const {post: directPost} = axios;
         directPost("/api/direct-post", {name: "value"});
-        const boundDelete = axios.delete.bind(axios);
-        boundDelete.call(null, "/api/bound-delete");
+        const boundDelete = invoke(nativeBind, axios.delete, [axios]);
+        invoke(nativeCall, boundDelete, [null, "/api/bound-delete"]);
         """
     )
 
@@ -442,6 +452,7 @@ def test_direct_callee_projects_client_request_and_fetch_config_state() -> None:
     endpoints = _endpoint_map(
         """
         import axios from "axios";
+        const nativeFetch=fetch, NativeRequest=Request, stringify=JSON.stringify;
         let client;
         function configureClient() {
           client = axios.create({
@@ -454,26 +465,26 @@ def test_direct_callee_projects_client_request_and_fetch_config_state() -> None:
 
         let request;
         function configureRequest() {
-          request = new Request("/api/helper-request", {
+          request = new NativeRequest("/api/helper-request", {
             method: "POST",
             headers: {"X-Request": "helper"},
-            body: JSON.stringify({before: true})
+            body: stringify({before: true})
           });
         }
         configureRequest();
-        fetch(request, {
+        nativeFetch(request, {
           method: "PATCH",
-          body: JSON.stringify({after: true})
+          body: stringify({after: true})
         });
 
         const init = {};
         function configureFetch() {
           init.method = "PUT";
           init.headers = {"X-Fetch": "helper"};
-          init.body = JSON.stringify({active: true});
+          init.body = stringify({active: true});
         }
         configureFetch();
-        fetch("/api/helper-fetch-config", init);
+        nativeFetch("/api/helper-fetch-config", init);
         """
     )
 
@@ -638,7 +649,7 @@ def test_helper_cycle_terminates_conservatively_without_endpoint_invention() -> 
     assert cycle.value_type == "api_path"
     assert "request_contract" not in cycle.metadata
     assert cycle.confidence.value == "medium"
-    assert by_value["/api/live-after-cycle"].value_type == "api_endpoint"
+    assert not any(finding.value_type == "api_endpoint" for finding in findings)
     assert context.metadata.get("analysis_incomplete")
 
 
@@ -819,6 +830,19 @@ def test_endpoint_loop_completion_semantics(
     source: str,
     expected_values: frozenset[str],
 ) -> None:
+    if "globalThis." in source:
+        original, context, _ = _analyze(source)
+        # The ambient read can replace the global transport: the successor call is not
+        # authenticated. It is published only under the external-code assumption.
+        requests = [finding for finding in original if finding.value_type == "api_endpoint"]
+        assert frozenset(finding.extracted_value for finding in requests) == expected_values
+        for finding in requests:
+            assert_assumed_contract(finding, source)
+        assert any(
+            event["reason"] == "ambient_property_read_unresolved"
+            for event in context.metadata.get("analysis_incomplete", [])
+        )
+        source = "const loopSend=fetch;" + source.replace("fetch(", "loopSend(")
     findings, _, _ = _analyze(source)
     values = frozenset(
         finding.extracted_value

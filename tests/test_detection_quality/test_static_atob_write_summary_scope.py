@@ -9,6 +9,10 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.test_detection_quality.atob_summary_support import (
+    opaque_callback_source,
+    source_owned_atob_facts,
+)
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -26,27 +30,20 @@ def _snapshot(source: str) -> tuple[int, list[tuple[str, str]]]:
         file_hash="fixture-hash",
         source_content=source,
     )
-    public_candidates = sum(
+    source_candidates = sum(
         candidate.decoded_value == _DECODED
-        for candidate in public_static_analysis(ir, context).atob_candidates
+        for candidate in source_owned_atob_facts(public_static_analysis(ir, context))
     )
     endpoints = [
         (finding.extracted_value, finding.confidence.value)
         for finding in EndpointDetector().match(ir, context)
         if finding.value_type == "api_endpoint"
     ]
-    return public_candidates, endpoints
+    return source_candidates, endpoints
 
 
 def _opaque_callback(body: str) -> str:
-    return (
-        "let intrinsic=atob;"
-        "const decode=value=>intrinsic(value);"
-        f"function mutate(){{{body}}}"
-        "globalThis.run(mutate);"
-        "window.atob=value=>value;"
-        f'fetch(decode("{_ENCODED}"));'
-    )
+    return opaque_callback_source(body)
 
 
 @pytest.mark.parametrize(
@@ -107,9 +104,9 @@ def _opaque_callback(body: str) -> str:
     ],
 )
 def test_write_summary_preserves_unmodified_capture(source: str) -> None:
-    public_candidates, endpoints = _snapshot(source)
+    source_candidates, endpoints = _snapshot(source)
 
-    assert public_candidates == 1
+    assert source_candidates == 1
     assert endpoints == [(_DECODED, "high")]
 
 
@@ -215,7 +212,7 @@ def test_write_summary_preserves_unmodified_capture(source: str) -> None:
     ],
 )
 def test_write_summary_retains_reachable_capture_write(source: str) -> None:
-    public_candidates, endpoints = _snapshot(source)
+    source_candidates, endpoints = _snapshot(source)
 
-    assert public_candidates == 1
+    assert source_candidates == 1
     assert endpoints == [(_DYNAMIC, "low")]

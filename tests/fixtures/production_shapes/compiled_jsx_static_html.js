@@ -1,0 +1,1 @@
+function Ft(){return(0,r.jsx)("div",{className:"legal",dangerouslySetInnerHTML:{__html:"<p>&copy; 2026 Northwind Traders</p>"}})}function Gt(e){return(0,r.jsx)("span",{className:"badge",children:e.label})}

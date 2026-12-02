@@ -251,8 +251,8 @@ def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> N
         "HTTP(S)-only",
         "`unavailable`",
         "direct DTO",
-        "mcp-ai-analysis-7",
-        "passive-privileged.v7",
+        "mcp-ai-analysis-9",
+        "passive-privileged.v9",
         "EvidenceRef",
         "rule_identities_total",
         "rule_identities_truncated",
@@ -410,7 +410,7 @@ def test_docs_pin_artifact_metadata_storage_boundary() -> None:
             "`BIC1`",
             "JS/AST/source-map",
             "`redact_tree`",
-            "sanitized plaintext JSON",
+            "plaintext JSON with original values",
             "generation lease",
             "8 MiB",
             "symmetric read/write admission",
@@ -671,7 +671,7 @@ def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
     for path, document in snapshot_docs.items():
         folded = _squash(document).casefold()
         for marker in (
-            "public-v4",
+            "public-v5",
             "2,765",
             "383",
             "3,148",
@@ -868,7 +868,7 @@ def test_privileged_docs_pin_final_wire_budget_and_external_boundaries() -> None
     assert "`NOT_ASSESSED`" in normative
 
 
-def test_mcp_chaining_normative_addenda_pin_current_claim_boundary() -> None:
+def test_historical_mcp_chaining_normative_addenda_pin_current_claim_boundary() -> None:
     requirements = _squash(
         _read(
             "next_plan/mcp_ai_burp_chaining/"
@@ -907,8 +907,8 @@ def test_mcp_chaining_normative_addenda_pin_current_claim_boundary() -> None:
             assert token in document
         folded = document.casefold()
         for token in (
-            "mcp-ai-analysis-7",
-            "passive-privileged.v7",
+            "mcp-ai-analysis-8",
+            "passive-privileged.v8",
             "EvidenceRef",
             "96 KiB",
             "64 KiB",
@@ -960,37 +960,17 @@ def test_current_source_docs_pin_remediation_authority_and_operational_scope() -
         assert "OPEN (Critical/P0)".casefold() not in folded, path
         assert "UNFIXED".casefold() not in folded, path
         for marker in (
-            "REMEDIATED",
-            "percent-encoded partial-slice",
-            "form-urlencoded plus full-slice",
-            "VAL-039",
-            "SourceRedactionAuthorityV2",
-            "raw-free",
-            "recipe",
-            "protected interval",
-            "generationless",
-            "static_composed",
-            "missing/`false`",
-            "public-v4",
-            "analysis-v7",
-            "passive-privileged.v7",
-            "I-JSON",
-            "9,007,199,254,740,991",
-            "structural header/query/body",
-            "detected secret",
-            "NFKD",
-            "3,148",
-            "use_headless=False",
-            "file://",
-            "32 MiB",
+            "original values", "SourceRedactionAuthorityV2", "generationless",
+            "public-v6", "analysis-v9", "passive-privileged.v9", "I-JSON",
+            "9,007,199,254,740,991", "structural header/query/body",
+            "3,148", "use_headless=False", "file://", "32 MiB",
         ):
             assert marker.casefold() in folded, (path, marker)
         assert "sha-256" in folded and "raw" in folded, path
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
     custom_rules = _read("docs/CUSTOM_RULES.md")
-    assert "SourceRedactionAuthorityV2" in custom_rules
-    assert "ambiguous" in custom_rules and "custom" in custom_rules
+    assert "original" in custom_rules and "extract.fields.<name>.mask" in custom_rules
     governance = _squash(_read("docs/HELDOUT_GOVERNANCE.md"))
     for marker in (
         "3,148",
@@ -1011,10 +991,10 @@ def test_current_source_docs_pin_remediation_authority_and_operational_scope() -
         "## 2026-07-29 Step 45 publication supersession",
     )
     for marker in (
-        "public-v4",
-        "schema_version: 4",
-        "mcp-ai-analysis-7",
-        "passive-privileged.v7",
+        "public-v5",
+        "schema_version: 5",
+        "mcp-ai-analysis-8",
+        "passive-privileged.v8",
         "client_route",
         "execution_state=not_assessed",
         "static-transform-atob",
@@ -1040,7 +1020,7 @@ def test_current_source_docs_pin_remediation_authority_and_operational_scope() -
     assert "MUST never be returned in source slices" in requirements
 
 
-def test_current_plan_supersessions_pin_v4_v7_detection_and_external_boundaries() -> None:
+def test_historical_current_plan_supersessions_pin_v4_v7_detection_and_external_boundaries() -> None:
     marker = "## 2026-07-29 Step 45 publication supersession"
     mcp_paths = (
         "next_plan/mcp_ai_burp_chaining/README.md",
@@ -1055,10 +1035,10 @@ def test_current_plan_supersessions_pin_v4_v7_detection_and_external_boundaries(
         assert document.count(marker) == 1, path
         current = _squash(_from_marker(document, marker)).casefold()
         for token in (
-            "public-v4",
-            "schema_version: 4",
-            "mcp-ai-analysis-7",
-            "passive-privileged.v7",
+            "public-v5",
+            "schema_version: 5",
+            "mcp-ai-analysis-8",
+            "passive-privileged.v8",
             "client_route",
             "route_path",
             "chunk_route",
@@ -1102,7 +1082,7 @@ def test_current_plan_supersessions_pin_v4_v7_detection_and_external_boundaries(
         assert token in final, token
 
 
-def test_dashboard_plan_current_addenda_pin_persistence_and_file_contract() -> None:
+def test_historical_dashboard_plan_current_addenda_pin_persistence_and_file_contract() -> None:
     marker = "## 2026-07-29 Step 45 publication supersession"
     documents = (
         "next_plan/report_dashboard/README.md",
@@ -1119,10 +1099,10 @@ def test_dashboard_plan_current_addenda_pin_persistence_and_file_contract() -> N
         assert document.count(marker) == 1, path
         folded = _squash(_from_marker(document, marker)).casefold()
         for token in (
-            "public-v4",
-            "schema_version: 4",
-            "mcp-ai-analysis-7",
-            "passive-privileged.v7",
+            "public-v5",
+            "schema_version: 5",
+            "mcp-ai-analysis-8",
+            "passive-privileged.v8",
             "client_route",
             "route_path",
             "chunk_route",
@@ -1145,7 +1125,7 @@ def test_dashboard_plan_current_addenda_pin_persistence_and_file_contract() -> N
         assert "substring" in folded and "fallback" in folded, path
 
 
-def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -> None:
+def test_current_product_docs_pin_public_v6_pagination_cache_and_smoke_scope() -> None:
     documents = {
         "docs/CONFIG_REFERENCE.md": "- The public surface contains `list_jobs`",
         "docs/IMPLEMENTATION_CHECKLIST.md": "## MCP Public Projection",
@@ -1154,12 +1134,12 @@ def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -
         current = _from_marker(_read(path), marker)
         folded = _squash(current).casefold()
         for token in (
-            "public-v4",
-            "schema_version: 4",
+            "public-v6",
+            "schema_version: 6",
             'kind: "jobs"',
             'kind: "report"',
             "strict nominal integer",
-            "pre-v4",
+            "pre-v6",
             "tags_total",
             "tags_truncated",
             "runtime",
@@ -1175,7 +1155,6 @@ def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -
             "cursor-free",
             "plaintext raw",
             "generation token",
-            "secret-pattern",
             "process rss",
             "pydantic",
             "cache + candidate",
@@ -1185,11 +1164,6 @@ def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -
             "get_analysis_manifest",
             "get_collaboration_manifest",
             "source-level",
-            "4,096",
-            "16 kib",
-            "deduplicated",
-            "min(max_items, 4,096)",
-            "min(max_bytes, 16 kib)",
             "logical",
             "heap",
             "rss",
@@ -1212,7 +1186,7 @@ def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -
             "latest report",
         ):
             assert token in folded, (path, token)
-        assert "normalized selected mask" in folded.replace("-", " "), path
+        assert "original values" in folded and "extracted_value" in folded, path
         assert "combined" in folded and "job+report" in folded, path
         assert "full authorized" in folded.replace("-", " "), path
         assert "thrash" in folded or "working set" in folded, path
@@ -1226,7 +1200,7 @@ def test_current_product_docs_pin_public_v4_pagination_cache_and_smoke_scope() -
 
     checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
     assert (
-        "- [ ] Before release, a freshly built public-v4 wheel must repeat the "
+        "- [ ] Before release, a freshly built public-v6 wheel must repeat the "
         "Windows/Linux real-stdio checks;"
     ) in checklist
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
@@ -1796,7 +1770,7 @@ def test_detection_governance_docs_match_committed_artifacts() -> None:
 
     english_readme_summary = (
         f"Public corpus: {public_cases} cases / {public_labels} labels; visible frozen "
-        f"governance: {frozen_cases} cases / {frozen_labels} labels; both pass all "
+        f"governance: {frozen_cases} cases / {frozen_labels} labels; recorded baselines pass all "
         f"{gate_count} release gates with no labeled FP/FN"
     )
     assert english_readme_summary in _read("README.en.md")
@@ -1805,7 +1779,7 @@ def test_detection_governance_docs_match_committed_artifacts() -> None:
     korean_readme = _read("README.ko.md")
     assert (
         f"public corpus {public_cases} case / {public_labels} label, visible frozen "
-        f"governance {frozen_cases} case / {frozen_labels} label이 모두 {gate_count}개 "
+        f"governance {frozen_cases} case / {frozen_labels} label의 기록된 baseline이 모두 {gate_count}개 "
         "release gate를 통과했고"
     ) in korean_readme
     assert "committed denominator 안의 labeled FP/FN은 0" in korean_readme

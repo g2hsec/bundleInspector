@@ -46,6 +46,56 @@ def _secret_values(source: str) -> set[str]:
     return {finding.extracted_value for finding in _secret_findings(source)}
 
 
+@pytest.mark.parametrize("expression", [
+    'new CustomEvent(VALUE)',
+    'new Event(VALUE)',
+    'window.addEventListener(VALUE, listener)',
+    'document.removeEventListener(VALUE, listener)',
+    'document.getElementById(VALUE)',
+    'document.querySelector(VALUE)',
+    'document.querySelectorAll(VALUE)',
+    'Symbol.for(VALUE)',
+])
+def test_public_browser_name_suppresses_only_its_own_entropy_occurrence(expression):
+    literal = json.dumps(_OPAQUE_TOKEN)
+    source = expression.replace("VALUE", literal) + f";\nconst credential = {literal};"
+    hits = [f for f in _secret_findings(source) if f.extracted_value == _OPAQUE_TOKEN]
+    assert hits and {hit.line for hit in hits} == {2}
+
+
+@pytest.mark.parametrize("template", [
+    'function run(CustomEvent) { return new CustomEvent(VALUE); }',
+    'function run(document) { return document.querySelector(VALUE); }',
+    'const Symbol = registry; Symbol.for(VALUE);',
+    'document.querySelector = custom; document.querySelector(VALUE);',
+    'other.addEventListener(VALUE, listener);',
+    'window.addEventListener("ready", VALUE);',
+    'Symbol[method](VALUE);',
+    'try {} catch (document) { document.querySelector(VALUE); }',
+    '(function Symbol() { Symbol.for(VALUE); })();',
+    'let alias=document; alias.querySelector=custom; document.querySelector(VALUE);',
+    'EventTarget.prototype.addEventListener=custom; window.addEventListener(VALUE, listener);',
+    'Symbol=custom; window.Symbol.for(VALUE);',
+    'Object.defineProperty(Document.prototype, "querySelector", {value:custom}); document.querySelector(VALUE);',
+    'function use(){document.querySelector(VALUE)} document.querySelector=custom; use();',
+])
+def test_unproven_browser_roles_keep_entropy(template):
+    assert _OPAQUE_TOKEN in _potential_values(template.replace("VALUE", json.dumps(_OPAQUE_TOKEN)))
+
+
+def test_public_browser_name_preserves_provider_format():
+    source = f'window.addEventListener("{FAKE_AWS_ACCESS_KEY}", listener);'
+    assert any(f.value_type == "aws_access_key" for f in _secret_findings(source))
+
+
+def test_named_element_selector_and_event_detail_have_independent_roles():
+    selector = 'meta[name="application-event-category"]'
+    source = f'document.querySelectorAll({json.dumps(selector)});\nnew Event("ready", {{detail:{json.dumps(_OPAQUE_TOKEN)}}});'
+    findings, context = _scan(source)
+    assert context.metadata["secret_suppression_counts"]["safe_browser_api_name"] == 1
+    assert {f.extracted_value for f in findings if f.value_type == "potential_secret"} == {_OPAQUE_TOKEN}
+
+
 @pytest.mark.parametrize(
     ("case_id", "source", "public_values"),
     [

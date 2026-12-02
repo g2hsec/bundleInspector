@@ -298,7 +298,8 @@ def test_production_seam_has_no_second_parser_ir_or_alias_engine_or_report_consu
             consumers.append(path.relative_to(package_root).as_posix())
     # The rules seam is the sole authority producer. The asset worker and orchestrator may carry
     # its ephemeral raw-free result; report finalization, storage, detectors, reporters, and
-    # projectors must remain absent.
+    # projectors must remain absent. FIX-R4T2 (R4-04): `core/virtual_source_work.py` is the asset
+    # worker's per-original-source item; it carries that result to its script's item, unchanged.
     assert sorted(consumers) == [
         "core/asset_analysis.py",
         "core/asset_analyzer.py",
@@ -310,6 +311,7 @@ def test_production_seam_has_no_second_parser_ir_or_alias_engine_or_report_consu
         "core/secret_proof_shadow.py",
         "core/secret_shadow_dual_write.py",
         "core/secret_suppression_canary.py",
+        "core/virtual_source_work.py",
         "rules/base.py",
         "rules/semantic_evidence.py",
     ]

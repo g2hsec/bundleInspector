@@ -15,13 +15,27 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.rules.engine import RuleEngine
+from bundleInspector.rules.eval_projection import _registered_eval_snapshot
 from bundleInspector.storage.models import Category, Finding
+from tests.fixtures.wpa_lane_support import authenticated
 
 _HTTP_ENDPOINT = "/api/admin-export"
 _WEBSOCKET_ENDPOINT = "wss://api.example.test/socket"
 _AWS_KEY = "AKIAABCDEFGHIJKLMNOP"
 _AWS_ENDPOINT = f"/api/export?access_token={_AWS_KEY}"
 _GENERIC_TOKEN = "QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ"
+
+# The full engine publishes these counters even when no safe-role suppression occurs.
+# Public static candidate collection alone does not run SecretDetector.
+_EXPECTED_ENGINE_METADATA = {
+    "secret_suppression_counts": {
+        "safe_http_target_path": 0,
+        "safe_query_parameter_name": 0,
+        "safe_enum_or_status_value": 0,
+        "safe_crypto_alphabet": 0,
+        "safe_babel_field_name": 0,
+    },
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,7 +211,7 @@ _PAYLOADS = (
         _AWS_ENDPOINT,
         "fetch",
         "api_endpoint",
-        "/api/export?access_token=***redacted***",
+        _AWS_ENDPOINT,
         provider_type="aws_access_key",
     ),
 )
@@ -250,7 +264,7 @@ def _analyze(source: str, *, reverse_rule_order: bool = False) -> tuple[list[Fin
     engine.register_defaults()
     if reverse_rule_order:
         engine.rules.reverse()
-    return engine.analyze(ir, context), context.metadata
+    return authenticated(engine.analyze(ir, context), context.source_content), context.metadata
 
 
 def _atob_candidates(source: str):
@@ -265,6 +279,39 @@ def _atob_candidates(source: str):
         source_content=source,
     )
     return public_static_analysis(ir, context).atob_candidates, context.metadata
+
+
+_EVAL_SCOPE_EVENTS = [{
+    "component": "public_config_detector", "rule_id": "public-config-detector",
+    "phase": "static_eval_scope", "reason": "static_atob_origin_ambiguous",
+    "partial_results": True, "limit": 256,
+}]
+
+
+def _http_events(*reasons, limit=0):
+    return [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason,
+        "partial_results": True, "limit": limit,
+        "coverage_preserved": True,
+    } for reason in reasons]
+
+
+def _engine_metadata(events):
+    return {**_EXPECTED_ENGINE_METADATA, "analysis_incomplete": events} if events else _EXPECTED_ENGINE_METADATA
+
+
+def _eval_projections(source):
+    parsed = parse_js(source)
+    assert parsed.success and not parsed.partial and parsed.ast is not None
+    ir = build_ir(parsed.ast, "atob-origin.js", "atob-origin-hash")
+    context = AnalysisContext(ir.file_url, ir.file_hash, source)
+    analysis = public_static_analysis(ir, context)
+    # Eval regions have distinct coordinates and private execution/consumption
+    # receipts. They must never become ordinary public AST-origin candidates.
+    assert analysis.atob_candidates == ()
+    snapshot = _registered_eval_snapshot(analysis, ir, context)
+    return snapshot.projections if snapshot is not None else (), context.metadata
 
 
 def _findings(findings: list[Finding], value_type: str) -> list[Finding]:
@@ -347,7 +394,9 @@ def test_shared_atob_origin_has_exact_endpoint_and_secret_semantics(
     )
 
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _engine_metadata(
+        _http_events("ambient_property_read_unresolved") if form.name == "unknown_optional_helper" else [],
+    )
     targets = _findings(findings, payload.target_type)
     secrets = _secret_findings(findings)
 
@@ -390,18 +439,18 @@ def test_shared_atob_origin_has_exact_endpoint_and_secret_semantics(
             "fetch",
             f"/api/export?access_token={_GENERIC_TOKEN}",
             "api_endpoint",
-            "/api/export?access_token=***redacted***",
+            f"/api/export?access_token={_GENERIC_TOKEN}",
         ),
         (
             "new WebSocket",
             f"wss://api.example.test/socket?access_token={_GENERIC_TOKEN}",
             "websocket_url",
-            "wss://api.example.test/socket?access_token=***redacted***",
+            f"wss://api.example.test/socket?access_token={_GENERIC_TOKEN}",
         ),
     ],
     ids=["http", "websocket"],
 )
-def test_credential_slot_is_protected_and_rule_order_invariant(
+def test_credential_slot_preserves_original_and_rule_order_invariance(
     form: _AtobForm,
     sink: str,
     decoded: str,
@@ -414,7 +463,7 @@ def test_credential_slot_is_protected_and_rule_order_invariant(
     reverse, reverse_metadata = _analyze(source, reverse_rule_order=True)
 
     assert _canonical_snapshot(forward) == _canonical_snapshot(reverse)
-    assert forward_metadata == reverse_metadata == {}
+    assert forward_metadata == reverse_metadata == _EXPECTED_ENGINE_METADATA
     assert [finding.extracted_value for finding in _findings(forward, target_type)] == [
         expected_target
     ]
@@ -439,8 +488,8 @@ def test_credential_slot_is_protected_and_rule_order_invariant(
         allow_nan=False,
         sort_keys=True,
     )
-    assert decoded not in serialized
-    assert _GENERIC_TOKEN not in serialized
+    assert decoded in serialized
+    assert _GENERIC_TOKEN in serialized
 
 
 def test_uninvoked_helper_body_creates_no_atob_origin() -> None:
@@ -457,7 +506,7 @@ def test_uninvoked_helper_body_creates_no_atob_origin() -> None:
     assert candidates == ()
     assert candidate_metadata == {}
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _EXPECTED_ENGINE_METADATA
     assert decoded not in [
         finding.extracted_value for finding in _findings(findings, "api_endpoint")
     ]
@@ -491,7 +540,7 @@ def test_one_helper_range_retains_two_distinct_invocation_origins() -> None:
     assert len({candidate.expression_range for candidate in candidates}) == 1
     assert candidate_metadata == {}
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _EXPECTED_ENGINE_METADATA
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == [
         _HTTP_ENDPOINT
     ]
@@ -516,26 +565,41 @@ def test_helper_results_do_not_cross_contaminate_sink_or_taint_consumers() -> No
         reverse_rule_order=True,
     )
 
-    assert [candidate.decoded_value for candidate in candidates] == [
-        "innerHTML",
-        "outerHTML",
+    # The host body getter runs before each computed decoder lookup and can
+    # replace global atob; neither decoded property is an authenticated sink.
+    assert candidates == ()
+    assert [event["reason"] for event in candidate_metadata["analysis_incomplete"]] == [
+        "static_atob_effect_authority_unresolved",
     ]
+    assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
+    assert metadata == reversed_metadata
+    assert metadata["secret_suppression_counts"] == _EXPECTED_ENGINE_METADATA["secret_suppression_counts"]
+    assert [event["reason"] for event in metadata["analysis_incomplete"]] == [
+        "static_atob_effect_authority_unresolved", "ambient_property_read_unresolved",
+        "escaped_callback_graph_unresolved", "member_update_semantics_unresolved",
+    ]
+    assert findings == []
+
+
+def test_local_body_and_immutable_decoder_keep_distinct_helper_results() -> None:
+    inner_encoded = base64.b64encode(b"innerHTML").decode("ascii")
+    outer_encoded = base64.b64encode(b"outerHTML").decode("ascii")
+    source = (
+        "const document={body:{}};const native=atob;"
+        "function decode(value){return native(value)}"
+        f'document.body[decode("{inner_encoded}")]=location.hash;'
+        f'document.body[decode("{outer_encoded}")]=location.search;'
+    )
+    candidates, candidate_metadata = _atob_candidates(source)
+    assert [candidate.decoded_value for candidate in candidates] == ["innerHTML", "outerHTML"]
     assert len({candidate.expression_range for candidate in candidates}) == 1
     assert all(len(candidate.result_expression_ranges) == 1 for candidate in candidates)
     assert len({candidate.result_expression_ranges[0] for candidate in candidates}) == 2
     assert candidate_metadata == {}
+    findings, metadata = _analyze(source)
+    reversed_findings, reversed_metadata = _analyze(source, reverse_rule_order=True)
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
-    assert sorted(finding.extracted_value for finding in _findings(findings, "dom_html_sink")) == [
-        "innerHTML=",
-        "outerHTML=",
-    ]
-    taint_flows = _findings(findings, "taint_flow")
-    assert len(taint_flows) == 2
-    assert sorted(finding.metadata.get("sink") for finding in taint_flows) == [
-        "innerhtml=",
-        "outerhtml=",
-    ]
+    assert metadata == reversed_metadata == _engine_metadata(_http_events("ambient_property_read_unresolved"))
     assert _secret_findings(findings) == []
 
 
@@ -567,9 +631,9 @@ def test_composed_credential_origin_retains_ordered_multispan_authority(
     )
 
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _EXPECTED_ENGINE_METADATA
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == [
-        "/api/export?access_token=***redacted***"
+        f"/api/export?access_token={_GENERIC_TOKEN}"
     ]
     secrets = _secret_findings(findings)
     assert len(secrets) == 1
@@ -603,7 +667,7 @@ def test_static_eval_body_uses_outer_string_provenance(
 ) -> None:
     encoded = base64.b64encode(_HTTP_ENDPOINT.encode("ascii")).decode("ascii")
     source = source_template.replace("{E}", encoded)
-    candidates, candidate_metadata = _atob_candidates(source)
+    candidates, candidate_metadata = _eval_projections(source)
     findings, metadata = _analyze(source)
     reversed_findings, reversed_metadata = _analyze(
         source,
@@ -613,9 +677,9 @@ def test_static_eval_body_uses_outer_string_provenance(
     assert [candidate.decoded_value for candidate in candidates] == [_HTTP_ENDPOINT]
     assert all(candidate.source_file_hash == "atob-origin-hash" for candidate in candidates)
     assert all(candidate.decoded_source_spans for candidate in candidates)
-    assert candidate_metadata == {}
+    assert candidate_metadata == {"analysis_incomplete": _EVAL_SCOPE_EVENTS}
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _engine_metadata(_EVAL_SCOPE_EVENTS)
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == [
         _HTTP_ENDPOINT
     ]
@@ -626,7 +690,7 @@ def test_static_eval_decode_without_typed_consumer_never_synthesizes_endpoint() 
     encoded = base64.b64encode(_HTTP_ENDPOINT.encode("ascii")).decode("ascii")
     eval_source = f'const decoded=atob("{encoded}")'
     source = f"eval({json.dumps(eval_source)});"
-    candidates, candidate_metadata = _atob_candidates(source)
+    candidates, candidate_metadata = _eval_projections(source)
     findings, metadata = _analyze(source)
     reversed_findings, reversed_metadata = _analyze(
         source,
@@ -634,9 +698,9 @@ def test_static_eval_decode_without_typed_consumer_never_synthesizes_endpoint() 
     )
 
     assert [candidate.decoded_value for candidate in candidates] == [_HTTP_ENDPOINT]
-    assert candidate_metadata == {}
+    assert candidate_metadata == {"analysis_incomplete": _EVAL_SCOPE_EVENTS}
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _engine_metadata(_EVAL_SCOPE_EVENTS)
     assert _findings(findings, "api_endpoint") == []
     assert _secret_findings(findings) == []
 
@@ -645,7 +709,7 @@ def test_static_eval_completion_value_has_exact_outer_consumer_range() -> None:
     encoded = base64.b64encode(_HTTP_ENDPOINT.encode("ascii")).decode("ascii")
     eval_source = f'atob("{encoded}")'
     source = f"fetch(eval({json.dumps(eval_source)}));"
-    candidates, candidate_metadata = _atob_candidates(source)
+    candidates, candidate_metadata = _eval_projections(source)
     findings, metadata = _analyze(source)
     reversed_findings, reversed_metadata = _analyze(
         source,
@@ -653,10 +717,10 @@ def test_static_eval_completion_value_has_exact_outer_consumer_range() -> None:
     )
 
     assert [candidate.decoded_value for candidate in candidates] == [_HTTP_ENDPOINT]
-    assert all(len(candidate.result_expression_ranges) == 1 for candidate in candidates)
-    assert candidate_metadata == {}
+    assert all(len(candidate.result_nodes) == 1 and candidate.completion_node is not None for candidate in candidates)
+    assert candidate_metadata == {"analysis_incomplete": _EVAL_SCOPE_EVENTS}
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _engine_metadata(_EVAL_SCOPE_EVENTS)
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == [
         _HTTP_ENDPOINT
     ]
@@ -672,7 +736,7 @@ def test_static_eval_inside_uninvoked_helper_is_not_executed() -> None:
     assert candidates == ()
     assert candidate_metadata == {}
     assert _findings(findings, "api_endpoint") == []
-    assert metadata == {}
+    assert metadata == _engine_metadata(_http_events('eval_effect_ambiguous', limit=1024))
 
 
 @pytest.mark.parametrize(
@@ -718,7 +782,7 @@ def test_static_eval_body_preserves_lexical_and_execution_order(
 ) -> None:
     encoded = base64.b64encode(_HTTP_ENDPOINT.encode("ascii")).decode("ascii")
     source = source_template.replace("{E}", encoded)
-    candidates, candidate_metadata = _atob_candidates(source)
+    candidates, candidate_metadata = _eval_projections(source)
     findings, metadata = _analyze(source)
     reversed_findings, reversed_metadata = _analyze(
         source,
@@ -728,9 +792,12 @@ def test_static_eval_body_preserves_lexical_and_execution_order(
     expected = [_HTTP_ENDPOINT] if expect_endpoint else []
     assert [candidate.decoded_value for candidate in candidates] == expected
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == expected
-    assert candidate_metadata == {}
+    assert candidate_metadata == {"analysis_incomplete": _EVAL_SCOPE_EVENTS}
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _engine_metadata(
+        _EVAL_SCOPE_EVENTS + (_http_events("exposed_callable_capture_unresolved")
+        if "function run()" in source and ";eval(" in source else []),
+    )
 
 
 def test_helper_invocation_snapshot_changes_only_after_intrinsic_mutation() -> None:
@@ -754,7 +821,7 @@ def test_helper_invocation_snapshot_changes_only_after_intrinsic_mutation() -> N
     assert [candidate.decoded_value for candidate in candidates] == [first]
     assert candidate_metadata == {}
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _EXPECTED_ENGINE_METADATA
     endpoints = [finding.extracted_value for finding in _findings(findings, "api_endpoint")]
     assert endpoints.count(first) == 1
     assert second not in endpoints
@@ -785,7 +852,8 @@ def test_constructor_primitive_atob_return_is_not_the_new_expression_value() -> 
     assert _HTTP_ENDPOINT not in [
         finding.extracted_value for finding in _findings(findings, "api_endpoint")
     ]
-    assert candidate_metadata == metadata == {}
+    assert candidate_metadata == {}
+    assert metadata == _engine_metadata(_http_events('implicit_coercion_unresolved', limit=0))
 
 
 def test_constructor_body_typed_consumer_still_uses_atob_origin() -> None:
@@ -801,7 +869,8 @@ def test_constructor_body_typed_consumer_still_uses_atob_origin() -> None:
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == [
         _HTTP_ENDPOINT
     ]
-    assert candidate_metadata == metadata == {}
+    assert candidate_metadata == {}
+    assert metadata == _EXPECTED_ENGINE_METADATA
 
 
 def test_constructor_explicit_object_return_preserves_nested_atob_value() -> None:
@@ -817,7 +886,8 @@ def test_constructor_explicit_object_return_preserves_nested_atob_value() -> Non
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == [
         _HTTP_ENDPOINT
     ]
-    assert candidate_metadata == metadata == {}
+    assert candidate_metadata == {}
+    assert metadata == _EXPECTED_ENGINE_METADATA
 
 
 def test_helper_result_projection_preserves_inner_typed_side_effects() -> None:
@@ -831,7 +901,7 @@ def test_helper_result_projection_preserves_inner_typed_side_effects() -> None:
     assert sorted(
         finding.extracted_value for finding in _findings(findings, "api_endpoint")
     ) == ["/api/admin-export", "/api/inner-effect"]
-    assert metadata == {}
+    assert metadata == _EXPECTED_ENGINE_METADATA
 
 
 @pytest.mark.parametrize("form", _ORDINARY_FORMS, ids=lambda form: form.name)
@@ -850,6 +920,20 @@ def test_ordinary_encoded_query_slots_remain_non_secret(
     )
 
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == {}
+    assert metadata == reversed_metadata == _EXPECTED_ENGINE_METADATA
     assert [finding.extracted_value for finding in _findings(findings, "api_endpoint")] == [decoded]
     assert _secret_findings(findings) == []
+
+
+
+def test_original_encoded_credential_snippet_keeps_standard_line_limit() -> None:
+    decoded = f"/api/export?access_token={_GENERIC_TOKEN}"
+    encoded = base64.b64encode(decoded.encode("ascii")).decode("ascii")
+    call = f'fetch(atob("{encoded}"));'
+    source = call + " // " + "padding" * 200
+    findings, _metadata = _analyze(source)
+    endpoint = next(finding for finding in findings if finding.value_type == "api_endpoint")
+    assert endpoint.extracted_value == decoded
+    assert endpoint.evidence.snippet.startswith(call)
+    assert endpoint.evidence.snippet == source[:500] + "..."
+    assert len(endpoint.evidence.snippet) == 503

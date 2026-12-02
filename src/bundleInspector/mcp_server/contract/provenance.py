@@ -226,7 +226,7 @@ class ProvenanceRecord(ContractModel):
 class ProvenanceView(ContractModel):
     """A bounded, deterministically ordered page of provenance records (doc 09 sec. 9.2)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     evidence_ref: EvidenceRef
     subject_refs: tuple[_ProvenanceSubjectRef, ...] = Field(

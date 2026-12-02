@@ -6,7 +6,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, TypeAlias
+
+from bundleInspector.core.analysis_deadline import deadline_checkpoint
 
 _FUNCTION_PREFIX_BY_TYPE = {
     "FunctionDeclaration": "function",
@@ -20,6 +22,12 @@ _EXPORT_SCOPE_ERROR_PREFIX = "export scope analysis incomplete"
 
 class _AstTraversalLimit(RuntimeError):
     """Raised internally when a bounded export-scope AST walk exhausts its node budget."""
+
+
+# The walks read the work deadline's finish instant (core.analysis_deadline) once per this many
+# visited nodes; past it they raise AnalysisDeadlineReached, which the annotation boundary turns
+# into the existing enrichment-failed outcome (findings kept). Without a deadline it is a no-op.
+_DEADLINE_SAMPLE_MASK = 4095
 
 
 def _mark_ir_partial(ir: Any, reason: str) -> None:
@@ -74,6 +82,8 @@ def _iter_ast_nodes(
         visited += 1
         if visited > effective_max:
             raise _AstTraversalLimit(f"ast node cap={effective_max}")
+        if not visited & _DEADLINE_SAMPLE_MASK:
+            deadline_checkpoint()
         yield node
         stack.append((node, True))
         stack.extend((child, False) for child in reversed(_child_nodes(node)))
@@ -310,6 +320,8 @@ def _iter_ast_nodes_with_commonjs_scope(
         visited += 1
         if visited > max_nodes:
             raise _AstTraversalLimit(f"ast node cap={max_nodes}")
+        if not visited & _DEADLINE_SAMPLE_MASK:
+            deadline_checkpoint()
 
         node_type = node.get("type", "")
         opens_scope = node_type in _COMMONJS_SCOPE_NODES or node_type in _FUNCTION_PREFIX_BY_TYPE
@@ -354,16 +366,130 @@ def _iter_ast_nodes_with_commonjs_scope(
         )
 
 
-def build_export_scope_map(ir: Any) -> dict[str, list[str]]:
+_CommonJSScopeNode: TypeAlias = tuple[dict[str, Any], str, tuple[int, ...], frozenset[str]]
+_ScopeMaps: TypeAlias = tuple[
+    dict[str, str],
+    dict[str, dict[str, set[str]]],
+    dict[str, dict[str, set[str]]],
+]
+
+
+class _RecordedFailure:
+    """A walk cap or recursion limit met while computing a shared value; raised again per use."""
+
+    __slots__ = ("args", "error_type")
+
+    def __init__(self, error: _AstTraversalLimit | RecursionError) -> None:
+        self.error_type = type(error)
+        self.args = error.args
+
+    def raise_again(self) -> None:
+        raise self.error_type(*self.args)
+
+
+class ExportScopeIndex:
+    """AST facts that the export-scope builders of one IR share (FIX-T D9-P1).
+
+    Without an index every builder recomputes the named-scope map and the two member-scope maps
+    (three full AST walks each) and walks the AST again with CommonJS scope tracking. With one
+    index per IR these are computed at most once per node cap and replayed to every builder. A
+    builder receives exactly what it would have computed itself: the same values, the same walk
+    sequence, and a walk cap (`_AstTraversalLimit`) or recursion limit raised again at the same
+    point, so each builder still keeps its partial results and marks the IR partial as before.
+    The shared maps are read, never mutated, by the builders.
+    """
+
+    __slots__ = ("_ir", "_maps", "_raw_ast", "_walks")
+
+    def __init__(self, ir: Any) -> None:
+        self._ir = ir
+        self._raw_ast: Any = getattr(ir, "raw_ast", None)
+        self._maps: dict[int, _ScopeMaps | _RecordedFailure] = {}
+        self._walks: dict[int, tuple[list[_CommonJSScopeNode], _RecordedFailure | None]] = {}
+
+    def serves(self, ir: Any, raw_ast: Any) -> bool:
+        return ir is self._ir and raw_ast is self._raw_ast and isinstance(raw_ast, dict)
+
+    def scope_maps(self, max_nodes: int | None) -> _ScopeMaps:
+        cap = _MAX_EXPORT_AST_NODES if max_nodes is None else max_nodes
+        outcome = self._maps.get(cap)
+        if outcome is None:
+            try:
+                outcome = _compute_scope_maps(self._ir, self._raw_ast, cap)
+            except (_AstTraversalLimit, RecursionError) as error:
+                outcome = _RecordedFailure(error)
+            self._maps[cap] = outcome
+        if isinstance(outcome, _RecordedFailure):
+            outcome.raise_again()
+            raise AssertionError("unreachable")
+        return outcome
+
+    def commonjs_walk(self, max_nodes: int) -> Iterator[_CommonJSScopeNode]:
+        record = self._walks.get(max_nodes)
+        if record is None:
+            visited: list[_CommonJSScopeNode] = []
+            failure: _RecordedFailure | None = None
+            try:
+                visited.extend(_iter_ast_nodes_with_commonjs_scope(self._raw_ast, max_nodes=max_nodes))
+            except (_AstTraversalLimit, RecursionError) as error:
+                failure = _RecordedFailure(error)
+            record = (visited, failure)
+            self._walks[max_nodes] = record
+        return _replay_walk(record)
+
+
+def _replay_walk(
+    record: tuple[list[_CommonJSScopeNode], _RecordedFailure | None],
+) -> Iterator[_CommonJSScopeNode]:
+    visited, failure = record
+    yield from visited
+    if failure is not None:
+        failure.raise_again()
+
+
+def _compute_scope_maps(ir: Any, raw_ast: dict[str, Any], max_nodes: int | None) -> _ScopeMaps:
+    name_scopes = _build_named_scope_map(ir, raw_ast, max_nodes=max_nodes)
+    object_member_scopes = _collect_variable_object_member_scopes(
+        raw_ast,
+        name_scopes,
+        max_nodes=max_nodes,
+    )
+    class_member_scopes = _collect_class_member_scopes(raw_ast, max_nodes=max_nodes)
+    return name_scopes, object_member_scopes, class_member_scopes
+
+
+def _scope_maps(
+    ir: Any,
+    raw_ast: dict[str, Any],
+    index: ExportScopeIndex | None,
+    *,
+    max_nodes: int | None = None,
+) -> _ScopeMaps:
+    if index is not None and index.serves(ir, raw_ast):
+        return index.scope_maps(max_nodes)
+    return _compute_scope_maps(ir, raw_ast, max_nodes)
+
+
+def _commonjs_walk(
+    raw_ast: dict[str, Any],
+    index: ExportScopeIndex | None,
+    *,
+    max_nodes: int,
+    ir: Any,
+) -> Iterator[_CommonJSScopeNode]:
+    if index is not None and index.serves(ir, raw_ast):
+        return index.commonjs_walk(max_nodes)
+    return _iter_ast_nodes_with_commonjs_scope(raw_ast, max_nodes=max_nodes)
+
+
+def build_export_scope_map(ir: Any, *, index: ExportScopeIndex | None = None) -> dict[str, list[str]]:
     """Build a practical export symbol -> entry scope map from IR metadata."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
         return {}
 
     try:
-        name_scopes = _build_named_scope_map(ir, raw_ast)
-        object_member_scopes = _collect_variable_object_member_scopes(raw_ast, name_scopes)
-        class_member_scopes = _collect_class_member_scopes(raw_ast)
+        name_scopes, object_member_scopes, class_member_scopes = _scope_maps(ir, raw_ast, index)
     except _AstTraversalLimit as exc:
         _mark_ir_partial(ir, str(exc))
         return {}
@@ -445,16 +571,14 @@ def build_export_scope_map(ir: Any) -> dict[str, list[str]]:
     }
 
 
-def build_default_object_export_members(ir: Any) -> list[str]:
+def build_default_object_export_members(ir: Any, *, index: ExportScopeIndex | None = None) -> list[str]:
     """Build a practical list of callable members exposed through an ESM default object export."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
         return []
 
     try:
-        name_scopes = _build_named_scope_map(ir, raw_ast)
-        object_member_scopes = _collect_variable_object_member_scopes(raw_ast, name_scopes)
-        class_member_scopes = _collect_class_member_scopes(raw_ast)
+        name_scopes, object_member_scopes, class_member_scopes = _scope_maps(ir, raw_ast, index)
     except _AstTraversalLimit as exc:
         _mark_ir_partial(ir, str(exc))
         return []
@@ -480,16 +604,14 @@ def build_default_object_export_members(ir: Any) -> list[str]:
     return sorted(members)
 
 
-def build_named_object_export_members(ir: Any) -> dict[str, list[str]]:
+def build_named_object_export_members(ir: Any, *, index: ExportScopeIndex | None = None) -> dict[str, list[str]]:
     """Build practical callable-member metadata for named object exports."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
         return {}
 
     try:
-        name_scopes = _build_named_scope_map(ir, raw_ast)
-        object_member_scopes = _collect_variable_object_member_scopes(raw_ast, name_scopes)
-        class_member_scopes = _collect_class_member_scopes(raw_ast)
+        name_scopes, object_member_scopes, class_member_scopes = _scope_maps(ir, raw_ast, index)
     except _AstTraversalLimit as exc:
         _mark_ir_partial(ir, str(exc))
         return {}
@@ -608,7 +730,7 @@ def build_re_export_bindings(ir: Any) -> list[dict[str, object]]:
     return bindings
 
 
-def build_commonjs_re_export_bindings(ir: Any) -> list[dict[str, object]]:
+def build_commonjs_re_export_bindings(ir: Any, *, index: ExportScopeIndex | None = None) -> list[dict[str, object]]:
     """Build practical CommonJS barrel re-export bindings from raw AST metadata."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
@@ -631,10 +753,14 @@ def build_commonjs_re_export_bindings(ir: Any) -> list[dict[str, object]]:
         require_aliases = _build_scoped_commonjs_require_alias_map(
             raw_ast,
             max_nodes=_MAX_EXPORT_AST_NODES,
+            index=index,
+            ir=ir,
         )
-        for node, _, scope_path, shadows in _iter_ast_nodes_with_commonjs_scope(
+        for node, _, scope_path, shadows in _commonjs_walk(
             raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
+            ir=ir,
         ):
             if node.get("type") != "AssignmentExpression" or node.get("operator") != "=":
                 continue
@@ -713,7 +839,7 @@ def build_commonjs_re_export_bindings(ir: Any) -> list[dict[str, object]]:
     return bindings
 
 
-def build_commonjs_require_bindings(ir: Any) -> list[dict[str, object]]:
+def build_commonjs_require_bindings(ir: Any, *, index: ExportScopeIndex | None = None) -> list[dict[str, object]]:
     """Build practical `require()` import bindings from raw AST metadata."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
@@ -723,9 +849,11 @@ def build_commonjs_require_bindings(ir: Any) -> list[dict[str, object]]:
     seen_bindings: set[tuple[str, str, str, str]] = set()
 
     try:
-        for node, scope, _, shadows in _iter_ast_nodes_with_commonjs_scope(
+        for node, scope, _, shadows in _commonjs_walk(
             raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
+            ir=ir,
         ):
             node_type = node.get("type", "")
             if node_type == "VariableDeclarator":
@@ -761,25 +889,17 @@ def build_commonjs_require_bindings(ir: Any) -> list[dict[str, object]]:
     return bindings
 
 
-def build_commonjs_export_metadata(ir: Any) -> tuple[list[str], dict[str, list[str]]]:
+def build_commonjs_export_metadata(ir: Any, *, index: ExportScopeIndex | None = None) -> tuple[list[str], dict[str, list[str]]]:
     """Build practical CommonJS export names and entry scopes from raw AST metadata."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
         return [], {}
 
     try:
-        name_scopes = _build_named_scope_map(
+        name_scopes, object_member_scopes, class_member_scopes = _scope_maps(
             ir,
             raw_ast,
-            max_nodes=_MAX_EXPORT_AST_NODES,
-        )
-        object_member_scopes = _collect_variable_object_member_scopes(
-            raw_ast,
-            name_scopes,
-            max_nodes=_MAX_EXPORT_AST_NODES,
-        )
-        class_member_scopes = _collect_class_member_scopes(
-            raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
         )
     except _AstTraversalLimit as exc:
@@ -793,9 +913,11 @@ def build_commonjs_export_metadata(ir: Any) -> tuple[list[str], dict[str, list[s
     export_scopes: dict[str, set[str]] = defaultdict(set)
 
     try:
-        for node, _, _, shadows in _iter_ast_nodes_with_commonjs_scope(
+        for node, _, _, shadows in _commonjs_walk(
             raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
+            ir=ir,
         ):
             if node.get("type") != "AssignmentExpression" or node.get("operator") != "=":
                 continue
@@ -849,25 +971,17 @@ def build_commonjs_export_metadata(ir: Any) -> tuple[list[str], dict[str, list[s
     }
 
 
-def build_commonjs_default_object_export_members(ir: Any) -> list[str]:
+def build_commonjs_default_object_export_members(ir: Any, *, index: ExportScopeIndex | None = None) -> list[str]:
     """Build a practical list of callable members exposed through `module.exports = { ... }`."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
         return []
 
     try:
-        name_scopes = _build_named_scope_map(
+        name_scopes, object_member_scopes, class_member_scopes = _scope_maps(
             ir,
             raw_ast,
-            max_nodes=_MAX_EXPORT_AST_NODES,
-        )
-        object_member_scopes = _collect_variable_object_member_scopes(
-            raw_ast,
-            name_scopes,
-            max_nodes=_MAX_EXPORT_AST_NODES,
-        )
-        class_member_scopes = _collect_class_member_scopes(
-            raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
         )
     except _AstTraversalLimit as exc:
@@ -880,9 +994,11 @@ def build_commonjs_default_object_export_members(ir: Any) -> list[str]:
     members: set[str] = set()
 
     try:
-        for node, _, _, shadows in _iter_ast_nodes_with_commonjs_scope(
+        for node, _, _, shadows in _commonjs_walk(
             raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
+            ir=ir,
         ):
             if node.get("type") != "AssignmentExpression" or node.get("operator") != "=":
                 continue
@@ -907,25 +1023,17 @@ def build_commonjs_default_object_export_members(ir: Any) -> list[str]:
     return sorted(members)
 
 
-def build_commonjs_named_object_export_members(ir: Any) -> dict[str, list[str]]:
+def build_commonjs_named_object_export_members(ir: Any, *, index: ExportScopeIndex | None = None) -> dict[str, list[str]]:
     """Build callable-member metadata for named CommonJS object exports."""
     raw_ast = getattr(ir, "raw_ast", None)
     if not isinstance(raw_ast, dict):
         return {}
 
     try:
-        name_scopes = _build_named_scope_map(
+        name_scopes, object_member_scopes, class_member_scopes = _scope_maps(
             ir,
             raw_ast,
-            max_nodes=_MAX_EXPORT_AST_NODES,
-        )
-        object_member_scopes = _collect_variable_object_member_scopes(
-            raw_ast,
-            name_scopes,
-            max_nodes=_MAX_EXPORT_AST_NODES,
-        )
-        class_member_scopes = _collect_class_member_scopes(
-            raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
         )
     except _AstTraversalLimit as exc:
@@ -938,9 +1046,11 @@ def build_commonjs_named_object_export_members(ir: Any) -> dict[str, list[str]]:
     members: dict[str, set[str]] = defaultdict(set)
 
     try:
-        for node, _, _, shadows in _iter_ast_nodes_with_commonjs_scope(
+        for node, _, _, shadows in _commonjs_walk(
             raw_ast,
+            index,
             max_nodes=_MAX_EXPORT_AST_NODES,
+            ir=ir,
         ):
             if node.get("type") != "AssignmentExpression" or node.get("operator") != "=":
                 continue
@@ -1098,11 +1208,15 @@ def _build_scoped_commonjs_require_alias_map(
     raw_ast: dict[str, Any],
     *,
     max_nodes: int,
+    index: ExportScopeIndex | None = None,
+    ir: Any = None,
 ) -> _CommonJSAliasMap:
     aliases: _CommonJSAliasMap = {}
-    for node, scope_name, scope_path, shadows in _iter_ast_nodes_with_commonjs_scope(
+    for node, scope_name, scope_path, shadows in _commonjs_walk(
         raw_ast,
+        index,
         max_nodes=max_nodes,
+        ir=ir,
     ):
         node_type = node.get("type", "")
         if node_type == "VariableDeclarator":

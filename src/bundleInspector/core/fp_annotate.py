@@ -16,6 +16,16 @@ Rules:
      from being demoted.
   D) a detector-owned LOW-confidence entropy fallback with the complete, untransformed
      ``entropy-no-context`` contract -- retained in raw inventory but non-actionable by default.
+  E) a secret the built-in secret detector identified as a published vendor documentation example
+     credential (SEC-01 contract: tag ``documentation_example`` + ``metadata["documentation_example"]
+     is True``, e.g. ``AKIAIOSFODNN7EXAMPLE``) -- non-functional by publication, so it is noise for
+     first-party review. The detector already demoted it; it stays in every output.
+  F) a provider-shaped value the built-in secret detector identified as a placeholder fill (tag
+     ``placeholder_credential`` + ``metadata["placeholder_credential"] is True``, e.g.
+     ``AKIAXXXXXXXXXXXXXXXX``): its generated part is not random, so -- like (E) -- it cannot be a
+     functional provider credential. The detector already demoted it; it stays in every output.
+     A ``default_credential`` (exact ``changeme``) is deliberately NOT noise: a default password
+     works wherever nobody changed it, so it keeps its (already LOW) effective severity.
 
 Design note: an earlier Rule B demoted insertion sinks (`.append($img)`) whose argument was a
 `$`-prefixed jQuery/DOM object. Adversarial verification showed the `$`-prefix is NOT a safe signal
@@ -92,18 +102,50 @@ def _fp_annotation(f: Finding) -> tuple[str | None, str] | None:
         return None
 
     tags = f.tags if isinstance(f.tags, list) else []
+    # (E) the most specific reason first: a documentation example is noise whichever secret lane
+    # (provider pattern, typed slot, generic slot or entropy fallback) reported it.
+    if (
+        f.rule_id == "secret-detector"
+        and f.category == Category.SECRET
+        and "documentation_example" in tags
+        and md.get("documentation_example") is True
+    ):
+        return (
+            "documentation_example",
+            "published vendor documentation example credential (non-functional)",
+        )
+    # (F) a placeholder fill in a provider-shaped value is non-functional by construction.
+    if (
+        f.rule_id == "secret-detector"
+        and f.category == Category.SECRET
+        and "placeholder_credential" in tags
+        and md.get("placeholder_credential") is True
+    ):
+        return (
+            "placeholder_credential",
+            "provider-shaped placeholder value (filled generated part; non-functional)",
+        )
+
     if (
         f.rule_id == "secret-detector"
         and f.category == Category.SECRET
         and f.value_type == "potential_secret"
         and f.confidence.value == "low"
         and "entropy" in tags
-        and "entropy-no-context" in tags
-        and md.get("downgrade_reason") == "no_secret_context"
+        and (
+            "entropy-no-context" in tags and md.get("downgrade_reason") == "no_secret_context"
+            or "entropy-context-unverified" in tags
+            and md.get("downgrade_reason") == "credential_context_validity_unverified"
+        )
         and md.get("confirmed") is not True
         and "static_transform" not in md
         and "encoded-source" not in tags
     ):
+        if "entropy-context-unverified" in tags:
+            return (
+                "credential_role_unverified",
+                "credential-shaped source use; validity and sensitivity are unverified",
+            )
         return (
             "contextless_entropy",
             "high-entropy string without credential context",

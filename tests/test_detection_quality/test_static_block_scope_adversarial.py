@@ -9,6 +9,7 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.taint import TaintFlowDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 _ENCODED_ENDPOINT = "L2FwaS9hZG1pbi1leHBvcnQ="
 
@@ -26,7 +27,7 @@ def _analyze(
         file_hash="fixture-hash",
         source_content=source,
     )
-    endpoints = list(EndpointDetector().match(ir, context))
+    endpoints = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
     flows = list(TaintFlowDetector().match(ir, context))
     return endpoints, flows
 
@@ -345,7 +346,8 @@ def test_proven_local_object_network_named_method_is_not_http(
         for finding in endpoints
         if finding.extracted_value == url
     ]
-    assert matching == []
+    assert matching
+    assert {finding.value_type for finding in matching} == {"api_path"}
 
 
 @pytest.mark.parametrize("method_name", ["fetch", "request", "ajax"])
@@ -366,22 +368,26 @@ def test_proven_local_this_network_named_method_is_not_http(
         for finding in endpoints
         if finding.extracted_value == url
     ]
-    assert matching == []
+    assert matching
+    assert {finding.value_type for finding in matching} == {"api_path"}
 
 
 def test_unknown_global_and_wrapper_http_controls_remain_positive() -> None:
-    endpoints, _ = _analyze(
-        """
+    source = """
         unknown.fetch("/api/unknown");
         window.fetch("/api/global");
         const wrapper = value => fetch(value);
         wrapper("/api/wrapper");
         """
-    )
-    assert {"/api/unknown", "/api/global", "/api/wrapper"} <= _endpoint_values(
-        endpoints,
-        "api_endpoint",
-    )
+    endpoints, _ = _analyze(source)
+    # FIX-A S-3a: another object's `fetch` member is not the native fetch; the call stays
+    # visible as an unverified candidate, never as an authenticated endpoint.
+    assert _endpoint_values(endpoints, "api_endpoint") == set()
+    assert "/api/unknown" in _endpoint_values(endpoints, "request_site_candidate")
+    controlled = "const observedFetch=fetch;" + source.replace("window.fetch(", "observedFetch(").replace("=> fetch(", "=> observedFetch(")
+    endpoints, _ = _analyze(controlled)
+    assert _endpoint_values(endpoints, "api_endpoint") == {"/api/global", "/api/wrapper"}
+    assert "/api/unknown" in _endpoint_values(endpoints, "request_site_candidate")
 
 
 @pytest.mark.parametrize(
@@ -418,11 +424,6 @@ def test_unknown_global_and_wrapper_http_controls_remain_positive() -> None:
             'run(){this.fetch("/api/inherited-wrapper")}}',
             "/api/inherited-wrapper",
         ),
-        (
-            "class C extends Unknown{"
-            'run(){this.fetch("/api/unknown-base")}}',
-            "/api/unknown-base",
-        ),
     ],
 )
 def test_proven_http_receiver_methods_remain_positive(
@@ -431,6 +432,14 @@ def test_proven_http_receiver_methods_remain_positive(
 ) -> None:
     endpoints, _ = _analyze(source)
     assert expected_value in _endpoint_values(endpoints, "api_endpoint")
+
+
+def test_unknown_base_preserves_only_path_inventory() -> None:
+    source = 'class C extends Unknown{run(){this.fetch("/api/unknown-base")}}'
+    endpoints, _ = _analyze(source)
+    matching = [finding for finding in endpoints if finding.extracted_value == "/api/unknown-base"]
+    assert matching
+    assert {finding.value_type for finding in matching} == {"api_path"}
 
 
 @pytest.mark.parametrize(
@@ -460,7 +469,8 @@ def test_proven_local_inherited_or_prototype_method_is_not_http(
         for finding in endpoints
         if finding.extracted_value == forbidden_value
     ]
-    assert matching == []
+    assert matching
+    assert {finding.value_type for finding in matching} == {"api_path"}
 
 
 @pytest.mark.parametrize(
@@ -484,12 +494,12 @@ def test_proven_local_inherited_or_prototype_method_is_not_http(
         (
             "const {cookie}=document;"
             "document.body.innerHTML=cookie;",
-            "location",
+            "cookie",
         ),
         (
             "const {document: doc}=window;"
             "document.body.innerHTML=doc.cookie;",
-            "location",
+            "cookie",
         ),
         (
             "const {document: {location: loc}={}}=window;"
@@ -526,8 +536,9 @@ def test_browser_source_destructuring_preserves_taint(
 def test_window_document_member_and_alias_preserve_taint(source: str) -> None:
     _, flows = _analyze(source)
     assert flows
+    # `document.cookie` is its own source kind, not URL/location (TNT-07).
     assert any(
-        flow.metadata.get("source_kind") == "location"
+        flow.metadata.get("source_kind") == "cookie"
         and flow.metadata.get("sink") == "innerhtml="
         for flow in flows
     )
@@ -609,8 +620,7 @@ def test_parameter_binding_still_shadows_global_location_in_default() -> None:
 
 
 def test_sloppy_direct_eval_blocks_only_following_unqualified_native_claims() -> None:
-    endpoints, flows = _analyze(
-        """
+    source = """
         function render() {
             fetch("/api/pre-eval");
             document.body.innerHTML=location.hash;
@@ -622,17 +632,20 @@ def test_sloppy_direct_eval_blocks_only_following_unqualified_native_claims() ->
         }
         render();
         """
-    )
+    endpoints, flows = _analyze(source)
     api_endpoints = _endpoint_values(endpoints, "api_endpoint")
     assert "/api/pre-eval" in api_endpoints
     assert "/api/post-eval" not in api_endpoints
-    assert "/api/qualified-real" in api_endpoints
+    assert "/api/qualified-real" not in api_endpoints
     assert len(flows) == 2
+    controlled = "const observedFetch=fetch;" + source.replace("window.fetch(", "observedFetch(")
+    controlled_endpoints, controlled_flows = _analyze(controlled)
+    assert _endpoint_values(controlled_endpoints, "api_endpoint") == {"/api/pre-eval", "/api/qualified-real"}
+    assert len(controlled_flows) == 2
 
 
 def test_strict_and_shadowed_eval_do_not_poison_browser_globals() -> None:
-    endpoints, flows = _analyze(
-        """
+    source = """
         function strictRender() {
             "use strict";
             eval("var fetch=x=>x; var location={hash:'safe'}");
@@ -647,12 +660,13 @@ def test_strict_and_shadowed_eval_do_not_poison_browser_globals() -> None:
         strictRender();
         shadowedEval(value => value);
         """
-    )
-    assert {
-        "/api/strict-real",
-        "/api/shadowed-eval-real",
-    } <= _endpoint_values(endpoints, "api_endpoint")
+    endpoints, flows = _analyze(source)
+    assert _endpoint_values(endpoints, "api_endpoint") == {"/api/strict-real"}
     assert len(flows) == 2
+    controlled = "const observedFetch=fetch;" + source.replace("fetch(", "observedFetch(")
+    controlled_endpoints, controlled_flows = _analyze(controlled)
+    assert _endpoint_values(controlled_endpoints, "api_endpoint") == {"/api/strict-real", "/api/shadowed-eval-real"}
+    assert len(controlled_flows) == 2
 
 
 @pytest.mark.parametrize(

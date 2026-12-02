@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors import routes as route_module
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Finding
+from tests.fixtures.wpa_lane_support import authenticated
 
 _AWS_DECODED = "AKIAABCDEFGHIJKLMNOP"
 _AWS_ENCODED = "QUtJQUFCQ0RFRkdISUpLTE1OT1A="
@@ -35,7 +37,7 @@ def _analyze(source: str, *, file_url: str = "fixture.js") -> tuple[list[Finding
     )
     engine = RuleEngine(Config().rules)
     engine.register_defaults()
-    return engine.analyze(ir, context), context.metadata
+    return authenticated(engine.analyze(ir, context), context.source_content), context.metadata
 
 
 def _values(findings: list[Finding], value_type: str) -> list[str]:
@@ -92,13 +94,43 @@ def test_static_atob_endpoint_resolves_bounded_static_input_forms(source: str) -
 
 @pytest.mark.parametrize("host", ["", "window.", "self.", "globalThis."])
 def test_static_atob_computed_dom_key_is_sink_and_taint(host: str) -> None:
-    findings, _ = _analyze(f'document.body[{host}atob("{_INNER_HTML_ENCODED}")]=location.hash;')
+    source = f'document.body[{host}atob("{_INNER_HTML_ENCODED}")]=location.hash;'
+    findings, metadata = _analyze(source)
+    assert _values(findings, "dom_html_sink") == []
+    assert _values(findings, "taint_flow") == []
+    assert metadata["analysis_incomplete"] == [{
+        "component": "public_config_detector", "rule_id": "public-config-detector",
+        "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+        "partial_results": True, "limit": 256,
+    }, *[{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason, "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    } for reason in ["ambient_property_read_unresolved", "member_update_semantics_unresolved"]]]
+
+    captured = f'const read={host}atob;' + source.replace(f"{host}atob(", "read(")
+    findings, _ = _analyze(captured)
 
     assert "innerHTML=" in _values(findings, "dom_html_sink")
     flows = [finding for finding in findings if finding.value_type == "taint_flow"]
     assert len(flows) == 1
     assert flows[0].metadata["source_kind"] == "location"
     assert flows[0].metadata["sink"] == "innerhtml="
+
+    # Evaluate only these authored fixtures. The body getter runs before the
+    # computed key; a decoder captured before the getter remains unchanged.
+    script = r"""
+const vm=require('node:vm'),fs=require('node:fs');
+const outcomes=JSON.parse(fs.readFileSync(0,'utf8')).map(source=>{
+ const keys=[],context={atob:s=>Buffer.from(s,'base64').toString('binary'),location:{hash:'payload'}};
+ context.window=context;context.self=context;
+ context.document={get body(){context.atob=()=> 'textContent';return new Proxy({},{set(t,k,v){keys.push(k);return true}})}};
+ vm.runInNewContext(source,context,{timeout:1000});return keys;
+});process.stdout.write(JSON.stringify(outcomes));
+"""
+    done = subprocess.run(["node", "-e", script], input=json.dumps([source, captured]),
+                          capture_output=True, text=True, check=True, timeout=10)
+    assert json.loads(done.stdout) == [["textContent"], ["innerHTML"]]
 
 
 def test_static_atob_const_alias_computed_dom_key() -> None:

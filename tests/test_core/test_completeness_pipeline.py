@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import multiprocessing
+import os
 import socket
 import time
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -24,10 +26,10 @@ from bundleInspector.core.orchestrator import Orchestrator
 from bundleInspector.core.progress import PipelineStage
 from bundleInspector.core.safe_http import PinnedNetworkBackend, UnsafeNetworkTarget
 from bundleInspector.correlator.graph import CorrelationGraph
-from bundleInspector.parser.js_parser import ParseResult
 from bundleInspector.reporter.public_view import PublicReportProjector
 from bundleInspector.reporter.sarif_reporter import SARIFReporter
 from bundleInspector.storage.models import JSAsset, JSReference
+from tests.test_core import wpz_serial_timeout_workers
 
 
 def _config(tmp_path, job_id: str, *, max_js_files: int = 100) -> Config:
@@ -136,31 +138,20 @@ async def test_discovered_sourcemap_failure_is_promoted_to_completeness(
     assert client.calls == ([] if scenario == "ssrf" else ["https://cdn.example.com/app.js.map"])
 
 
+# The slow child records every start and every completed sleep in the directory named by this
+# variable, so the parallel-timeout test can tell without timing anything whether the stage
+# waited for the child (a completion record) or re-ran it (a second start).
+_SLOW_CHILD_MARKERS_ENV = "WPBF_SLOW_CHILD_MARKERS"
+_SLOW_CHILD_SECONDS = 30
+
+
 def _slow_only_in_child(payload):
     if multiprocessing.current_process().name != "MainProcess":
-        time.sleep(10)
+        markers = Path(os.environ[_SLOW_CHILD_MARKERS_ENV])
+        (markers / f"started-{os.getpid()}").touch()
+        time.sleep(_SLOW_CHILD_SECONDS)
+        (markers / f"finished-{os.getpid()}").touch()
     return payload[0], True, [], None, None, [], [], {}, ()
-
-
-def _hang_first_analysis_only_in_child(payload):
-    if multiprocessing.current_process().name != "MainProcess" and payload[0] == 0:
-        time.sleep(10)
-    return payload[0], True, [], None, "test", [], [], {}, ()
-
-
-def _hang_first_parse_only_in_child(payload):
-    if multiprocessing.current_process().name != "MainProcess" and payload[0] == 0:
-        time.sleep(10)
-    return (
-        payload[0],
-        ParseResult(
-            success=True,
-            ast={"type": "Program", "body": [], "sourceType": "script"},
-            errors=[],
-            partial=False,
-            parser_used="test",
-        ),
-    )
 
 
 @pytest.mark.asyncio
@@ -570,17 +561,22 @@ async def test_parallel_worker_timeout_terminates_pool_without_unbounded_recover
         _slow_only_in_child,
     )
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
+    markers = tmp_path / "slow-child-markers"
+    markers.mkdir()
+    monkeypatch.setenv(_SLOW_CHILD_MARKERS_ENV, str(markers))
     before_children = {child.pid for child in multiprocessing.active_children()}
     asset = JSAsset(url="https://example.com/app.js", content=b"const value = 1;")
     asset.compute_hash()
 
-    started = time.perf_counter()
     findings = await orchestrator._stage_analyze([asset])
-    elapsed = time.perf_counter() - started
     await asyncio.sleep(0.1)
 
-    assert findings == []
-    assert elapsed < 3
+    assert len(findings) == 0
+    # The stage stopped the pool instead of waiting for the 30 s child, whatever the machine
+    # load (a 3 s wall-clock budget used to stand in for this): the child never completed its
+    # sleep, and it was started at most once, so no recovery loop re-ran the timed-out asset.
+    assert not list(markers.glob("finished-*"))
+    assert len(list(markers.glob("started-*"))) <= 1
     assert any(
         issue.code == "parallel_worker_timeout" and issue.retryable
         for issue in orchestrator._build_completeness().issues
@@ -602,22 +598,47 @@ async def test_serial_analysis_timeout_is_retryable_and_later_asset_continues(
     import bundleInspector.core.orchestrator as orchestrator_module
 
     config = _config(tmp_path, "serial-analysis-timeout")
-    config.parser.analysis_worker_timeout = 2.0
-    orchestrator = Orchestrator(config)
-    orchestrator._seed_urls = ["https://example.com/app.js"]
     monkeypatch.delenv("BUNDLEINSPECTOR_PARALLEL", raising=False)
+    # Light stand-ins (see the module docstring): a spawned worker imports neither the product
+    # nor this test module, and the hanging analysis lasts until its worker is terminated.
     monkeypatch.setattr(
         orchestrator_module,
         "analyze_asset_task_with_telemetry",
-        _hang_first_analysis_only_in_child,
+        wpz_serial_timeout_workers.hang_first_analysis_only_in_child,
     )
-    monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
+    monkeypatch.setattr(
+        orchestrator_module, "init_worker", wpz_serial_timeout_workers.init_stub_worker,
+    )
     assets = [
         JSAsset(url="https://example.com/hang.js", content=b"const hang = 1;"),
         JSAsset(url="https://example.com/ok.js", content=b"const ok = 1;"),
     ]
     for asset in assets:
         asset.compute_hash()
+    # Each batch starts a fresh worker process inside the deadline it is measured against. Size
+    # the deadline from this environment's cold start of that same worker (byte-code cache or
+    # not, idle or loaded machine) instead of assuming one: only the hanging analysis can reach
+    # a deadline four times the measured start.
+    calibration_started = time.perf_counter()
+    calibration = await orchestrator_module._run_bounded_process_batches(
+        wpz_serial_timeout_workers.hang_first_analysis_only_in_child,
+        [(1, assets[1], None, None, config)],
+        workers=1,
+        timeout=wpz_serial_timeout_workers.HANG_SECONDS / 2,
+        initializer=wpz_serial_timeout_workers.init_stub_worker,
+        initargs=(config,),
+    )
+    cold_start = time.perf_counter() - calibration_started
+    assert [type(result) for result in calibration] == [tuple]
+    deadline = min(600.0, max(2.0, 4 * cold_start))
+    config.parser.analysis_worker_timeout = deadline
+    # The stage cuts the hang at the deadline, terminates that worker and runs the next asset
+    # in a fresh one: about one deadline plus one cold start, never the hang itself.
+    elapsed_bound = 2 * deadline + 4
+    assert elapsed_bound < wpz_serial_timeout_workers.HANG_SECONDS
+    orchestrator = Orchestrator(config)
+    orchestrator._seed_urls = ["https://example.com/app.js"]
+    monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
     before_children = {child.pid for child in multiprocessing.active_children()}
 
     started = time.perf_counter()
@@ -625,8 +646,8 @@ async def test_serial_analysis_timeout_is_retryable_and_later_asset_continues(
     elapsed = time.perf_counter() - started
     await asyncio.sleep(0.1)
 
-    assert findings == []
-    assert elapsed < 8
+    assert len(findings) == 0
+    assert elapsed < elapsed_bound
     assert orchestrator._analyze_stage_state["analyze_complete_hashes"] == [
         assets[1].content_hash
     ]
@@ -649,24 +670,42 @@ async def test_parse_timeout_is_retryable_and_later_asset_is_checkpointable(
     import bundleInspector.core.orchestrator as orchestrator_module
 
     config = _config(tmp_path, "parse-timeout")
-    config.parser.analysis_worker_timeout = 2.0
-    orchestrator = Orchestrator(config)
-    orchestrator._seed_urls = ["https://example.com/app.js"]
     monkeypatch.delenv("BUNDLEINSPECTOR_PARALLEL", raising=False)
+    # Light stand-ins and a calibrated deadline, as in the serial analysis timeout test above.
     monkeypatch.setattr(
         orchestrator_module,
         "_parse_asset_task",
-        _hang_first_parse_only_in_child,
+        wpz_serial_timeout_workers.hang_first_parse_only_in_child,
     )
-    monkeypatch.setattr(orchestrator, "_persist_ast", _noop)
-    monkeypatch.setattr(orchestrator, "_persist_asset_metadata", _noop)
-    monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
+    monkeypatch.setattr(
+        orchestrator_module, "_init_parse_worker", wpz_serial_timeout_workers.init_stub_worker,
+    )
     assets = [
         JSAsset(url="https://example.com/hang.js", content=b"const hang = 1;"),
         JSAsset(url="https://example.com/ok.js", content=b"const ok = 1;"),
     ]
     for asset in assets:
         asset.compute_hash()
+    calibration_started = time.perf_counter()
+    calibration = await orchestrator_module._run_bounded_process_batches(
+        wpz_serial_timeout_workers.hang_first_parse_only_in_child,
+        [(1, assets[1].content, None, config)],
+        workers=1,
+        timeout=wpz_serial_timeout_workers.HANG_SECONDS / 2,
+        initializer=wpz_serial_timeout_workers.init_stub_worker,
+        initargs=(config,),
+    )
+    cold_start = time.perf_counter() - calibration_started
+    assert [type(result) for result in calibration] == [tuple]
+    deadline = min(600.0, max(2.0, 4 * cold_start))
+    config.parser.analysis_worker_timeout = deadline
+    elapsed_bound = 2 * deadline + 4
+    assert elapsed_bound < wpz_serial_timeout_workers.HANG_SECONDS
+    orchestrator = Orchestrator(config)
+    orchestrator._seed_urls = ["https://example.com/app.js"]
+    monkeypatch.setattr(orchestrator, "_persist_ast", _noop)
+    monkeypatch.setattr(orchestrator, "_persist_asset_metadata", _noop)
+    monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
     before_children = {child.pid for child in multiprocessing.active_children()}
 
     started = time.perf_counter()
@@ -674,7 +713,7 @@ async def test_parse_timeout_is_retryable_and_later_asset_is_checkpointable(
     elapsed = time.perf_counter() - started
     await asyncio.sleep(0.1)
 
-    assert elapsed < 8
+    assert elapsed < elapsed_bound
     assert assets[0].parse_success is False
     assert assets[1].parse_success is True
     assert orchestrator._parse_stage_state["parse_complete_hashes"] == [

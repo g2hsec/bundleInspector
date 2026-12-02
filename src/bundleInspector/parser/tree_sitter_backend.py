@@ -3,17 +3,26 @@
 from __future__ import annotations
 
 import bisect
+import gc
 import importlib
+import math
 import re
+import threading
 from array import array
+from collections.abc import Iterator, Mapping
+from collections.abc import Set as AbstractSet
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal, cast
+
+import regex
 
 from bundleInspector.parser.js_string_codec import (
     attach_ast_source_coordinate_metadata,
     decode_js_string_literal,
     decode_js_template_element,
+    js_numeric_literal_value,
 )
 from bundleInspector.parser.lexical_context import LexicalGoal, is_line_terminator
 
@@ -31,6 +40,41 @@ MAX_CONVERTED_NODES = 500_000
 MAX_CONVERSION_DEPTH = 240
 MAX_DIAGNOSTICS = 100
 
+_LABEL_NAME = regex.compile(r"[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*")
+_LABEL_ESCAPE = re.compile(r"\\u(?:([0-9a-fA-F]{4})|\{([0-9a-fA-F]+)\})")
+# The only rewrite `_normalize_import_assertions` performs needs an `assert` token followed by
+# `str.isspace()` characters and `{`. For str patterns `\s` is exactly `str.isspace()`, so a
+# source without this linear-time shape is returned unchanged without the lexical scan.
+_IMPORT_ASSERTION_SHAPE = re.compile(r"assert\s*\{")
+_RESERVED_LABEL_NAMES = frozenset(
+    "break case catch class const continue debugger default delete do else enum export extends "
+    "false finally for function if import in instanceof new null return super switch this throw "
+    "true try typeof var void while with".split()
+)
+
+
+def _label_code_point(match: re.Match[str]) -> str:
+    digits = (match[1] or match[2]).lstrip("0") or "0"
+    if len(digits) > 6:
+        raise ValueError("label escape exceeds Unicode range")
+    return chr(int(digits, 16))
+
+
+def _decimal_integer_literal_value(digits: str) -> int | float:
+    """Value of decimal integer literal text (``digits`` without separators or BigInt suffix).
+
+    Python refuses ``int()`` of decimal text longer than ``sys.get_int_max_str_digits()`` (4300
+    by default). Such a literal is at least 10**4300, far beyond the largest double, so its Number
+    value is Infinity; a BigInt keeps its exact digits in the ``bigint`` field. Any other text that
+    ``int()`` rejects still raises, so a malformed literal keeps its decode-error handling.
+    """
+    try:
+        return int(digits, 10)
+    except ValueError:
+        if digits.isascii() and digits.isdecimal():
+            return math.inf
+        raise
+
 try:
     _tree_sitter: Any = importlib.import_module("tree_sitter")
     _javascript_grammar: Any = importlib.import_module("tree_sitter_javascript")
@@ -39,6 +83,91 @@ except (ImportError, OSError):
     _tree_sitter = None
     _javascript_grammar = None
     _typescript_grammar = None
+
+
+# Young-generation threshold lent while one projection builds a large acyclic object graph; the
+# same 65,536 bound as the endpoint flow GC coalescer.
+_BULK_BUILD_YOUNG_THRESHOLD = 65_536
+
+
+class _BulkBuildGCLoan:
+    """Process-wide ownership of the young-generation GC threshold loan."""
+
+    lock = threading.RLock()
+    depth = 0
+    saved_thresholds: tuple[int, int, int] | None = None
+    borrowed_thresholds: tuple[int, int, int] | None = None
+
+
+@contextmanager
+def bulk_build_gc() -> Iterator[None]:
+    """Amortize automatic collections while a CST/AST projection allocates its object graph.
+
+    Projecting a Tree-sitter CST to ESTree and building the IR allocate millions of containers
+    that form no reference cycles, so every automatic collection during such a build traverses
+    the growing graph without freeing anything, and the full-collection growth rule re-traverses
+    the whole heap many times. Only the young-generation threshold is raised (automatic
+    collection stays enabled with a bounded young generation); the produced objects and their
+    order are unaffected. Nested and concurrent builds share one loan. The caller's thresholds
+    are restored on the last exit unless an unrelated setter changed them meanwhile; the GC API
+    cannot make that check atomic against unrelated threshold setters.
+    """
+    owner = _BulkBuildGCLoan
+    entered = False
+    failed = False
+    try:
+        with owner.lock:
+            first = owner.depth == 0
+            owner.depth += 1
+            entered = True
+            if first:
+                owner.saved_thresholds = None
+                owner.borrowed_thresholds = None
+                try:
+                    if gc.isenabled():
+                        saved = gc.get_threshold()
+                        if 0 < saved[0] < _BULK_BUILD_YOUNG_THRESHOLD:
+                            borrowed = (_BULK_BUILD_YOUNG_THRESHOLD, saved[1], saved[2])
+                            # Publish a complete owner before a collection callback can
+                            # re-enter through set_threshold or its allocations.
+                            owner.saved_thresholds = saved
+                            owner.borrowed_thresholds = borrowed
+                            gc.set_threshold(*borrowed)
+                except Exception:
+                    # This optimization must never prevent the build. If a hook changed the
+                    # thresholds before failing, the final exit still checks ownership before
+                    # restoring the caller's tuple.
+                    pass
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if entered:
+            with owner.lock:
+                if owner.depth > 1:
+                    owner.depth -= 1
+                else:
+                    # Keep the final owner active through restoration so a synchronous GC
+                    # callback shares it rather than borrowing anew.
+                    try:
+                        saved_thresholds = owner.saved_thresholds
+                        borrowed_thresholds = owner.borrowed_thresholds
+                        if (
+                            saved_thresholds is not None
+                            and gc.get_threshold() == borrowed_thresholds
+                        ):
+                            gc.set_threshold(*saved_thresholds)
+                    except Exception:
+                        pass
+                    except BaseException:
+                        if not failed:
+                            raise
+                    finally:
+                        owner.depth -= 1
+                        if owner.depth == 0:
+                            owner.saved_thresholds = None
+                            owner.borrowed_thresholds = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +221,28 @@ def tree_sitter_available() -> bool:
     except (AttributeError, RuntimeError, TypeError, ValueError):
         return False
     return True
+
+
+def jsx_comment_starts(source: str, offsets: set[int]) -> set[int] | None:
+    """Resolve candidate comment tokens when JSX text or quoted attributes can contain JS punctuation."""
+    if not tree_sitter_available():
+        return None
+    try:
+        raw = source.encode("utf-8")
+        root = _tree_sitter.Parser(_get_language("tsx")).parse(raw).root_node
+        if root.has_error:
+            return None
+        starts: set[int] = set()
+        byte_offset = previous = 0
+        for offset in sorted(offsets):
+            byte_offset += len(source[previous:offset].encode("utf-8"))
+            previous = offset
+            token = root.descendant_for_byte_range(byte_offset, byte_offset + 2)
+            if token is not None and token.type == "comment" and token.start_byte == byte_offset:
+                starts.add(offset)
+        return starts
+    except (ValueError, TypeError, RuntimeError):
+        return None
 
 
 def tree_sitter_availability_reason() -> str:
@@ -154,7 +305,7 @@ def _normalize_import_assertions(source: str) -> str:
     the original source.
     """
 
-    if "assert" not in source:
+    if "assert" not in source or _IMPORT_ASSERTION_SHAPE.search(source) is None:
         return source
 
     chars = list(source)
@@ -429,27 +580,164 @@ def _scan_syntax(root: Any, source: str) -> _SyntaxScan:
     )
 
 
-def parse_tree_sitter(
+def syntax_error_spans(
+    source: str,
+    *,
+    language_hint: LanguageHint,
+) -> tuple[tuple[int, int], ...] | None:
+    """Code point spans of the ERROR and MISSING nodes the ``language_hint`` grammar finds.
+
+    The ESTree projection of a partial parse does not always keep a recovery node (an ERROR
+    child can be absorbed, so ``var a = ;`` projects as ``var a;``); this locates every region
+    the grammar could not parse, on the same preprocessed bytes ``parse_tree_sitter`` reads. A
+    MISSING node is a zero-width span. None when the grammar is unavailable, ``source`` has no
+    UTF-8 form, or the syntax tree exceeds the scan bound (the spans would be incomplete).
+    """
+    if language_hint not in SUPPORTED_LANGUAGE_HINTS or not tree_sitter_available():
+        return None
+    try:
+        source_bytes = _normalize_import_assertions(source).encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if b"\x00" in source_bytes:
+        source_bytes = source_bytes.replace(b"\x00", b" ")
+    try:
+        parser = _tree_sitter.Parser(_get_language(_grammar_for_hint(language_hint)))
+        root = parser.parse(source_bytes).root_node
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        return None
+    if not root.has_error:
+        return ()
+    byte_spans: list[tuple[int, int]] = []
+    scanned = 0
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        scanned += 1
+        if scanned > MAX_CST_SCAN_NODES:
+            return None
+        if node.is_error or node.is_missing:
+            # The whole span of a recovery node is unreliable; its children need no visit.
+            byte_spans.append((int(node.start_byte), int(node.end_byte)))
+            continue
+        if node.has_error:
+            stack.extend(node.children)
+    offsets = sorted({offset for span in byte_spans for offset in span})
+    code_points: dict[int, int] = {}
+    count = 0
+    previous = 0
+    for offset in offsets:
+        count += len(source_bytes[previous:offset].decode("utf-8", "replace"))
+        code_points[offset] = count
+        previous = offset
+    return tuple(sorted((code_points[start], code_points[end]) for start, end in byte_spans))
+
+
+@dataclass(frozen=True)
+class TreeSitterPreparation:
+    """The grammar-selected, syntax-scanned CST of one source, before its ESTree projection.
+
+    ``prepare_tree_sitter`` parses and scans; :meth:`convert` projects. ``parse_tree_sitter`` is the
+    two steps in sequence. The split lets a caller decide on a syntax-partial tree before it pays for
+    the projection (``JSParser.parse`` tries the unhinted chain first, FIX-RX3).
+    """
+
+    source: str
+    source_bytes: bytes
+    candidate: _Candidate
+    attempt_errors: tuple[str, ...]
+
+    @property
+    def language(self) -> LanguageHint:
+        return self.candidate.language
+
+    @property
+    def syntax_error(self) -> bool:
+        """The tree holds error or missing nodes: a syntax error, not a size truncation."""
+        return bool(self.candidate.scan.error_count or self.candidate.scan.missing_count)
+
+    @property
+    def truncated(self) -> bool:
+        """The syntax scan reached ``MAX_CST_SCAN_NODES`` (the tree exceeds the parse budget)."""
+        return self.candidate.scan.truncated
+
+    @property
+    def syntax_partial(self) -> bool:
+        """The projection of this tree is partial whatever its conversion finds."""
+        return self.syntax_error or self.truncated
+
+    def convert(
+        self,
+        *,
+        hinted_fallback: Mapping[str, str] | None = None,
+    ) -> TreeSitterParseResult:
+        """Project the tree into the ESTree contract and seal its source coordinates.
+
+        ``hinted_fallback`` is recorded as ``parse_completeness["hinted_fallback"]`` before the seal.
+        """
+        return _convert_prepared(self, hinted_fallback=hinted_fallback)
+
+
+def prepare_tree_sitter(
     source: str,
     *,
     language_hint: LanguageHint | None = None,
-) -> TreeSitterParseResult | None:
-    """Parse source with the official grammars and project the CST into the ESTree contract."""
+    javascript: TreeSitterPreparation | None = None,
+) -> TreeSitterPreparation | TreeSitterParseResult | None:
+    """Parse and syntax-scan ``source`` and select the grammar, exactly as ``parse_tree_sitter`` does.
+
+    Returns None when Tree-sitter is unavailable and a failed ``TreeSitterParseResult`` when no
+    grammar produced a tree. ``javascript`` (unhinted calls only) is a ``javascript``/``jsx``
+    preparation of the same source: both hints use the JavaScript grammar on the same normalized
+    bytes, so its tree and scan ARE the unhinted chain's first candidate and are not parsed and
+    scanned a second time.
+    """
 
     if language_hint is not None and language_hint not in SUPPORTED_LANGUAGE_HINTS:
         raise ValueError(f"Unsupported JavaScript language hint: {language_hint!r}")
     if not tree_sitter_available():
         return None
 
-    source_bytes = _normalize_import_assertions(source).encode("utf-8")
+    try:
+        source_bytes = _normalize_import_assertions(source).encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate code point has no UTF-8 form for the grammars to read. Text decoded from
+        # bytes never carries one (only a JSON-decoded string can); the legacy parser reads it.
+        return TreeSitterParseResult(
+            success=False,
+            ast=None,
+            errors=("Tree-sitter input contains lone surrogate code points",),
+            partial=False,
+            parser_used="tree-sitter",
+            capability_gaps=("tree_sitter_unencodable_source",),
+        )
+    if b"\x00" in source_bytes:
+        # The grammars' lexers stop at a NUL byte (an ERROR node, i.e. a whole-file partial parse)
+        # even inside a string, template, regex or comment, where JavaScript allows it. A space
+        # keeps every byte offset; node text and literal values are read from `source` itself.
+        source_bytes = source_bytes.replace(b"\x00", b" ")
+    reusable = (
+        javascript
+        if (
+            javascript is not None
+            and language_hint is None
+            and _grammar_for_hint(javascript.language) == "javascript"
+            and (javascript.source is source or javascript.source == source)
+        )
+        else None
+    )
     candidates: list[_Candidate] = []
     attempt_errors: list[str] = []
     for priority, hint in enumerate(_candidate_hints(language_hint)):
         try:
-            parser = _tree_sitter.Parser(_get_language(_grammar_for_hint(hint)))
-            tree = parser.parse(source_bytes)
-            scan = _scan_syntax(tree.root_node, source)
-            candidates.append(_Candidate(hint, tree.root_node, scan, priority))
+            if reusable is not None and hint == "javascript":
+                root = reusable.candidate.root
+                scan = reusable.candidate.scan
+            else:
+                parser = _tree_sitter.Parser(_get_language(_grammar_for_hint(hint)))
+                root = parser.parse(source_bytes).root_node
+                scan = _scan_syntax(root, source)
+            candidates.append(_Candidate(hint, root, scan, priority))
             if (
                 language_hint is None
                 and hint == "javascript"
@@ -468,11 +756,27 @@ def parse_tree_sitter(
             parser_used="tree-sitter",
             capability_gaps=("tree_sitter_parse_failed",),
         )
+    return TreeSitterPreparation(
+        source=source,
+        source_bytes=source_bytes,
+        candidate=min(candidates, key=lambda item: item.score),
+        attempt_errors=tuple(attempt_errors),
+    )
 
-    candidate = min(candidates, key=lambda item: item.score)
+
+def _convert_prepared(
+    prepared: TreeSitterPreparation,
+    *,
+    hinted_fallback: Mapping[str, str] | None,
+) -> TreeSitterParseResult:
+    source = prepared.source
+    candidate = prepared.candidate
     converter = _ESTreeConverter(source)
     try:
-        ast = converter.convert_root(candidate.root)
+        with bulk_build_gc():
+            if candidate.language in {"javascript", "jsx"}:
+                converter.prepare_await_projection(candidate.root, prepared.source_bytes)
+            ast = converter.convert_root(candidate.root)
     except (MemoryError, RecursionError) as exc:
         return TreeSitterParseResult(
             success=False,
@@ -483,9 +787,7 @@ def parse_tree_sitter(
             capability_gaps=("tree_sitter_conversion_failed",),
         )
 
-    syntax_partial = bool(
-        candidate.scan.error_count or candidate.scan.missing_count or candidate.scan.truncated
-    )
+    syntax_partial = prepared.syntax_partial
     partial = syntax_partial or converter.partial
     capability_gaps: list[str] = []
     if candidate.scan.error_count:
@@ -507,7 +809,7 @@ def parse_tree_sitter(
 
     errors = list(candidate.scan.errors)
     errors.extend(converter.errors)
-    errors.extend(attempt_errors)
+    errors.extend(prepared.attempt_errors)
     if len(errors) > MAX_DIAGNOSTICS:
         errors = errors[:MAX_DIAGNOSTICS]
         errors.append("Tree-sitter diagnostics truncated")
@@ -516,7 +818,7 @@ def parse_tree_sitter(
         ast["partial"] = True
     ast["parser_capability"] = "tree_sitter_structural"
     ast["source_language"] = candidate.language
-    ast["parse_completeness"] = {
+    parse_completeness: dict[str, Any] = {
         "status": "partial" if partial else "complete",
         "error_nodes": candidate.scan.error_count,
         "missing_nodes": candidate.scan.missing_count,
@@ -526,6 +828,9 @@ def parse_tree_sitter(
         "converted_nodes": converter.converted_nodes,
         "scanned_nodes": candidate.scan.scanned_nodes,
     }
+    if hinted_fallback is not None:
+        parse_completeness["hinted_fallback"] = dict(hinted_fallback)
+    ast["parse_completeness"] = parse_completeness
     attach_ast_source_coordinate_metadata(
         ast,
         source,
@@ -541,6 +846,19 @@ def parse_tree_sitter(
         capability_gaps=tuple(dict.fromkeys(capability_gaps)),
         truncation_reasons=tuple(truncation_reasons),
     )
+
+
+def parse_tree_sitter(
+    source: str,
+    *,
+    language_hint: LanguageHint | None = None,
+) -> TreeSitterParseResult | None:
+    """Parse source with the official grammars and project the CST into the ESTree contract."""
+
+    prepared = prepare_tree_sitter(source, language_hint=language_hint)
+    if not isinstance(prepared, TreeSitterPreparation):
+        return prepared
+    return prepared.convert()
 
 
 _TYPE_ONLY_ROOTS = {
@@ -607,58 +925,319 @@ _DANGEROUS_JSX_ATTRIBUTES = {
 }
 
 
+_COMMENT_NODE_TYPES = frozenset({"comment", "html_comment"})
+_UNARY_OPERATOR_TOKENS = frozenset({"!", "~", "+", "-", "typeof", "void", "delete"})
+# Prefix operator CST nodes that tree-sitter-typescript attaches to the callee of a call that has
+# type arguments: `await client.post<T>(url)` parses as `(await client.post)<T>(url)` and
+# `!isAdmin<T>(user)` as `(!isAdmin)<T>(user)`. See `_lift_generic_call_prefixes`.
+_MISATTACHED_PREFIX_TYPES = frozenset({"await_expression", "unary_expression"})
+# Function nodes that own `await` tokens in the ambiguous-await projection repair.
+_AWAIT_OWNER_TYPES = frozenset(
+    {
+        "function_declaration",
+        "function_expression",
+        "generator_function",
+        "generator_function_declaration",
+        "arrow_function",
+        "method_definition",
+    }
+)
+_NON_ASCII_CHARACTER = re.compile(r"[^\x00-\x7f]")
+# Sentinel for a node type whose `_convert_<type>` handler was not looked up yet.
+_UNRESOLVED_HANDLER = object()
+
+
 class _ESTreeConverter:
     """Convert detection-relevant Tree-sitter CST nodes into the existing ESTree shape."""
 
     def __init__(self, source: str):
         self.source = source
         self.source_bytes = source.encode("utf-8")
+        # Byte offset of every character boundary (index = character offset), only when the
+        # source is not pure ASCII; ASCII runs are appended as ranges at C speed.
         self._char_byte_offsets: array[int] | None = None
         if len(self.source_bytes) != len(source):
-            self._char_byte_offsets = array("I", [0])
+            offsets = array("I", [0])
             byte_offset = 0
-            for char in source:
-                byte_offset += len(char.encode("utf-8"))
-                self._char_byte_offsets.append(byte_offset)
+            char_offset = 0
+            for non_ascii in _NON_ASCII_CHARACTER.finditer(source):
+                run = non_ascii.start() - char_offset
+                offsets.extend(range(byte_offset + 1, byte_offset + run + 1))
+                byte_offset += run + len(non_ascii.group().encode("utf-8"))
+                offsets.append(byte_offset)
+                char_offset = non_ascii.end()
+            offsets.extend(range(byte_offset + 1, byte_offset + len(source) - char_offset + 1))
+            self._char_byte_offsets = offsets
         self._line_start_bytes = array("I", [0])
         for match in re.finditer(rb"\r\n|\r|\n|\xe2\x80\xa8|\xe2\x80\xa9", self.source_bytes):
             self._line_start_bytes.append(match.end())
+        # Character offset of every line start, so a column needs no second byte->char lookup.
+        self._line_start_chars = (
+            self._line_start_bytes
+            if self._char_byte_offsets is None
+            else array("I", map(self._char_offset, self._line_start_bytes))
+        )
+        # Per-converter cache of the `_convert_<type>` handler lookup (None = no handler).
+        self._handlers: dict[str, Any] = {}
         self.converted_nodes = 0
         self.partial = False
         self.unsupported_types: set[str] = set()
         self.capability_gaps: list[str] = []
         self.truncation_reasons: list[str] = []
         self.errors: list[str] = []
+        self._await_replacements: dict[tuple[int, int, str], Any] = {}
+        self._unresolved_await_functions: set[tuple[int, int, str]] = set()
+        # Pending generic-call prefix repairs (`_lift_generic_call_prefixes`), keyed by CST span
+        # and type: the corrected start byte of every call/member chain node from the repaired
+        # call up to the chain's top, and the lifted operator nodes the top wraps around itself.
+        self._chain_start_bytes: dict[tuple[int, int, str], int] = {}
+        self._chain_prefixes: dict[tuple[int, int, str], list[Any]] = {}
+
+    def prepare_await_projection(self, root: Any, source_bytes: bytes) -> None:
+        """Repair the JS grammar's ambiguous ``await (operand)()`` projection.
+
+        The JS grammar can accept ``await`` as an Identifier inside an async function,
+        even when its operand is a parenthesized call. The TSX grammar disambiguates
+        this form. Use only its clean, identically bounded affected functions; other
+        functions can legally use ``await`` as an ordinary identifier in scripts.
+        """
+        if b"await" not in source_bytes or root.descendant_count > MAX_CST_SCAN_NODES:
+            return
+        # An error-free tree lets the suspects be located from the `await` byte occurrences
+        # (see `_await_suspects_by_search`); recovery trees keep the exhaustive walk.
+        if root.has_error:
+            suspected, ordinary_identifiers = self._await_suspects_by_walk(root)
+        else:
+            suspected, ordinary_identifiers = self._await_suspects_by_search(root, source_bytes)
+        if not suspected:
+            return
+
+        self._unresolved_await_functions.update(suspected)
+        # The alternate grammar treats await as a keyword even in ordinary script
+        # functions. Mask only those scoped identifier tokens, preserving width;
+        # ESTree names and source positions are still read from the original text.
+        alternate_source = bytearray(source_bytes)
+        for start in ordinary_identifiers:
+            alternate_source[start : start + 5] = b"aw_it"
+        try:
+            alternate = _tree_sitter.Parser(_get_language("tsx")).parse(bytes(alternate_source)).root_node
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            alternate = None
+        if alternate is not None and alternate.descendant_count <= MAX_CST_SCAN_NODES:
+            if alternate.has_error:
+                replacements, resolved_tokens = self._await_resolutions_by_walk(
+                    alternate, suspected
+                )
+            else:
+                replacements, resolved_tokens = self._await_resolutions_by_search(
+                    alternate, suspected
+                )
+            for key, node in replacements.items():
+                if suspected[key] <= resolved_tokens:
+                    self._await_replacements[key] = node
+                    self._unresolved_await_functions.remove(key)
+        if self._unresolved_await_functions:
+            self._mark_partial(
+                "Ambiguous async await projection could not be resolved",
+                capability="ambiguous_await_projection",
+            )
+
+    def _await_suspects_by_walk(
+        self, root: Any
+    ) -> tuple[dict[tuple[int, int, str], set[tuple[int, str]]], set[int]]:
+        """Collect ambiguous-await suspects and script `await` identifiers by a full walk.
+
+        Every function is keyed by its span and type. Inside an async function an identifier
+        callee spelled `await` is suspected to be an await_expression; inside an ordinary
+        function an await_expression is suspected to be the identifier `await`, which is also
+        masked (like every ordinary `await` identifier) for the alternate parse.
+        """
+        suspected: dict[tuple[int, int, str], set[tuple[int, str]]] = {}
+        ordinary_identifiers: set[int] = set()
+        # Each entry carries its owning function and that owner's `async` token, which is
+        # read once when the owner itself is visited rather than for every descendant.
+        stack: list[tuple[Any, Any | None, bool]] = [(root, None, False)]
+        while stack:
+            node, owner, asynchronous = stack.pop()
+            node_type = node.type
+            enclosing_owner = owner
+            enclosing_asynchronous = asynchronous
+            if node_type in _AWAIT_OWNER_TYPES:
+                owner = node
+                asynchronous = self._token(node, {"async"}) == "async"
+            if node_type == "call_expression" and owner is not None and asynchronous:
+                callee = self._field(node, "function")
+                if callee is not None and callee.type == "identifier" and self._text(callee) == "await":
+                    key = (owner.start_byte, owner.end_byte, owner.type)
+                    suspected.setdefault(key, set()).add((callee.start_byte, "await_expression"))
+            if owner is not None and not asynchronous:
+                if node_type == "identifier" and self._text(node) == "await":
+                    ordinary_identifiers.add(node.start_byte)
+                elif node_type == "await_expression":
+                    key = (owner.start_byte, owner.end_byte, owner.type)
+                    suspected.setdefault(key, set()).add((node.start_byte, "identifier"))
+                    ordinary_identifiers.add(node.start_byte)
+            if node_type == "method_definition":
+                # A method's name and decorators belong to the scope enclosing the method.
+                name = self._field(node, "name")
+                for child in node.named_children:
+                    if child == name or child.type == "decorator":
+                        stack.append((child, enclosing_owner, enclosing_asynchronous))
+                    else:
+                        stack.append((child, owner, asynchronous))
+            else:
+                for child in node.named_children:
+                    stack.append((child, owner, asynchronous))
+        return suspected, ordinary_identifiers
+
+    def _await_suspects_by_search(
+        self, root: Any, source_bytes: bytes
+    ) -> tuple[dict[tuple[int, int, str], set[tuple[int, str]]], set[int]]:
+        """Return exactly `_await_suspects_by_walk(root)` for an error-free `root`.
+
+        Every candidate of the walk starts at an occurrence of the bytes `await`: an identifier
+        whose text is `await` spans exactly those bytes (also when it is a call's callee), and
+        without ERROR/MISSING nodes an await_expression starts with its own `await` keyword
+        token. Each candidate's owner is then derived bottom-up with the walk's ownership rule.
+        """
+        suspected: dict[tuple[int, int, str], set[tuple[int, str]]] = {}
+        ordinary_identifiers: set[int] = set()
+        asynchronous_owners: dict[tuple[int, int, str], bool] = {}
+
+        def ownership(node: Any) -> tuple[Any | None, bool]:
+            # The owner the walk passes down to `node` (never a function type itself here):
+            # the nearest function ancestor, except that a method's name and decorators take
+            # the method's own enclosing owner.
+            current = node
+            while True:
+                parent = current.parent
+                if parent is None:
+                    return None, False
+                parent_type = parent.type
+                if parent_type == "method_definition" and (
+                    current == parent.child_by_field_name("name") or current.type == "decorator"
+                ):
+                    current = parent
+                    continue
+                if parent_type in _AWAIT_OWNER_TYPES:
+                    key = (parent.start_byte, parent.end_byte, parent_type)
+                    asynchronous = asynchronous_owners.get(key)
+                    if asynchronous is None:
+                        asynchronous = self._token(parent, {"async"}) == "async"
+                        asynchronous_owners[key] = asynchronous
+                    return parent, asynchronous
+                current = parent
+
+        position = source_bytes.find(b"await")
+        while position >= 0:
+            end = position + 5
+            identifier = root.named_descendant_for_byte_range(position, end)
+            if (
+                identifier is not None
+                and identifier.type == "identifier"
+                and identifier.start_byte == position
+                and identifier.end_byte == end
+                and self._text(identifier) == "await"
+            ):
+                owner, asynchronous = ownership(identifier)
+                if owner is not None and asynchronous:
+                    call = identifier.parent
+                    if (
+                        call is not None
+                        and call.type == "call_expression"
+                        and call.child_by_field_name("function") == identifier
+                    ):
+                        key = (owner.start_byte, owner.end_byte, owner.type)
+                        suspected.setdefault(key, set()).add((position, "await_expression"))
+                elif owner is not None:
+                    ordinary_identifiers.add(position)
+            keyword = root.descendant_for_byte_range(position, end)
+            if (
+                keyword is not None
+                and not keyword.is_named
+                and keyword.start_byte == position
+                and keyword.end_byte == end
+            ):
+                expression = keyword.parent
+                if (
+                    expression is not None
+                    and expression.type == "await_expression"
+                    and expression.start_byte == position
+                ):
+                    owner, asynchronous = ownership(expression)
+                    if owner is not None and not asynchronous:
+                        key = (owner.start_byte, owner.end_byte, owner.type)
+                        suspected.setdefault(key, set()).add((position, "identifier"))
+                        ordinary_identifiers.add(position)
+            position = source_bytes.find(b"await", position + 1)
+        return suspected, ordinary_identifiers
+
+    @staticmethod
+    def _await_resolutions_by_walk(
+        alternate: Any,
+        suspected: dict[tuple[int, int, str], set[tuple[int, str]]],
+    ) -> tuple[dict[tuple[int, int, str], Any], set[tuple[int, str]]]:
+        """Find error-free alternate functions for the suspects and every resolved token."""
+        replacements: dict[tuple[int, int, str], Any] = {}
+        resolved_tokens: set[tuple[int, str]] = set()
+        nodes = [alternate]
+        while nodes:
+            node = nodes.pop()
+            key = (node.start_byte, node.end_byte, node.type)
+            if key in suspected and not node.has_error:
+                replacements[key] = node
+            if node.type in {"await_expression", "identifier"}:
+                resolved_tokens.add((node.start_byte, node.type))
+            nodes.extend(node.named_children)
+        return replacements, resolved_tokens
+
+    @staticmethod
+    def _await_resolutions_by_search(
+        alternate: Any,
+        suspected: dict[tuple[int, int, str], set[tuple[int, str]]],
+    ) -> tuple[dict[tuple[int, int, str], Any], set[tuple[int, str]]]:
+        """Return `_await_resolutions_by_walk` restricted to the suspects, for an error-free tree.
+
+        The named node with a suspect's exact span and type lies on the ancestor chain of the
+        smallest node spanning that range (the deepest one wins, as in the walk), and a named
+        token starting at a suspected position lies on the chain of nodes starting there above
+        the smallest node covering its first byte. Only suspected tokens are reported, which
+        is all the `suspected[key] <= resolved_tokens` decision reads.
+        """
+        replacements: dict[tuple[int, int, str], Any] = {}
+        resolved_tokens: set[tuple[int, str]] = set()
+        for key, tokens in suspected.items():
+            start, end, node_type = key
+            node = alternate.descendant_for_byte_range(start, end)
+            while node is not None and node.start_byte == start and node.end_byte == end:
+                if node.type == node_type and node.is_named and not node.has_error:
+                    replacements[key] = node
+                    break
+                node = node.parent
+            for position, token_type in tokens:
+                node = alternate.descendant_for_byte_range(position, position + 1)
+                while node is not None and node.start_byte == position:
+                    if node.type == token_type and node.is_named:
+                        resolved_tokens.add((position, token_type))
+                        break
+                    node = node.parent
+        return replacements, resolved_tokens
 
     def _char_offset(self, byte_offset: int) -> int:
         if self._char_byte_offsets is None:
             return byte_offset
         return bisect.bisect_left(self._char_byte_offsets, byte_offset)
 
-    def _position(self, node: Any, which: Literal["start", "end"]) -> dict[str, int]:
-        byte_offset = node.start_byte if which == "start" else node.end_byte
-        return self._position_at_byte(byte_offset)
-
     def _position_at_byte(self, byte_offset: int) -> dict[str, int]:
         char_offset = self._char_offset(byte_offset)
         row = max(0, bisect.bisect_right(self._line_start_bytes, byte_offset) - 1)
-        line_start_byte = self._line_start_bytes[row]
         return {
             "line": row + 1,
-            "column": char_offset - self._char_offset(line_start_byte),
+            "column": char_offset - self._line_start_chars[row],
         }
 
     def _base(self, node: Any, node_type: str, **fields: Any) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "type": node_type,
-            "range": [self._char_offset(node.start_byte), self._char_offset(node.end_byte)],
-            "loc": {
-                "start": self._position(node, "start"),
-                "end": self._position(node, "end"),
-            },
-        }
-        result.update(fields)
-        return result
+        return self._span(node.start_byte, node.end_byte, node_type, fields)
 
     def _base_span(
         self,
@@ -667,24 +1246,55 @@ class _ESTreeConverter:
         node_type: str,
         **fields: Any,
     ) -> dict[str, Any]:
+        return self._span(start_byte, end_byte, node_type, fields)
+
+    def _span(
+        self,
+        start_byte: int,
+        end_byte: int,
+        node_type: str,
+        fields: dict[str, Any],
+    ) -> dict[str, Any]:
+        # The hottest conversion path: `_char_offset` and `_position_at_byte` inlined for both
+        # boundaries (same arithmetic, no per-coordinate method calls).
+        char_byte_offsets = self._char_byte_offsets
+        if char_byte_offsets is None:
+            start_char = start_byte
+            end_char = end_byte
+        else:
+            start_char = bisect.bisect_left(char_byte_offsets, start_byte)
+            end_char = bisect.bisect_left(char_byte_offsets, end_byte)
+        line_start_bytes = self._line_start_bytes
+        line_start_chars = self._line_start_chars
+        start_row = max(0, bisect.bisect_right(line_start_bytes, start_byte) - 1)
+        end_row = max(0, bisect.bisect_right(line_start_bytes, end_byte) - 1)
         result: dict[str, Any] = {
             "type": node_type,
-            "range": [self._char_offset(start_byte), self._char_offset(end_byte)],
+            "range": [start_char, end_char],
             "loc": {
-                "start": self._position_at_byte(start_byte),
-                "end": self._position_at_byte(end_byte),
+                "start": {
+                    "line": start_row + 1,
+                    "column": start_char - line_start_chars[start_row],
+                },
+                "end": {
+                    "line": end_row + 1,
+                    "column": end_char - line_start_chars[end_row],
+                },
             },
         }
         result.update(fields)
         return result
 
     def _text(self, node: Any) -> str:
+        if self._char_byte_offsets is None:
+            # Pure-ASCII source: byte and character offsets coincide.
+            return self.source[node.start_byte : node.end_byte]
         return self.source_bytes[node.start_byte : node.end_byte].decode("utf-8", "replace")
 
     @staticmethod
     def _named(node: Any) -> list[Any]:
         return [
-            child for child in node.named_children if child.type not in {"comment", "html_comment"}
+            child for child in node.named_children if child.type not in _COMMENT_NODE_TYPES
         ]
 
     @staticmethod
@@ -692,10 +1302,10 @@ class _ESTreeConverter:
         return node.child_by_field_name(name)
 
     def _convert_field(self, node: Any, name: str, depth: int) -> dict[str, Any] | None:
-        child = self._field(node, name)
+        child = node.child_by_field_name(name)
         return self.convert(child, depth + 1) if child is not None else None
 
-    def _token(self, node: Any, choices: set[str], default: str = "") -> str:
+    def _token(self, node: Any, choices: AbstractSet[str], default: str = "") -> str:
         for child in node.children:
             if child.is_named:
                 continue
@@ -727,34 +1337,49 @@ class _ESTreeConverter:
         return converted
 
     def convert(self, node: Any | None, depth: int = 0) -> dict[str, Any] | None:
-        if node is None or node.type in {"comment", "html_comment"}:
+        if node is None:
             return None
+        node_type = node.type
+        if node_type in _COMMENT_NODE_TYPES:
+            return None
+        if self._unresolved_await_functions or self._await_replacements:
+            key = (node.start_byte, node.end_byte, node_type)
+            if key in self._unresolved_await_functions:
+                return self._base(node, "TreeSitterUnknownNode", originalType=node_type, children=[])
+            replacement = self._await_replacements.get(key)
+            if replacement is not None:
+                node = replacement
+                node_type = node.type
         if depth > MAX_CONVERSION_DEPTH:
             self._mark_truncated(
                 f"Tree-sitter conversion depth cap ({MAX_CONVERSION_DEPTH}) reached"
             )
-            return self._base(node, "TreeSitterTruncatedNode", originalType=node.type)
+            return self._base(node, "TreeSitterTruncatedNode", originalType=node_type)
         self.converted_nodes += 1
         if self.converted_nodes > MAX_CONVERTED_NODES:
             self._mark_truncated(f"Tree-sitter converted-node cap ({MAX_CONVERTED_NODES}) reached")
-            return self._base(node, "TreeSitterTruncatedNode", originalType=node.type)
+            return self._base(node, "TreeSitterTruncatedNode", originalType=node_type)
 
-        if node.is_error or node.type == "ERROR":
+        if node.is_error or node_type == "ERROR":
             self._mark_partial(
                 "Tree-sitter recovery ERROR node retained", capability="syntax_error_nodes"
             )
             return self._unknown(node, depth, mark_unsupported=False)
         if node.is_missing:
             self._mark_partial(
-                f"Tree-sitter missing node retained: {node.type}",
+                f"Tree-sitter missing node retained: {node_type}",
                 capability="syntax_missing_nodes",
             )
-            return self._base(node, "TreeSitterMissingNode", expectedType=node.type)
+            return self._base(node, "TreeSitterMissingNode", expectedType=node_type)
 
-        handler: Any = getattr(self, f"_convert_{node.type}", None)
+        handlers = self._handlers
+        handler: Any = handlers.get(node_type, _UNRESOLVED_HANDLER)
+        if handler is _UNRESOLVED_HANDLER:
+            handler = getattr(self, f"_convert_{node_type}", None)
+            handlers[node_type] = handler
         if handler is not None:
             return cast(dict[str, Any] | None, handler(node, depth))
-        if self._is_type_only(node.type):
+        if self._is_type_only(node_type):
             return self._convert_type_only(node, depth)
         return self._unknown(node, depth, mark_unsupported=True)
 
@@ -846,20 +1471,30 @@ class _ESTreeConverter:
         return self._base(node, "ThrowStatement", argument=argument)
 
     def _convert_break_statement(self, node: Any, depth: int) -> dict[str, Any]:
-        children = self._named(node)
-        label = self.convert(children[0], depth + 1) if children else None
-        return self._base(node, "BreakStatement", label=label)
+        return self._base(node, "BreakStatement", label=self._convert_field(node, "label", depth))
 
     def _convert_continue_statement(self, node: Any, depth: int) -> dict[str, Any]:
-        children = self._named(node)
-        label = self.convert(children[0], depth + 1) if children else None
-        return self._base(node, "ContinueStatement", label=label)
+        return self._base(node, "ContinueStatement", label=self._convert_field(node, "label", depth))
 
     def _convert_labeled_statement(self, node: Any, depth: int) -> dict[str, Any]:
-        children = self._named(node)
-        label = self.convert(children[0], depth + 1) if children else None
-        body = self.convert(children[1], depth + 1) if len(children) > 1 else None
-        return self._base(node, "LabeledStatement", label=label, body=body)
+        return self._base(
+            node, "LabeledStatement",
+            label=self._convert_field(node, "label", depth),
+            body=self._convert_field(node, "body", depth),
+        )
+
+    def _convert_statement_identifier(self, node: Any, depth: int) -> dict[str, Any]:
+        name = self._text(node)
+        if "\\" in name:
+            # An identifier escape contributes one code point. Its ESTree range still
+            # spans the original spelling, including the backslash and the hex digits.
+            try:
+                name = _LABEL_ESCAPE.sub(_label_code_point, name)
+            except ValueError:
+                return self._unknown(node, depth, mark_unsupported=True)
+        if name in _RESERVED_LABEL_NAMES or not _LABEL_NAME.fullmatch(name):
+            return self._unknown(node, depth, mark_unsupported=True)
+        return self._base(node, "Identifier", name=name)
 
     def _convert_with_statement(self, node: Any, depth: int) -> dict[str, Any]:
         return self._base(
@@ -1123,6 +1758,10 @@ class _ESTreeConverter:
         name_node = self._field(node, "name")
         key = self.convert(name_node, depth + 1)
         value = self._function(node, depth, "FunctionExpression")
+        # A method's key is not a named-function-expression binding. In
+        # particular, computed key expressions execute in the surrounding
+        # scope and must not also appear as the function's Identifier id.
+        value["id"] = None
         kind = (
             "constructor"
             if isinstance(key, dict) and key.get("name") == "constructor"
@@ -1142,7 +1781,7 @@ class _ESTreeConverter:
                 "Property",
                 key=key,
                 value=value,
-                kind=kind,
+                kind=accessor or "init",
                 method=True,
                 shorthand=False,
                 computed=name_node is not None and name_node.type == "computed_property_name",
@@ -1237,10 +1876,27 @@ class _ESTreeConverter:
         return self._base(
             node,
             "ImportSpecifier",
-            imported=self.convert(imported_node, depth + 1),
-            local=self.convert(local_node, depth + 1),
+            imported=self._convert_module_export_name(imported_node, depth),
+            local=self._convert_module_export_name(local_node, depth),
             importKind="type" if self._token(node, {"type"}) == "type" else "value",
         )
+
+    def _convert_module_export_name(self, node: Any | None, depth: int) -> dict[str, Any] | None:
+        """An ESTree ModuleExportName: an identifier, a reserved word used as a name, or a string.
+
+        In an import/export specifier and in ``export * as`` the grammar keeps the reserved word
+        ``default`` as an anonymous keyword token (no other reserved word is accepted there).
+        ESTree - and esprima - give it as ``Identifier{name: "default"}``; it has no converter of
+        its own, so converting it generically would retain an unsupported node and mark the whole
+        parse partial. A string name (``export {x as "a-b"}``) converts to its ``Literal``.
+        """
+        if node is None:
+            return None
+        if not node.is_named and node.type not in _COMMENT_NODE_TYPES:
+            name = self._text(node)
+            if _LABEL_NAME.fullmatch(name):
+                return self._base(node, "Identifier", name=name)
+        return self.convert(node, depth + 1)
 
     def _import_attributes(self, node: Any, depth: int) -> list[dict[str, Any]]:
         attributes: list[dict[str, Any]] = []
@@ -1303,8 +1959,14 @@ class _ESTreeConverter:
             )
             exported = None
             if namespace is not None:
-                names = self._named(namespace)
-                exported = self.convert(names[-1], depth + 1) if names else None
+                # `* as <name>`: the name is the last child that is neither `*`, `as` nor a
+                # comment - an identifier, a string, or the anonymous reserved word `default`.
+                names = [
+                    child
+                    for child in namespace.children
+                    if child.type not in {"*", "as"} and child.type not in _COMMENT_NODE_TYPES
+                ]
+                exported = self._convert_module_export_name(names[-1], depth) if names else None
             return self._base(
                 node,
                 "ExportAllDeclaration",
@@ -1348,8 +2010,8 @@ class _ESTreeConverter:
         return self._base(
             node,
             "ExportSpecifier",
-            local=self.convert(local_node, depth + 1),
-            exported=self.convert(exported_node, depth + 1),
+            local=self._convert_module_export_name(local_node, depth),
+            exported=self._convert_module_export_name(exported_node, depth),
             exportKind="type" if self._token(node, {"type"}) == "type" else "value",
         )
 
@@ -1454,14 +2116,16 @@ class _ESTreeConverter:
             elif any(char in normalized.lower() for char in (".", "e")):
                 value = float(normalized)
             else:
-                value = int(normalized, 10)
+                value = _decimal_integer_literal_value(normalized)
         except ValueError:
             value = 0
             self._mark_partial(
                 f"Tree-sitter numeric literal could not be decoded: {raw[:80]!r}",
                 capability="literal_decode_error",
             )
-        result = self._base(node, "Literal", value=value, raw=raw)
+        result = self._base(
+            node, "Literal", value=js_numeric_literal_value(value, bigint=is_bigint), raw=raw
+        )
         if is_bigint:
             result["bigint"] = normalized
         return result
@@ -1554,7 +2218,17 @@ class _ESTreeConverter:
         return self._unwrap_runtime_expression(node, depth, "satisfies")
 
     def _convert_non_null_expression(self, node: Any, depth: int) -> dict[str, Any] | None:
-        return self._unwrap_runtime_expression(node, depth, "non-null")
+        converted = self._unwrap_runtime_expression(node, depth, "non-null")
+        if self._chain_start_bytes:
+            key = (node.start_byte, node.end_byte, node.type)
+            if self._chain_start_bytes.pop(key, None) is not None:
+                # A non-null assertion builds no node of its own. As the top of a repaired chain
+                # it carries the lifted operators: `await f<T>(a)!` is `await (f<T>(a)!)`.
+                if converted is None:
+                    self._chain_prefixes.pop(key, None)
+                else:
+                    converted = self._wrap_chain_prefixes(key, converted)
+        return converted
 
     def _convert_type_assertion(self, node: Any, depth: int) -> dict[str, Any] | None:
         return self._unwrap_runtime_expression(node, depth, "assertion")
@@ -1579,23 +2253,27 @@ class _ESTreeConverter:
         return None
 
     def _convert_member_expression(self, node: Any, depth: int) -> dict[str, Any]:
-        return self._base(
+        return self._chain_node(
             node,
             "MemberExpression",
-            object=self._convert_field(node, "object", depth),
-            property=self._convert_field(node, "property", depth),
-            computed=False,
-            optional=self._field(node, "optional_chain") is not None,
+            {
+                "object": self._convert_field(node, "object", depth),
+                "property": self._convert_field(node, "property", depth),
+                "computed": False,
+                "optional": self._field(node, "optional_chain") is not None,
+            },
         )
 
     def _convert_subscript_expression(self, node: Any, depth: int) -> dict[str, Any]:
-        return self._base(
+        return self._chain_node(
             node,
             "MemberExpression",
-            object=self._convert_field(node, "object", depth),
-            property=self._convert_field(node, "index", depth),
-            computed=True,
-            optional=self._field(node, "optional_chain") is not None,
+            {
+                "object": self._convert_field(node, "object", depth),
+                "property": self._convert_field(node, "index", depth),
+                "computed": True,
+                "optional": self._field(node, "optional_chain") is not None,
+            },
         )
 
     def _arguments(self, node: Any, depth: int) -> list[dict[str, Any]]:
@@ -1613,21 +2291,129 @@ class _ESTreeConverter:
         ]
 
     def _convert_call_expression(self, node: Any, depth: int) -> dict[str, Any]:
+        function = self._field(node, "function")
+        callee_node, lifted = function, 0
+        if (
+            function is not None
+            and function.type in _MISATTACHED_PREFIX_TYPES
+            and not node.has_error
+            and self._field(node, "type_arguments") is not None
+        ):
+            callee_node, lifted = self._lift_generic_call_prefixes(node, function)
         arguments = self._field(node, "arguments")
         if arguments is not None and arguments.type == "template_string":
-            return self._base(
+            return self._chain_node(
                 node,
                 "TaggedTemplateExpression",
-                tag=self._convert_field(node, "function", depth),
-                quasi=self.convert(arguments, depth + 1),
+                {
+                    "tag": self._convert_callee(callee_node, depth, lifted),
+                    "quasi": self.convert(arguments, depth + 1),
+                },
             )
-        return self._base(
+        return self._chain_node(
             node,
             "CallExpression",
-            callee=self._convert_field(node, "function", depth),
-            arguments=self._arguments(node, depth),
-            optional=self._field(node, "optional_chain") is not None,
+            {
+                "callee": self._convert_callee(callee_node, depth, lifted),
+                "arguments": self._arguments(node, depth),
+                "optional": self._field(node, "optional_chain") is not None,
+            },
         )
+
+    def _convert_callee(self, callee: Any | None, depth: int, lifted: int) -> dict[str, Any] | None:
+        # A lifted operand keeps the nesting depth it had under its operators, so the depth cap
+        # binds exactly as for the grammar's projection.
+        return self.convert(callee, depth + 1 + lifted) if callee is not None else None
+
+    def _lift_generic_call_prefixes(self, call: Any, function: Any) -> tuple[Any, int]:
+        """Repair tree-sitter-typescript's precedence of prefix operators over generic calls.
+
+        The grammar parses `await f<T>(x)` (likewise `!f<T>(x)`, `typeof f<T>(x)`, ...) as a call
+        whose callee is the prefix expression, also when further members or calls are chained on
+        that call (`await a.b<T>(x).then(y)`). TypeScript applies a prefix operator to the whole
+        call/member chain, exactly as for the call without type arguments. The operand becomes the
+        callee, every chain node from this call up to the chain's top starts at the operand, and
+        the top wraps itself in the operators. Detection is O(1) per call; the upward walk runs
+        only at a repaired call and follows ancestors whose conversion is already in progress, so
+        it is bounded by the conversion depth cap. Returns the CST node to convert as the callee
+        and the number of lifted operators (0: no repair).
+        """
+        prefixes: list[Any] = []
+        operand: Any | None = function
+        while operand is not None and operand.type in _MISATTACHED_PREFIX_TYPES:
+            prefixes.append(operand)
+            operand = self._prefix_operand(operand)
+        if operand is None or self.converted_nodes + len(prefixes) > MAX_CONVERTED_NODES:
+            # A malformed operator or the node cap: keep the grammar's projection, which the
+            # regular conversion then truncates or marks exactly as before.
+            return function, 0
+        chain = [call]
+        top = call
+        while (parent := top.parent) is not None and self._continues_call_chain(parent, top):
+            top = parent
+            chain.append(top)
+        for member in chain:
+            self._chain_start_bytes[(member.start_byte, member.end_byte, member.type)] = (
+                operand.start_byte
+            )
+        self._chain_prefixes[(top.start_byte, top.end_byte, top.type)] = prefixes
+        # The operators are emitted by the chain top instead of being converted here; they are
+        # still projected nodes of this conversion.
+        self.converted_nodes += len(prefixes)
+        return operand, len(prefixes)
+
+    def _prefix_operand(self, prefix: Any) -> Any | None:
+        if prefix.type == "unary_expression":
+            return self._field(prefix, "argument")
+        children = self._named(prefix)
+        return children[0] if children else None
+
+    def _continues_call_chain(self, parent: Any, child: Any) -> bool:
+        """Whether `parent` continues the call/member chain whose current top is `child`."""
+        parent_type = parent.type
+        if parent_type == "call_expression":
+            return bool(parent.child_by_field_name("function") == child)
+        if parent_type in {"member_expression", "subscript_expression"}:
+            return bool(parent.child_by_field_name("object") == child)
+        if parent_type == "non_null_expression":
+            named = self._named(parent)
+            return bool(named) and bool(named[0] == child)
+        return False
+
+    def _chain_node(self, node: Any, node_type: str, fields: dict[str, Any]) -> dict[str, Any]:
+        """Build a call/member chain node, applying a pending generic-call prefix repair."""
+        if not self._chain_start_bytes:
+            return self._span(node.start_byte, node.end_byte, node_type, fields)
+        key = (node.start_byte, node.end_byte, node.type)
+        start_byte = self._chain_start_bytes.pop(key, node.start_byte)
+        return self._wrap_chain_prefixes(
+            key, self._span(start_byte, node.end_byte, node_type, fields)
+        )
+
+    def _wrap_chain_prefixes(
+        self, key: tuple[int, int, str], converted: dict[str, Any]
+    ) -> dict[str, Any]:
+        prefixes = self._chain_prefixes.pop(key, None)
+        if prefixes is None:
+            return converted
+        end_byte = key[1]
+        for prefix in reversed(prefixes):
+            if prefix.type == "await_expression":
+                converted = self._span(
+                    prefix.start_byte, end_byte, "AwaitExpression", {"argument": converted}
+                )
+            else:
+                converted = self._span(
+                    prefix.start_byte,
+                    end_byte,
+                    "UnaryExpression",
+                    {
+                        "operator": self._token(prefix, _UNARY_OPERATOR_TOKENS),
+                        "prefix": True,
+                        "argument": converted,
+                    },
+                )
+        return converted
 
     def _convert_new_expression(self, node: Any, depth: int) -> dict[str, Any]:
         return self._base(
@@ -1737,7 +2523,7 @@ class _ESTreeConverter:
         return self._base(
             node,
             "UnaryExpression",
-            operator=self._token(node, {"!", "~", "+", "-", "typeof", "void", "delete"}),
+            operator=self._token(node, _UNARY_OPERATOR_TOKENS),
             prefix=True,
             argument=self._convert_field(node, "argument", depth),
         )
@@ -1951,6 +2737,22 @@ class _ESTreeConverter:
         )
 
     def _convert_meta_property(self, node: Any, depth: int) -> dict[str, Any]:
+        # `new.target` / `import.meta`: the grammar keeps both names as keyword tokens around the
+        # dot (comments may sit between them). As in ESTree and esprima, each name is an
+        # Identifier spanning its own token, never the whole meta property.
+        names = [
+            child
+            for child in node.children
+            if child.type != "." and child.type not in _COMMENT_NODE_TYPES
+        ]
+        if len(names) == 2:
+            meta_node, property_node = names
+            return self._base(
+                node,
+                "MetaProperty",
+                meta=self._base(meta_node, "Identifier", name=self._text(meta_node)),
+                property=self._base(property_node, "Identifier", name=self._text(property_node)),
+            )
         raw = self._text(node)
         meta, _, prop = raw.partition(".")
         return self._base(

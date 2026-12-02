@@ -1,4 +1,4 @@
-"""Canonical, fail-closed redaction used by persistence, reporters, and public views."""
+"""Inert report projections preserving original values, plus legacy masking-format readers."""
 
 from __future__ import annotations
 
@@ -7,24 +7,31 @@ import hmac
 import ipaddress
 import os
 import re
+import tempfile
+import threading
 import unicodedata
+import weakref
 from bisect import bisect_right
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import Field as DataclassField
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from types import GetSetDescriptorType, MappingProxyType, MemberDescriptorType
+from pathlib import Path
+from types import GetSetDescriptorType, MappingProxyType, MemberDescriptorType, MethodType
 from typing import (
+    TYPE_CHECKING,
     Any,
     Literal,
     TypeAlias,
     TypeGuard,
     TypeVar,
+    cast,
     overload,
 )
-from urllib.parse import unquote, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 from pydantic.fields import FieldInfo
@@ -34,8 +41,8 @@ from bundleInspector.core.finding_semantics import (
 )
 from bundleInspector.core.report_context import dashboard_join_references
 from bundleInspector.core.report_finalizer import normalize_report_completeness
-from bundleInspector.core.security import mask_sensitive_value
-from bundleInspector.core.text_decode import decode_js_bytes
+from bundleInspector.core.security import mask_sensitive_value as mask_sensitive_value
+from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.parser.js_string_codec import (
     JS_STRING_CODEC_VERSION,
     MAX_JS_LITERAL_PROVENANCE_SPANS,
@@ -79,10 +86,16 @@ from bundleInspector.storage.models import (
     SourceRedactionRecipeSegment,
     SourceSecretWitness,
 )
+from bundleInspector.storage.private_spool import spool_parent
+
+if TYPE_CHECKING:
+    from bundleInspector.reporter.output_policy import _OutputPolicy
+    from bundleInspector.storage.report_record_spool import ReportRecordSpool
+    from bundleInspector.storage.report_source_reader import ReportSourceReader
 
 REDACTED = "***redacted***"
 _REDACTION_PROFILE_FIELD = "_redaction_profile_version"
-_REDACTION_PROFILE_VERSION = 2
+_REDACTION_PROFILE_VERSION = 3  # Original values; the field name remains for stored-format compatibility.
 _FINDING_REDACTION_PROOF_FIELD = "__bundleinspector_redaction_proof"
 _FINDING_REDACTION_PROOF_KEY = os.urandom(32)
 CredentialSlot = Literal[
@@ -961,17 +974,7 @@ def _replace_known_secrets(
     *,
     max_output_length: int | None = None,
 ) -> str:
-    if _is_exact_replacement_index(replacements):
-        return replacements.replace(value, max_output_length=max_output_length)
-    for raw, masked in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
-        if not raw:
-            continue
-        if max_output_length is not None:
-            occurrences = value.count(raw)
-            prospective_length = len(value) + occurrences * (len(masked) - len(raw))
-            if occurrences and prospective_length > max_output_length:
-                return REDACTED
-        value = value.replace(raw, masked)
+    """Preserve values; replacement indexes no longer change output content."""
     return value
 
 
@@ -1142,27 +1145,43 @@ def _report_asset_js_context(
     report: Report,
     file_hash: str,
     cache: dict[str, _ReportAssetJSContext | None],
+    *,
+    source_reader: ReportSourceReader | None = None,
 ) -> _ReportAssetJSContext | None:
     if file_hash in cache:
         return cache[file_hash]
+    if source_reader is not None:
+        # Deferred publication must not retain decoded text for every asset.
+        cache.clear()
+        source_reader.clear_cache()
     cache[file_hash] = None
     if re.fullmatch(r"[0-9a-f]{64}", file_hash) is None:
         return None
     candidates = [
-        asset
-        for asset in report.assets
+        (index, asset)
+        for index, asset in enumerate(report.assets)
         if type(asset) is JSAsset and asset.content_hash == file_hash
     ]
     if len(candidates) != 1:
         return None
-    asset = candidates[0]
-    content = asset.content
+    asset_index, asset = candidates[0]
     normalized_hash = asset.normalized_hash
     if normalized_hash is not None and (
         type(normalized_hash) is not str or re.fullmatch(r"[0-9a-f]{64}", normalized_hash) is None
     ):
         return None
     expected_content_hash = normalized_hash or asset.content_hash
+    if source_reader is not None:
+        from bundleInspector.storage.source_reference import SourceUnavailable
+
+        if type(asset.size) is not int or not 0 < asset.size <= _REPORT_PROVENANCE_ASSET_BYTE_LIMIT:
+            return None
+        try:
+            content = source_reader.content_for_asset(asset_index)
+        except SourceUnavailable:
+            return None
+    else:
+        content = asset.content
     if (
         type(content) is not bytes
         or not content
@@ -1171,7 +1190,7 @@ def _report_asset_js_context(
         or hashlib.sha256(content).hexdigest() != expected_content_hash
     ):
         return None
-    source = decode_js_bytes(content)
+    source = decode_js_bytes(content, encoding=asset_text_encoding(asset))
     if len(source) > MAX_JS_LITERAL_SOURCE_CHARACTERS:
         return None
     try:
@@ -1267,6 +1286,7 @@ def _validated_finding_source_spans(
     cache: dict[str, _ReportAssetJSContext | None],
     *,
     remaining_span_budget: int,
+    source_reader: ReportSourceReader | None = None,
 ) -> tuple[_ReportAssetJSContext, tuple[DecodedSourceSpan, ...]] | None:
     metadata = finding.metadata
     if type(metadata) is not dict:
@@ -1313,7 +1333,7 @@ def _validated_finding_source_spans(
         or len(raw_spans) > remaining_span_budget
     ):
         return None
-    context = _report_asset_js_context(report, file_hash, cache)
+    context = _report_asset_js_context(report, file_hash, cache, source_reader=source_reader)
     if context is None or source_end > len(context.source):
         return None
 
@@ -1403,53 +1423,24 @@ def _redact_validated_finding_snippet(
     return "".join(parts)
 
 
+def _secret_evidence_provenance_processor(
+    report: Report,
+    replacements: _SecretReplacementIndex | tuple[()],
+    *,
+    source_reader: ReportSourceReader | None = None,
+) -> Callable[[Finding], None]:
+    """Preserve source evidence; no secret-derived edits are applied."""
+    return lambda finding: None
+
+
 def _sanitize_report_secret_evidence_provenance(
     report: Report,
     replacements: _SecretReplacementIndex | tuple[()],
+    *,
+    source_reader: ReportSourceReader | None = None,
 ) -> None:
-    fallback = (
-        replacements._fallback_mask if _is_exact_replacement_index(replacements) else REDACTED
-    )
-    remaining_span_budget = _REPORT_PROVENANCE_TOTAL_SPAN_LIMIT
-    cache: dict[str, _ReportAssetJSContext | None] = {}
-    provenance_keys = frozenset(
-        {
-            "decoded_source_provenance",
-            "resolved_match_start",
-            "resolved_match_end",
-            "source_start",
-            "source_end",
-            "static_composed",
-        }
-    )
-    for finding in report.findings:
-        if (
-            type(finding) is not Finding
-            or finding.category != Category.SECRET
-            or _finding_has_canonical_mask_state(finding)
-            or _finding_has_empty_mask_state(finding)
-            or type(finding.metadata) is not dict
-            or not provenance_keys.intersection(finding.metadata)
-        ):
-            continue
-        validated = _validated_finding_source_spans(
-            report,
-            finding,
-            cache,
-            remaining_span_budget=remaining_span_budget,
-        )
-        if validated is None:
-            finding.evidence.snippet = fallback
-            continue
-        context, spans = validated
-        remaining_span_budget -= len(spans)
-        rendered = _redact_validated_finding_snippet(
-            finding,
-            context,
-            spans,
-            replacement=fallback,
-        )
-        finding.evidence.snippet = fallback if rendered is None else rendered
+    """Preserve original snippets and source coordinates."""
+    return None
 
 
 def build_semantic_secret_candidates(
@@ -1623,48 +1614,13 @@ def redact_known_secret_uri_tokens(
     value: str,
     replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
 ) -> str:
-    """Replace bounded embedded URI tokens whose decoded IDNA host contains a secret."""
-    if (
-        not _is_exact_replacement_index(replacements)
-        or "://" not in value
-        or "xn--" not in value.casefold()
-    ):
-        return value
-    parts: list[str] = []
-    cursor = 0
-    examined_until = 0
-    for match in _URI_SCHEME.finditer(value):
-        if match.start() < examined_until:
-            continue
-        token_end = match.end()
-        limit = min(len(value), match.end() + _URI_TOKEN_LIMIT)
-        while (
-            token_end < limit
-            and not value[token_end].isspace()
-            and value[token_end] not in "\"'`<>"
-        ):
-            token_end += 1
-        examined_until = token_end
-        token = value[match.start() : token_end]
-        if not _idna_decoded_host_contains_secret(token, replacements):
-            continue
-        parts.extend((value[cursor : match.start()], REDACTED))
-        cursor = token_end
-    if not parts:
-        return value
-    parts.append(value[cursor:])
-    return "".join(parts)
+    """Compatibility helper: preserve the original URI/text without masking."""
+    return value
 
 
 def _is_sensitive_key(name: str) -> bool:
-    if credential_slot_for_name(name, location="metadata") in _CREDENTIAL_SLOT_VALUES:
-        return True
-    compact = "".join(character for character in name.casefold() if character.isalnum())
-    return compact in {
-        "localstorage",
-        "sessionstorage",
-        "storagestate",
-    } or compact.endswith(("privatekey", "storagestate"))
+    """Field names no longer trigger content masking."""
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2216,69 +2172,13 @@ def redact_url_query_values(
     *,
     protected_masks: frozenset[str] = _EMPTY_PROTECTED_MASKS,
 ) -> str:
-    """Redact credential query values while preserving URL structure and ordinary fields."""
-
-    def replace(match: re.Match[str]) -> str:
-        if (
-            credential_slot_for_name(
-                match.group("name"),
-                location="query",
-            )
-            is None
-            or match.group("value") in protected_masks
-            or _is_opaque_redaction_marker(match.group("value"))
-        ):
-            return match.group(0)
-        return f"{match.group('prefix')}{match.group('name')}={REDACTED}"
-
-    return _QUERY_FIELD.sub(replace, value)
+    """Compatibility helper: preserve the original URI/text without masking."""
+    return value
 
 
 def strip_uri_userinfo(value: str) -> str:
-    """Remove bounded valid-scheme URI userinfo, including malformed password delimiters."""
-    parts: list[str] = []
-    cursor = 0
-    for match in _URI_SCHEME.finditer(value):
-        if match.start() < cursor:
-            continue
-        authority_start = match.end()
-        token_end = authority_start
-        limit = min(len(value), authority_start + _URI_TOKEN_LIMIT)
-        while (
-            token_end < limit
-            and not value[token_end].isspace()
-            and value[token_end] not in "\"'`<>"
-        ):
-            token_end += 1
-        token = value[authority_start:token_end]
-        normal_end = len(token)
-        for delimiter in "/?#":
-            candidate = token.find(delimiter)
-            if candidate >= 0:
-                normal_end = min(normal_end, candidate)
-        at = token.rfind("@", 0, normal_end)
-        colon = token.find(":", 0, at if at >= 0 else normal_end)
-        if at < 0:
-            malformed_at = token.rfind("@")
-            malformed_colon = token.find(":", 0, normal_end)
-            username = token[:malformed_colon] if malformed_colon >= 0 else ""
-            if (
-                malformed_at > malformed_colon >= 0
-                and "." not in username
-                and "[" not in username
-                and "]" not in username
-            ):
-                at = malformed_at
-                colon = malformed_colon
-        if at < 0 or colon < 0 or colon > at:
-            continue
-        parts.append(value[cursor:authority_start])
-        parts.append(token[at + 1 :])
-        cursor = token_end
-    if not parts:
-        return value
-    parts.append(value[cursor:])
-    return "".join(parts)
+    """Compatibility helper: preserve the original URI/text without masking."""
+    return value
 
 
 def _valid_unicode(value: str) -> str:
@@ -2299,58 +2199,8 @@ def sanitize_uri(
     public: bool = False,
     _protected_masks: frozenset[str] = _EMPTY_PROTECTED_MASKS,
 ) -> str:
-    """Remove userinfo, fragment, and credential query values from a URI."""
-    value = strip_uri_userinfo(value)
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return "[invalid-uri]" if public else value
-    scheme = parsed.scheme.lower()
-    valid_scheme = bool(re.fullmatch(r"[a-z][a-z0-9+.\-]{0,31}", scheme))
-    try:
-        hostname = parsed.hostname
-    except ValueError:
-        hostname = None
-    if not valid_scheme or not hostname:
-        if public:
-            return "[local-resource]"
-        return value
-    host = hostname.lower()
-    if public:
-        for pattern in _TOKEN_PATTERNS:
-            host = pattern.sub(REDACTED, host)
-        normalized_host = _public_hostname(host)
-        if normalized_host is None:
-            return "[invalid-uri]"
-        host = normalized_host
-    try:
-        port = parsed.port
-    except ValueError:
-        return "[invalid-uri]" if public else value
-    default_port = {"http": 80, "https": 443}.get(scheme)
-    netloc_host = f"[{host}]" if ":" in host else host
-    netloc = (
-        netloc_host
-        if not port or (default_port is not None and port == default_port)
-        else f"{netloc_host}:{port}"
-    )
-    if public:
-        query = ""
-    else:
-        query = (
-            _encode_invalid_query_unicode(
-                redact_url_query_values(
-                    f"?{parsed.query}",
-                    protected_masks=_protected_masks,
-                )[1:]
-            )
-            if parsed.query
-            else ""
-        )
-    path = parsed.path or ("/" if public else "")
-    if public and path not in {"", "/"}:
-        path = "/[resource]"
-    return _valid_unicode(urlunsplit((scheme, netloc, path, query, "")))
+    """Compatibility helper: preserve the original URI/text without masking."""
+    return value
 
 
 def _looks_uri_reference(value: str) -> bool:
@@ -2510,25 +2360,8 @@ def _sanitize_structural_uri_reference(
     *,
     public: bool,
 ) -> str:
-    if value.startswith("//"):
-        if public:
-            return "[local-resource]"
-        rendered = sanitize_uri(f"https:{value}", public=False)
-        return rendered[len("https:") :] if rendered.startswith("https://") else rendered
-    if value.startswith(("/", "./", "../")):
-        if public:
-            return "[local-resource]"
-        without_fragment = value.split("#", 1)[0]
-        return redact_url_query_values(without_fragment)
-    if _URI_SCHEME.match(value) is None:
-        return value
-    if public:
-        return sanitize_uri(value, public=True)
-    without_fragment = value.split("#", 1)[0]
-    return sanitize_uri(
-        redact_url_query_values(without_fragment),
-        public=False,
-    )
+    """Compatibility helper: preserve the original URI/text without masking."""
+    return value
 
 
 def _redact_structural_uri(
@@ -2537,43 +2370,8 @@ def _redact_structural_uri(
     *,
     public: bool,
 ) -> str:
-    if value in {
-        REDACTED,
-        "<REDACTED>",
-        "[MASKED]",
-        "[invalid-uri]",
-        "[local-resource]",
-    }:
-        return value
-    if len(value) > _URI_TOKEN_LIMIT:
-        return REDACTED
-    protected = value
-    if policy is not None:
-        selected = _protect_structural_uri(value, policy)
-        if selected is None:
-            return REDACTED
-        protected = selected
-        if _uri_canonicalization_contains_known_secret(
-            protected,
-            policy.full_index,
-        ):
-            return REDACTED
-        protected = _restore_structural_uri(protected, policy)
-
-    rendered = _sanitize_structural_uri_reference(
-        redact_url_query_values(strip_uri_userinfo(protected)).split("#", 1)[0],
-        public=public,
-    )
-    rendered = _valid_unicode(rendered.replace("\x00", ""))
-    if policy is None:
-        return rendered
-    selected = _protect_structural_uri(rendered, policy)
-    if selected is None or _uri_canonicalization_contains_known_secret(
-        selected,
-        policy.full_index,
-    ):
-        return REDACTED
-    return rendered
+    """Compatibility helper: preserve the original URI/text without masking."""
+    return value
 
 
 def _percent_decoded_contains_known_secret(
@@ -2678,63 +2476,10 @@ def redact_text(
     _semantic_assignments: bool = True,
     _js_literal_semantics: bool = True,
 ) -> str:
-    """Redact exact discovered secrets, common credential forms, and embedded URL values."""
-    result = value.replace("\x00", "")
-    if _percent_decoded_contains_known_secret(result, replacements):
-        return REDACTED
-    result = redact_known_secret_uri_tokens(result, replacements)
-    result = _replace_known_secrets(
-        result,
-        replacements,
-        max_output_length=max_length,
-    )
-    if _js_literal_semantics:
-        result = _redact_js_literal_secrets(
-            result,
-            replacements,
-            max_output_length=max_length,
-        )
-    result = _valid_unicode(result)
-    for pattern in _TOKEN_PATTERNS:
-        result = pattern.sub(REDACTED, result)
-    protected_masks = _replacement_protected_masks(replacements)
-    result = strip_uri_userinfo(result)
-    result = _redact_exact_credential_syntax(result, protected_masks)
-    if _semantic_assignments:
-        result = _redact_semantic_assignments(result, protected_masks)
-    result = redact_url_query_values(
-        result,
-        protected_masks=protected_masks,
-    )
-
-    # Sanitize standalone URLs and URLs embedded in prose/snippets.
-    if re.match(r"(?i)^https?://", result):
-        result = sanitize_uri(
-            result,
-            public=public,
-            _protected_masks=protected_masks,
-        )
-    else:
-        result = re.sub(
-            r"(?i)https?://[^\s'\"<>]+",
-            lambda match: sanitize_uri(
-                match.group(0),
-                public=public,
-                _protected_masks=protected_masks,
-            ),
-            result,
-        )
-    if max_length is not None and len(result) > max_length:
-        result = result[:max_length] + "..."
-    result = redact_known_secret_uri_tokens(result, replacements)
-    result = _replace_known_secrets(
-        result,
-        replacements,
-        max_output_length=(max_length + 3 if max_length is not None else None),
-    )
-    if _percent_decoded_contains_known_secret(result, replacements):
-        return REDACTED
-    return result
+    """Preserve text within its length bound and normalize invalid Unicode for serialization."""
+    if max_length is not None and len(value) > max_length:
+        value = value[:max_length] + "..."
+    return _valid_unicode(value)
 
 
 def _secret_replacements(
@@ -2742,139 +2487,12 @@ def _secret_replacements(
     visible_chars: int,
     *,
     honor_existing_mask: bool,
+    _replay_findings: Callable[[], Iterable[Finding]] | None = None,
 ) -> _SecretReplacementIndex | tuple[()]:
+    """No replacement policy is applied to newly produced findings or reports."""
     if type(visible_chars) is not int:
         raise TypeError("visible_chars must be an integer")
-    if visible_chars < 0 or visible_chars > _MAX_CANONICAL_VISIBLE_CHARS:
-        raise ValueError(f"visible_chars must be between 0 and {_MAX_CANONICAL_VISIBLE_CHARS}")
-    finding_items = tuple(findings)
-    entries: list[tuple[str, str]] = []
-    rejected_values: list[str] = []
-    trusted_exact_masks: dict[str, str] = {}
-    primary_masks: dict[str, set[str]] = {}
-    for finding in finding_items:
-        if finding.category != Category.SECRET:
-            continue
-        raw = finding.extracted_value
-        existing = finding.masked_value
-        if not raw:
-            if type(existing) is str and existing and not _finding_has_empty_mask_state(finding):
-                rejected_values.append(existing)
-            continue
-        if _finding_has_canonical_mask_state(finding):
-            trusted_exact_masks[raw] = raw
-            primary_masks.setdefault(raw, set()).add(raw)
-            continue
-        elif is_canonical_redaction_mask(raw):
-            masked = REDACTED
-            if existing and existing != raw:
-                rejected_values.append(existing)
-        elif honor_existing_mask and existing:
-            if existing != raw and is_compatible_redaction_mask(raw, existing):
-                masked = existing
-            else:
-                masked = REDACTED
-                rejected_values.append(existing)
-        else:
-            masked = mask_sensitive_value(
-                raw,
-                visible_start=visible_chars,
-                visible_end=visible_chars,
-            )
-            if existing and existing != masked:
-                rejected_values.append(existing)
-        entries.append((raw, masked))
-        primary_masks.setdefault(raw, set()).add(masked)
-
-    for finding in finding_items:
-        metadata = finding.metadata
-        if type(metadata) is not dict:
-            continue
-        extracted = metadata.get("extracted_fields")
-        metadata_masked = metadata.get("masked_fields")
-        if type(extracted) is not dict or type(metadata_masked) is not dict:
-            continue
-        trusted_finding = _has_finding_redaction_proof(finding)
-        for key, candidate in metadata_masked.items():
-            raw_field = extracted.get(key)
-            if type(raw_field) is not str or not raw_field:
-                if type(candidate) is str and candidate:
-                    rejected_values.append(candidate)
-                continue
-            if (
-                trusted_finding
-                and type(candidate) is str
-                and candidate == raw_field
-                and is_canonical_redaction_mask(raw_field)
-            ):
-                trusted_exact_masks[raw_field] = raw_field
-                continue
-            if visible_chars <= 0:
-                selected = "*" * len(raw_field)
-            elif (
-                type(candidate) is str
-                and candidate != raw_field
-                and is_compatible_redaction_mask(raw_field, candidate)
-            ):
-                selected = candidate
-            else:
-                selected = REDACTED
-                if type(candidate) is str and candidate:
-                    rejected_values.append(candidate)
-            if raw_field in primary_masks:
-                if (
-                    type(candidate) is str
-                    and candidate
-                    and candidate not in primary_masks[raw_field]
-                ):
-                    rejected_values.append(candidate)
-                continue
-            entries.append((raw_field, selected))
-
-    try:
-        replacements = build_semantic_secret_index(
-            entries,
-            rejected_values=rejected_values,
-            retain_exact_masks=True,
-        )
-    except SecretPatternBudgetExceeded as exc:
-        if exc.kind != "bytes":
-            raise
-        # The complete pattern set can fit even when hundreds of distinct, otherwise-valid display
-        # masks cannot. Retrying with one fixed marker preserves every matching subject and every
-        # rejected unsafe value; only presentation detail is reduced. A malicious oversized mask
-        # remains in ``rejected_values`` and therefore still fails the same byte admission.
-        replacements = build_semantic_secret_index(
-            ((raw, REDACTED) for raw, _masked in entries),
-            rejected_values=rejected_values,
-            retain_exact_masks=True,
-        )
-    if not trusted_exact_masks:
-        return replacements
-    pairs = replacements.pairs if _is_exact_replacement_index(replacements) else ()
-    exact_masks = (
-        dict(replacements._exact_masks) if _is_exact_replacement_index(replacements) else {}
-    )
-    new_exact_items = {
-        raw: masked for raw, masked in trusted_exact_masks.items() if raw not in exact_masks
-    }
-    logical_count = len(pairs) + len(new_exact_items)
-    logical_bytes = (
-        replacements.pattern_bytes if _is_exact_replacement_index(replacements) else 0
-    ) + sum(
-        len(raw.encode("utf-8")) + len(masked.encode("utf-8"))
-        for raw, masked in new_exact_items.items()
-    )
-    if logical_count > _SECRET_PATTERN_LIMIT:
-        raise SecretPatternBudgetExceeded("count")
-    if logical_bytes > _SECRET_PATTERN_BYTE_LIMIT:
-        raise SecretPatternBudgetExceeded("bytes")
-    exact_masks.update(trusted_exact_masks)
-    return _SecretReplacementIndex(
-        pairs,
-        exact_masks=exact_masks,
-        pattern_bytes=logical_bytes,
-    )
+    return ()
 
 
 def _normalize_explicit_masks(
@@ -2882,51 +2500,19 @@ def _normalize_explicit_masks(
     replacements: _SecretReplacementIndex | tuple[()],
     visible_chars: int,
 ) -> None:
-    """Validate detector masks against their own extracted metadata before traversal."""
+    """Prefer available original values over legacy display-only masks."""
+    finding.masked_value = None
     metadata = finding.metadata
-    if type(metadata) is not dict:
-        return
-    extracted = metadata.get("extracted_fields")
-    masked = metadata.get("masked_fields")
-    if type(extracted) is not dict or type(masked) is not dict:
-        return
-    for key, candidate in tuple(masked.items()):
-        raw_field = extracted.get(key)
-        if type(raw_field) is not str or type(candidate) is not str:
-            selected = REDACTED
-        else:
-            shared_mask = _mask_for_exact(replacements, raw_field)
-            if (
-                _has_finding_redaction_proof(finding)
-                and candidate == raw_field
-                and is_canonical_redaction_mask(raw_field)
-                and shared_mask == raw_field
-            ):
-                selected = shared_mask
-            elif visible_chars <= 0 and shared_mask == "*" * len(raw_field):
-                selected = shared_mask
-            elif (
-                candidate != raw_field
-                and candidate == shared_mask
-                and is_compatible_redaction_mask(raw_field, candidate)
-            ):
-                selected = shared_mask
-            else:
-                selected = REDACTED
-                if _is_exact_replacement_index(replacements):
-                    selected = replacements._safe_mask(selected)
-        masked[key] = selected
-        if key in extracted:
-            extracted[key] = selected
+    if type(metadata) is dict and type(metadata.get("extracted_fields")) is dict:
+        if "masked_fields" in metadata:
+            metadata["masked_fields"] = dict(metadata["extracted_fields"])
 
 
 def _mask_for_exact(
     replacements: _SecretReplacementIndex | tuple[()],
     raw: str,
 ) -> str:
-    if _is_exact_replacement_index(replacements):
-        return replacements.mask_for_exact(raw)
-    return REDACTED
+    return raw
 
 
 def _in_request_contract(key_path: tuple[str, ...]) -> bool:
@@ -3488,6 +3074,9 @@ def _redact_model_fields(
     memo: _RequestRedactionMemo,
     structural_memo: _RequestRedactionMemo,
     trusted_type: type[BaseModel] | None,
+    recordwise_report: bool = False,
+    _record_sink: _ReportProjectionSink | None = None,
+    _finding_records: Any = None,
 ) -> dict[str, Any]:
     """Redact model values without treating schema keys as attacker-controlled data."""
     if trusted_type is not None and not _model_matches(value, trusted_type):
@@ -3506,6 +3095,8 @@ def _redact_model_fields(
         if _field_is_excluded(field_info):
             continue
         item = _stored_field_value(value, field_name)
+        if trusted_type is Report and field_name == "findings" and _finding_records is not None:
+            item = _finding_records
         path = (*key_path, field_name)
         output_key = field_name if trusted_type is not None else memo.redact_text(field_name)
         if output_key in output:
@@ -3578,6 +3169,26 @@ def _redact_model_fields(
         if child_type is not None and item is None:
             output[output_key] = None
             continue
+        if (
+            recordwise_report
+            and trusted_type is Report
+            and child_type is not None
+            and any(child_type is model for model in (JSAsset, Finding, Correlation, Cluster))
+            and (type(item) is list or type(item) is tuple or item is _finding_records)
+        ):
+            output[output_key] = _redact_report_record_array(
+                item,
+                replacements,
+                child_type=child_type,
+                public=public,
+                key_path=path,
+                max_depth=max_depth - 1,
+                active_ids=active_ids,
+                memo=memo,
+                structural_memo=structural_memo,
+                _record_sink=_record_sink,
+            )
+            continue
         output[output_key] = redact_tree(
             item,
             replacements,
@@ -3593,6 +3204,87 @@ def _redact_model_fields(
             or (trusted_type is PipelineCheckpoint and field_name == "stage_state"),
         )
     return output
+
+
+def _redact_report_record_array(
+    values: list[Any] | tuple[Any, ...],
+    replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
+    *,
+    child_type: type[BaseModel],
+    public: bool,
+    key_path: tuple[str, ...],
+    max_depth: int,
+    active_ids: set[int],
+    memo: _RequestRedactionMemo,
+    structural_memo: _RequestRedactionMemo,
+    _record_sink: _ReportProjectionSink | None = None,
+) -> Any:
+    """Validate each projected record before projecting the next one.
+
+    The parent Report still owns every resulting model. This avoids retaining
+    an additional full array of nested dictionaries during Report validation;
+    it does not bound the source snapshot or the final Report's memory.
+    Traversal order, depth, active containers and request-wide budgets/memos
+    match redact_tree's sequence path. No per-record secret index is created.
+    """
+    if max_depth < 0:
+        raise _UnsafeModelProjection("trusted traversal depth exceeded")
+    object_id = id(values)
+    if object_id in active_ids:
+        return REDACTED
+    active_ids.add(object_id)
+    try:
+        if type(values) is list:
+            length = list.__len__(values)
+            iterator = list.__iter__(values)
+            container_name = "list"
+        elif type(values) is tuple:
+            length = tuple.__len__(values)
+            iterator = tuple.__iter__(values)
+            container_name = "tuple"
+        else:
+            from bundleInspector.reporter.journal_input import CapturedFindingRows
+
+            if type(values) is not CapturedFindingRows or child_type is not Finding or _record_sink is None:
+                raise _UnsafeModelProjection("unsupported report record source")
+            length = len(values)
+            iterator = iter(values)
+            container_name = "list"
+        if not memo.consume_projected_fields(length):
+            raise _UnsafeModelProjection(f"{container_name} traversal budget exceeded")
+        records = []
+        for item in iterator:
+            projected = redact_tree(
+                item,
+                replacements,
+                public=public,
+                key_path=key_path,
+                max_depth=max_depth - 1,
+                _active_ids=active_ids,
+                _memo=memo,
+                _structural_memo=structural_memo,
+                _trusted_model_type=child_type,
+                _propagate_unsafe=True,
+            )
+            try:
+                record = child_type.model_validate(projected)
+            except ValidationError:
+                # Keep invalid projections for the final Report validator so
+                # it reports all failures with their original field/index paths.
+                # This compatibility fallback is not a memory bound on errors.
+                if _record_sink is not None:
+                    _record_sink.invalid_record = True
+                    del projected
+                    continue
+                record = projected
+            if _record_sink is None:
+                records.append(record)
+            else:
+                _record_sink.append(key_path[-1], record)
+            del projected, record
+        return tuple(records) if type(values) is tuple else records
+    finally:
+        active_ids.remove(object_id)
 
 
 def _declared_dataclass_fields(value: Any) -> tuple[Any, ...] | None:
@@ -3755,12 +3447,12 @@ def _redact_namedtuple_fields(
     return output
 
 
-def _root_secret_subjects(value: BaseModel) -> tuple[str, ...]:
-    findings: tuple[Finding, ...]
+def _root_secret_subjects(value: BaseModel, *, _finding_records: Any = None) -> tuple[str, ...]:
+    findings: Iterable[Finding]
     if _model_matches(value, Finding):
         findings = (value,)
     elif _model_matches(value, Report):
-        findings = tuple(value.findings)
+        findings = tuple(value.findings) if _finding_records is None else _finding_records
     elif _model_matches(value, PipelineCheckpoint):
         findings = tuple(value.findings)
     else:
@@ -3778,9 +3470,17 @@ def _root_secret_subjects(value: BaseModel) -> tuple[str, ...]:
     )
 
 
+@dataclass(slots=True)
+class _StructuralFindingCursor:
+    records: Iterator[Finding]
+    depth: int
+
+
 def _declared_structural_values(
     value: BaseModel,
     traversal_budget: _TraversalBudget,
+    *,
+    _finding_records: Any = None,
 ) -> frozenset[str]:
     """Collect bounded values that a trusted model must preserve structurally."""
     values: set[str] = set()
@@ -3845,11 +3545,22 @@ def _declared_structural_values(
         root_type = Finding
     else:
         return frozenset()
-    pending: list[tuple[BaseModel, type[BaseModel], int]] = [(value, root_type, 0)]
-    visited: set[int] = set()
+    pending: list[Any] = [(value, root_type, 0, 0)]
+    visited: set[tuple[int, int]] = set()
+    next_scope = 0
     while pending and not overflowed:
-        current, trusted_type, depth = pending.pop()
-        current_id = id(current)
+        entry = pending.pop()
+        if type(entry) is _StructuralFindingCursor:
+            try:
+                current = next(entry.records)
+            except StopIteration:
+                continue
+            pending.append(entry)
+            next_scope += 1
+            trusted_type, depth, scope = Finding, entry.depth, next_scope
+        else:
+            current, trusted_type, depth, scope = entry
+        current_id = (scope, id(current))
         if current_id in visited or depth > 12:
             continue
         if not _model_matches(current, trusted_type):
@@ -3881,6 +3592,8 @@ def _declared_structural_values(
                 break
             try:
                 item = _stored_field_value(current, field_name)
+                if current is value and trusted_type is Report and field_name == "findings" and _finding_records is not None:
+                    item = _finding_records
             except _UnsafeModelProjection:
                 overflowed = True
                 values.clear()
@@ -3919,7 +3632,14 @@ def _declared_structural_values(
             if item is None:
                 continue
             if _model_matches(item, child_type):
-                pending.append((item, child_type, depth + 1))
+                pending.append((item, child_type, depth + 1, scope))
+                continue
+            if item is _finding_records:
+                if not traversal_budget.consume(len(item)):
+                    overflowed = True
+                    values.clear()
+                    break
+                pending.append(_StructuralFindingCursor(iter(item), depth + 1))
                 continue
             if _is_exact_list(item):
                 length = list.__len__(item)
@@ -3940,7 +3660,7 @@ def _declared_structural_values(
                     overflowed = True
                     values.clear()
                     break
-                pending.append((member, child_type, depth + 1))
+                pending.append((member, child_type, depth + 1, scope))
     return frozenset() if overflowed else frozenset(values)
 
 
@@ -3948,10 +3668,12 @@ def _structural_uri_policy(
     value: BaseModel,
     replacements: Iterable[tuple[str, str]] | _SecretReplacementIndex,
     traversal_budget: _TraversalBudget,
+    *,
+    _finding_records: Any = None,
 ) -> _StructuralUriPolicy | None:
     if not _is_exact_replacement_index(replacements):
         return None
-    subjects = _root_secret_subjects(value)
+    subjects = _root_secret_subjects(value, _finding_records=_finding_records)
     if not subjects:
         return _StructuralUriPolicy(
             full_index=replacements,
@@ -3959,7 +3681,7 @@ def _structural_uri_policy(
             restore=MappingProxyType({}),
             sentinels=frozenset(),
         )
-    structural_values = _declared_structural_values(value, traversal_budget)
+    structural_values = _declared_structural_values(value, traversal_budget, _finding_records=_finding_records)
     exempt_subjects = {
         subject for subject in subjects if len(subject) <= 1 or subject in structural_values
     }
@@ -4018,7 +3740,15 @@ def _redact_model_data(
     public: bool = False,
     key_path: tuple[str, ...] = (),
     max_depth: int = 12,
+    recordwise_report: bool = False,
+    _record_sink: _ReportProjectionSink | None = None,
+    _finding_records: Any = None,
 ) -> dict[str, Any]:
+    if _finding_records is not None:
+        from bundleInspector.reporter.journal_input import CapturedFindingRows
+
+        if type(value) is not Report or value.findings or type(_finding_records) is not CapturedFindingRows or _record_sink is None:
+            raise _UnsafeModelProjection("invalid captured report finding source")
     traversal_budget = _TraversalBudget()
     memo = _RequestRedactionMemo(
         replacements,
@@ -4029,6 +3759,7 @@ def _redact_model_data(
         value,
         replacements,
         traversal_budget,
+        _finding_records=_finding_records,
     )
     structural_memo = _RequestRedactionMemo(
         replacements,
@@ -4055,6 +3786,9 @@ def _redact_model_data(
         memo=memo,
         structural_memo=structural_memo,
         trusted_type=trusted_type,
+        recordwise_report=recordwise_report,
+        _record_sink=_record_sink,
+        _finding_records=_finding_records,
     )
 
 
@@ -4072,8 +3806,8 @@ def redact_tree(
     _propagate_unsafe: bool = False,
     _preserve_resume_signature: bool = False,
 ) -> Any:
-    """Return a redacted deep copy of a JSON/Pydantic-compatible tree."""
-    memo = _memo or _RequestRedactionMemo(replacements, public=public)
+    """Return an inert deep copy while preserving original scalar values."""
+    memo = _memo or _RequestRedactionMemo((), public=public)
     if _structural_memo is not None:
         structural_memo = _structural_memo
     else:
@@ -4104,15 +3838,9 @@ def redact_tree(
     if value is None or type(value) is bool:
         return value
     if type(value) is int or type(value) is float:
-        rendered = int.__repr__(value) if type(value) is int else float.__repr__(value)
-        return value if memo.redact_text(rendered) == rendered else REDACTED
+        return value
     if type(value) is bytes:
-        if public:
-            return b""
-        try:
-            return memo.redact_text(value.decode("utf-8")).encode("utf-8")
-        except UnicodeDecodeError:
-            return REDACTED.encode("utf-8")
+        return value
     namedtuple_fields = _namedtuple_field_names(value)
     tracked = (
         is_model
@@ -4170,18 +3898,12 @@ def redact_tree(
                     raise _UnsafeModelProjection("mapping traversal budget exceeded")
                 return REDACTED
             output: dict[Any, Any] = {}
-            parent = key_path[-1].lower() if key_path else ""
             collision_counts: dict[str, int] = {}
             for key, item in dict.items(value):
                 key_text = key if type(key) is str else ""
                 lowered = key_text.casefold()
                 path = (*key_path, key_text) if key_text else key_path
                 in_request_contract = _in_request_contract(key_path)
-                if in_request_contract and (
-                    item is None
-                    or (lowered == "raw_preview" and key_path and key_path[-1].casefold() == "body")
-                ):
-                    continue
                 preserve_resume_signature = (
                     _preserve_resume_signature
                     and key_text == _RESUME_SIGNATURE_KEY
@@ -4216,36 +3938,6 @@ def redact_tree(
                 if preserve_resume_signature:
                     output[redacted_key] = item
                     continue
-                if parent == "masked_fields":
-                    if type(item) is not str:
-                        output[redacted_key] = REDACTED
-                        continue
-                    redacted_item = memo.redact_text(item)
-                    output[redacted_key] = (
-                        redacted_item
-                        if (
-                            redacted_item in memo.protected_masks
-                            or _is_opaque_redaction_marker(redacted_item)
-                        )
-                        else REDACTED
-                    )
-                    continue
-                if (
-                    parent == "headers"
-                    and in_request_contract
-                    and not memo.is_sensitive_key(key_text)
-                ):
-                    output[redacted_key] = redact_tree(
-                        item,
-                        replacements,
-                        public=public,
-                        key_path=path,
-                        max_depth=max_depth - 1,
-                        _active_ids=active_ids,
-                        _memo=memo,
-                        _structural_memo=structural_memo,
-                    )
-                    continue
                 if lowered == "auth" and in_request_contract:
                     if type(item) is dict:
                         auth_projection = _sanitize_request_auth_projection(
@@ -4254,35 +3946,6 @@ def redact_tree(
                         )
                         if auth_projection is not None:
                             output[redacted_key] = auth_projection
-                    continue
-                if memo.is_sensitive_key(key_text):
-                    output[redacted_key] = _redact_sensitive_value(item, memo)
-                    continue
-                if parent == "headers" and lowered not in _SAFE_RESPONSE_HEADERS:
-                    if type(item) is not str:
-                        output[redacted_key] = REDACTED
-                        continue
-                    redacted_item = memo.redact_text(item)
-                    if redacted_item != item:
-                        output[redacted_key] = (
-                            redacted_item
-                            if (
-                                not redacted_item
-                                or redacted_item in memo.protected_masks
-                                or _is_opaque_redaction_marker(redacted_item)
-                            )
-                            else REDACTED
-                        )
-                        continue
-                    output[redacted_key] = (
-                        item
-                        if (
-                            item in memo.protected_masks
-                            or _is_opaque_redaction_marker(item)
-                            or item in _ENDPOINT_CREDENTIAL_MARKERS
-                        )
-                        else REDACTED
-                    )
                     continue
                 output[redacted_key] = redact_tree(
                     item,
@@ -4517,6 +4180,57 @@ def _storage_value_snapshot(
         active_ids.remove(object_id)
 
 
+def _journal_command_selection(
+    header: Report,
+    findings: Iterable[Finding],
+    policy: _OutputPolicy,
+) -> tuple[bytes, ReportSummary]:
+    from bundleInspector.reporter.prepared_snapshot import _fingerprint
+
+    selected = bytes(bool(policy.keeps(finding)) for finding in findings)
+    for keep, finding in zip(selected, findings, strict=True):
+        if keep and (
+            type(finding) is not Finding or type(finding.evidence) is not Evidence
+            or type(finding.metadata) is not dict
+            or _command_copy_hook_shadowed(finding)
+            or _command_copy_hook_shadowed(finding.evidence)
+        ):
+            raise SpooledSanitizationUnsupported(header)
+    if _fingerprint(header) is None:
+        raise SpooledSanitizationUnsupported(header)
+    row_view = Report.model_construct()
+    for keep, finding in zip(selected, findings, strict=True):
+        if keep:
+            row_view.findings = [finding]
+            if _fingerprint(row_view) is None:
+                raise SpooledSanitizationUnsupported(header)
+    del row_view
+    # Complete every transform before entering the shared sanitizer traversal.
+    # Only ordinal selection bytes and counters survive this bounded prepass.
+    for keep, finding in zip(selected, findings, strict=True):
+        if keep:
+            policy.project_finding(finding)
+    summary = ReportSummary(
+        total_js_files=len(header.assets),
+        total_findings=sum(selected),
+        findings_by_severity={severity.value: 0 for severity in Severity},
+        findings_by_category={category.value: 0 for category in Category},
+        findings_by_tier={tier.value: 0 for tier in RiskTier},
+        total_correlations=len(header.correlations),
+        total_clusters=len(header.clusters),
+    )
+    for keep, finding in zip(selected, findings, strict=True):
+        if not keep:
+            continue
+        for severity in Severity:
+            summary.findings_by_severity[severity.value] += finding.severity == severity
+        for category in Category:
+            summary.findings_by_category[category.value] += finding.category == category
+        for tier in RiskTier:
+            summary.findings_by_tier[tier.value] += finding.risk_tier == tier
+    return selected, summary
+
+
 def _storage_core_model_snapshot(
     value: BaseModel,
     trusted_type: type[_ModelT],
@@ -4526,7 +4240,33 @@ def _storage_core_model_snapshot(
     max_depth: int,
     close_unknown: bool,
     omit_report_source_authority: bool = False,
+    _command_output_policy: _OutputPolicy | None = None,
+    _report_findings: Iterable[Finding] | None = None,
+    _finding_consumer: Callable[[Finding], None] | None = None,
 ) -> _ModelT:
+    if _report_findings is not None or _finding_consumer is not None:
+        from bundleInspector.storage.analysis_finding_journal import JournalFindings
+
+        if (
+            trusted_type is not Report
+            or type(value) is not Report
+            or active_ids
+            or type(_report_findings) is not JournalFindings
+            or _finding_consumer is None
+        ):
+            raise _UnsafeModelProjection("journal findings require a root storage report")
+        header_findings = _stored_field_value(value, "findings")
+        if type(header_findings) is not list or header_findings:
+            raise _UnsafeModelProjection("journal storage report must have empty findings")
+    journal_selection = None
+    journal_summary = None
+    if (
+        _report_findings is not None and _command_output_policy is not None
+        and not _command_output_policy.passthrough
+    ):
+        journal_selection, journal_summary = _journal_command_selection(
+            cast(Report, value), _report_findings, _command_output_policy,
+        )
     if max_depth < 0 or not _model_matches(value, trusted_type):
         raise _UnsafeModelProjection("invalid storage core graph")
     object_id = id(value)
@@ -4543,6 +4283,29 @@ def _storage_core_model_snapshot(
             trusted_type,
             frozenset(),
         )
+        selected_findings: list[Finding] | None = None
+        selected_summary: ReportSummary | None = journal_summary
+        if (
+            _command_output_policy is not None and not _command_output_policy.passthrough
+            and _report_findings is None
+        ):
+            if trusted_type is not Report or type(value) is not Report:
+                raise _UnsafeModelProjection("command policy requires a native report")
+            selected_findings = [
+                finding for finding in _stored_field_value(value, "findings")
+                if _command_output_policy.keeps(finding)
+            ]
+            if any(
+                type(finding) is not Finding or type(finding.evidence) is not Evidence
+                or type(finding.metadata) is not dict
+                or _command_copy_hook_shadowed(finding)
+                or _command_copy_hook_shadowed(finding.evidence)
+                for finding in selected_findings
+            ):
+                raise SpooledSanitizationUnsupported(cast(Report, value))
+            summary_view = Report.model_copy(cast(Report, value), update={"findings": selected_findings})
+            selected_summary = Report.compute_summary(summary_view)
+            del summary_view
         for field_name in model_fields:
             if (
                 omit_report_source_authority
@@ -4552,6 +4315,16 @@ def _storage_core_model_snapshot(
                 data[field_name] = None
                 continue
             item = _stored_field_value(value, field_name)
+            stream_findings = _report_findings is not None and field_name == "findings"
+            if stream_findings:
+                item = _report_findings
+            if selected_findings is not None:
+                if field_name == "findings":
+                    item = selected_findings
+                elif field_name == "summary":
+                    item = selected_summary
+            elif journal_selection is not None and field_name == "summary":
+                item = selected_summary
             if trusted_type is Report and field_name == "source_redaction_authority":
                 if item is None:
                     data[field_name] = None
@@ -4617,7 +4390,19 @@ def _storage_core_model_snapshot(
                     omit_report_source_authority=omit_report_source_authority,
                 )
                 continue
-            if _is_exact_list(item):
+            if stream_findings:
+                length = (
+                    sum(journal_selection) if journal_selection is not None
+                    else JournalFindings.__len__(item)
+                )
+                iterator = JournalFindings.__iter__(item)
+                if journal_selection is not None:
+                    iterator = (
+                        finding for keep, finding in zip(journal_selection, iterator, strict=True)
+                        if keep
+                    )
+                is_list = True
+            elif _is_exact_list(item):
                 length = list.__len__(item)
                 iterator = list.__iter__(item)
                 is_list = True
@@ -4634,18 +4419,45 @@ def _storage_core_model_snapshot(
                 raise _UnsafeModelProjection("cyclic storage child container")
             active_ids.add(container_id)
             try:
-                children = [
-                    _storage_core_model_snapshot(
-                        member,
-                        child_type,
-                        budget,
-                        active_ids,
-                        max_depth=max_depth - 1,
-                        close_unknown=close_unknown,
-                        omit_report_source_authority=omit_report_source_authority,
-                    )
-                    for member in iterator
-                ]
+                if stream_findings:
+                    if _finding_consumer is None:
+                        raise _UnsafeModelProjection("journal finding consumer is unavailable")
+                    children = []
+                    for member in iterator:
+                        finding_snapshot = _storage_core_model_snapshot(
+                            (
+                                _command_output_policy.project_finding(member)
+                                if journal_selection is not None and _command_output_policy is not None else member
+                            ),
+                            child_type,
+                            budget,
+                            active_ids,
+                            max_depth=max_depth - 1,
+                            close_unknown=close_unknown,
+                            omit_report_source_authority=omit_report_source_authority,
+                        )
+                        if type(finding_snapshot) is not Finding:
+                            raise _UnsafeModelProjection("journal storage row is not a Finding")
+                        _finding_consumer(finding_snapshot)
+                        del finding_snapshot, member
+                else:
+                    children = [
+                        _storage_core_model_snapshot(
+                            (
+                                _command_output_policy.project_finding(member)
+                                if selected_findings is not None and field_name == "findings"
+                                and _command_output_policy is not None
+                                else member
+                            ),
+                            child_type,
+                            budget,
+                            active_ids,
+                            max_depth=max_depth - 1,
+                            close_unknown=close_unknown,
+                            omit_report_source_authority=omit_report_source_authority,
+                        )
+                        for member in iterator
+                    ]
             finally:
                 active_ids.remove(container_id)
             data[field_name] = children if is_list else tuple(children)
@@ -4657,9 +4469,9 @@ def _storage_core_model_snapshot(
             trusted_type is Finding
             and type(snapshot) is Finding
             and type(value) is Finding
-            and _has_finding_redaction_proof(value)
+            and _has_finding_redaction_proof(cast(Finding, value))
         ):
-            _mark_finding_redaction_proof(snapshot)
+            _mark_finding_redaction_proof(cast(Finding, snapshot))
         return snapshot
     finally:
         active_ids.remove(object_id)
@@ -4668,6 +4480,8 @@ def _storage_core_model_snapshot(
 def _sanitizer_core_model_snapshot(
     value: BaseModel,
     trusted_type: type[_ModelT],
+    *,
+    _command_output_policy: _OutputPolicy | None = None,
 ) -> _ModelT:
     snapshot = _storage_core_model_snapshot(
         value,
@@ -4677,6 +4491,7 @@ def _sanitizer_core_model_snapshot(
         max_depth=12,
         close_unknown=False,
         omit_report_source_authority=trusted_type is Report,
+        _command_output_policy=_command_output_policy,
     )
     if type(snapshot) is not trusted_type:
         raise _UnsafeModelProjection("sanitizer snapshot type mismatch")
@@ -4700,6 +4515,88 @@ def snapshot_report_for_storage(report: Report) -> Report:
     if type(snapshot) is not Report:
         raise _UnsafeModelProjection("storage snapshot is not a Report")
     return snapshot
+
+
+_OWNED_STORAGE_ISSUER = object()
+_OWNED_STORAGE_LOCK = threading.RLock()
+_OWNED_STORAGE_SNAPSHOTS: dict[
+    int,
+    tuple[weakref.ReferenceType[_OwnedStorageSnapshot], weakref.ReferenceType[Report], bytes | None],
+] = {}
+
+
+class _OwnedStorageSnapshot:
+    """A single-use private snapshot, admitted only by the native storage factory."""
+
+    __slots__ = ("_issuer", "_report", "__weakref__")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("owned storage snapshots are read-only")
+
+    @property
+    def report(self) -> Report:
+        report, _digest = _admit_owned_storage_snapshot(self, consume=False)
+        return report
+
+
+def _capture_owned_storage_snapshot(report: Report) -> _OwnedStorageSnapshot:
+    """Synchronously capture and issue one inert graph before storage dispatch."""
+    from bundleInspector.reporter.prepared_snapshot import _fingerprint
+
+    snapshot = snapshot_report_for_storage(report)
+    digest = _fingerprint(snapshot)
+    owned = _OwnedStorageSnapshot()
+    object.__setattr__(owned, "_issuer", _OWNED_STORAGE_ISSUER)
+    object.__setattr__(owned, "_report", snapshot)
+    identity = id(owned)
+
+    def expired(reference: weakref.ReferenceType[_OwnedStorageSnapshot]) -> None:
+        with _OWNED_STORAGE_LOCK:
+            entry = _OWNED_STORAGE_SNAPSHOTS.get(identity)
+            if entry is not None and entry[0] is reference:
+                _OWNED_STORAGE_SNAPSHOTS.pop(identity, None)
+
+    with _OWNED_STORAGE_LOCK:
+        _OWNED_STORAGE_SNAPSHOTS[identity] = (
+            weakref.ref(owned, expired), weakref.ref(snapshot), digest,
+        )
+    return owned
+
+
+def _admit_owned_storage_snapshot(
+    owned: _OwnedStorageSnapshot,
+    *,
+    consume: bool,
+) -> tuple[Report, bytes | None]:
+    from bundleInspector.reporter.prepared_snapshot import _fingerprint
+
+    if type(owned) is not _OwnedStorageSnapshot:
+        raise _UnsafeModelProjection("invalid owned storage snapshot")
+    with _OWNED_STORAGE_LOCK:
+        entry = _OWNED_STORAGE_SNAPSHOTS.get(id(owned))
+        if entry is None or entry[0]() is not owned:
+            raise _UnsafeModelProjection("unissued or consumed owned storage snapshot")
+        # A failed attempt also spends the capability. No failed projection or
+        # mutated graph can be retried under an earlier admission.
+        if consume:
+            _OWNED_STORAGE_SNAPSHOTS.pop(id(owned))
+        try:
+            report = entry[1]()
+            if (
+                object.__getattribute__(owned, "_issuer") is not _OWNED_STORAGE_ISSUER
+                or object.__getattribute__(owned, "_report") is not report
+                or type(report) is not Report
+            ):
+                raise _UnsafeModelProjection("invalid owned storage snapshot state")
+            digest = entry[2]
+            if digest is not None and _fingerprint(report) != digest:
+                raise _UnsafeModelProjection("owned storage snapshot changed before use")
+            return report, digest
+        finally:
+            if consume:
+                # The returned local owns the admitted graph. A spent holder
+                # must not keep another reference through async publication.
+                object.__setattr__(owned, "_report", None)
 
 
 def _source_redaction_authority_snapshot_is_exact(
@@ -4840,6 +4737,331 @@ def sanitize_finding_copy(
     return sanitized
 
 
+_SPOOLED_REPORT_MODELS: dict[str, type[BaseModel]] = {
+    "assets": JSAsset, "findings": Finding, "correlations": Correlation, "clusters": Cluster,
+}
+_SPOOLED_VALIDATION_MODELS: tuple[type[BaseModel], ...] = (Report, *_SPOOLED_REPORT_MODELS.values())
+_SPOOLED_NATIVE_VALIDATION = tuple(
+    (
+        model,
+        cast(MethodType, model.model_validate).__func__,
+        cast(MethodType, model.model_construct).__func__,
+        model.__pydantic_validator__,
+        model.__pydantic_core_schema__,
+    )
+    for model in _SPOOLED_VALIDATION_MODELS
+)
+
+
+def _supports_spooled_model_validation() -> bool:
+    # Header-only validation is equivalent only for the native compiled schema.
+    # Custom validators retain the ordinary complete-Report compatibility path.
+    return all(
+        getattr(model.model_validate, "__func__", None) is validate
+        and getattr(model.model_construct, "__func__", None) is construct
+        and model.__pydantic_validator__ is validator
+        and model.__pydantic_core_schema__ is schema
+        for model, validate, construct, validator, schema in _SPOOLED_NATIVE_VALIDATION
+    )
+
+
+class SpooledSanitizationUnsupported(ValueError):
+    """The restored, consumed snapshot must use the existing compatibility path."""
+
+    def __init__(self, source_report: Report) -> None:
+        super().__init__("the captured report requires compatibility sanitization")
+        self.source_report = source_report
+
+
+class _ReportProjectionSink:
+    """Keep compatibility failures provisional until tree traversal completes."""
+
+    def __init__(self, spool: Any) -> None:
+        self.spool = spool
+        self.invalid_record = False
+        self.unsupported = False
+
+    def append(self, kind: str, record: BaseModel) -> None:
+        from bundleInspector.storage.report_record_spool import SpoolLimitError, SpoolUnsupported
+
+        if self.invalid_record or self.unsupported:
+            return
+        try:
+            self.spool.append(kind, record)
+        except (SpoolUnsupported, SpoolLimitError):
+            # A later tree/validation failure retains its original precedence.
+            # Filesystem and integrity failures are not compatibility fallbacks.
+            self.unsupported = True
+
+
+def _apply_finding_redaction_handoff(
+    original: Finding,
+    finding: Finding,
+    replacements: _SecretReplacementIndex | tuple[()],
+    *,
+    empty_mask_state: bool | None = None,
+) -> None:
+    finding.extracted_value = original.extracted_value
+    finding.masked_value = None
+    _copy_finding_source_protection_intervals(original, finding)
+
+
+def _attach_finding_join_context(
+    original: Finding,
+    projected: Finding,
+    context: DashboardAnalysisJoinContext,
+) -> None:
+    finding_context = original.dashboard_join_context
+    if type(finding_context) is DashboardFindingJoinContext:
+        projected.dashboard_join_context = DashboardFindingJoinContext(
+            version=finding_context.version,
+            analysis_context_id=context.context_id,
+            finding_ref=finding_context.finding_ref,
+            finding_id=projected.id,
+        )
+
+
+@dataclass(slots=True, repr=False)
+class _SpooledSanitizedReport:
+    """A validated header and replayable records; never a complete sanitized graph.
+
+    The private raw snapshot stays resident for ordinal handoffs. Only one byte
+    per finding carries phase-sensitive empty-mask state across its restoration.
+    """
+
+    header: Report
+    _source_report: Report | None
+    _spool: Any
+    _replacements: _SecretReplacementIndex | tuple[()]
+    _empty_mask_states: bytes
+    _join_context: DashboardAnalysisJoinContext | None
+    _counts: dict[str, int]
+    _completed: bool = False
+    _source_findings: Any = None
+
+    def validate_completed(self) -> None:
+        if (
+            not self._completed or type(self.header) is not Report
+            or type(self._source_report) is not Report
+            or any(getattr(self.header, kind) for kind in _SPOOLED_REPORT_MODELS)
+        ):
+            raise _UnsafeModelProjection("spooled report projection is not complete")
+
+    def count(self, kind: str) -> int:
+        if kind not in _SPOOLED_REPORT_MODELS:
+            raise ValueError("unknown report record kind")
+        expected = self._counts[kind]
+        if self._spool.count(kind) != expected:
+            raise _UnsafeModelProjection("spooled report record count changed")
+        return expected
+
+    @overload
+    def _provisional_records(self, kind: Literal["findings"]) -> Generator[Finding, None, None]: ...
+
+    @overload
+    def _provisional_records(self, kind: Literal["assets"]) -> Generator[JSAsset, None, None]: ...
+
+    @overload
+    def _provisional_records(self, kind: str) -> Generator[BaseModel, None, None]: ...
+
+    def _provisional_records(self, kind: str) -> Generator[BaseModel, None, None]:
+        expected = self.count(kind)
+        record_type = _SPOOLED_REPORT_MODELS[kind]
+        observed = 0
+        for record in self._spool.iter_records(kind):
+            if type(record) is not record_type or observed >= expected:
+                raise _UnsafeModelProjection("spooled report record shape changed")
+            observed += 1
+            yield record
+        if observed != expected:
+            raise _UnsafeModelProjection("spooled report record count changed")
+
+    def _finish_finding(self, original: Finding, finding: Finding, ordinal: int) -> None:
+        _apply_finding_redaction_handoff(
+            original, finding, self._replacements,
+            empty_mask_state=bool(self._empty_mask_states[ordinal]),
+        )
+        if self._join_context is not None:
+            _attach_finding_join_context(original, finding, self._join_context)
+        _mark_finding_redaction_proof(finding)
+
+    def iter_records(self, kind: str) -> Generator[BaseModel, None, None]:
+        self.validate_completed()
+        if kind == "findings":
+            source_report = self._source_report
+            if type(source_report) is not Report:
+                raise _UnsafeModelProjection("spooled report source is unavailable")
+            for ordinal, (original, record) in enumerate(zip(
+                source_report.findings if self._source_findings is None else self._source_findings,
+                self._provisional_records("findings"), strict=True,
+            )):
+                self._finish_finding(original, record, ordinal)
+                yield record
+            return
+        for other_record in self._provisional_records(kind):
+            if kind == "assets":
+                asset = cast(JSAsset, other_record)
+                asset.content = b""
+                asset.sourcemap_content = None
+            yield other_record
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _FinalizedSpooledReport:
+    """Completed encrypted records whose replay needs no captured raw graph.
+
+    Native storage and command preparation create this private projection. The spool
+    is disposable and grants no durable report or source authority.
+    """
+
+    header: Report
+    _spool: ReportRecordSpool
+    _counts: Mapping[str, int]
+
+    def validate_completed(self) -> None:
+        from bundleInspector.storage.report_record_spool import ReportRecordSpool
+
+        if (
+            type(self.header) is not Report or type(self._spool) is not ReportRecordSpool
+            or type(self._counts) is not MappingProxyType or not self._spool._sealed
+            or any(getattr(self.header, kind) for kind in _SPOOLED_REPORT_MODELS)
+        ):
+            raise _UnsafeModelProjection("finalized report projection is not complete")
+
+    def count(self, kind: str) -> int:
+        if type(kind) is not str or kind not in _SPOOLED_REPORT_MODELS:
+            raise ValueError("unknown report record kind")
+        expected = self._counts[kind]
+        if self._spool.count(kind) != expected:
+            raise _UnsafeModelProjection("finalized report record count changed")
+        return expected
+
+    def iter_records(self, kind: str) -> Generator[BaseModel, None, None]:
+        self.validate_completed()
+        expected = self.count(kind)
+        record_type = _SPOOLED_REPORT_MODELS[kind]
+        observed = 0
+        for record in self._spool.iter_records(kind):
+            if type(record) is not record_type or observed >= expected:
+                raise _UnsafeModelProjection("finalized report record shape changed")
+            observed += 1
+            if kind == "findings":
+                # The inert codec omits process-local proof bytes. Reissue only
+                # after the finalized record has passed authenticated decoding.
+                _mark_finding_redaction_proof(cast(Finding, record))
+            yield record
+        if observed != expected:
+            raise _UnsafeModelProjection("finalized report record count changed")
+
+
+def _finalize_spooled_report(
+    projected: _SpooledSanitizedReport,
+    final_spool: ReportRecordSpool,
+) -> _FinalizedSpooledReport:
+    """Persist all ordinal handoffs before releasing the provisional raw graph.
+
+    Storage source-authority preparation must already be finished. The caller
+    owns both spools and closes the provisional one before consuming the result.
+    """
+    from bundleInspector.storage.report_record_spool import (
+        ReportRecordSpool,
+        SpoolLimitError,
+        SpoolUnsupported,
+    )
+
+    if type(projected) is not _SpooledSanitizedReport or type(final_spool) is not ReportRecordSpool:
+        raise _UnsafeModelProjection("invalid report finalization input")
+    projected.validate_completed()
+    if final_spool is projected._spool:
+        raise _UnsafeModelProjection("report finalization requires a separate spool")
+    with final_spool._lock:
+        final_spool._available()
+        if final_spool._sealed or final_spool.size_bytes or any(
+            final_spool.count(kind) for kind in _SPOOLED_REPORT_MODELS
+        ):
+            raise _UnsafeModelProjection("report finalization spool is not empty and writable")
+    source_report = projected._source_report
+    if type(source_report) is not Report:
+        raise _UnsafeModelProjection("spooled report source is unavailable")
+    counts = {kind: projected.count(kind) for kind in _SPOOLED_REPORT_MODELS}
+    try:
+        for kind in _SPOOLED_REPORT_MODELS:
+            for record in projected.iter_records(kind):
+                final_spool.append(kind, record)
+                del record
+        final_spool.seal()
+    except (SpoolUnsupported, SpoolLimitError):
+        # The raw graph was restored before this phase and remains available
+        # until every final record is sealed. Integrity/I/O failures are fatal.
+        raise SpooledSanitizationUnsupported(source_report) from None
+    result = _FinalizedSpooledReport(projected.header, final_spool, MappingProxyType(counts))
+    result.validate_completed()
+    projected._source_report = None
+    projected._source_findings = None
+    projected._replacements = ()
+    projected._empty_mask_states = b""
+    projected._join_context = None
+    projected._completed = False
+    return result
+
+
+def _finish_spooled_report(
+    source_report: Report,
+    header: Report,
+    replacements: _SecretReplacementIndex | tuple[()],
+    spool: Any,
+    *,
+    _finding_records: Any = None,
+) -> _SpooledSanitizedReport:
+    """Validate every finishing phase before exposing any publishable record."""
+    counts = {kind: len(getattr(source_report, kind)) for kind in _SPOOLED_REPORT_MODELS}
+    source_findings = source_report.findings if _finding_records is None else _finding_records
+    if _finding_records is not None:
+        counts["findings"] = len(source_findings)
+    result = _SpooledSanitizedReport(
+        header, source_report, spool, replacements, b"", None, counts,
+        _source_findings=_finding_records,
+    )
+    empty_states = bytearray()
+    # Keep the legacy phase ordering: all finding handoffs, then asset bodies,
+    # header completeness, all joins, and finally every finding proof.
+    for original, projected in zip(
+        source_findings, result._provisional_records("findings"), strict=True,
+    ):
+        empty = _finding_has_empty_mask_state(original)
+        _apply_finding_redaction_handoff(
+            original, projected, replacements, empty_mask_state=empty,
+        )
+        empty_states.append(empty)
+    result._empty_mask_states = bytes(empty_states)
+    for asset in result._provisional_records("assets"):
+        asset.content = b""
+        asset.sourcemap_content = None
+    normalize_report_completeness(header)
+    join_source = source_report if _finding_records is None else source_report.model_copy(
+        update={"findings": source_findings},
+    )
+    if dashboard_join_references(join_source) is not None:
+        context = source_report.dashboard_join_context
+        if type(context) is DashboardAnalysisJoinContext:
+            header.dashboard_join_context = DashboardAnalysisJoinContext(
+                version=context.version, context_id=context.context_id,
+                analysis_ref=context.analysis_ref, report_id=header.id, job_id=header.job_id,
+            )
+            result._join_context = header.dashboard_join_context
+            for original, projected in zip(
+                source_findings, result._provisional_records("findings"), strict=True,
+            ):
+                _attach_finding_join_context(original, projected, result._join_context)
+    header.source_redaction_authority = None
+    for ordinal, (original, projected) in enumerate(zip(
+        source_findings, result._provisional_records("findings"), strict=True,
+    )):
+        result._finish_finding(original, projected, ordinal)
+    result._completed = True
+    return result
+
+
 def sanitize_report_copy(
     report: Report,
     *,
@@ -4847,8 +5069,49 @@ def sanitize_report_copy(
     public: bool = False,
     include_raw_assets: bool = False,
     honor_existing_mask: bool = True,
+    recordwise_redaction: bool = False,
+    source_reader: ReportSourceReader | None = None,
 ) -> Report:
+    """Return an isolated sanitized report using one report-wide redaction policy.
+
+    The opt-in recordwise path removes the intermediate full dictionary arrays
+    for valid records; it still retains a source snapshot and the result Report.
+    """
     source_report = _sanitizer_core_model_snapshot(report, Report)
+    sanitized, source_reader = _project_report_snapshot(
+        source_report, visible_chars=visible_chars, public=public,
+        include_raw_assets=include_raw_assets, honor_existing_mask=honor_existing_mask,
+        recordwise_redaction=recordwise_redaction, source_reader=source_reader,
+    )
+    if type(sanitized) is not Report:
+        raise _UnsafeModelProjection("public report projection is not a Report")
+    from bundleInspector.reporter.prepared_snapshot import _complete_sanitization
+
+    _complete_sanitization(
+        report, sanitized, visible_chars=visible_chars, public=public,
+        include_raw_assets=include_raw_assets, honor_existing_mask=honor_existing_mask,
+        recordwise_redaction=recordwise_redaction, source_reader=source_reader,
+    )
+    return sanitized
+
+
+def _project_report_snapshot(
+    source_report: Report,
+    *,
+    visible_chars: int,
+    public: bool,
+    include_raw_assets: bool,
+    honor_existing_mask: bool,
+    recordwise_redaction: bool,
+    source_reader: ReportSourceReader | None,
+    _record_sink: _ReportProjectionSink | None = None,
+) -> tuple[Report | _SpooledSanitizedReport, ReportSourceReader | None]:
+    """Project selected scratch state without granting a completed capture."""
+    if source_reader is not None:
+        from bundleInspector.storage.report_source_reader import ReportSourceReader
+
+        if type(source_reader) is not ReportSourceReader or not source_reader.matches_report(source_report):
+            source_reader = None
     normalize_report_completeness(source_report)
     for source_finding in source_report.findings:
         if replayable_http_request_contract(source_finding) is None:
@@ -4860,10 +5123,15 @@ def sanitize_report_copy(
     )
     for source_finding in source_report.findings:
         _normalize_explicit_masks(source_finding, replacements, visible_chars)
-    _sanitize_report_secret_evidence_provenance(
-        source_report,
-        replacements,
-    )
+    try:
+        _sanitize_report_secret_evidence_provenance(
+            source_report,
+            replacements,
+            source_reader=source_reader,
+        )
+    finally:
+        if source_reader is not None:
+            source_reader.clear_cache()
     if not include_raw_assets:
         for asset in source_report.assets:
             asset.content = b""
@@ -4872,22 +5140,41 @@ def sanitize_report_copy(
         source_report,
         replacements,
         public=public,
+        recordwise_report=recordwise_redaction,
+        _record_sink=_record_sink,
     )
+    if _record_sink is not None:
+        header = None
+        if not _record_sink.invalid_record:
+            try:
+                header = Report.model_validate(data)
+            except ValidationError:
+                pass
+        if header is None:
+            # Reproduce complete field/index error locations only on the error
+            # path, after every later traversal failure had its original chance
+            # to propagate. The scratch preprocessing revision is unchanged.
+            compatibility_data = _redact_model_data(
+                source_report, replacements, public=public,
+                recordwise_report=recordwise_redaction,
+            )
+            Report.model_validate(compatibility_data)
+            # A custom validator may unexpectedly accept the replay. Its full
+            # compatibility path still owns the resulting presentation.
+            raise SpooledSanitizationUnsupported(source_report) from None
+        if _record_sink.unsupported:
+            raise SpooledSanitizationUnsupported(source_report)
+        _record_sink.spool.seal()
+        return _finish_spooled_report(
+            source_report, header, replacements, _record_sink.spool,
+        ), source_reader
     sanitized = Report.model_validate(data)
     for original, finding in zip(
         source_report.findings,
         sanitized.findings,
         strict=True,
     ):
-        if original.category == Category.SECRET:
-            masked = (
-                ""
-                if _finding_has_empty_mask_state(original)
-                else _mask_for_exact(replacements, original.extracted_value)
-            )
-            finding.extracted_value = masked
-            finding.masked_value = masked
-        _copy_finding_source_protection_intervals(original, finding)
+        _apply_finding_redaction_handoff(original, finding, replacements)
     if not include_raw_assets:
         for asset in sanitized.assets:
             asset.content = b""
@@ -4908,18 +5195,247 @@ def sanitize_report_copy(
                 sanitized.findings,
                 strict=True,
             ):
-                finding_context = original.dashboard_join_context
-                if type(finding_context) is DashboardFindingJoinContext:
-                    projected.dashboard_join_context = DashboardFindingJoinContext(
-                        version=finding_context.version,
-                        analysis_context_id=context.context_id,
-                        finding_ref=finding_context.finding_ref,
-                        finding_id=projected.id,
-                    )
+                _attach_finding_join_context(original, projected, context)
     sanitized.source_redaction_authority = None
     for finding in sanitized.findings:
         _mark_finding_redaction_proof(finding)
+    return sanitized, source_reader
+
+
+@contextmanager
+def _owned_storage_scratch(source_report: Report) -> Iterator[None]:
+    """Restore the captured raw state before authority derivation or fallback."""
+    original_issues = source_report.completeness.issues
+    original_authority = source_report.source_redaction_authority
+    finding_state: list[tuple[Finding, dict[str, Any], Evidence, str, str | None]] = []
+    asset_state: list[tuple[JSAsset, bytes, bytes | None]] = []
+    try:
+        for finding in source_report.findings:
+            metadata = finding.metadata
+            # Record before allocating or changing any scratch state, including
+            # failures raised during the setup itself.
+            finding_state.append((
+                finding, metadata, finding.evidence, finding.evidence.snippet, finding.masked_value,
+            ))
+            if type(metadata) is dict:
+                scratch_metadata = dict.copy(metadata)
+                for field in ("extracted_fields", "masked_fields"):
+                    nested = dict.get(metadata, field)
+                    if type(nested) is dict:
+                        scratch_metadata[field] = dict.copy(nested)
+                finding.metadata = scratch_metadata
+        for asset in source_report.assets:
+            asset_state.append((asset, asset.content, asset.sourcemap_content))
+        # The public sanitizer's source snapshot also omits stored authority.
+        source_report.source_redaction_authority = None
+        yield
+    finally:
+        for finding, metadata, evidence, snippet, masked_value in finding_state:
+            finding.metadata = metadata
+            finding.masked_value = masked_value
+            evidence.snippet = snippet
+        for asset, content, sourcemap_content in asset_state:
+            asset.content = content
+            asset.sourcemap_content = sourcemap_content
+        source_report.completeness.issues = original_issues
+        source_report.source_redaction_authority = original_authority
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _PreparedCommandSpool:
+    """Raw-free command records and ordinal grouping, owned by one output scope."""
+
+    report: _FinalizedSpooledReport
+    secret_groups: Mapping[int, str]
+
+
+def _command_copy_hook_shadowed(model: BaseModel) -> bool:
+    values = object.__getattribute__(model, "__dict__")
+    return type(values) is not dict or any(
+        name in values for name in ("model_copy", "__copy__", "__deepcopy__")
+    )
+
+
+def _prepare_command_spooled_report(
+    report: Report,
+    policy: _OutputPolicy,
+    resources: ExitStack,
+    *,
+    visible_chars: int,
+    source_reader: ReportSourceReader | None = None,
+) -> _PreparedCommandSpool:
+    """Filter during one sanitizer capture, then finish all records before output.
+
+    No filtered deep-copy aggregate or complete sanitized Report is retained.
+    The caller checks source failures and owns the returned spool's lifetime;
+    unsupported preparation keeps the established filter/reporter fallback.
+    """
+    from bundleInspector.reporter.output_policy import _OutputPolicy
+    from bundleInspector.reporter.prepared_snapshot import _fingerprint, secret_group_refs
+    from bundleInspector.storage.atomic import UnsafePathError
+    from bundleInspector.storage.report_record_spool import (
+        MAX_SPOOL_BYTES,
+        ReportRecordSpool,
+        SpoolLimitError,
+        SpoolUnsupported,
+        _directory_identity,
+    )
+    from bundleInspector.storage.report_source_reader import ReportSourceReader
+
+    if (
+        type(report) is not Report or type(policy) is not _OutputPolicy
+        or _command_copy_hook_shadowed(report)
+        or type(visible_chars) is not int
+        or not 0 <= visible_chars <= _MAX_CANONICAL_VISIBLE_CHARS
+        or type(policy.severity_floor) is not int or type(policy.tier_ceiling) is not int
+        or type(policy.include_snippets) is not bool or type(policy.include_ast) is not bool
+        or type(policy.snippet_context_lines) is not int
+        or not _supports_spooled_model_validation()
+    ):
+        raise SpooledSanitizationUnsupported(report)
+    if policy.passthrough:
+        source_report = _sanitizer_core_model_snapshot(report, Report)
+    else:
+        selected = [finding for finding in report.findings if policy.keeps(finding)]
+        if any(
+            type(finding) is not Finding or type(finding.evidence) is not Evidence
+            or type(finding.metadata) is not dict
+            or _command_copy_hook_shadowed(finding)
+            or _command_copy_hook_shadowed(finding.evidence)
+            for finding in selected
+        ):
+            raise SpooledSanitizationUnsupported(report)
+        selected_view = Report.model_copy(report, update={"findings": selected})
+        if _fingerprint(selected_view) is None:
+            # Ordinary output filtering deep-copies these raw values before
+            # transforming them. Unknown shapes may customize that copy, so
+            # their established path must own both its behavior and failures.
+            raise SpooledSanitizationUnsupported(report)
+        for finding in selected:
+            # Legacy filtering completes every content transform before any
+            # sanitizer traversal or summary. Keep its failure precedence with
+            # one temporary shallow record at a time, never a second aggregate.
+            policy.project_finding(finding)
+        source_report = _sanitizer_core_model_snapshot(
+            selected_view, Report, _command_output_policy=policy,
+        )
+        del selected_view, selected
+    try:
+        if _fingerprint(source_report) is None:
+            raise SpooledSanitizationUnsupported(source_report)
+        groups = MappingProxyType(secret_group_refs(source_report))
+        directory = Path(tempfile.mkdtemp(prefix="bundleinspector-command-", dir=spool_parent()))
+        identity = _directory_identity(directory)
+
+        def remove_directory() -> None:
+            if _directory_identity(directory) != identity:
+                raise UnsafePathError("command report spool directory changed")
+            # Spools remove only their owned files first. Never traverse or
+            # remove unknown files if another writer changed the directory.
+            directory.rmdir()
+
+        resources.callback(remove_directory)
+        provisional = resources.enter_context(ReportRecordSpool(directory, max_bytes=MAX_SPOOL_BYTES))
+        with _owned_storage_scratch(source_report):
+            projected, _accepted_reader = _project_report_snapshot(
+                source_report, visible_chars=visible_chars, public=False,
+                include_raw_assets=False, honor_existing_mask=False,
+                recordwise_redaction=True, source_reader=source_reader,
+                _record_sink=_ReportProjectionSink(provisional),
+            )
+            if type(projected) is not _SpooledSanitizedReport:
+                raise _UnsafeModelProjection("command spooled report projection is invalid")
+        final_spool = resources.enter_context(ReportRecordSpool(
+            directory, max_bytes=max(0, provisional.max_bytes - provisional.size_bytes),
+        ))
+        finalized = _finalize_spooled_report(projected, final_spool)
+        provisional.close()
+        return _PreparedCommandSpool(finalized, groups)
+    except (SpoolUnsupported, SpoolLimitError):
+        raise SpooledSanitizationUnsupported(source_report) from None
+    finally:
+        if type(source_reader) is ReportSourceReader:
+            source_reader.clear_cache()
+
+
+def _sanitize_owned_storage_spool(
+    owned: _OwnedStorageSnapshot,
+    spool: Any,
+    *,
+    source_reader: ReportSourceReader | None = None,
+) -> _SpooledSanitizedReport:
+    """Consume one native snapshot without creating a sanitized result aggregate.
+
+    Unsupported values carry the restored snapshot to the caller's established
+    compatibility path. The caller owns the spool's complete lifetime.
+    """
+    from bundleInspector.storage.report_record_spool import (
+        ReportRecordSpool,
+        SpoolLimitError,
+        SpoolUnsupported,
+    )
+    from bundleInspector.storage.report_source_reader import ReportSourceReader
+
+    if type(spool) is not ReportRecordSpool:
+        raise _UnsafeModelProjection("invalid report projection spool")
+    source_report, digest = _admit_owned_storage_snapshot(owned, consume=True)
+    try:
+        if digest is None or not _supports_spooled_model_validation():
+            raise SpooledSanitizationUnsupported(source_report)
+        if any(spool.count(kind) for kind in _SPOOLED_REPORT_MODELS):
+            raise _UnsafeModelProjection("report projection spool is not empty")
+        with _owned_storage_scratch(source_report):
+            result, _accepted_reader = _project_report_snapshot(
+                source_report, visible_chars=4, public=False, include_raw_assets=False,
+                honor_existing_mask=True, recordwise_redaction=True, source_reader=source_reader,
+                _record_sink=_ReportProjectionSink(spool),
+            )
+            if type(result) is not _SpooledSanitizedReport:
+                raise _UnsafeModelProjection("spooled report projection is invalid")
+        result.validate_completed()
+        return result
+    except (SpoolUnsupported, SpoolLimitError):
+        raise SpooledSanitizationUnsupported(source_report) from None
+    finally:
+        if type(source_reader) is ReportSourceReader:
+            source_reader.clear_cache()
+
+
+def _sanitize_owned_storage_snapshot(
+    owned: _OwnedStorageSnapshot,
+    *,
+    source_reader: ReportSourceReader | None = None,
+) -> Report:
+    """Use an issued storage graph as temporary scratch under the fixed policy."""
+    source_report, digest = _admit_owned_storage_snapshot(owned, consume=True)
+    if digest is None:
+        # Some valid storage values (including sets) cannot be fingerprinted.
+        # Keep their established public-cloning behavior without granting reuse.
+        return sanitize_report_copy(
+            source_report, visible_chars=4, public=False, include_raw_assets=False,
+            honor_existing_mask=True, recordwise_redaction=True, source_reader=source_reader,
+        )
+    with _owned_storage_scratch(source_report):
+        sanitized, source_reader = _project_report_snapshot(
+            source_report, visible_chars=4, public=False, include_raw_assets=False,
+            honor_existing_mask=True, recordwise_redaction=True, source_reader=source_reader,
+        )
+    if type(sanitized) is not Report:
+        raise _UnsafeModelProjection("owned report projection is not a Report")
+
+    # Both authority preparation and completed-capture fingerprints require the
+    # original raw state, including sealed-mask metadata and complete bodies.
+    from bundleInspector.reporter.prepared_snapshot import _complete_sanitization
+
+    _complete_sanitization(
+        source_report, sanitized, visible_chars=4, public=False,
+        include_raw_assets=False, honor_existing_mask=True,
+        recordwise_redaction=True, source_reader=source_reader,
+    )
     return sanitized
+
+
+_NATIVE_REPORT_SANITIZER = sanitize_report_copy
 
 
 def sanitize_checkpoint_copy(

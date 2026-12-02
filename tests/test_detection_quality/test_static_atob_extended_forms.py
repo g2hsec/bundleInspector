@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+
 import pytest
 
 from bundleInspector.parser.ir_builder import build_ir
@@ -13,7 +16,7 @@ _DECODED = "/api/admin-export"
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
 
 
-def _decoded_atob_values(source: str) -> list[str]:
+def _decoded_atob_snapshot(source: str) -> tuple[list[str], list[dict[str, object]]]:
     parsed = parse_js(source)
     assert parsed.success
     assert not parsed.partial
@@ -24,9 +27,14 @@ def _decoded_atob_values(source: str) -> list[str]:
         file_hash="fixture-hash",
         source_content=source,
     )
-    return [
+    values = [
         candidate.decoded_value for candidate in public_static_analysis(ir, context).atob_candidates
     ]
+    return values, context.metadata.get("analysis_incomplete", [])
+
+
+def _decoded_atob_values(source: str) -> list[str]:
+    return _decoded_atob_snapshot(source)[0]
 
 
 @pytest.mark.parametrize("kind", ["let", "var"])
@@ -134,7 +142,7 @@ def test_stable_alias_mutation_authority_blocks_later_decode(
     assert _decoded_atob_values(source) == []
 
 
-def test_sloppy_direct_eval_is_source_ordered_and_qualified_global_survives() -> None:
+def test_sloppy_direct_eval_keeps_prefix_but_unknown_introduced_call_is_partial() -> None:
     source = (
         "function decode(){"
         f'atob("{_ENCODED}");'
@@ -144,7 +152,16 @@ def test_sloppy_direct_eval_is_source_ordered_and_qualified_global_survives() ->
         "}"
         "decode();"
     )
-    assert _decoded_atob_values(source) == [_DECODED, _DECODED]
+    values, events = _decoded_atob_snapshot(source)
+    assert values == [_DECODED]
+    # The eval-created local callable has no callable-body projection. Its later
+    # invocation cannot authenticate a subsequent global read in this pass.
+    assert events == [{
+        "component": "public_config_detector", "rule_id": "public-config-detector",
+        "phase": "static_atob_authority", "reason": "static_atob_effect_authority_unresolved",
+        "partial_results": True, "limit": 256,
+    }]
+    _assert_native_decode_runtime(source, [_DECODED, _DECODED])
 
 
 @pytest.mark.parametrize(
@@ -240,7 +257,59 @@ def test_parent_eval_binding_poison_follows_invocation_order_into_child_scope() 
         'eval("var atob=value=>value");'
         "decode();"
     )
-    assert _decoded_atob_values(source) == [_DECODED]
+    # Top-level sloppy var declarations also replace the global object's property.
+    assert _decoded_atob_values(source) == []
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (
+            'function run(){eval("var atob=value=>value");'
+            f'window.atob("{_ENCODED}");atob("{_ENCODED}")}}run();',
+            [_DECODED],
+        ),
+        (
+            f'eval("var atob=value=>value");window.atob("{_ENCODED}");',
+            [],
+        ),
+        (
+            'function run(){"use strict";eval("var atob=value=>value");'
+            f'atob("{_ENCODED}")}}run();',
+            [_DECODED],
+        ),
+        (
+            'function run(){"use strict";eval("atob=value=>value");'
+            f'atob("{_ENCODED}")}}run();',
+            [],
+        ),
+        (
+            'class C{static{eval("var atob=value=>value")}}'
+            f'atob("{_ENCODED}");',
+            [_DECODED],
+        ),
+        (
+            'class C{static{eval("globalThis.atob=value=>value")}}'
+            f'atob("{_ENCODED}");',
+            [],
+        ),
+    ],
+)
+def test_eval_declaration_ownership_matches_authored_runtime(source, expected):
+    assert _decoded_atob_values(source) == expected
+    _assert_native_decode_runtime(source, expected)
+
+
+def _assert_native_decode_runtime(source, expected):
+    script = r"""
+const vm=require('node:vm'),fs=require('node:fs'),calls=[];
+const context=vm.createContext({atob:value=>{const decoded=atob(value);calls.push(decoded);return decoded}});
+context.window=context;vm.runInContext(JSON.parse(fs.readFileSync(0,'utf8')),context,{timeout:1000});
+process.stdout.write(JSON.stringify(calls));
+"""
+    done = subprocess.run(["node", "-e", script], input=json.dumps(source), capture_output=True,
+                          text=True, check=True, timeout=10)
+    assert json.loads(done.stdout) == expected
 
 
 def test_child_invocation_before_later_parent_eval_preserves_decode() -> None:

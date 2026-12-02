@@ -1,0 +1,1 @@
+AWS.config.update({region:"eu-west-1",accessKeyId:"AKIA2KZ7QWHT5MNE6RPX",secretAccessKey:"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"});var s3=new AWS.S3({params:{Bucket:"orders-exports-prod"}});function up(k,b){return s3.upload({Key:k,Body:b}).promise()}window.__upload=up;

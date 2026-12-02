@@ -21,16 +21,6 @@ _SINK_INDICATOR_TYPES = {"dom_html_sink", "dom_attr_sink", "dom_attr_injection",
 _SEV_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
-def _vuln_class(sink: str) -> str:
-    """The vulnerability class implied by the sink -- a taint_flow is not always DOM-XSS."""
-    s = (sink or "").lower()
-    if any(k in s for k in ("eval", "function", "settimeout", "setinterval", "execscript")):
-        return "code-injection"
-    if s.startswith("location.") or s in ("location=", "window.open()"):
-        return "open-redirect"
-    return "DOM/stored-XSS"
-
-
 def _file(f: Any) -> str:
     ev = getattr(f, "evidence", None)
     return (getattr(ev, "file_url", "") or "") if ev else ""
@@ -74,7 +64,7 @@ def build_chains(report: Any, first_party_only: bool = False) -> list[dict]:
     confirmed_sinks: set[tuple[str, str, int]] = set()
 
     # --- CONFIRMED chains: one per taint_flow finding ---
-    for f in findings:
+    for finding_index, f in enumerate(findings):
         if getattr(f, "value_type", "") != "taint_flow":
             continue
         md = getattr(f, "metadata", None) or {}
@@ -112,7 +102,12 @@ def build_chains(report: Any, first_party_only: bool = False) -> list[dict]:
             if is_replayable_http_finding(s)
         )
         chains.append({
-            "kind": "confirmed",
+            "kind": "confirmed",  # Legacy wire value: static data flow only.
+            **({"finding_index": finding_index} if "flow_locations" in md else {}),
+            "proof_scope": "static_dataflow",
+            "execution": "unverified",
+            "security_impact": "unverified",
+            "meaning": f.meaning.model_dump(mode="json"),
             "file": fu,
             "file_hash": file_hash,
             "third_party": _vendor_of(fu),
@@ -150,6 +145,9 @@ def build_chains(report: Any, first_party_only: bool = False) -> list[dict]:
             continue  # a proven flow already covers this sink
         chains.append({
             "kind": "candidate",
+            "proof_scope": "heuristic_correlation",
+            "execution": "unverified",
+            "security_impact": "unverified",
             "file": fu,
             "file_hash": file_hash,
             "third_party": _vendor_of(fu),
@@ -187,8 +185,35 @@ def _row(label: str, value: str) -> str:
     return f"        {label:<9} {value}"
 
 
-def render_chains(chains: list[dict]) -> str:
-    """Render chains as plain text (no rich markup -- print with markup=False)."""
+def _recorded_source_file(chain: dict, report: Any) -> str:
+    """File a chain's recorded source lies in when that is not the sink file (a flow linked
+    across two ES modules); empty for a single-file flow or without the chain's report."""
+    index = chain.get("finding_index")
+    findings = getattr(report, "findings", None)
+    if type(index) is not int or findings is None or not 0 <= index < len(findings):
+        return ""
+    finding = findings[index]
+    if (
+        getattr(finding, "value_type", "") != "taint_flow"
+        or (_file(finding), _file_hash(finding)) != (chain["file"], chain["file_hash"])
+    ):
+        return ""
+    anchors = (getattr(finding, "metadata", None) or {}).get("flow_locations")
+    source = anchors.get("source") if isinstance(anchors, dict) else None
+    if not isinstance(source, dict):
+        return ""
+    url, digest = source.get("file_url"), source.get("file_hash")
+    if not isinstance(url, str) or not url or (url, digest) == (chain["file"], chain["file_hash"]):
+        return ""
+    return url
+
+
+def render_chains(chains: list[dict], report: Any = None) -> str:
+    """Render chains as plain text (no rich markup -- print with markup=False).
+
+    With the `report` the chains were built from, a flow whose recorded source lies in another
+    file than its sink names that file next to the source line.
+    """
     if not chains:
         return ""
     confirmed = sum(1 for c in chains if c["kind"] == "confirmed")
@@ -196,9 +221,10 @@ def render_chains(chains: list[dict]) -> str:
     bar = "═" * 72
     out: list[str] = [
         "", bar,
-        f"  ATTACK CHAINS  —  {confirmed} confirmed · {candidate} candidate", bar,
-        "  ● confirmed (proven source→sink dataflow)   "
+        f"  SOURCE-TO-SINK CHAINS  —  {confirmed} static flow · {candidate} candidate", bar,
+        "  ● static source→sink dataflow   "
         "○ candidate (name-heuristic, verify manually)",
+        "  Runtime execution and exploitability are unverified.",
     ]
     for i, c in enumerate(chains, 1):
         fn = (c["file"].rsplit("/", 1)[-1] or c["file"])[:60]
@@ -207,13 +233,17 @@ def render_chains(chains: list[dict]) -> str:
         if c["kind"] == "confirmed":
             attr = f" ['{c['sink_attr']}' attr]" if c["sink_attr"] else ""
             sink_desc = f"{c['sink']}{attr}"
-            out.append(f"  ● [{i}] CONFIRMED  {_vuln_class(c['sink'])} dataflow"
+            out.append(f"  ● [{i}] STATIC FLOW  {sink_desc}"
                        f"   —   {c['severity'].upper()} / {c['confidence']}{vendor}")
             out.append(_row("file", fn))
-            out.append(_row("source", f"{c['source_kind']} @L{c['source_line']}"))
+            source_file = _recorded_source_file(c, report)
+            origin = (
+                f" in {(source_file.rsplit('/', 1)[-1] or source_file)[:60]}" if source_file else ""
+            )
+            out.append(_row("source", f"{c['source_kind']} @L{c['source_line']}{origin}"))
             out.append(_row("sink", f"{sink_desc} @L{c['sink_line']}"
                                     f"   ←  tainted value: {c['sink_source']}"))
-            out.append(_row("flow", f"{c['source_kind']} @L{c['source_line']}  →  "
+            out.append(_row("flow", f"{c['source_kind']} @L{c['source_line']}{origin}  →  "
                                     f"`{c['sink_source']}`  →  {c['sink']} @L{c['sink_line']}"))
             if c["indicator"]:
                 out.append(_row("indicator", f"{c['indicator']} flagged at the same sink"))
@@ -223,12 +253,11 @@ def render_chains(chains: list[dict]) -> str:
                 vt = c["uploads"][0][0]
                 val = c["uploads"][0][1]
                 at = ", ".join(f"@L{ln}" for _, _, ln in c["uploads"])
-                out.append(_row("upload", f"{vt} `{val}` {at}  → stored-XSS if it reaches the "
-                                          f"{sink_desc} sink above"))
+                out.append(_row("upload", f"{vt} `{val}` {at}  (same file; link to this flow unverified)"))
             if c["endpoints"]:
                 eps = ", ".join(_short_ep(e) for e in c["endpoints"][:3])
                 extra = "" if len(c["endpoints"]) <= 3 else f"  (+{len(c['endpoints']) - 3} more)"
-                out.append(_row("replay", f"{eps}{extra}"))
+                out.append(_row("requests", f"{eps}{extra}  (same file; link to this flow unverified)"))
         else:
             out.append(f"  ○ [{i}] CANDIDATE  name-heuristic, UNCONFIRMED"
                        f"   —   {c['severity'].upper()}{vendor}")

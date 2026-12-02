@@ -11,6 +11,19 @@ next_plan/
 AGENTS.md
 CLAUDE.md
 
+# Development documents are internal. Only the README trio is published at the root and only the
+# user guides and references below are published under docs/; plans, progress logs, TRD/TODO lists,
+# design notes, status and verification records, handoffs and measurement evidence stay local.
+/*.md
+!/README.md
+!/README.en.md
+!/README.ko.md
+/docs/*
+!/docs/USER_GUIDE.md
+!/docs/USER_GUIDE.ko.md
+!/docs/CONFIG_REFERENCE.md
+!/docs/CUSTOM_RULES.md
+
 # Build artifacts (regenerate with `python -m build`; publish via GitHub Releases)
 dist/
 build/
@@ -20,9 +33,16 @@ build/
 .bundleInspector/
 .pytest_cache/
 .tmp_test_artifacts/
+/.tmp/
+/.tmp-*
+/.test-tmp/
+/local-data/
+/.venv-perf-py313/
+/uv.lock
 tests/.tmp_sandbox/
 api_map.json
 api_map.txt
+api_map_unverified.json
 .coverage
 htmlcov/
 .mypy_cache/

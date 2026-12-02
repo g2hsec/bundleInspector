@@ -3,6 +3,11 @@ API map reconstruction.
 
 Reconstructs full API structure from discovered endpoints,
 building a tree of routes with methods, parameters, and domains.
+
+Only replayable HTTP request evidence (``api_endpoint``) enters the route tree. Syntax-only request
+sites (``request_site_candidate``: request-shaped calls whose implementation or execution is
+unverified) are listed in a separate "unverified request sites" section with their expected method
+and URL shape; they are never merged into the replayable route tree.
 """
 
 from __future__ import annotations
@@ -10,12 +15,32 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
 
 from bundleInspector.core.finding_semantics import is_replayable_http_finding
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
-from bundleInspector.storage.models import Finding, Report
+from bundleInspector.storage.models import Category, Finding, Report
+
+if TYPE_CHECKING:
+    from bundleInspector.reporter.journal_command import JournalCommandReport
+
+# Endpoint evidence lane B: request-shaped syntax whose implementation/execution is unverified.
+UNVERIFIED_REQUEST_SITE_VALUE_TYPES: frozenset[str] = frozenset({"request_site_candidate"})
+UNVERIFIED_SECTION_TITLE = "UNVERIFIED REQUEST SITES"
+UNVERIFIED_SECTION_NOTE = (
+    "syntax-only request sites; implementation and execution are unverified, so they are not "
+    "replayable API routes"
+)
+_UNKNOWN_METHOD = "UNKNOWN"
+
+
+def is_unverified_request_site(finding: Finding) -> bool:
+    """Return whether a finding is a syntax-only (unverified) request site."""
+    return (
+        finding.category == Category.ENDPOINT
+        and finding.value_type in UNVERIFIED_REQUEST_SITE_VALUE_TYPES
+    )
 
 
 @dataclass
@@ -84,6 +109,33 @@ class APIDomain:
         }
 
 
+@dataclass(frozen=True)
+class UnverifiedRequestSite:
+    """One syntax-only request site, kept apart from the replayable route tree."""
+
+    method: str
+    url: str
+    request_family: str
+    source: str
+    line: int
+    finding_index: int
+
+    def sort_key(self) -> tuple[str, str, str, int, str]:
+        return (self.url, self.method, self.source, self.line, self.request_family)
+
+    def to_dict(self, *, include_finding_index: bool = False) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "method": self.method,
+            "url": self.url,
+            "request_family": self.request_family,
+            "source": self.source,
+            "line": self.line,
+        }
+        if include_finding_index:
+            result["finding_index"] = self.finding_index
+        return result
+
+
 class APIMapBuilder:
     """
     Build API map from endpoint findings.
@@ -94,20 +146,56 @@ class APIMapBuilder:
 
     def __init__(self, *, include_finding_indexes: bool = False) -> None:
         self.domains: dict[str, APIDomain] = {}
+        self.unverified_request_sites: list[UnverifiedRequestSite] = []
         self.include_finding_indexes = include_finding_indexes
 
-    def build(self, report: Report) -> dict[str, APIDomain]:
-        """Build API map from report findings."""
+    def build(self, report: Report | JournalCommandReport) -> dict[str, APIDomain]:
+        """Build API map from report findings.
+
+        Returns the replayable route tree. Unverified request sites are collected separately in
+        :attr:`unverified_request_sites`.
+        """
         self.domains.clear()
+        unverified: dict[tuple[str, str, str, int, str], UnverifiedRequestSite] = {}
         for finding_index, finding in enumerate(report.findings):
             if is_replayable_http_finding(finding):
                 self._process_finding(finding, finding_index)
+            elif is_unverified_request_site(finding):
+                site = self._unverified_site(finding, finding_index)
+                if site is not None:
+                    # One entry per distinct site; the first finding index wins deterministically.
+                    unverified.setdefault(site.sort_key(), site)
 
         # Count totals
         for domain in self.domains.values():
             domain.total_endpoints = self._count_routes(domain.routes)
 
+        self.unverified_request_sites = [unverified[key] for key in sorted(unverified)]
         return self.domains
+
+    @staticmethod
+    def _unverified_site(finding: Finding, finding_index: int) -> UnverifiedRequestSite | None:
+        """Project one ``request_site_candidate`` finding to its method + URL shape."""
+        url = finding.extracted_value
+        if not url:
+            return None
+        metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
+        raw_method = metadata.get("expected_method")
+        method = (
+            raw_method.strip().upper()
+            if isinstance(raw_method, str) and raw_method.strip()
+            else _UNKNOWN_METHOD
+        )
+        family = metadata.get("request_family")
+        evidence = finding.evidence
+        return UnverifiedRequestSite(
+            method=method,
+            url=url,
+            request_family=family if isinstance(family, str) and family else "unknown",
+            source=evidence.file_url or "",
+            line=evidence.line if isinstance(evidence.line, int) else 0,
+            finding_index=finding_index,
+        )
 
     def _process_finding(self, finding: Finding, finding_index: int) -> None:
         """Process a single endpoint finding into the API map."""
@@ -278,12 +366,31 @@ class APIMapBuilder:
         return count
 
     def to_tree_string(self) -> str:
-        """Generate ASCII tree representation of API map."""
+        """Generate ASCII tree representation of API map.
+
+        The replayable route tree comes first; unverified request sites, when present, follow in a
+        separately headed section so they cannot be read as replayable routes.
+        """
         lines = []
 
         for domain_name, domain in sorted(self.domains.items()):
             lines.append(f"{domain_name} ({domain.total_endpoints} endpoints)")
             self._tree_routes(domain.routes, lines, prefix="")
+            lines.append("")
+
+        if self.unverified_request_sites:
+            lines.append(
+                f"{UNVERIFIED_SECTION_TITLE} ({len(self.unverified_request_sites)}) "
+                f"-- {UNVERIFIED_SECTION_NOTE}"
+            )
+            last = len(self.unverified_request_sites) - 1
+            for index, site in enumerate(self.unverified_request_sites):
+                connector = "└── " if index == last else "├── "
+                source = site.source.rsplit("/", 1)[-1] or "?"
+                lines.append(
+                    f"{connector}[{site.method}] {site.url}  "
+                    f"({site.request_family} @ {source}:{site.line})"
+                )
             lines.append("")
 
         return "\n".join(lines)
@@ -318,7 +425,7 @@ class APIMapBuilder:
                 self._tree_routes(route.children, lines, prefix + extension)
 
     def to_json(self) -> str:
-        """Generate JSON representation."""
+        """Generate JSON representation of the replayable route tree (domain -> routes)."""
         data = {
             name: domain.to_dict(
                 include_finding_indexes=self.include_finding_indexes,
@@ -327,9 +434,22 @@ class APIMapBuilder:
         }
         return json.dumps(data, indent=2, ensure_ascii=False)
 
+    def unverified_to_json(self) -> str:
+        """Generate the separate JSON document for unverified request sites."""
+        data = {
+            "section": "unverified_request_sites",
+            "note": UNVERIFIED_SECTION_NOTE,
+            "total": len(self.unverified_request_sites),
+            "request_sites": [
+                site.to_dict(include_finding_index=self.include_finding_indexes)
+                for site in self.unverified_request_sites
+            ],
+        }
+        return json.dumps(data, indent=2, ensure_ascii=False)
+
 
 def build_api_map(
-    report: Report,
+    report: Report | JournalCommandReport,
     *,
     include_finding_indexes: bool = False,
 ) -> APIMapBuilder:

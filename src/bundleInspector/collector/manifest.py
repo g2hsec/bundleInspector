@@ -28,7 +28,9 @@ from bundleInspector.core.safe_http import (
     get_with_safe_redirects,
     normalized_origin,
     origin_bound_auth_headers,
+    response_text,
 )
+from bundleInspector.core.text_decode import loads_json_text
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 from bundleInspector.storage.models import JSReference, LoadMethod
 
@@ -56,10 +58,9 @@ class ManifestCollector(BaseCollector):
         # Vite
         "/.vite/manifest.json",
 
-        # Next.js
-        "/_next/static/chunks/webpack.js",
-        "/_buildManifest.js",
-        "/_ssgManifest.js",
+        # Next.js has no fixed manifest path: `_buildManifest.js` lives under a per-build
+        # directory (`/_next/static/<buildId>/`) and the webpack runtime file name carries
+        # a content hash. The static collector derives the real URL from the document.
 
         # Create React App
         "/static/js/main.js",
@@ -216,7 +217,9 @@ class ManifestCollector(BaseCollector):
                 seen_refs.add(ref_key)
                 yield ref
 
-        # Try to discover chunk directories
+        # Try to discover chunk directories (blind listing probes; configurable)
+        if not self.config.probe_chunk_directories:
+            return
         async for ref in self._discover_chunk_dirs(base_url, scope):
             ref_key = (
                 ref.url,
@@ -294,7 +297,7 @@ class ManifestCollector(BaseCollector):
             self._record_retryable_failure(manifest_url, f"request error: {type(e).__name__}")  # DQ-C06
             return
 
-        content = response.text
+        content = response_text(response)
         response_url = str(getattr(response, "url", "") or manifest_url)
         content_type = response.headers.get("content-type", "")
 
@@ -330,7 +333,7 @@ class ManifestCollector(BaseCollector):
         if not stripped.startswith(("{", "[")):
             return False
         try:
-            data = json.loads(content)
+            data = loads_json_text(content)
         except (json.JSONDecodeError, RecursionError):
             return False
         return isinstance(data, (dict, list))
@@ -344,7 +347,9 @@ class ManifestCollector(BaseCollector):
     ) -> AsyncIterator[JSReference]:
         """Parse JSON manifest file."""
         try:
-            data = json.loads(content)
+            # `loads_json_text`: a number with more digits than Python converts raised a plain
+            # ValueError here and aborted the whole crawl; it now reads as JSON.parse reads it.
+            data = loads_json_text(content)
         except (json.JSONDecodeError, RecursionError):
             # A deeply-nested manifest served by the target must not abort the crawl.
             return
@@ -470,7 +475,7 @@ class ManifestCollector(BaseCollector):
                     # Look for JS file references in directory listing
                     for match in re.finditer(
                         r'href=["\']([^"\']+\.js)["\']',
-                        response.text
+                        response_text(response),
                     ):
                         path = match.group(1)
                         full_url = normalize_url(path, response_url)

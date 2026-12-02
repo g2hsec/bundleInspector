@@ -11,9 +11,11 @@ import hmac
 import json
 import os
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, TypedDict, TypeGuard, TypeVar, cast
 
 import structlog
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -52,11 +54,68 @@ from bundleInspector.storage.models import (
     SourceRedactionAuthority,
     SourceRedactionAuthorityV2,
 )
+from bundleInspector.storage.report_encoding import (
+    encode_json_with_limit,
+    project_report_records,
+    project_spooled_report_records,
+)
 from bundleInspector.storage.source_redaction_authority import (
+    _prepare_owned_storage_authority,
+    _prepare_spooled_storage_authority,
+    _supports_owned_storage_preparation,
     decode_report_with_source_redaction_authority,
     prepare_sanitized_source_redaction_authority,
     sign_prepared_source_redaction_authority,
 )
+from bundleInspector.storage.staged_report_payload import (
+    StagedPayloadSizeLimitError,
+    StagedReportPayload,
+)
+
+if TYPE_CHECKING:
+    from bundleInspector.reporter.prepared_snapshot import _Capture
+    from bundleInspector.reporter.redaction import _FinalizedSpooledReport, _OwnedStorageSnapshot
+    from bundleInspector.reporter.spooled_preparation import _StorageSpoolCapture
+    from bundleInspector.storage.analysis_finding_journal import (
+        AnalysisFindingAdmission,
+        AnalysisFindingDegradation,
+        AnalysisFindingDegradationLedger,
+        AnalysisFindingJournal,
+        JournalFindings,
+    )
+    from bundleInspector.storage.report_source_reader import ReportSourceReader
+    from bundleInspector.storage.source_redaction_authority import (
+        PreparedSourceRedactionAuthority,
+        _PreparedSourceRedactionAuthorityV2,
+    )
+
+    _PreparedAuthority = PreparedSourceRedactionAuthority | _PreparedSourceRedactionAuthorityV2 | None
+
+
+class _SourceReaderOptions(TypedDict, total=False):
+    source_reader: ReportSourceReader
+
+
+class _SpoolCaptureOptions(TypedDict, total=False):
+    spool_capture: _StorageSpoolCapture
+
+
+class _PrecommitOptions(TypedDict, total=False):
+    precommit_check: Callable[[ReportCommitPlan], None]
+
+
+class _RecordwiseOptions(TypedDict, total=False):
+    recordwise_redaction: bool
+
+
+_HandedOff = TypeVar("_HandedOff")
+
+
+def _single_use(value: _HandedOff) -> Callable[[], _HandedOff]:
+    """Return a getter that hands ``value`` out once and keeps no reference afterwards."""
+    holder = [value]
+    return holder.pop
+
 
 logger = structlog.get_logger()
 
@@ -119,6 +178,20 @@ class ReportCommitHead:
 
 
 @dataclass(frozen=True, slots=True)
+class ReportCommitPlan:
+    """Native lock-held precommit facts; the candidate is not yet committed.
+
+    A pending key-state candidate is deliberately not a previous visible HEAD.
+    Publication recovery uses this boundary to durably bind its prospective
+    commit before any cleanup, repair, key-state, or report mutation occurs.
+    """
+
+    head: ReportCommitHead
+    previous_head: ReportCommitHead | None
+    existing_report: bool
+
+
+@dataclass(frozen=True, slots=True)
 class AuthenticatedReportSnapshot:
     head: ReportCommitHead
     payload: bytes
@@ -152,6 +225,73 @@ class VisibleReportSnapshot:
     payload: bytes
     head: ReportCommitHead | None = None
     report_head_key: bytes | None = field(default=None, repr=False)
+
+
+def materialize_report_snapshot(
+    snapshot: AuthenticatedReportSnapshot | VisibleReportSnapshot,
+    *, job_path: Path, max_bytes: int = MAX_STORED_REPORT_BYTES,
+) -> bytes:
+    """Explicit bounded compatibility adapter for consumers requiring a Report.
+
+    Raw snapshot readers return the exact HEAD payload, which can be a package
+    manifest. A package is never interpreted without its authenticated HEAD and
+    never falls back to an older single-file report after a validation failure.
+    """
+    from bundleInspector.storage.report_package import (
+        is_report_package_payload,
+        open_report_package_v2,
+    )
+
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("report materialization limit must be a non-negative integer")
+    if not is_report_package_payload(snapshot.payload):
+        if len(snapshot.payload) > max_bytes:
+            raise ReportSizeLimitError(size_bytes=len(snapshot.payload), max_bytes=max_bytes)
+        return snapshot.payload
+    head = snapshot.head
+    if head is None or snapshot.report_head_key is None:
+        raise ReportHeadIntegrityError("a report package requires an authenticated HEAD")
+    package = open_report_package_v2(
+        snapshot.payload, job_path=job_path, job_id=head.job_id, report_id=head.report_id,
+        sequence=head.sequence, commit_nonce=head.commit_nonce,
+    )
+    return package.reconstruct_payload(max_bytes=max_bytes)
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingReportPackage:
+    projection: dict = field(repr=False)
+    logical_size_bytes: int
+
+
+def _validate_existing_package(
+    payload: bytes | StagedReportPayload, *, job_path: Path, head: ReportCommitHead,
+) -> None:
+    """Check an active package without materializing an ordinary report payload."""
+    from bundleInspector.storage.report_package import (
+        MAX_REPORT_MANIFEST_BYTES,
+        ReportPackageIntegrityError,
+        is_report_package_payload,
+        open_report_package_v2,
+    )
+
+    if type(payload) is StagedReportPayload:
+        with closing(payload.iter_bytes()) as chunks:
+            first = next(chunks, b"")
+            if not is_report_package_payload(first):
+                return
+            if payload.size_bytes > MAX_REPORT_MANIFEST_BYTES:
+                raise ReportPackageIntegrityError("report package manifest exceeds its limit")
+            descriptor = first + b"".join(chunks)
+    else:
+        descriptor = cast(bytes, payload)
+        if not is_report_package_payload(descriptor):
+            return
+    package = open_report_package_v2(
+        descriptor, job_path=job_path, job_id=head.job_id, report_id=head.report_id,
+        sequence=head.sequence, commit_nonce=head.commit_nonce,
+    )
+    package.validate_pages()
 
 
 @dataclass(frozen=True, slots=True)
@@ -995,11 +1135,13 @@ def read_authenticated_report_snapshot(
     report_id: str | None,
     *,
     expected_job_id: str | None = None,
+    existing_only: bool = False,
 ) -> AuthenticatedReportSnapshot | None:
     with atomic_file_transaction(
         report_transaction_path(job_path),
         read_only_fallback=True,
         include_parent_directory=True,
+        existing_only=existing_only,
     ) as transaction:
         state = _read_report_key_state_locked(
             transaction,
@@ -1217,12 +1359,25 @@ def _authenticated_commit_head(head: ReportCommitHead, key: bytes) -> ReportComm
 def _write_verified_locked(
     transaction: AtomicFileTransaction,
     path: Path,
-    payload: bytes,
+    payload: bytes | StagedReportPayload,
     *,
     max_bytes: int,
 ) -> None:
+    if type(payload) is StagedReportPayload:
+        try:
+            transaction.write_chunks(path, payload.iter_bytes())
+        except AtomicCommitError as commit_error:
+            try:
+                matches = transaction.matches_chunks(
+                    path, payload.iter_bytes(), max_bytes=max_bytes,
+                )
+            except (FileNotFoundError, AtomicReadLimitError):
+                raise commit_error from None
+            if not matches:
+                raise commit_error from None
+        return
     try:
-        transaction.write_bytes(path, payload)
+        transaction.write_bytes(path, cast(bytes, payload))
     except AtomicCommitError as commit_error:
         try:
             observed = transaction.read_bytes(path, max_bytes=max_bytes)
@@ -1377,11 +1532,85 @@ def _read_optional_stage_payload_locked(
     return payload
 
 
+def _streamed_payload_matches_head(
+    transaction: AtomicFileTransaction, path: Path, head: ReportCommitHead,
+) -> bool:
+    digest = hashlib.sha256()
+    size = 0
+    with closing(transaction.iter_bytes(path, max_bytes=MAX_STORED_REPORT_BYTES)) as chunks:
+        for chunk in chunks:
+            size += len(chunk)
+            digest.update(chunk)
+    return size == head.size_bytes and hmac.compare_digest(
+        digest.hexdigest(), head.content_sha256,
+    )
+
+
+def _validate_optional_stage_stream_locked(
+    transaction: AtomicFileTransaction, job_path: Path, head: ReportCommitHead,
+) -> None:
+    try:
+        matches = _streamed_payload_matches_head(
+            transaction, _report_stage_path(job_path, head), head,
+        )
+    except FileNotFoundError:
+        return
+    except AtomicReadLimitError as exc:
+        raise ReportHeadIntegrityError("referenced report stage exceeds its byte limit") from exc
+    if not matches:
+        raise ReportHeadIntegrityError(
+            "referenced report stage does not match its authenticated HEAD"
+        )
+
+
+def _stage_active_recovery_locked(
+    transaction: AtomicFileTransaction, job_path: Path, head: ReportCommitHead,
+    directory: Path,
+) -> StagedReportPayload:
+    def copy(path: Path) -> StagedReportPayload:
+        with closing(transaction.iter_bytes(path, max_bytes=MAX_STORED_REPORT_BYTES)) as chunks:
+            return StagedReportPayload.prepare_bytes(
+                directory, chunks, max_bytes=MAX_STORED_REPORT_BYTES,
+            )
+
+    def matches(candidate: StagedReportPayload) -> bool:
+        return candidate.size_bytes == head.size_bytes and hmac.compare_digest(
+            candidate.content_sha256, head.content_sha256,
+        )
+
+    try:
+        candidate = copy(job_path / "reports" / f"{head.report_id}.json")
+    except (FileNotFoundError, AtomicReadLimitError):
+        candidate = None
+    if candidate is not None:
+        if matches(candidate):
+            return candidate
+        candidate.close()
+    try:
+        candidate = copy(_report_stage_path(job_path, head))
+    except FileNotFoundError as exc:
+        raise ReportHeadIntegrityError(
+            "canonical report payload integrity stage is missing"
+        ) from exc
+    except AtomicReadLimitError as exc:
+        raise ReportSizeLimitError(
+            size_bytes=MAX_STORED_REPORT_BYTES + 1,
+            max_bytes=MAX_STORED_REPORT_BYTES,
+        ) from exc
+    if not matches(candidate):
+        candidate.close()
+        raise ReportHeadIntegrityError("canonical report stage does not match its HEAD")
+    return candidate
+
+
 def _validate_historical_payloads_locked(
     transaction: AtomicFileTransaction,
     job_path: Path,
     inventory: _ReportHeadInventory,
-) -> tuple[tuple[Path, bytes], ...]:
+    *,
+    recovery_buffers: ExitStack | None = None,
+    directory: Path | None = None,
+) -> tuple[tuple[Path, bytes | StagedReportPayload], ...]:
     total_bytes = 0
     ordered = sorted(inventory.exact.items())
     for _report_id, head in ordered:
@@ -1391,7 +1620,7 @@ def _validate_historical_payloads_locked(
             )
         total_bytes += head.size_bytes
 
-    repairs: list[tuple[Path, bytes]] = []
+    repairs: list[tuple[Path, bytes | StagedReportPayload]] = []
     for report_id, head in ordered:
         stable_path = job_path / "reports" / f"{report_id}.json"
         try:
@@ -1401,25 +1630,56 @@ def _validate_historical_payloads_locked(
             )
         except (FileNotFoundError, AtomicReadLimitError):
             stable = None
-        stage = _read_optional_stage_payload_locked(transaction, job_path, head)
+        stage = None
+        if recovery_buffers is None:
+            stage = _read_optional_stage_payload_locked(transaction, job_path, head)
+        else:
+            _validate_optional_stage_stream_locked(transaction, job_path, head)
         stable_matches = stable is not None and _payload_matches_head(stable, head)
+        if not stable_matches and recovery_buffers is not None:
+            stable = None
+            stage = _read_optional_stage_payload_locked(transaction, job_path, head)
         payload = stable if stable_matches else stage
         if payload is None:
             raise ReportHeadIntegrityError(
                 "historical report payload does not match its authenticated HEAD"
             )
+        from bundleInspector.storage.report_package import (
+            is_report_package_payload,
+            open_report_package_v2,
+        )
+
+        parsed = None
         try:
-            parsed = Report.model_validate_json(payload)
+            if is_report_package_payload(payload):
+                package = open_report_package_v2(
+                    payload, job_path=job_path, job_id=head.job_id, report_id=report_id,
+                    sequence=head.sequence, commit_nonce=head.commit_nonce,
+                )
+                package.validate_pages()
+            else:
+                parsed = Report.model_validate_json(payload)
         except (TypeError, ValueError) as exc:
             raise ReportHeadIntegrityError(
                 "historical report payload is not a valid report"
             ) from exc
-        if parsed.id != report_id or parsed.job_id != head.job_id:
+        if parsed is not None and (parsed.id != report_id or parsed.job_id != head.job_id):
             raise ReportHeadIntegrityError(
                 "historical report payload identity does not match its HEAD"
             )
         if not stable_matches:
-            repairs.append((stable_path, payload))
+            if recovery_buffers is None:
+                repairs.append((stable_path, payload))
+            else:
+                assert directory is not None
+                candidate = StagedReportPayload.prepare_bytes(
+                    directory, (payload,), max_bytes=MAX_STORED_REPORT_BYTES,
+                )
+                recovery_buffers.callback(candidate.close)
+                repairs.append((stable_path, candidate))
+        # Schema validation still owns one complete report. Never retain it or
+        # its bytes while validating the next historical entry.
+        del parsed, stable, stage, payload
     return tuple(repairs)
 
 
@@ -1429,17 +1689,21 @@ def _repair_active_projections_locked(
     state: _ReportHeadKeyState,
     *,
     inventory: _ReportHeadInventory,
-    payload: bytes,
+    payload: bytes | StagedReportPayload,
 ) -> None:
     if state.phase != "active" or state.head is None:
         raise ReportHeadIntegrityError("report state is not active")
     head = state.head
     stable_path = job_path / "reports" / f"{head.report_id}.json"
     try:
-        stable = transaction.read_bytes(stable_path, max_bytes=MAX_STORED_REPORT_BYTES)
+        if type(payload) is StagedReportPayload:
+            stable_matches = _streamed_payload_matches_head(transaction, stable_path, head)
+        else:
+            stable = transaction.read_bytes(stable_path, max_bytes=MAX_STORED_REPORT_BYTES)
+            stable_matches = _payload_matches_head(stable, head)
     except (FileNotFoundError, AtomicReadLimitError):
-        stable = None
-    if stable is None or not _payload_matches_head(stable, head):
+        stable_matches = False
+    if not stable_matches:
         _write_verified_locked(
             transaction,
             stable_path,
@@ -1481,8 +1745,19 @@ class FindingStore:
     Store for findings and reports.
     """
 
-    def __init__(self, base_path: Path):
+    def __init__(
+        self, base_path: Path, *, stream_reports: bool = False,
+        report_package_max_bytes: int | None = None,
+    ):
+        if report_package_max_bytes is not None and (
+            type(report_package_max_bytes) is not int or report_package_max_bytes <= 0
+        ):
+            raise ValueError("report package byte quota must be a positive integer")
+        if report_package_max_bytes is not None and not stream_reports:
+            raise ValueError("report packages require native streamed publication")
         self.base_path = ensure_safe_directory(base_path)
+        self.stream_reports = stream_reports
+        self.report_package_max_bytes = report_package_max_bytes
         self._findings_path = self.base_path / "findings"
         self._reports_path = self.base_path / "reports"
         self._checkpoint_path = self.base_path / "checkpoint.json"
@@ -1491,6 +1766,10 @@ class FindingStore:
         # Serialize concurrent checkpoint writers (overlapping background progress
         # tasks) so they can't interleave into a torn/corrupt file.
         self._checkpoint_lock = asyncio.Lock()
+        # Shared by every analysis finding journal this store opens (record-limit and quota
+        # degradations; the room a run's analysis findings may take, `AnalysisFindingAdmission`).
+        self._journal_degradation: AnalysisFindingDegradationLedger | None = None
+        self._journal_admission: AnalysisFindingAdmission | None = None
 
         resolved_base = self.base_path
         for path in [self._findings_path, self._reports_path]:
@@ -1530,7 +1809,10 @@ class FindingStore:
             raise ValueError("stored finding identity does not match its path")
         return finding
 
-    async def store_report(self, report: Report) -> Path:
+    async def store_report(
+        self, report: Report, *, source_reader: ReportSourceReader | None = None,
+        precommit_check: Callable[[ReportCommitPlan], None] | None = None,
+    ) -> Path:
         """
         Store a report.
 
@@ -1538,15 +1820,102 @@ class FindingStore:
             Path to stored report
         """
         report_id = report.id
+        if precommit_check is not None and type(self) is not FindingStore:
+            raise TypeError("publication precommit checks require the native finding store")
         validate_portable_component(report_id, label="report id")
-        report_snapshot = snapshot_report_for_storage(report)
+        owned_snapshot = None
+        if (
+            _supports_staged_report_payload(self)
+            and _supports_owned_storage_preparation(prepare_sanitized_source_redaction_authority)
+            and snapshot_report_for_storage is _NATIVE_STORAGE_SNAPSHOT
+        ):
+            from bundleInspector.reporter import redaction
+
+            if redaction.snapshot_report_for_storage is _NATIVE_STORAGE_SNAPSHOT:
+                owned_snapshot = redaction._capture_owned_storage_snapshot(report)
+        report_snapshot = (
+            owned_snapshot.report if owned_snapshot is not None
+            else snapshot_report_for_storage(report)
+        )
         if report_snapshot.id != report_id:
             raise ValueError("report identity changed while taking its storage snapshot")
         file_path = self._reports_path / f"{report_id}.json"
-        sanitized, prepared_authority = await asyncio.to_thread(
-            prepare_sanitized_source_redaction_authority,
-            report_snapshot,
+        source_options: _SourceReaderOptions = {"source_reader": source_reader} if source_reader is not None else {}
+        commit_options: _PrecommitOptions = {"precommit_check": precommit_check} if precommit_check is not None else {}
+        command_spool = False
+        spool_capture = None
+        if owned_snapshot is not None and self.report_package_max_bytes is None:
+            from bundleInspector.reporter.spooled_preparation import (
+                capture_storage_spool,
+                storage_spool_session_active,
+            )
+
+            command_spool = storage_spool_session_active()
+            if command_spool:
+                spool_capture = capture_storage_spool(report, report_snapshot)
+        if owned_snapshot is not None and (
+            self.report_package_max_bytes is not None or command_spool
+        ):
+            # Command-scoped V1 preparation can retain finalized records for
+            # renderer reuse. Package opt-in keeps its existing worker lifetime.
+            # Neither awaiting path retains the extra raw snapshot through
+            # signing and publication; the worker alone owns its resources.
+            del report_snapshot
+            spool_options: _SpoolCaptureOptions = {"spool_capture": spool_capture} if spool_capture is not None else {}
+            fallback_snapshot = await asyncio.to_thread(
+                self._try_store_spooled_report, file_path, owned_snapshot,
+                **source_options, **spool_options, **commit_options,
+            )
+            if fallback_snapshot is None:
+                return file_path
+            report_snapshot = fallback_snapshot
+            owned_snapshot = None
+        preparation = None
+        share_preparation = (
+            self.stream_reports and supports_report_source_reader(self) and type(report) is Report
+            and not any(name in vars(self) for name in (
+                "_encode_report_payload", "_commit_report", "_inject_trusted_report_join_context",
+            ))
         )
+        if share_preparation:
+            from bundleInspector.reporter.prepared_snapshot import capture_storage_sanitization
+
+            def prepare_with_capture() -> tuple[Report, _PreparedAuthority, _Capture]:
+                with capture_storage_sanitization(report_snapshot) as capture:
+                    if owned_snapshot is not None:
+                        prepared = _prepare_owned_storage_authority(owned_snapshot, **source_options)
+                    else:
+                        prepared = prepare_sanitized_source_redaction_authority(
+                            report_snapshot, recordwise_redaction=True, **source_options,
+                        )
+                return *prepared, capture
+
+            sanitized, prepared_authority, preparation = await asyncio.to_thread(prepare_with_capture)
+        else:
+            if owned_snapshot is not None:
+                sanitized, prepared_authority = await asyncio.to_thread(
+                    _prepare_owned_storage_authority, owned_snapshot, **source_options,
+                )
+            else:
+                recordwise_options: _RecordwiseOptions = {"recordwise_redaction": True} if self.stream_reports else {}
+                # `asyncio.to_thread` keeps its positional arguments in the executor's work item
+                # until the worker thread drops that item, which can happen after this coroutine
+                # resumed and started encoding. Like an owned snapshot (spent on consumption), the
+                # raw graph is handed over once, so its lifetime never depends on that scheduling.
+                take_snapshot = _single_use(report_snapshot)
+
+                def prepare_snapshot() -> tuple[Report, _PreparedAuthority]:
+                    return prepare_sanitized_source_redaction_authority(
+                        take_snapshot(), **recordwise_options, **source_options,
+                    )
+
+                sanitized, prepared_authority = await asyncio.to_thread(prepare_snapshot)
+        if self.stream_reports:
+            # Authority derivation is complete. The immutable prepared material
+            # suffices for re-signing; do not retain this extra raw model graph
+            # through payload encoding and the authenticated commit transaction.
+            del report_snapshot
+            owned_snapshot = None
 
         def prepare_payload(authority_key: bytes) -> bytes:
             authority = sign_prepared_source_redaction_authority(
@@ -1554,6 +1923,331 @@ class FindingStore:
                 authority_key,
             )
             sanitized.source_redaction_authority = authority
+            return self._encode_report_payload(sanitized)
+
+        proposed_key = os.urandom(_REPORT_HEAD_KEY_BYTES)
+        if _supports_staged_report_payload(self):
+            # The worker owns every temporary handle until commit or failure.
+            # Cancelling this await cannot close a handle still used by its thread.
+            await asyncio.to_thread(
+                self._commit_staged_report, file_path, sanitized, prepared_authority, proposed_key,
+                **commit_options,
+            )
+        else:
+            proposed_payload = await asyncio.to_thread(prepare_payload, proposed_key)
+            await asyncio.to_thread(
+                self._commit_report,
+                file_path,
+                sanitized.job_id,
+                sanitized.id,
+                proposed_key,
+                proposed_payload,
+                prepare_payload,
+                **commit_options,
+            )
+
+        if preparation is not None:
+            from bundleInspector.reporter.prepared_snapshot import publish_storage_preparation
+
+            publish_storage_preparation(report, preparation)
+
+        return file_path
+
+    async def store_journal_report(
+        self, header: Report, findings: JournalFindings, *, source_reader: ReportSourceReader | None = None,
+        precommit_check: Callable[[ReportCommitPlan], None] | None = None,
+    ) -> Path:
+        """Publish native journal rows before constructing a public findings list."""
+        from bundleInspector.storage.analysis_finding_journal import JournalFindings
+
+        if not supports_journal_report_storage(self):
+            raise TypeError("journal report publication requires the native streaming store")
+        if type(header) is not Report or header.findings or type(findings) is not JournalFindings:
+            raise TypeError("journal report publication requires a native header and journal")
+        validate_portable_component(header.id, label="report id")
+        snapshot = snapshot_report_for_storage(header)
+        frozen = JournalFindings(findings.journal, findings.blocks)
+        spool_capture = None
+        if self.report_package_max_bytes is None:
+            from bundleInspector.reporter.spooled_preparation import capture_journal_storage_spool
+
+            spool_capture = capture_journal_storage_spool(header, snapshot, findings)
+            if spool_capture is not None and (
+                spool_capture.journal is None or not spool_capture.journal.matches(frozen)
+            ):
+                # The source may change while its raw grouping is captured.
+                # Reuse must refer to the exact rows this worker will commit.
+                spool_capture = None
+        file_path = self._reports_path / f"{snapshot.id}.json"
+        published = await asyncio.to_thread(
+            self._try_store_journal_report, file_path, snapshot, frozen,
+            source_reader=source_reader, precommit_check=precommit_check,
+            **({"spool_capture": spool_capture} if spool_capture is not None else {}),
+        )
+        if not published:
+            # Preserve the existing aggregate behavior for unsupported native
+            # representations and spool quotas. Storage failures never enter it.
+            snapshot.findings = list(frozen)
+            return await self.store_report(
+                snapshot, source_reader=source_reader, precommit_check=precommit_check,
+            )
+        return file_path
+
+    def _try_store_journal_report(
+        self, file_path: Path, header: Report, findings: JournalFindings,
+        *, source_reader: ReportSourceReader | None = None,
+        precommit_check: Callable[[ReportCommitPlan], None] | None = None,
+        spool_capture: _StorageSpoolCapture | None = None,
+    ) -> bool:
+        from bundleInspector.reporter.journal_input import capture_journal_report
+        from bundleInspector.reporter.journal_redaction import (
+            JournalSanitizationUnsupported,
+            sanitize_journal_report,
+        )
+        from bundleInspector.reporter.redaction import SpooledSanitizationUnsupported
+        from bundleInspector.storage.report_package import MAX_REPORT_PACKAGE_BYTES
+        from bundleInspector.storage.report_record_spool import (
+            MAX_SPOOL_BYTES,
+            ReportRecordSpool,
+            SpoolLimitError,
+            SpoolUnsupported,
+        )
+        from bundleInspector.storage.source_redaction_authority import (
+            _prepare_journal_storage_authority,
+        )
+
+        limit = (
+            min(self.report_package_max_bytes, MAX_REPORT_PACKAGE_BYTES)
+            if self.report_package_max_bytes is not None else MAX_SPOOL_BYTES
+        )
+        with ExitStack() as resources:
+            spools: list[ReportRecordSpool] = []
+
+            def make_spool() -> ReportRecordSpool:
+                retained = sum(spool.size_bytes for spool in spools if not spool.closed)
+                spool = resources.enter_context(ReportRecordSpool(
+                    self._findings_path, max_bytes=max(0, limit - retained),
+                ))
+                spools.append(spool)
+                return spool
+
+            try:
+                raw_spool = make_spool()
+                source = capture_journal_report(header, findings, raw_spool)
+                finalized, prepared = _prepare_journal_storage_authority(
+                    source,
+                    partial(sanitize_journal_report, source, make_spool, source_reader=source_reader),
+                    source_reader=source_reader,
+                )
+            except (SpoolUnsupported, SpoolLimitError, JournalSanitizationUnsupported,
+                    SpooledSanitizationUnsupported):
+                return False
+            raw_spool.close()
+            del source
+            self._commit_finalized_report(
+                file_path, finalized, prepared, precommit_check=precommit_check,
+            )
+            if spool_capture is not None:
+                from bundleInspector.reporter.spooled_preparation import publish_storage_spool
+
+                # Transfer ownership synchronously after commit, while the
+                # worker's stack still owns cleanup if adoption is rejected.
+                publish_storage_spool(spool_capture, finalized, resources)
+        return True
+
+    def _project_stream_report_payload(self, sanitized: Report) -> dict:
+        has_join_context = dashboard_join_references(sanitized) is not None
+        payload = project_report_records(
+            sanitized,
+            prepare_finding=(
+                self._inject_trusted_finding_join_context if has_join_context else None
+            ),
+        )
+        payload[_REDACTION_PROFILE_FIELD] = _REDACTION_PROFILE_VERSION
+        if has_join_context:
+            context = sanitized.dashboard_join_context
+            if not isinstance(context, DashboardAnalysisJoinContext):
+                raise ValueError("trusted report join context is inconsistent")
+            payload["dashboard_join_context"] = context.model_dump(mode="json")
+        self._inject_trusted_source_redaction_authority(sanitized, payload)
+        return payload
+
+    def _stage_report_payload(
+        self, sanitized: Report,
+    ) -> StagedReportPayload | _PendingReportPackage:
+        payload = self._project_stream_report_payload(sanitized)
+        return self._stage_projected_report_payload(payload)
+
+    def _stage_projected_report_payload(self, payload: dict) -> StagedReportPayload | _PendingReportPackage:
+        from bundleInspector.reporter.streaming import iter_json_chunks
+
+        try:
+            return StagedReportPayload.prepare(
+                # Keep transient candidates outside both report and job-root
+                # inventories so their closed directory-entry limits are unchanged.
+                self._findings_path,
+                iter_json_chunks(payload, indent=2, ensure_ascii=True),
+                max_bytes=MAX_STORED_REPORT_BYTES,
+            )
+        except StagedPayloadSizeLimitError as exc:
+            if self.report_package_max_bytes is not None and _supports_staged_report_payload(self):
+                # Reuse the completed sanitizer and its repeatable projection.
+                # The transaction chooses the sequence/key/nonce before pages
+                # are written; no full JSON payload is parsed or retained here.
+                return _PendingReportPackage(payload, exc.size_bytes)
+            raise ReportSizeLimitError(size_bytes=exc.size_bytes, max_bytes=exc.max_bytes) from exc
+
+    def _try_store_spooled_report(
+        self, file_path: Path, owned_snapshot: _OwnedStorageSnapshot,
+        *, source_reader: ReportSourceReader | None = None,
+        spool_capture: _StorageSpoolCapture | None = None,
+        precommit_check: Callable[[ReportCommitPlan], None] | None = None,
+    ) -> Report | None:
+        """Publish finalized records after releasing the captured raw snapshot.
+
+        Unsupported inert shapes and combined spool limits use the existing
+        aggregate path. Authentication, ownership, disk and commit failures do
+        not select a fallback. The return value is never a sanitized authority.
+        """
+        from bundleInspector.reporter.redaction import (
+            SpooledSanitizationUnsupported,
+            _finalize_spooled_report,
+        )
+        from bundleInspector.storage.report_package import MAX_REPORT_PACKAGE_BYTES
+        from bundleInspector.storage.report_record_spool import MAX_SPOOL_BYTES, ReportRecordSpool
+
+        spool_limit = (
+            min(self.report_package_max_bytes, MAX_REPORT_PACKAGE_BYTES)
+            if self.report_package_max_bytes is not None else MAX_SPOOL_BYTES
+        )
+        with ExitStack() as resources:
+            spool = resources.enter_context(ReportRecordSpool(
+                self._findings_path,
+                max_bytes=spool_limit,
+            ))
+            try:
+                projected, prepared_authority = _prepare_spooled_storage_authority(
+                    owned_snapshot, spool, source_reader=source_reader,
+                )
+                # The sealed provisional generation has a fixed byte charge.
+                # Keep both live encrypted generations within the original cap;
+                # a destination that cannot fit selects restored-input fallback.
+                final_spool = resources.enter_context(ReportRecordSpool(
+                    self._findings_path,
+                    max_bytes=max(0, spool.max_bytes - spool.size_bytes),
+                    max_record_bytes=spool.max_record_bytes,
+                ))
+                finalized = _finalize_spooled_report(projected, final_spool)
+            except SpooledSanitizationUnsupported as exc:
+                return exc.source_report
+            # Final replay no longer needs ordinal source handoffs, the global
+            # replacement index or the captured raw Report. Finish temporary
+            # cleanup before entering any output staging or commit operation.
+            spool.close()
+            del projected
+            self._commit_finalized_report(
+                file_path, finalized, prepared_authority, precommit_check=precommit_check,
+            )
+            if spool_capture is not None:
+                from bundleInspector.reporter.spooled_preparation import publish_storage_spool
+
+                # A cancelled await may discard the worker's return value. Give
+                # the still-open command session ownership synchronously here;
+                # rejected adoption leaves cleanup with this worker's stack.
+                publish_storage_spool(spool_capture, finalized, resources)
+        return None
+
+    def _commit_finalized_report(
+        self, file_path: Path, finalized: _FinalizedSpooledReport, prepared_authority: _PreparedAuthority,
+        *, precommit_check: Callable[[ReportCommitPlan], None] | None = None,
+    ) -> None:
+        """Sign and publish a completed native record generation."""
+        finalized.validate_completed()
+        header = finalized.header
+        context = header.dashboard_join_context
+        has_join_context = type(context) is DashboardAnalysisJoinContext
+        candidate: StagedReportPayload | _PendingReportPackage | None = None
+
+        def prepare_payload(authority_key: bytes) -> StagedReportPayload | _PendingReportPackage:
+            nonlocal candidate
+            if type(candidate) is StagedReportPayload:
+                candidate.close()
+            candidate = None
+            header.source_redaction_authority = sign_prepared_source_redaction_authority(
+                prepared_authority, authority_key,
+            )
+            payload = project_spooled_report_records(
+                header, finalized,
+                prepare_finding=(
+                    self._inject_trusted_finding_join_context if has_join_context else None
+                ),
+            )
+            payload[_REDACTION_PROFILE_FIELD] = _REDACTION_PROFILE_VERSION
+            if has_join_context:
+                assert context is not None
+                payload["dashboard_join_context"] = context.model_dump(mode="json")
+            self._inject_trusted_source_redaction_authority(header, payload)
+            candidate = self._stage_projected_report_payload(payload)
+            return candidate
+
+        proposed_key = os.urandom(_REPORT_HEAD_KEY_BYTES)
+        try:
+            proposed_payload = prepare_payload(proposed_key)
+            self._commit_report(
+                file_path, header.job_id, header.id, proposed_key,
+                proposed_payload, prepare_payload,
+                **({"precommit_check": precommit_check} if precommit_check is not None else {}),
+            )
+        finally:
+            if type(candidate) is StagedReportPayload:
+                candidate.close()
+
+    def _commit_staged_report(
+        self, file_path: Path, sanitized: Report, prepared_authority: _PreparedAuthority, proposed_key: bytes,
+        *, precommit_check: Callable[[ReportCommitPlan], None] | None = None,
+    ) -> None:
+        candidate: StagedReportPayload | _PendingReportPackage | None = None
+
+        def prepare_payload(authority_key: bytes) -> StagedReportPayload | _PendingReportPackage:
+            nonlocal candidate
+            # A rejected proposed key has no published authority. Release its
+            # disk buffer before re-encoding with the transaction-selected key.
+            if candidate is not None:
+                if type(candidate) is StagedReportPayload:
+                    candidate.close()
+                candidate = None
+            sanitized.source_redaction_authority = sign_prepared_source_redaction_authority(
+                prepared_authority, authority_key,
+            )
+            candidate = self._stage_report_payload(sanitized)
+            return candidate
+
+        try:
+            proposed_payload = prepare_payload(proposed_key)
+            self._commit_report(
+                file_path, sanitized.job_id, sanitized.id, proposed_key,
+                proposed_payload, prepare_payload,
+                **({"precommit_check": precommit_check} if precommit_check is not None else {}),
+            )
+        finally:
+            if type(candidate) is StagedReportPayload:
+                candidate.close()
+
+    def _encode_report_payload(self, sanitized: Report) -> bytes:
+        # Preserve custom store/context hooks on the legacy path. Stock stores
+        # receive an exact, privately prepared core Report from the sanitizer.
+        stream = (
+            self.stream_reports
+            and type(self) is FindingStore
+            and type(sanitized) is Report
+            and "_inject_trusted_report_join_context" not in vars(self)
+        )
+        if stream:
+            payload = self._project_stream_report_payload(sanitized)
+            encoded_payload, size = encode_json_with_limit(
+                payload, max_bytes=MAX_STORED_REPORT_BYTES,
+            )
+        else:
             payload = sanitized.model_dump(
                 mode="json",
                 exclude={"assets": {"__all__": {"content", "sourcemap_content"}}},
@@ -1562,26 +2256,11 @@ class FindingStore:
             self._inject_trusted_report_join_context(sanitized, payload)
             self._inject_trusted_source_redaction_authority(sanitized, payload)
             encoded_payload = json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8")
-            if len(encoded_payload) > MAX_STORED_REPORT_BYTES:
-                raise ReportSizeLimitError(
-                    size_bytes=len(encoded_payload),
-                    max_bytes=MAX_STORED_REPORT_BYTES,
-                )
-            return encoded_payload
-
-        proposed_key = os.urandom(_REPORT_HEAD_KEY_BYTES)
-        proposed_payload = await asyncio.to_thread(prepare_payload, proposed_key)
-        await asyncio.to_thread(
-            self._commit_report,
-            file_path,
-            sanitized.job_id,
-            sanitized.id,
-            proposed_key,
-            proposed_payload,
-            prepare_payload,
-        )
-
-        return file_path
+            size = len(encoded_payload)
+        if size > MAX_STORED_REPORT_BYTES:
+            raise ReportSizeLimitError(size_bytes=size, max_bytes=MAX_STORED_REPORT_BYTES)
+        assert encoded_payload is not None
+        return encoded_payload
 
     async def get_report(self, report_id: str) -> Report | None:
         """Get a report by ID."""
@@ -1596,7 +2275,7 @@ class FindingStore:
             return None
         committed_job_id = snapshot.head.job_id if snapshot.head is not None else None
         report = decode_report_with_source_redaction_authority(
-            snapshot.payload,
+            materialize_report_snapshot(snapshot, job_path=self.base_path),
             report_head_key=snapshot.report_head_key,
             authenticated=committed_job_id is not None,
         )
@@ -1628,7 +2307,7 @@ class FindingStore:
         if snapshot is None:
             return None
         report = decode_report_with_source_redaction_authority(
-            snapshot.payload,
+            materialize_report_snapshot(snapshot, job_path=self.base_path),
             report_head_key=snapshot.report_head_key,
             authenticated=True,
         )
@@ -1659,7 +2338,7 @@ class FindingStore:
         if snapshot is None:
             return None
         report = decode_report_with_source_redaction_authority(
-            snapshot.payload,
+            materialize_report_snapshot(snapshot, job_path=self.base_path),
             report_head_key=snapshot.report_head_key,
             authenticated=snapshot.head is not None,
         )
@@ -1675,11 +2354,12 @@ class FindingStore:
         job_id: str,
         report_id: str,
         proposed_key: bytes,
-        proposed_payload: bytes,
-        prepare_payload: Callable[[bytes], bytes],
+        proposed_payload: bytes | StagedReportPayload | _PendingReportPackage,
+        prepare_payload: Callable[[bytes], bytes | StagedReportPayload | _PendingReportPackage],
+        *, precommit_check: Callable[[ReportCommitPlan], None] | None = None,
     ) -> None:
         transaction_path = report_transaction_path(self.base_path)
-        with atomic_file_transaction(
+        with ExitStack() as recovery_buffers, atomic_file_transaction(
             transaction_path,
             include_parent_directory=True,
         ) as transaction:
@@ -1692,17 +2372,22 @@ class FindingStore:
             payload = (
                 proposed_payload if hmac.compare_digest(key, proposed_key) else prepare_payload(key)
             )
-            if len(payload) > MAX_STORED_REPORT_BYTES:
+            streamed = type(payload) in (StagedReportPayload, _PendingReportPackage)
+            payload_size = (
+                payload.size_bytes if type(payload) is StagedReportPayload
+                else 0 if type(payload) is _PendingReportPackage else len(cast(bytes, payload))
+            )
+            if payload_size > MAX_STORED_REPORT_BYTES:
                 raise ReportSizeLimitError(
-                    size_bytes=len(payload),
+                    size_bytes=payload_size,
                     max_bytes=MAX_STORED_REPORT_BYTES,
                 )
 
             manifest: _LegacyManifest | None = None
             prior_head: ReportCommitHead | None = None
             inventory: _ReportHeadInventory | None = None
-            active_payload: bytes | None = None
-            historical_repairs: tuple[tuple[Path, bytes], ...] = ()
+            active_payload: bytes | StagedReportPayload | None = None
+            historical_repairs: tuple[tuple[Path, bytes | StagedReportPayload], ...] = ()
             referenced_stages: frozenset[Path] = frozenset()
             if state is None:
                 manifest = _legacy_manifest_locked(transaction, self.base_path)
@@ -1724,7 +2409,12 @@ class FindingStore:
                     if state.head is None:
                         raise ReportHeadIntegrityError("pending report state has no candidate HEAD")
                     prior_head = state.head
-                    _read_optional_stage_payload_locked(
+                    validate_stage = (
+                        _validate_optional_stage_stream_locked
+                        if streamed
+                        else _read_optional_stage_payload_locked
+                    )
+                    validate_stage(
                         transaction,
                         self.base_path,
                         prior_head,
@@ -1743,16 +2433,26 @@ class FindingStore:
                         inventory=inventory,
                     )
                     prior_head = state.head
-                    _read_optional_stage_payload_locked(
+                    validate_stage = (
+                        _validate_optional_stage_stream_locked
+                        if streamed
+                        else _read_optional_stage_payload_locked
+                    )
+                    validate_stage(
                         transaction,
                         self.base_path,
                         prior_head,
                     )
-                    active_payload = _read_active_payload_locked(
-                        transaction,
-                        self.base_path,
-                        prior_head,
-                    )
+                    if streamed:
+                        active_payload = _stage_active_recovery_locked(
+                            transaction, self.base_path, prior_head, self._findings_path,
+                        )
+                        recovery_buffers.callback(active_payload.close)
+                    else:
+                        active_payload = _read_active_payload_locked(
+                            transaction, self.base_path, prior_head,
+                        )
+                    _validate_existing_package(active_payload, job_path=self.base_path, head=prior_head)
                     previous_sequence = prior_head.sequence
                     referenced_stages = frozenset({_report_stage_path(self.base_path, prior_head)})
                 else:
@@ -1772,6 +2472,10 @@ class FindingStore:
                         transaction,
                         self.base_path,
                         inventory,
+                        recovery_buffers=(
+                            recovery_buffers if streamed else None
+                        ),
+                        directory=self._findings_path,
                     )
                     previous_sequence = prior_head.sequence
                     referenced_stages = frozenset(
@@ -1781,14 +2485,49 @@ class FindingStore:
 
             if previous_sequence >= _MAX_REPORT_SEQUENCE:
                 raise OverflowError("report commit sequence is exhausted")
+            commit_nonce = os.urandom(32).hex()
+            package_activation_started = False
+            package = None
+            if type(payload) is _PendingReportPackage:
+                from bundleInspector.storage.report_package import prepare_report_package_v2
+
+                if self.report_package_max_bytes is None:
+                    raise ValueError("report package publication is not enabled")
+                package = prepare_report_package_v2(
+                    payload.projection, job_path=self.base_path, job_id=job_id, report_id=report_id,
+                    sequence=previous_sequence + 1, commit_nonce=commit_nonce,
+                    logical_size_bytes=payload.logical_size_bytes,
+                    max_total_bytes=self.report_package_max_bytes,
+                )
+
+                def cleanup_package() -> None:
+                    # Once activation has started an I/O exception may mean the
+                    # new HEAD committed. Preserve its pages in every ambiguous
+                    # case; retained orphan generations count against quota.
+                    if not package_activation_started:
+                        package.cleanup_uncommitted()
+
+                recovery_buffers.callback(cleanup_package)
+                package.validate_pages()
+                payload = package.manifest_payload
+                payload_size = len(payload)
+                if payload_size > MAX_STORED_REPORT_BYTES:
+                    raise ReportSizeLimitError(
+                        size_bytes=payload_size, max_bytes=MAX_STORED_REPORT_BYTES,
+                    )
+            # Pending packages have been replaced by their manifest bytes above.
+            committed_payload = cast("bytes | StagedReportPayload", payload)
             head = _authenticated_commit_head(
                 ReportCommitHead(
                     job_id=job_id,
                     report_id=report_id,
                     sequence=previous_sequence + 1,
-                    commit_nonce=os.urandom(32).hex(),
-                    size_bytes=len(payload),
-                    content_sha256=hashlib.sha256(payload).hexdigest(),
+                    commit_nonce=commit_nonce,
+                    size_bytes=payload_size,
+                    content_sha256=(
+                        payload.content_sha256 if type(payload) is StagedReportPayload
+                        else hashlib.sha256(cast(bytes, committed_payload)).hexdigest()
+                    ),
                     authentication="",
                 ),
                 key,
@@ -1822,6 +2561,26 @@ class FindingStore:
             preflight_targets.update(path for path, _payload in historical_repairs)
             for target in sorted(preflight_targets, key=lambda path: str(path)):
                 _preflight_replace_target(target)
+
+            if precommit_check is not None:
+                existing_head = (
+                    _resolve_report_head_locked(
+                        transaction, job_path=self.base_path, expected_job_id=job_id,
+                        report_id=report_id, state=state, inventory=inventory,
+                    ) if state is not None else None
+                )
+                precommit_check(ReportCommitPlan(
+                    head=head,
+                    previous_head=(
+                        prior_head if state is not None and state.phase != "pending" else None
+                    ),
+                    existing_report=(
+                        existing_head is not None
+                        or (manifest is not None and any(
+                            entry.report_id == report_id for entry in manifest.entries
+                        ))
+                    ),
+                ))
 
             for candidate in cleanup_candidates:
                 _unlink_verified_locked(transaction, candidate)
@@ -1867,11 +2626,14 @@ class FindingStore:
             _write_verified_locked(
                 transaction,
                 stage_path,
-                payload,
+                committed_payload,
                 max_bytes=MAX_STORED_REPORT_BYTES,
             )
 
             active = _ReportHeadKeyState(key=key, phase="active", head=head)
+            if package is not None:
+                package.validate_pages()
+            package_activation_started = True
             try:
                 _write_verified_locked(
                     transaction,
@@ -1888,7 +2650,7 @@ class FindingStore:
             _write_verified_locked(
                 transaction,
                 file_path,
-                payload,
+                committed_payload,
                 max_bytes=MAX_STORED_REPORT_BYTES,
             )
             _write_verified_locked(
@@ -1914,12 +2676,18 @@ class FindingStore:
                 stage_path,
             )
 
+    def _write_checkpoint_transaction(self, payload: bytes) -> None:
+        sealed = self._seal_checkpoint(payload)
+        atomic_write_bytes(self._checkpoint_path, sealed)
+
     async def store_checkpoint(self, checkpoint: PipelineCheckpoint) -> Path:
         """Store a pipeline checkpoint for stage resume.
 
         Writes to a temp file then atomically renames it into place, so a reader
         (or a `--resume` on the next run) never observes a half-written file, and
-        the lock prevents concurrent writers from corrupting the temp file.
+        the lock orders writers until sealing and publication have both settled.
+        Cancellation waits for the owned I/O thread before releasing the lock,
+        then propagates without acknowledging the write. This is not an I/O deadline.
         """
         payload = checkpoint.model_dump_json(indent=2).encode("utf-8")
         envelope_bytes = len(payload) + _CHECKPOINT_ENVELOPE_OVERHEAD
@@ -1929,11 +2697,105 @@ class FindingStore:
                 max_bytes=_MAX_CHECKPOINT_BYTES,
             )
         async with self._checkpoint_lock:
-            sealed = await asyncio.to_thread(self._seal_checkpoint, payload)
-            await asyncio.to_thread(atomic_write_bytes, self._checkpoint_path, sealed)
+            writer = asyncio.create_task(
+                asyncio.to_thread(self._write_checkpoint_transaction, payload)
+            )
+            cancellation: asyncio.CancelledError | None = None
+            while not writer.done():
+                try:
+                    await asyncio.shield(writer)
+                except asyncio.CancelledError as exc:
+                    if cancellation is None:
+                        cancellation = exc
+                except BaseException:
+                    # Retrieve the original writer failure below, after settlement.
+                    break
+            try:
+                writer.result()
+            finally:
+                if cancellation is not None:
+                    raise cancellation
         return self._checkpoint_path
 
-    async def get_checkpoint(self) -> PipelineCheckpoint | None:
+    async def create_analysis_finding_journal(self, job_id: str) -> AnalysisFindingJournal:
+        """Open the native raw analysis journal using the checkpoint key lifecycle."""
+        from bundleInspector.core.resource_admission import settled_io
+        from bundleInspector.storage.analysis_finding_journal import AnalysisFindingJournal
+
+        validate_portable_component(job_id, label="job_id")
+
+        def create() -> AnalysisFindingJournal:
+            directory = self.base_path / "analysis-findings"
+            # Existing records must never become associated with a newly minted key.
+            cipher = (
+                self._existing_checkpoint_cipher() if directory.exists()
+                else self._checkpoint_cipher()
+            )
+            return AnalysisFindingJournal(
+                directory, job_id=job_id, cipher=cipher,
+                degradation_ledger=self._journal_degradation_ledger(),
+                admission=self._analysis_finding_admission(),
+            )
+
+        return await settled_io(create)
+
+    def _analysis_finding_admission(self) -> AnalysisFindingAdmission:
+        from bundleInspector.storage.analysis_finding_journal import AnalysisFindingAdmission
+
+        if self._journal_admission is None:
+            self._journal_admission = AnalysisFindingAdmission()
+        return self._journal_admission
+
+    def open_analysis_finding_admission(
+        self, *, later_copies: int, base: JournalFindings | None = None,
+    ) -> None:
+        """Start the run's analysis admission (`AnalysisFindingAdmission.open`): the journals of this
+        store keep room for ``later_copies`` full copies of the analysis findings, ``base`` the
+        findings the run resumes from."""
+        self._analysis_finding_admission().open(later_copies, base)
+
+    def _journal_degradation_ledger(self) -> AnalysisFindingDegradationLedger:
+        from bundleInspector.storage.analysis_finding_journal import (
+            AnalysisFindingDegradationLedger,
+        )
+
+        if self._journal_degradation is None:
+            self._journal_degradation = AnalysisFindingDegradationLedger()
+        return self._journal_degradation
+
+    def drain_analysis_finding_degradation(self) -> AnalysisFindingDegradation | None:
+        """Findings the journals of this store stored differently since the last drain (R2-01b at
+        the journal layer: `AnalysisFindingDegradation`); ``None`` when there are none."""
+        ledger = self._journal_degradation
+        return None if ledger is None else ledger.drain()
+
+    async def get_checkpoint_findings(self, checkpoint: PipelineCheckpoint) -> list[Finding] | JournalFindings:
+        """Validate every referenced page, retaining only checkpoint descriptors."""
+        from bundleInspector.core.resource_admission import settled_io
+        from bundleInspector.storage.analysis_finding_journal import (
+            AnalysisFindingJournal,
+            JournalFindings,
+        )
+
+        if checkpoint.schema_version not in (3, 4):
+            return checkpoint.findings
+        checkpoint.validate_checkpoint()
+
+        def restore() -> JournalFindings:
+            journal = AnalysisFindingJournal(
+                self.base_path / "analysis-findings", job_id=checkpoint.job_id,
+                cipher=self._existing_checkpoint_cipher(), existing_only=True,
+                degradation_ledger=self._journal_degradation_ledger(),
+                admission=self._analysis_finding_admission(),
+            )
+            journal.validate(checkpoint.finding_blocks)
+            return JournalFindings(journal, checkpoint.finding_blocks)
+
+        return await settled_io(restore)
+
+    async def get_checkpoint(
+        self, *, referenced_findings: bool = False,
+    ) -> PipelineCheckpoint | None:
         """Load an authenticated bounded checkpoint, rejecting legacy plaintext."""
         try:
             payload = await asyncio.to_thread(
@@ -1966,7 +2828,25 @@ class FindingStore:
             )
             return None
         decoded = await asyncio.to_thread(self._open_checkpoint_with_cipher, payload, cipher)
-        return PipelineCheckpoint.model_validate_json(decoded)
+        checkpoint = PipelineCheckpoint.model_validate_json(decoded)
+        if checkpoint.schema_version in (3, 4) and not referenced_findings:
+            from bundleInspector.core.resource_admission import settled_io
+
+            findings = await self.get_checkpoint_findings(checkpoint)
+            if checkpoint.schema_version == 4:
+                from bundleInspector.core.terminal_analysis import hydrate_terminal_checkpoint
+                from bundleInspector.storage.analysis_finding_journal import JournalFindings
+
+                if type(findings) is not JournalFindings:
+                    raise ValueError("terminal checkpoint requires authenticated journal findings")
+                checkpoint = await settled_io(hydrate_terminal_checkpoint, checkpoint, findings)
+            else:
+                checkpoint = checkpoint.model_copy(update={
+                    "schema_version": 2,
+                    "findings": await settled_io(list, findings),
+                    "finding_blocks": [],
+                })
+        return checkpoint
 
     @staticmethod
     def _validate_checkpoint_key(key: bytes) -> bytes:
@@ -2075,3 +2955,76 @@ class FindingStore:
         nonce = payload[nonce_start : nonce_start + 12]
         ciphertext = payload[nonce_start + 12 :]
         return cipher.decrypt(nonce, ciphertext, self._checkpoint_path.name.encode("ascii"))
+
+
+_NATIVE_STORE_REPORT = FindingStore.store_report
+_NATIVE_STORAGE_SNAPSHOT = snapshot_report_for_storage
+
+_NATIVE_ANALYSIS_JOURNAL_METHODS = {
+    name: getattr(FindingStore, name)
+    for name in (
+        "store_checkpoint", "get_checkpoint", "create_analysis_finding_journal",
+        "get_checkpoint_findings", "_write_checkpoint_transaction",
+        "_seal_checkpoint", "_seal_checkpoint_with_cipher", "_open_checkpoint_with_cipher",
+        "_checkpoint_cipher", "_existing_checkpoint_cipher",
+    )
+}
+
+
+def supports_analysis_finding_journal(store: object) -> TypeGuard[FindingStore]:
+    """Keep injected storage hooks on their existing native-list interface."""
+    return type(store) is FindingStore and all(
+        name not in vars(store)
+        and getattr(getattr(store, name), "__func__", None) is native
+        for name, native in _NATIVE_ANALYSIS_JOURNAL_METHODS.items()
+    )
+
+_NATIVE_STAGING_METHODS = {
+    name: getattr(getattr(FindingStore, name), "__func__", getattr(FindingStore, name))
+    for name in (
+        "_encode_report_payload", "_commit_report", "_commit_staged_report", "_stage_report_payload",
+        "_project_stream_report_payload", "_inject_trusted_report_join_context",
+        "_inject_trusted_finding_join_context", "_inject_trusted_source_redaction_authority",
+        "_try_store_spooled_report", "_stage_projected_report_payload", "_commit_finalized_report",
+    )
+}
+
+_NATIVE_JOURNAL_STORE_METHODS = {
+    name: getattr(FindingStore, name)
+    for name in ("store_journal_report", "_try_store_journal_report")
+}
+
+
+def supports_journal_report_storage(store: object) -> bool:
+    from bundleInspector.reporter import redaction
+
+    return (
+        _supports_staged_report_payload(store)
+        and _supports_owned_storage_preparation(prepare_sanitized_source_redaction_authority)
+        and snapshot_report_for_storage is _NATIVE_STORAGE_SNAPSHOT
+        and redaction.snapshot_report_for_storage is _NATIVE_STORAGE_SNAPSHOT
+        and all(
+            name not in vars(store)
+            and getattr(getattr(store, name), "__func__", None) is native
+            for name, native in _NATIVE_JOURNAL_STORE_METHODS.items()
+        )
+    )
+
+
+def _supports_staged_report_payload(store: object) -> bool:
+    if not supports_report_source_reader(store) or not store.stream_reports:
+        return False
+    return all(
+        name not in vars(store)
+        and getattr(getattr(store, name), "__func__", getattr(store, name)) is native
+        for name, native in _NATIVE_STAGING_METHODS.items()
+    )
+
+
+def supports_report_source_reader(store: object) -> TypeGuard[FindingStore]:
+    """Custom store call signatures retain their existing body-owning contract."""
+    return (
+        type(store) is FindingStore
+        and "store_report" not in vars(store)
+        and getattr(store.store_report, "__func__", None) is _NATIVE_STORE_REPORT
+    )

@@ -135,6 +135,43 @@ def _materialize_authenticated_eval_program(
     return projection.materialize()
 
 
+def _uninitialized_eval_var_names(
+    analysis: DirectEvalVarBindingAnalysis,
+) -> frozenset[str] | None:
+    """Prove an eval body consists solely of var declarations without initializers."""
+    if (
+        analysis.kind != "exact" or not analysis.names or analysis.has_unknown_effects
+        or analysis.bare_writes or analysis.possible_bare_writes
+        or analysis.global_member_writes or analysis.possible_global_member_writes
+        or analysis.completion_outcomes != frozenset({"normal"})
+    ):
+        return None
+    program = _materialize_authenticated_eval_program(analysis)
+    statements = program.get("body") if isinstance(program, dict) else None
+    if not isinstance(statements, list) or not statements:
+        return None
+    names: set[str] = set()
+    for statement in statements:
+        if (
+            not isinstance(statement, dict)
+            or statement.get("type") != "VariableDeclaration" or statement.get("kind") != "var"
+        ):
+            return None
+        declarations = statement.get("declarations")
+        if not isinstance(declarations, list) or not declarations:
+            return None
+        for declaration in declarations:
+            target = declaration.get("id") if isinstance(declaration, dict) else None
+            if (
+                not isinstance(declaration, dict) or declaration.get("init") is not None
+                or not isinstance(target, dict) or target.get("type") != "Identifier"
+                or not isinstance(target.get("name"), str)
+            ):
+                return None
+            names.add(target["name"])
+    return frozenset(names) if names == analysis.names else None
+
+
 _FUNCTION_OR_CLASS_BODIES = frozenset(
     {
         "ArrowFunctionExpression",

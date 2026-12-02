@@ -1,0 +1,8 @@
+"use strict";(self.webpackChunkshop_web=self.webpackChunkshop_web||[]).push([[714],{8812:function(e,t,n){n.d(t,{Gr:function(){return l},Vz:function(){return d},jQ:function(){return u},kP:function(){return h},Xw:function(){return m}});var r,a,o,s,i=n(9342),c=n(6118),p=n(2207),g=n(5170),f=n(4011);var l=(0,i.Ps)(r||(r=(0,c.Z)(["\n  query OrderHistory($first: Int!) {\n    orders(first: $first) {\n      id\n      total\n      placedAt\n    }\n  }\n"]))),d=Object(g.gql)(a||(a=(0,c.Z)(["\n  mutation CancelOrder($id: ID!) {\n    cancelOrder(id: $id) {\n      id\n      status\n    }\n  }\n"]))),u=p.ZP`
+  subscription OrderUpdates {
+    orderUpdated {
+      id
+      status
+    }
+  }
+`,h={kind:"Document",definitions:[{kind:"OperationDefinition",operation:"query",name:{kind:"Name",value:"CustomerProfile"},variableDefinitions:[],directives:[],selectionSet:{kind:"SelectionSet",selections:[{kind:"Field",alias:void 0,name:{kind:"Name",value:"customer"},arguments:[],directives:[],selectionSet:{kind:"SelectionSet",selections:[{kind:"Field",name:{kind:"Name",value:"id"},arguments:[],directives:[]},{kind:"Field",name:{kind:"Name",value:"email"},arguments:[],directives:[]}]}}]}}],loc:{start:0,end:53}};h.loc.source={body:"query CustomerProfile { customer { id email } }",name:"GraphQL request",locationOffset:{line:1,column:1}};var m=(0,i.Ps)(o||(o=(0,c.Z)(["\n  fragment OrderParts on Order {\n    id\n    total\n  }\n"]))),y=(0,f.iv)(s||(s=(0,c.Z)(["\n  display: flex;\n  color: ",";\n"])),"#222"),b=p.ZP.div.withConfig({componentId:"sc-1x2y3z"})(["\n  margin: 0 auto;\n  padding: ",";\n"],"8px");t.default={history:l,cancel:d,updates:u,profile:h,parts:m,row:y,box:b}}}]);

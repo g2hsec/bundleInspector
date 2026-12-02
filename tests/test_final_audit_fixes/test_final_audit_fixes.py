@@ -19,6 +19,7 @@ from bundleInspector.storage.models import (
     JSAsset,
     Severity,
 )
+from tests.fixtures.wpa_lane_support import authenticated
 
 # ---------------------------------------------------------------- rate limiter
 
@@ -116,7 +117,7 @@ def test_chunk_analyzer_large_minified_bounded_memory():
     ir = build_ir(parse_js(src).ast, "f.js", "h")
     eng = RuleEngine(Config().rules)
     eng.register_defaults()
-    findings = eng.analyze(ir, AnalysisContext(file_url="f.js", file_hash="h", source_content=src))
+    findings = authenticated(eng.analyze(ir, AnalysisContext(file_url="f.js", file_hash="h", source_content=src)), AnalysisContext(file_url="f.js", file_hash="h", source_content=src).source_content)
     assert findings
     assert all(len(f.evidence.snippet) <= 520 for f in findings)
 
@@ -126,12 +127,21 @@ def test_chunk_analyzer_large_minified_bounded_memory():
 def test_deep_ast_annotation_degrades_not_crashes():
     from bundleInspector.core.asset_analysis import _build_analyzer
     chain = "0" + "".join(f"?a{i}:b{i}" for i in range(1200))  # very deep ternary chain
-    src = f'const m=require("./x");const z={chain};fetch("/api/deep-annotate");'
-    asset = JSAsset(url="https://x/a.js", content=src.encode())
-    asset.compute_hash()
-    findings = _build_analyzer(Config()).analyze_asset_standalone(asset, None, None)
-    vals = {f.extracted_value for f in findings if f.category.value == "endpoint"}
-    assert "/api/deep-annotate" in vals  # no RecursionError crash; finding preserved
+    request = 'fetch("/api/deep-annotate");'
+    for request_first in (True, False):
+        src = ('const m=require("./x");' + (request if request_first else "")
+               + f"const z={chain};" + ("" if request_first else request))
+        asset = JSAsset(url="https://x/a.js", content=src.encode())
+        asset.compute_hash()
+        findings = _build_analyzer(Config()).analyze_asset_standalone(asset, None, None)
+        rows = [
+            f for f in findings
+            if f.category.value == "endpoint" and f.extracted_value == "/api/deep-annotate"
+        ]
+        # Preserve the completed prefix without certifying a call after an
+        # incomplete expression that may throw or change the global transport:
+        # that call is never a request, but its target stays visible as a literal clue.
+        assert [f.value_type for f in rows] == ["api_endpoint" if request_first else "api_path"]
 
 
 def test_normal_ast_annotation_metadata_intact():

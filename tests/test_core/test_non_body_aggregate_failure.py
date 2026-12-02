@@ -20,7 +20,6 @@ from bundleInspector.correlator.graph import CorrelationGraph
 from bundleInspector.storage import finding_store as finding_store_module
 from bundleInspector.storage.finding_store import (
     REPORT_HEAD_KEY_NAME,
-    CheckpointSizeLimitError,
     FindingStore,
 )
 from bundleInspector.storage.models import (
@@ -91,19 +90,27 @@ async def test_real_non_body_checkpoint_overflow_preserves_prior_authority(
         injected_limit,
     )
 
-    with pytest.raises(CheckpointSizeLimitError) as raised:
-        await orchestrator._store_checkpoint(
-            PipelineStage.ANALYZE,
-            ["https://example.test"],
-            findings=_non_body_findings(16),
-            stage_state={
-                "analyze_complete_hashes": [f"{index:064x}" for index in range(16)]
-            },
-        )
+    # FIX-R4T (R4-01): the overflow no longer ends the scan; it is a disclosed resumability loss,
+    # the prior stored checkpoint keeps its authority on disk, and the unstored checkpoint is the
+    # in-memory merge base of the next one.
+    await orchestrator._store_checkpoint(
+        PipelineStage.ANALYZE,
+        ["https://example.test"],
+        findings=_non_body_findings(16),
+        stage_state={
+            "analyze_complete_hashes": [f"{index:064x}" for index in range(16)]
+        },
+    )
 
-    assert raised.value.max_bytes == injected_limit
-    assert raised.value.envelope_bytes > injected_limit
-    assert orchestrator._checkpoint_snapshot is baseline
+    (loss,) = [
+        issue for issue in orchestrator._completeness_issues
+        if issue.code == "checkpoint_persistence_failed"
+    ]
+    assert loss.details["reason"] == "size_limit"
+    assert loss.details["max_bytes"] == injected_limit
+    assert loss.details["envelope_bytes"] > injected_limit
+    assert orchestrator._checkpoint_snapshot is not None
+    assert orchestrator._checkpoint_snapshot.stage == PipelineStage.ANALYZE.value
     assert checkpoint_path.read_bytes() == baseline_bytes
     restored = await store.get_checkpoint()
     assert restored is not None

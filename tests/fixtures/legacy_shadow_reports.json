@@ -1,0 +1,411 @@
+{
+  "identity": {
+    "id": "wp02-identity-redaction-report",
+    "job_id": "wp02-job",
+    "created_at": "2026-11-20T10:47:43.112375Z",
+    "duration_seconds": 0.0,
+    "seed_urls": [],
+    "config": {},
+    "summary": {
+      "total_js_files": 1,
+      "total_findings": 1,
+      "findings_by_severity": {
+        "critical": 1,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "info": 0
+      },
+      "findings_by_category": {
+        "endpoint": 0,
+        "secret": 1,
+        "config": 0,
+        "domain": 0,
+        "flag": 0,
+        "debug": 0,
+        "sink": 0,
+        "upload": 0
+      },
+      "findings_by_tier": {
+        "P0": 0,
+        "P1": 0,
+        "P2": 0,
+        "P3": 0
+      },
+      "total_correlations": 0,
+      "total_clusters": 0
+    },
+    "assets": [
+      {
+        "id": "wp02-asset",
+        "url": "https://example.test/assets/wp02-identity-redaction.js",
+        "content_hash": "b59f058a32d7261f0a35a426cd7ee882c4bc25d8dceb2d9608c53036bdf5ac4d",
+        "size": 109,
+        "content": "",
+        "source": "static",
+        "has_sourcemap": false,
+        "initiator": "",
+        "load_context": "",
+        "load_method": "script_tag",
+        "is_first_party": true,
+        "provenance": [],
+        "headers": {},
+        "status_code": 200,
+        "fetch_time": "2026-11-20T10:47:43.112375Z",
+        "normalized_hash": "b59f058a32d7261f0a35a426cd7ee882c4bc25d8dceb2d9608c53036bdf5ac4d",
+        "parse_success": true,
+        "parse_errors": [],
+        "content_type": "application/javascript"
+      }
+    ],
+    "findings": [
+      {
+        "id": "97b11a5a-a307-49a8-8385-00110314986a",
+        "rule_id": "secret-detector",
+        "category": "secret",
+        "severity": "critical",
+        "confidence": "high",
+        "title": "Hardcoded Aws Access Key",
+        "description": "Found hardcoded aws_access_key in source code",
+        "evidence": {
+          "file_url": "https://example.test/assets/wp02-identity-redaction.js",
+          "file_hash": "b59f058a32d7261f0a35a426cd7ee882c4bc25d8dceb2d9608c53036bdf5ac4d",
+          "line": 2,
+          "column": 12,
+          "snippet": "const visiblePrefix = \"review-context\";\nconst key = \"***redacted***\";\nconst visibleSuffix = \"kept\";\n",
+          "snippet_lines": [
+            1,
+            4
+          ],
+          "ast_node_type": "Literal"
+        },
+        "extracted_value": "AKIA************MNOP",
+        "value_type": "aws_access_key",
+        "masked_value": "AKIA************MNOP",
+        "risk_score": 0.0,
+        "impact_score": 0.0,
+        "likelihood_score": 0.0,
+        "correlation_ids": [],
+        "tags": [
+          "secret",
+          "aws_access_key"
+        ],
+        "metadata": {
+          "matched_text": "AKIA************MNOP",
+          "match_uses_capture_group": false,
+          "matched_pattern_type": "aws_access_key",
+          "contextual_type_override": null,
+          "static_composed": false,
+          "resolved_match_start": 0,
+          "resolved_match_end": 20,
+          "source_start": 52,
+          "source_end": 77,
+          "decoded_source_provenance": {
+            "version": 1,
+            "coordinate_space": "unicode_code_point",
+            "file_hash": "b59f058a32d7261f0a35a426cd7ee882c4bc25d8dceb2d9608c53036bdf5ac4d",
+            "value_start": 0,
+            "value_end": 20,
+            "source_spans": [
+              {
+                "value_start": 0,
+                "value_end": 1,
+                "source_start": 53,
+                "source_end": 57,
+                "kind": "escape",
+                "mode": "string"
+              },
+              {
+                "value_start": 1,
+                "value_end": 20,
+                "source_start": 57,
+                "source_end": 76,
+                "kind": "identity",
+                "mode": "string"
+              }
+            ]
+          },
+          "is_first_party": true
+        },
+        "created_at": "2026-11-20T10:47:43.106375Z",
+        "meaning": {
+          "schema_version": 1,
+          "kind": "credential_candidate",
+          "basis": "syntax",
+          "execution": "not_applicable",
+          "security_impact": "unverified",
+          "source_context_roles": [],
+          "source_context_basis": "none",
+          "limitations": [
+            "credential_validity_unverified",
+            "exploitability_unverified"
+          ]
+        },
+        "value_hash": "389a6891a991feb6"
+      }
+    ],
+    "correlations": [],
+    "clusters": [],
+    "errors": [],
+    "warnings": [],
+    "completeness": {
+      "status": "complete",
+      "issues": [],
+      "is_complete": true,
+      "retryable": false
+    },
+    "source_redaction_authority": {
+      "version": 2,
+      "coordinate_space": "normalized_utf8",
+      "decode_profile": "js-cooked-provenance/v1",
+      "report_id": "wp02-identity-redaction-report",
+      "job_id": "wp02-job",
+      "recipes": [
+        {
+          "finding_id": "97b11a5a-a307-49a8-8385-00110314986a",
+          "content_hash": "b59f058a32d7261f0a35a426cd7ee882c4bc25d8dceb2d9608c53036bdf5ac4d",
+          "content_size": 109,
+          "segments": [
+            {
+              "value_start": 0,
+              "value_end": 1,
+              "byte_start": 53,
+              "byte_end": 57,
+              "decode_mode": "js_string_escape_v1"
+            },
+            {
+              "value_start": 1,
+              "value_end": 20,
+              "byte_start": 57,
+              "byte_end": 76,
+              "decode_mode": "utf8_identity_v1"
+            }
+          ],
+          "pattern_authentication": "cc1e40278d2ace0ca7c9e29cad80bdfa26cd68f01713fe7e9dd9c708b6d19256",
+          "authentication": "7da6771c62fb3b3453d8d6e7be6b9fe8d723d1396152f4d8cb97f52035a49e8c"
+        }
+      ],
+      "protected_intervals": [],
+      "raw_pattern_count": 1,
+      "raw_pattern_bytes": 20,
+      "expanded_pattern_count": 2,
+      "expanded_pattern_bytes": 68,
+      "secret_subject_commitment": "ddb514106bc3629501277730a2018777512ffb6ea29ebfe4051c34a6a7d14611",
+      "asset_set_commitment": "6d3072fe5037be2cf399c266fce4634e40f5bea17f72d9d39319c53d1afe71dc",
+      "authentication": "4ead765d1fdbda70aa142f61ba96a33fe3342864095033a8a4ee2ceff3e46090"
+    }
+  },
+  "suppression": {
+    "id": "wp01-activate-report",
+    "job_id": "wp01-activate-job",
+    "created_at": "2026-11-20T10:47:43.133373Z",
+    "duration_seconds": 0.0,
+    "seed_urls": [],
+    "config": {},
+    "summary": {
+      "total_js_files": 1,
+      "total_findings": 1,
+      "findings_by_severity": {
+        "critical": 0,
+        "high": 0,
+        "medium": 1,
+        "low": 0,
+        "info": 0
+      },
+      "findings_by_category": {
+        "endpoint": 0,
+        "secret": 1,
+        "config": 0,
+        "domain": 0,
+        "flag": 0,
+        "debug": 0,
+        "sink": 0,
+        "upload": 0
+      },
+      "findings_by_tier": {
+        "P0": 0,
+        "P1": 0,
+        "P2": 0,
+        "P3": 0
+      },
+      "total_correlations": 0,
+      "total_clusters": 0
+    },
+    "assets": [
+      {
+        "id": "wp01-activate-asset",
+        "url": "wp01-activate.js",
+        "content_hash": "0d04d675947905f3333fdfe18e4d8e5c78ed426b34045665025eb0b58660a3d6",
+        "size": 49,
+        "content": "",
+        "source": "static",
+        "has_sourcemap": false,
+        "initiator": "",
+        "load_context": "",
+        "load_method": "script_tag",
+        "is_first_party": true,
+        "provenance": [],
+        "headers": {},
+        "status_code": 200,
+        "fetch_time": "2026-11-20T10:47:43.133373Z",
+        "normalized_hash": "0d04d675947905f3333fdfe18e4d8e5c78ed426b34045665025eb0b58660a3d6",
+        "parse_success": true,
+        "parse_errors": [],
+        "content_type": "application/javascript"
+      }
+    ],
+    "findings": [
+      {
+        "id": "59c2dc57-5234-4989-a653-82dc95716749",
+        "rule_id": "secret-detector",
+        "category": "secret",
+        "severity": "medium",
+        "confidence": "low",
+        "title": "Potential Hardcoded Secret",
+        "description": "High-entropy string found (entropy: 4.13, normalized: 0.97)",
+        "evidence": {
+          "file_url": "wp01-activate.js",
+          "file_hash": "0d04d675947905f3333fdfe18e4d8e5c78ed426b34045665025eb0b58660a3d6",
+          "line": 1,
+          "column": 16,
+          "snippet": "post(this._url, \"***redacted******redacted******redacted***\");",
+          "snippet_lines": [
+            1,
+            1
+          ],
+          "ast_node_type": "Literal"
+        },
+        "extracted_value": "v2/p******************firm",
+        "value_type": "potential_secret",
+        "masked_value": "v2/p******************firm",
+        "risk_score": 0.0,
+        "impact_score": 0.0,
+        "likelihood_score": 0.0,
+        "correlation_ids": [],
+        "tags": [
+          "secret",
+          "entropy",
+          "entropy-no-context"
+        ],
+        "metadata": {
+          "entropy": 4.132944044980958,
+          "normalized_entropy": 0.9729318666340857,
+          "bigram_entropy": 4.5638561897747225,
+          "char_class_diversity": 3,
+          "downgrade_reason": "no_secret_context",
+          "static_composed": false,
+          "resolved_match_start": 0,
+          "resolved_match_end": 26,
+          "source_start": 16,
+          "source_end": 47,
+          "decoded_source_provenance": {
+            "version": 1,
+            "coordinate_space": "unicode_code_point",
+            "file_hash": "0d04d675947905f3333fdfe18e4d8e5c78ed426b34045665025eb0b58660a3d6",
+            "value_start": 0,
+            "value_end": 26,
+            "source_spans": [
+              {
+                "value_start": 0,
+                "value_end": 19,
+                "source_start": 17,
+                "source_end": 36,
+                "kind": "identity",
+                "mode": "string"
+              },
+              {
+                "value_start": 19,
+                "value_end": 20,
+                "source_start": 36,
+                "source_end": 40,
+                "kind": "escape",
+                "mode": "string"
+              },
+              {
+                "value_start": 20,
+                "value_end": 26,
+                "source_start": 40,
+                "source_end": 46,
+                "kind": "identity",
+                "mode": "string"
+              }
+            ]
+          },
+          "is_first_party": true
+        },
+        "created_at": "2026-11-20T10:47:43.133373Z",
+        "meaning": {
+          "schema_version": 1,
+          "kind": "credential_candidate",
+          "basis": "syntax",
+          "execution": "not_applicable",
+          "security_impact": "unverified",
+          "source_context_roles": [],
+          "source_context_basis": "none",
+          "limitations": [
+            "credential_validity_unverified",
+            "exploitability_unverified"
+          ]
+        },
+        "value_hash": "e443efbf06d88bf5"
+      }
+    ],
+    "correlations": [],
+    "clusters": [],
+    "errors": [],
+    "warnings": [],
+    "completeness": {
+      "status": "complete",
+      "issues": [],
+      "is_complete": true,
+      "retryable": false
+    },
+    "source_redaction_authority": {
+      "version": 2,
+      "coordinate_space": "normalized_utf8",
+      "decode_profile": "js-cooked-provenance/v1",
+      "report_id": "wp01-activate-report",
+      "job_id": "wp01-activate-job",
+      "recipes": [
+        {
+          "finding_id": "59c2dc57-5234-4989-a653-82dc95716749",
+          "content_hash": "0d04d675947905f3333fdfe18e4d8e5c78ed426b34045665025eb0b58660a3d6",
+          "content_size": 49,
+          "segments": [
+            {
+              "value_start": 0,
+              "value_end": 19,
+              "byte_start": 17,
+              "byte_end": 36,
+              "decode_mode": "utf8_identity_v1"
+            },
+            {
+              "value_start": 19,
+              "value_end": 20,
+              "byte_start": 36,
+              "byte_end": 40,
+              "decode_mode": "js_string_escape_v1"
+            },
+            {
+              "value_start": 20,
+              "value_end": 26,
+              "byte_start": 40,
+              "byte_end": 46,
+              "decode_mode": "utf8_identity_v1"
+            }
+          ],
+          "pattern_authentication": "4356e416a977382aaaba1c6f5521916afb1fd4aa49b96c06c28455cb6b2e11d0",
+          "authentication": "a9e4868bc6a1d6a3fc3e0c5fe00a69fdf7ec509db70b12da517a1d93c2592d56"
+        }
+      ],
+      "protected_intervals": [],
+      "raw_pattern_count": 1,
+      "raw_pattern_bytes": 26,
+      "expanded_pattern_count": 1,
+      "expanded_pattern_bytes": 40,
+      "secret_subject_commitment": "5a1d3b2de7f691463504f4b7391b8ce5c900aefe75b0642cd20fa488970a23b1",
+      "asset_set_commitment": "d129f083b26bd3399c2efefab068da829090caecfc58cf39b9c27863a2214c31",
+      "authentication": "089ab42c9bee08a2f86d29879d96bb5d3aa7dbcc85951e0d8e57dd532a74c894"
+    }
+  }
+}

@@ -1,0 +1,1 @@
+const s=new Worker(new URL("./search.worker-1c2d3e4f.js",import.meta.url),{type:"module"});const p=new SharedWorker("/static/js/presence.shared-77aa88bb.js");"serviceWorker"in navigator&&navigator.serviceWorker.register("/sw-with-imports.js",{scope:"/"});export{s as searchWorker,p as presence};

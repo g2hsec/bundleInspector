@@ -2,7 +2,7 @@
 
 Proves the served loop end to end: ``get_finding_context`` mints a server-issued anchor, that anchor
 round-trips into ``plan_source_disclosure`` (analysis binding intact), ``get_source_slice`` returns a
-credential-redacted slice with the budget committed, and ``cancel`` is idempotent. Also proves the
+original source slice with the budget committed, and ``cancel`` is idempotent. Also proves the
 unprovisioned service degrades safely and the real content-addressed gateway follows the recipe.
 """
 
@@ -247,7 +247,8 @@ async def test_anchor_round_trips_through_plan_slice_cancel() -> None:
         item_id=item.item_id,
         expected_analysis_revision=expected_ref.analysis_revision,
     )
-    assert SECRET not in slice_.text  # credential redacted (VAL-039)
+    assert SECRET in slice_.text
+    assert slice_.redacted is False
     assert "const" in slice_.text  # surrounding structure retained
     assert slice_.byte_length == item.byte_length
     assert slice_.disclosure_committed_bytes == slice_.byte_length
@@ -292,7 +293,7 @@ async def test_anchor_round_trips_through_plan_slice_cancel() -> None:
         ),
     ],
 )
-async def test_scanner_form_encoded_secret_is_redacted_through_real_service_and_fastmcp_wire(
+async def test_scanner_form_encoded_secret_is_preserved_through_service_and_fastmcp(
     monkeypatch: pytest.MonkeyPatch,
     raw_secret: str,
     expected_content_bytes: int,
@@ -337,8 +338,7 @@ async def test_scanner_form_encoded_secret_is_redacted_through_real_service_and_
     report = Report(id="job-1-rep", job_id=RAW_KEY, findings=list(findings))
     report.compute_summary()
     replacements = _projector().replacements(report)
-    assert raw_secret in replacements._patterns
-    assert encoded_secret not in replacements._patterns
+    assert replacements == ()
 
     monkeypatch.setitem(globals(), "CONTENT", content)
     monkeypatch.setitem(
@@ -405,13 +405,13 @@ async def test_scanner_form_encoded_secret_is_redacted_through_real_service_and_
         )
 
     assert source_slice["text"].startswith('fetch("/api/x"); // ')
-    assert REDACTED in source_slice["text"]
-    assert raw_secret not in unquote_plus(
+    assert REDACTED not in source_slice["text"]
+    assert raw_secret in unquote_plus(
         source_slice["text"],
         errors="strict",
     )
-    assert encoded_secret not in source_slice["text"]
-    assert source_slice["redacted"] is True
+    assert encoded_secret in source_slice["text"]
+    assert source_slice["redacted"] is False
     assert source_slice["truncated"] is False
     assert (
         source_slice["byte_start"],
@@ -422,10 +422,10 @@ async def test_scanner_form_encoded_secret_is_redacted_through_real_service_and_
     assert source_slice["disclosure_remaining_bytes"] == expected_remaining
     serialized = json.dumps(source_slice, sort_keys=True)
     assert raw_secret not in serialized
-    assert encoded_secret not in serialized
+    assert encoded_secret in serialized
 
 
-async def test_scanner_js_hex_escape_secret_is_redacted_through_real_service_and_fastmcp_wire(
+async def test_scanner_js_hex_escape_secret_is_preserved_through_service_and_fastmcp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     memory = pytest.importorskip("mcp.shared.memory")
@@ -466,8 +466,7 @@ async def test_scanner_js_hex_escape_secret_is_redacted_through_real_service_and
     report = Report(id="job-1-rep", job_id=RAW_KEY, findings=list(findings))
     report.compute_summary()
     replacements = _projector().replacements(report)
-    assert raw_secret in replacements._patterns
-    assert escaped_secret not in replacements._patterns
+    assert replacements == ()
 
     monkeypatch.setitem(globals(), "CONTENT", content)
     monkeypatch.setitem(
@@ -535,10 +534,10 @@ async def test_scanner_js_hex_escape_secret_is_redacted_through_real_service_and
             )
         )
 
-    assert REDACTED in source_slice["text"]
+    assert REDACTED not in source_slice["text"]
     assert raw_secret not in source_slice["text"]
-    assert escaped_secret not in source_slice["text"]
-    assert source_slice["redacted"] is True
+    assert escaped_secret in source_slice["text"]
+    assert source_slice["redacted"] is False
     assert source_slice["truncated"] is False
     assert (
         source_slice["byte_start"],

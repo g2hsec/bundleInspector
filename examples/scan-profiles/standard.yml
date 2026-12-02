@@ -31,7 +31,7 @@ parser:
 
 rules:
   min_confidence: low
-  mask_secrets: true
+  mask_secrets: false  # Legacy option; original values are always retained.
 
 output:
   format: html

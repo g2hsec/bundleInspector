@@ -1,10 +1,18 @@
 """
 Risk scoring utilities.
+
+The evidence score is ``impact * likelihood * confidence * 10`` (0-10). Tier boundaries on that
+scale are fixed: P0 >= 7.0, P1 >= 5.0, P2 >= 3.0, otherwise P3. When the risk model assigns a more
+severe tier than the evidence score alone reaches (a semantic tier rule), the published
+``risk_score`` is lifted into that tier's band with :meth:`ScoreCalculator.band_score`, so score
+ordering always agrees with tier ordering.
 """
 
 from __future__ import annotations
 
-from bundleInspector.storage.models import Category, Confidence, Finding, Severity
+import math
+
+from bundleInspector.storage.models import Category, Confidence, Finding, RiskTier, Severity
 
 # Impact weights by category
 CATEGORY_IMPACT = {
@@ -33,6 +41,18 @@ CONFIDENCE_WEIGHT = {
     Confidence.MEDIUM: 0.7,
     Confidence.LOW: 0.4,
 }
+
+# Inclusive score band of every tier on the 0-10 scale. The lower bounds are the historical tier
+# thresholds; the upper bounds stop just below the next tier so a banded score never crosses into
+# a more severe tier (P2's 4.99 also matches the low-confidence cap applied by core.triage).
+TIER_SCORE_BANDS: dict[RiskTier, tuple[float, float]] = {
+    RiskTier.P0: (7.0, 10.0),
+    RiskTier.P1: (5.0, 6.99),
+    RiskTier.P2: (3.0, 4.99),
+    RiskTier.P3: (0.0, 2.99),
+}
+
+MAX_RISK_SCORE = 10.0
 
 
 class ScoreCalculator:
@@ -138,3 +158,20 @@ class ScoreCalculator:
         score = impact * likelihood * confidence * 10
 
         return round(score, 2)
+
+    def band_score(self, evidence_score: float, tier: RiskTier) -> float:
+        """Place an evidence score inside ``tier``'s score band.
+
+        A score inside the band is returned unchanged, so every finding whose tier follows from its
+        evidence score keeps exactly that score. A score below the band (the tier was raised by a
+        semantic tier rule) is mapped linearly into the band: ``low + evidence * (high - low) / 10``.
+        The mapping is deterministic and monotone, so two lifted findings keep their relative
+        evidence order. A score above the band is clamped to the band's upper bound so the published
+        score can never claim a more severe tier than the one assigned.
+        """
+        low, high = TIER_SCORE_BANDS[tier]
+        value = float(evidence_score)
+        clamped = min(max(value, 0.0), MAX_RISK_SCORE) if math.isfinite(value) else 0.0
+        if clamped >= low:
+            return round(min(clamped, high), 2)
+        return round(low + clamped * (high - low) / MAX_RISK_SCORE, 2)

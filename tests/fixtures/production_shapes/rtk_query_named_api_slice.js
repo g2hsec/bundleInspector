@@ -1,0 +1,1 @@
+import{createApi,fetchBaseQuery}from"./assets/toolkit-5c8e1d2a.js";export const usersApi=createApi({reducerPath:"usersApi",baseQuery:fetchBaseQuery({baseUrl:"/api/v4"}),endpoints:e=>({getUser:e.query({query:t=>`users/${t}`}),deleteUser:e.mutation({query:t=>({url:`users/${t}`,method:"DELETE"})}),inviteUser:e.mutation({query:t=>({url:"users/invite",method:"POST",body:t})})})});

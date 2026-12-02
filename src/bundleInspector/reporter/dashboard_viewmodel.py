@@ -10,9 +10,15 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping, Sized
+from types import FunctionType
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 from urllib.parse import urlsplit
 
+from bundleInspector.core.completeness_semantics import (
+    confidence_threshold_summary,
+    coverage_signal,
+)
 from bundleInspector.core.correlation_quality import correlation_quality_marker
 from bundleInspector.core.finding_semantics import (
     is_replayable_http_finding,
@@ -20,7 +26,6 @@ from bundleInspector.core.finding_semantics import (
     replayable_http_request_contract,
 )
 from bundleInspector.core.report_context import (
-    DashboardJoinReferences,
     dashboard_join_references,
 )
 from bundleInspector.core.runtime_observation import runtime_observation_marker
@@ -49,6 +54,7 @@ from bundleInspector.reporter.public_view import (
     PublicEvidence,
     PublicFinding,
 )
+from bundleInspector.reporter.streaming import iter_json_chunks
 from bundleInspector.reporter.wordlist_reporter import generate_wordlists
 from bundleInspector.storage.models import (
     Category,
@@ -66,6 +72,7 @@ if TYPE_CHECKING:
         OwnershipMigrationFindingV1,
         OwnershipMigrationRollupV1,
     )
+    from bundleInspector.reporter.fragment_spool import FragmentSpool
 
 _SEV_NAMES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 _SEV_RANK: dict[str, int] = {name: rank for rank, name in enumerate(_SEV_NAMES)}
@@ -295,7 +302,7 @@ def _stable_reason_code(value: Any) -> str:
     return value if compact.isalnum() and not compact[0].isdigit() else ""
 
 
-def _valid_secret_group_id(value: Any) -> bool:
+def _valid_secret_group_id(value: object) -> TypeGuard[str]:
     return (
         type(value) is str
         and len(value) == 9
@@ -427,14 +434,36 @@ def _build_occurrence_groups(
     return columnar_groups, finding_refs, summary
 
 
+class _FindingJoinReferences(Protocol):
+    @property
+    def finding_refs(self) -> tuple[str, ...]: ...
+
+
+class _ReportCollectionSizes(Protocol):
+    @property
+    def findings(self) -> Sized: ...
+
+    @property
+    def assets(self) -> Sized: ...
+
+    @property
+    def correlations(self) -> Sized: ...
+
+    @property
+    def clusters(self) -> Sized: ...
+
+
 def _build_facets_and_fragments(
     report: Report,
     findings: list[Finding],
     errors: list[dict[str, str]],
-    join_references: DashboardJoinReferences | None,
+    join_references: _FindingJoinReferences | None,
     finding_group_refs: dict[int, dict[str, Any]],
     ownership_by_finding_id: dict[str, OwnershipMigrationFindingV1] | None = None,
-) -> tuple[dict[str, dict[str, list[int]]], dict[str, dict[str, Any]]]:
+    *,
+    fragment_spool: FragmentSpool | None = None,
+    explanation_catalog: Mapping[str, object] | None = None,
+) -> tuple[dict[str, dict[str, list[int]]], Mapping[str, dict[str, Any]]]:
     """Build the finding-index facet map (for bitset filtering in the browser) and the per-finding
     presentation fragments (the tested explain.* outputs). Both inherit the reporter's selected
     mask-on/mask-off copy; the front end renders these verbatim and never re-derives them.
@@ -564,6 +593,18 @@ def _build_facets_and_fragments(
             descriptor_params = explanation_params(finding)
             if descriptor_params:
                 fragment["explanation_params"] = descriptor_params
+        if (
+            descriptor_key is not None and explanation_catalog is not None
+            and not explanation_params(finding)
+            and all(explanation[field] == explanation_catalog.get(f"{descriptor_key}.{field}")
+                    for field in ("why", "impact", "fix"))
+        ):
+            # The same validated English text is already embedded in the locale
+            # catalog. Keep custom/different explanations inline; native ones use
+            # the existing localization descriptor without repeating the prose.
+            fragment["explanation_key"] = descriptor_key
+            for field in ("why", "impact", "fix"):
+                del fragment[field]
         if canonical is not None:
             fragment.update(
                 {
@@ -587,15 +628,22 @@ def _build_facets_and_fragments(
             fragment.update(group_ref)
         if join_references is not None:
             fragment["ai_finding_ref"] = join_references.finding_refs[i]
-        # Endpoint replayable PoC (enh3): built from the already-redacted request_contract, so the
-        # curl/fetch carry only placeholders (<REDACTED_*>, FUZZ), never live credentials.
+        # Endpoint replayable PoC (enh3): built from the extracted request contract.
+        # Render available literals; placeholders represent unresolved expressions only.
         contract = replayable_http_request_contract(finding)
         if contract is not None:
             try:
                 fragment["poc"] = build_poc(contract)
             except Exception as exc:
                 _record_derived_error(errors, "endpoint_poc", exc)
-        fragments[str(i)] = fragment
+        if fragment_spool is None:
+            fragments[str(i)] = fragment
+        else:
+            fragment_spool.append(fragment)
+        del fragment
+    if fragment_spool is not None:
+        fragment_spool.seal()
+        return facets, fragment_spool.view
     return facets, fragments
 
 
@@ -1044,8 +1092,10 @@ def _parameter_names(metadata: dict[str, Any], contract: dict[str, Any]) -> list
 
 def _build_catalogs(
     report: Report,
-    fragments: dict[str, dict[str, Any]],
+    fragments: Mapping[str, dict[str, Any]],
     errors: list[dict[str, str]],
+    *,
+    _strict_fragment_reads: bool = False,
 ) -> dict[str, Any]:
     catalogs: dict[str, Any] = {
         "endpoints": [],
@@ -1058,6 +1108,7 @@ def _build_catalogs(
         "access_control": {"gated": [], "dormant": [], "runtime": []},
         "debug": [],
     }
+    reading_fragment = False
     try:
         for index, finding in enumerate(report.findings):
             md = _metadata(finding)
@@ -1123,7 +1174,9 @@ def _build_catalogs(
                 contract = replayable_http_request_contract(finding) or {}
                 parts = _endpoint_parts(value)
                 method = str(contract.get("method") or md.get("method") or "GET").upper()
+                reading_fragment = True
                 fragment = fragments.get(str(index), {})
+                reading_fragment = False
                 catalogs["endpoints"].append(
                     {
                         **source,
@@ -1177,6 +1230,10 @@ def _build_catalogs(
                     }
                 )
     except Exception as exc:
+        if _strict_fragment_reads and reading_fragment:
+            # A derived catalog may tolerate malformed finding metadata, but
+            # an owned spool read failure must abort the complete output.
+            raise
         _record_derived_error(errors, "catalogs", exc)
     return catalogs
 
@@ -1226,7 +1283,8 @@ def _build_secret_views(
                 "value_type": finding.value_type or "",
                 "severity": finding_effective_severity(finding),
                 "confidence": _enum_value(finding.confidence, "low"),
-                "masked_value": finding.masked_value or finding.extracted_value,
+                "extracted_value": finding.extracted_value,
+                "masked_value": finding.extracted_value,
                 "file": finding.evidence.file_url or "",
                 "line": finding.evidence.line,
                 "tags": sorted(set(tags)),
@@ -1478,16 +1536,27 @@ def _build_search_index(report: Report, errors: list[dict[str, str]]) -> list[di
 
 def _build_coverage(report: Report) -> dict[str, Any]:
     completeness = report.completeness
-    return {
+    # CMP-03: additive coverage signal. `status` keeps the report contract; `signal` separates
+    # coverage loss from analysis notes and `issue_classes` is index-aligned with `issues` (the
+    # issue objects themselves stay byte-identical to the report island).
+    signal = coverage_signal(completeness)
+    threshold = confidence_threshold_summary(completeness)
+    coverage: dict[str, Any] = {
         "status": _enum_value(completeness.status, "complete"),
         "is_complete": completeness.is_complete,
         "retryable": completeness.retryable,
         "issues": [
             issue.model_dump(mode="json", exclude_none=True) for issue in completeness.issues
         ],
+        "issue_classes": list(signal.issue_classes),
+        "signal": signal.to_dict(),
         "warnings": list(report.warnings),
         "errors": list(report.errors),
     }
+    if threshold is not None:
+        # R3-06: what the configured `rules.min_confidence` removed (its notes, summed).
+        coverage["confidence_threshold"] = threshold.to_dict()
+    return coverage
 
 
 def _build_correlation_quality(report: Report) -> dict[str, object]:
@@ -1519,10 +1588,13 @@ def _analysis_revision(report: Report) -> str | int | None:
 
 
 def _json_bytes(value: Any) -> int:
-    return len(json.dumps(value, ensure_ascii=False).encode("utf-8", "replace"))
+    return sum(
+        len(chunk.encode("utf-8", "replace"))
+        for chunk in iter_json_chunks(value, ensure_ascii=False, bounded_native_records=True)
+    )
 
 
-def _apply_size_telemetry(model: dict[str, Any]) -> None:
+def _apply_size_telemetry(model: dict[str, Any], *, defer_measurement: bool = False) -> None:
     size: dict[str, Any] = {
         "soft_limit_bytes": _DASHBOARD_SOFT_LIMIT_BYTES,
         "status": "within_soft_limit",
@@ -1532,11 +1604,20 @@ def _apply_size_telemetry(model: dict[str, Any]) -> None:
         "view_model_json_bytes_estimate": 0,
     }
     model["size"] = size
+    if defer_measurement:
+        # The native HTML renderer measures the finalized model, including its
+        # snapshot binding. Its intermediate model never leaves that renderer.
+        return
+    fixed_sizes = {key: _json_bytes(value) for key, value in model.items() if key != "size"}
+    # Only the size object changes while its digit widths converge. Measure each
+    # other value once, including lazy fragments, and retain just byte counts.
+    object_overhead = _json_bytes(dict.fromkeys(model)) - 4 * len(model)
     # The telemetry describes a JSON object that includes the telemetry itself. Iterate until the
     # digit widths settle; this is deterministic and normally converges in two passes.
     for _ in range(12):
-        top_level = {key: _json_bytes(value) for key, value in model.items()}
-        estimate = _json_bytes(model)
+        size_bytes = _json_bytes(size)
+        top_level = {key: size_bytes if key == "size" else fixed_sizes[key] for key in model}
+        estimate = object_overhead + sum(top_level.values())
         updated = {
             **size,
             "status": (
@@ -1567,34 +1648,29 @@ def _apply_size_telemetry(model: dict[str, Any]) -> None:
 # exported (confirmed/likely_fp/third_party_file) while Correlation.metadata is GENUINELY withheld (the
 # public projection never reads it). Value: internal field name -> (public field(s), how it transforms).
 _TRANSFORMED_EXPOSURE: dict[str, dict[str, tuple[str, str]]] = {
-    # url/file_url/original_file_url -> sanitize_uri(public=True): userinfo + query stripped, local
-    # paths become [local-resource], HTTP paths become /[resource], and scheme + host + port remain.
+    # URI fields retain their original values under the existing scalar length limits.
     "Finding": {
-        "extracted_value": ("masked_value", "masked (≤ 1/4 of the value shown per side)"),
         "metadata": (
             "confirmed, likely_false_positive, third_party_file",
-            "only these three derived flags are exported (third_party_file is URI-sanitized — host "
-            "retained if it is a URL). The raw metadata dict (PoC, matched_text, sink details, original "
+            "only these three derived fields are exported (third_party_file retains its URI). "
+            "The raw metadata dict (PoC, matched_text, sink details, original "
             "snippets) is withheld.",
         ),
     },
     "Evidence": {
         "file_url": (
             "uri",
-            "sanitized: userinfo + query stripped, local path replaced by [local-resource], "
-            "HTTP path replaced by /[resource]; scheme + host + port retained",
+            "original URI, bounded to the field length limit",
         ),
         "original_file_url": (
             "original_uri",
-            "sanitized: userinfo + query stripped, local path replaced by [local-resource], "
-            "HTTP path replaced by /[resource]; host retained",
+            "original URI, bounded to the field length limit",
         ),
     },
     "JSAsset": {
         "url": (
             "uri",
-            "sanitized: userinfo + query stripped, local path replaced by [local-resource], "
-            "HTTP path replaced by /[resource]; scheme + host + port retained",
+            "original URI, bounded to the field length limit",
         ),
         "parse_errors": ("parse_error_count", "count only"),
     },
@@ -1635,7 +1711,7 @@ def _classify_fields(
     return withheld, transformed
 
 
-def _build_access_scope(report: Report, errors: list[dict[str, str]]) -> dict[str, Any]:
+def _build_access_scope(report: _ReportCollectionSizes, errors: list[dict[str, str]]) -> dict[str, Any]:
     """Public/shared-view projection preview: which fields survive the `public_view.py` allowlist
     verbatim, which survive under a renamed/redacted form, and which internal-only fields are withheld
     from any shared/API export."""
@@ -1683,14 +1759,12 @@ def _build_access_scope(report: Report, errors: list[dict[str, str]]) -> dict[st
             "kinds": kinds,
             "transforms": [
                 "Identifiers become opaque, non-reversible HMAC tokens (no raw IDs cross the boundary).",
-                "Secret and extracted values are exposed only as masked_value; the raw value is never sent.",
-                "File and original-source URIs are sanitized (userinfo + query stripped; local paths "
-                "become [local-resource] and HTTP paths become /[resource]), while scheme, host, and "
-                "port are retained and cross the boundary.",
+                "Original extracted values, including credentials, are exposed within field length limits; "
+                "masked_value is a compatibility alias containing the same value.",
+                "File and original-source URIs retain paths, userinfo, query values, and fragments.",
                 "Pages use HMAC-signed cursors; every public model is frozen with extra fields forbidden.",
             ],
             "withheld_classes": [
-                "Raw extracted values and secrets (extracted_value)",
                 "Code snippets and highlighted matched text (evidence.snippet, metadata.matched_text)",
                 "Finding metadata: PoC / request contracts, sink details, IDOR params, original snippets",
                 "Raw asset bytes and sourcemap content (content, sourcemap_content)",
@@ -1712,7 +1786,69 @@ def build_view_model(
     ownership_migration_canary: OwnershipMigrationCanaryResultV1 | None = None,
 ) -> dict[str, Any]:
     """Return the precomputed view model for the dashboard's second JSON island."""
+    return _build_view_model(
+        report, secret_group_refs=secret_group_refs, default_locale=default_locale,
+        ownership_migration_canary=ownership_migration_canary,
+    )
+
+
+def _build_spooled_view_model(
+    report: Report,
+    fragment_spool: FragmentSpool,
+    *,
+    secret_group_refs: dict[int, str] | None = None,
+    default_locale: str = "en",
+    ownership_migration_canary: OwnershipMigrationCanaryResultV1 | None = None,
+    defer_size_measurement: bool = False,
+) -> dict[str, Any]:
+    """Build native fragments directly into a caller-owned disposable spool.
+
+    The caller supplies an isolated already-sanitized Report, owns the spool
+    through every lazy output pass, and handles unsupported/limit fallback
+    before publication. This helper grants no sanitization or source authority.
+    """
+    from bundleInspector.reporter.fragment_spool import FragmentSpool, FragmentSpoolUnsupported
+
+    if (
+        type(report) is not Report or type(fragment_spool) is not FragmentSpool
+        or not _native_spooled_view_model_available()
+    ):
+        raise FragmentSpoolUnsupported("native spooled dashboard projection is unavailable")
+    return _build_view_model(
+        report, secret_group_refs=secret_group_refs, default_locale=default_locale,
+        ownership_migration_canary=ownership_migration_canary,
+        fragment_spool=fragment_spool,
+        defer_size_measurement=defer_size_measurement,
+    )
+
+
+def _build_render_view_model(
+    report: Report,
+    *,
+    secret_group_refs: dict[int, str] | None = None,
+    default_locale: str = "en",
+    ownership_migration_canary: OwnershipMigrationCanaryResultV1 | None = None,
+) -> dict[str, Any]:
+    """Build a native intermediate model whose renderer supplies exact sizes."""
+    return _build_view_model(
+        report, secret_group_refs=secret_group_refs, default_locale=default_locale,
+        ownership_migration_canary=ownership_migration_canary, defer_size_measurement=True,
+    )
+
+
+def _build_view_model(
+    report: Report,
+    *,
+    secret_group_refs: dict[int, str] | None = None,
+    default_locale: str = "en",
+    ownership_migration_canary: OwnershipMigrationCanaryResultV1 | None = None,
+    fragment_spool: FragmentSpool | None = None,
+    defer_size_measurement: bool = False,
+) -> dict[str, Any]:
+    """Share the ordinary projection while changing only fragment retention."""
     findings = report.findings
+    i18n = build_i18n_contract(default_locale)
+    explanation_catalog = i18n["catalogs"]["en"]
     join_references = dashboard_join_references(report)
     # Keep direct callers correct without mutating the input Report. The production reporter already
     # computes its copied report summary, but builders and tests are also valid standalone consumers.
@@ -1783,15 +1919,22 @@ def build_view_model(
         secret_group_refs,
         ownership_by_finding_id,
     )
-    facets, fragments = _build_facets_and_fragments(
-        report,
-        findings,
-        derived_errors,
-        join_references,
-        finding_group_refs,
-        ownership_by_finding_id,
-    )
-    catalogs = _build_catalogs(report, fragments, derived_errors)
+    if fragment_spool is None:
+        facets, fragments = _build_facets_and_fragments(
+            report, findings, derived_errors, join_references,
+            finding_group_refs, ownership_by_finding_id,
+            explanation_catalog=explanation_catalog,
+        )
+        catalogs = _build_catalogs(report, fragments, derived_errors)
+    else:
+        facets, fragments = _build_facets_and_fragments(
+            report, findings, derived_errors, join_references,
+            finding_group_refs, ownership_by_finding_id, fragment_spool=fragment_spool,
+            explanation_catalog=explanation_catalog,
+        )
+        catalogs = _build_catalogs(
+            report, fragments, derived_errors, _strict_fragment_reads=True,
+        )
     secret_views = _build_secret_views(report, derived_errors, finding_group_refs)
     infrastructure = _build_infrastructure(report, derived_errors)
     static_runtime = _build_static_runtime(report, derived_errors)
@@ -1879,7 +2022,7 @@ def build_view_model(
 
     model: dict[str, Any] = {
         "schema": 1,
-        "i18n": build_i18n_contract(default_locale),
+        "i18n": i18n,
         "facets": facets,
         "fragments": fragments,
         "finding_groups": finding_groups,
@@ -1901,5 +2044,29 @@ def build_view_model(
         "meta": meta,
         "rollups": rollups,
     }
-    _apply_size_telemetry(model)
+    if defer_size_measurement:
+        _apply_size_telemetry(model, defer_measurement=True)
+    else:
+        _apply_size_telemetry(model)
     return model
+
+
+def _native_spooled_view_model_available() -> bool:
+    """Keep custom builders/helpers on the public ordinary-dictionary path."""
+    return (
+        Report is _NATIVE_VIEW_MODEL_REPORT
+        and Report.model_copy is _NATIVE_VIEW_MODEL_COPY
+        and Report.compute_summary is _NATIVE_VIEW_MODEL_SUMMARY
+        and all(globals().get(name) is function for name, function in _SPOOLED_VIEW_MODEL_HOOKS)
+    )
+
+
+_NATIVE_VIEW_MODEL_REPORT = Report
+_NATIVE_VIEW_MODEL_COPY = Report.model_copy
+_NATIVE_VIEW_MODEL_SUMMARY = Report.compute_summary
+# Include imported semantic/derived helpers as well as this module's builders.
+# Capture identities only; no arbitrary callable or custom object is invoked.
+_SPOOLED_VIEW_MODEL_HOOKS = tuple(
+    (name, value) for name, value in tuple(globals().items())
+    if type(value) is FunctionType
+)

@@ -8,6 +8,7 @@ wordlists compatible with ffuf, dirsearch, feroxbuster, etc.
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs
 
 from bundleInspector.core.finding_semantics import (
@@ -18,6 +19,9 @@ from bundleInspector.core.finding_semantics import (
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.storage.models import Category, Report
+
+if TYPE_CHECKING:
+    from bundleInspector.reporter.journal_command import JournalCommandReport
 
 
 class WordlistReporter(BaseReporter):
@@ -34,7 +38,7 @@ class WordlistReporter(BaseReporter):
         """
         self.mode = mode
 
-    def generate(self, report: Report) -> str:
+    def generate(self, report: Report | JournalCommandReport) -> str:
         """Generate wordlist from report."""
         generators = {
             "endpoints": self._extract_endpoints,
@@ -52,7 +56,7 @@ class WordlistReporter(BaseReporter):
         unique = sorted(set(words))
         return "\n".join(unique) + "\n"
 
-    def _extract_all(self, report: Report) -> list[str]:
+    def _extract_all(self, report: Report | JournalCommandReport) -> list[str]:
         """Extract all wordlist items."""
         words = []
         words.extend(self._extract_endpoints(report))
@@ -62,7 +66,7 @@ class WordlistReporter(BaseReporter):
         words.extend(self._extract_dirs(report))
         return words
 
-    def _extract_endpoints(self, report: Report) -> list[str]:
+    def _extract_endpoints(self, report: Report | JournalCommandReport) -> list[str]:
         """Extract full endpoint paths."""
         endpoints = []
 
@@ -107,7 +111,7 @@ class WordlistReporter(BaseReporter):
 
         return endpoints
 
-    def _extract_paths(self, report: Report) -> list[str]:
+    def _extract_paths(self, report: Report | JournalCommandReport) -> list[str]:
         """Extract unique path segments for path fuzzing."""
         paths = set()
 
@@ -160,7 +164,7 @@ class WordlistReporter(BaseReporter):
 
         return list(paths)
 
-    def _extract_params(self, report: Report) -> list[str]:
+    def _extract_params(self, report: Report | JournalCommandReport) -> list[str]:
         """Extract query parameter names and header names."""
         params: set[str] = set()
 
@@ -207,7 +211,7 @@ class WordlistReporter(BaseReporter):
 
         return list(params)
 
-    def _extract_domains(self, report: Report) -> list[str]:
+    def _extract_domains(self, report: Report | JournalCommandReport) -> list[str]:
         """Extract discovered domains and subdomains."""
         domains = set()
 
@@ -223,8 +227,8 @@ class WordlistReporter(BaseReporter):
                 if domain:
                     domains.add(domain)
 
-            # From endpoint findings with full URLs
-            if is_replayable_http_finding(finding):
+            # Host inventory also accepts URL clues; it does not claim a request.
+            if is_fuzzable_path_finding(finding):
                 if value.startswith(("http://", "https://", "//")):
                     parsed = urlparse(value)
                     # Use hostname (not netloc): netloc includes userinfo (user:pass@host), so a
@@ -250,7 +254,7 @@ class WordlistReporter(BaseReporter):
         domains.discard("")
         return list(domains)
 
-    def _extract_dirs(self, report: Report) -> list[str]:
+    def _extract_dirs(self, report: Report | JournalCommandReport) -> list[str]:
         """Extract directory paths for directory brute-forcing."""
         dirs = set()
 
@@ -304,7 +308,7 @@ class WordlistReporter(BaseReporter):
         return ""
 
 
-def generate_wordlists(report: Report) -> dict[str, str]:
+def generate_wordlists(report: Report | JournalCommandReport) -> dict[str, str]:
     """
     Generate all wordlist types from a report.
 

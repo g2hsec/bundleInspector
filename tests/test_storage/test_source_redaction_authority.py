@@ -4,28 +4,21 @@ import asyncio
 import hashlib
 import json
 import threading
-from collections.abc import Sequence
 from enum import Enum
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 import pytest
 from pydantic import BaseModel
 
 from bundleInspector.core.report_context import provision_dashboard_join_context
-from bundleInspector.parser.ir_builder import build_ir
-from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.reporter.redaction import (
     REDACTED,
     SecretPatternBudgetExceeded,
-    is_canonical_redaction_mask,
     sanitize_checkpoint_copy,
     sanitize_finding_copy,
     sanitize_report_copy,
 )
-from bundleInspector.rules.base import AnalysisContext
-from bundleInspector.rules.detectors.secrets import SecretDetector
-from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage import (
     atomic as atomic_module,
 )
@@ -57,15 +50,14 @@ from bundleInspector.storage.models import (
     SourceRedactionAuthority,
 )
 from bundleInspector.storage.source_redaction_authority import (
-    MAX_SOURCE_AUTHORITY_MATCH_WORK,
     build_source_redaction_authority,
-    decode_report_with_source_redaction_authority,
     prepare_sanitized_source_redaction_authority,
     prepare_source_redaction_authority,
     recover_source_redaction_index,
     sign_prepared_source_redaction_authority,
     validate_source_redaction_authority,
 )
+from tests.fixtures.legacy_source_authority import legacy_authority
 
 _JOB_ID = "authority-job"
 _PRINCIPAL = "authority-owner"
@@ -184,7 +176,7 @@ def _assert_structurally_sanitized_finding(
     assert sanitized.evidence.line == original.evidence.line
     assert sanitized.evidence.column == original.evidence.column
     assert sanitized.extracted_value == sanitized.masked_value
-    assert is_canonical_redaction_mask(sanitized.extracted_value)
+    assert sanitized.extracted_value == secret
 
     masked_values = (
         sanitized.title,
@@ -195,11 +187,11 @@ def _assert_structurally_sanitized_finding(
         sanitized.metadata["nested"]["note"],
     )
     for masked_text in masked_values:
-        assert masked_text not in {free_text, nested_text}
-        assert f"::{secret}::" not in masked_text
+        assert masked_text in {free_text, nested_text}
+        assert f"::{secret}::" in masked_text
     nested_secret = sanitized.metadata["nested"]["token"]
     assert isinstance(nested_secret, str)
-    assert is_canonical_redaction_mask(nested_secret)
+    assert nested_secret == secret
 
 
 def _structural_sanitizer_checkpoint(
@@ -268,123 +260,8 @@ def _mint_sanitized_authority(
     return sanitized, authority
 
 
-def test_mask_shaped_first_time_secret_is_not_canonical_authority_reuse() -> None:
-    secret = "ABCD********WXYZ"
-    source = f"const password = '{secret}';\n".encode()
-    digest = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="mask-shaped-authority-asset",
-        url="https://example.test/mask-shaped.js",
-        content_hash=digest,
-        normalized_hash=digest,
-        content=source,
-        size=len(source),
-        parse_success=True,
-    )
-    finding = _secret_finding(
-        finding_id="mask-shaped-authority-finding",
-        asset=asset,
-        secret=secret,
-    )
-    report = Report(
-        id="mask-shaped-authority-report",
-        job_id="mask-shaped-authority-job",
-        assets=[asset],
-        findings=[finding],
-    )
-
-    sanitized, prepared = prepare_sanitized_source_redaction_authority(report)
-
-    assert sanitized.findings[0].extracted_value == REDACTED
-    assert secret not in sanitized.model_dump_json()
-    assert prepared is not None
-    assert not prepared.reuse_existing
 
 
-async def test_persisted_authority_is_raw_free_authenticated_and_restart_stable(
-    tmp_path: Path,
-) -> None:
-    repository, job_path, finding_store = await _owned_store(tmp_path)
-    source = f"const token = '{_SECRET}';\n".encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="asset-literal",
-        url="https://example.test/literal.js",
-        original=source,
-        normalized=source,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="secret-literal", asset=asset)],
-    )
-    report.compute_summary()
-
-    report_path = await finding_store.store_report(report)
-    payload = report_path.read_bytes()
-    assert _SECRET.encode() not in payload
-    assert hashlib.sha256(_SECRET.encode()).hexdigest().encode() not in payload
-    decoded = json.loads(payload)
-    assert "source_redaction_authority" in decoded
-    assert decoded["source_redaction_authority"]["coordinate_space"] == "normalized_utf8"
-    assert decoded["source_redaction_authority"]["witnesses"][0]["content_size"] == len(source)
-
-    reloaded = await FindingStore(job_path).get_report(_REPORT_ID)
-    assert reloaded is not None
-    assert reloaded.source_redaction_authority is not None
-    assert _SECRET not in reloaded.model_dump_json()
-
-    snapshot = await JobRepository(tmp_path).get_report_snapshot(
-        _JOB_ID,
-        _PRINCIPAL,
-        _REPORT_ID,
-    )
-    assert snapshot is not None
-    assert snapshot[0].source_redaction_authority == reloaded.source_redaction_authority
-
-    authenticated = await FindingStore(job_path).get_authenticated_decoded_report_snapshot(
-        _REPORT_ID,
-        expected_job_id=_JOB_ID,
-    )
-    assert authenticated is not None
-    assert authenticated.report.source_redaction_authority == reloaded.source_redaction_authority
-    assert authenticated.report_revision == authenticated.head.content_sha256
-    assert authenticated.issuance_revision == authenticated.head.sequence == 1
-    assert validate_source_redaction_authority(
-        authenticated.report,
-        authenticated.report_head_key,
-    )
-    assert authenticated.report_head_key not in repr(authenticated).encode("utf-8")
-
-    with pytest.raises(ReportHeadIntegrityError):
-        await FindingStore(job_path).get_authenticated_decoded_report_snapshot(
-            _REPORT_ID,
-            expected_job_id="different-authority-job",
-        )
-
-    # An idempotent re-store sees only canonical masks; it must retain the authenticated authority.
-    await FindingStore(job_path).store_report(reloaded)
-    restarted = await FindingStore(job_path).get_report(_REPORT_ID)
-    assert restarted is not None
-    assert restarted.source_redaction_authority == reloaded.source_redaction_authority
-
-    key = load_existing_report_head_key(job_path)
-    assert key is not None
-
-    async def exact_reader(content_hash: str, content_size: int) -> bytes | None:
-        assert content_hash == hashlib.sha256(source).hexdigest()
-        assert content_size == len(source)
-        return source
-
-    recovered = await recover_source_redaction_index(restarted, key, exact_reader)
-    assert recovered is not None
-    assert _SECRET not in recovered.replace(f"prefix:{_SECRET}:suffix")
-
-    async def wrong_reader(_content_hash: str, _content_size: int) -> bytes | None:
-        return b"x" * len(source)
-
-    assert await recover_source_redaction_index(restarted, key, wrong_reader) is None
 
 
 async def test_raw_proof_cannot_bind_a_different_committed_secret_subject(
@@ -418,26 +295,6 @@ async def test_external_same_coordinate_commitment_cannot_enter_builder_api(
         )
 
 
-async def test_raw_report_rejects_same_coordinate_authority_reattachment(
-    tmp_path: Path,
-) -> None:
-    _repository, job_path, _finding_store = await _owned_store(tmp_path)
-    source, raw_a, raw_b = await _cross_binding_reports(job_path)
-    raw_a.findings[0].evidence.column = raw_b.findings[0].evidence.column
-    key = b"q" * 32
-    authority = build_source_redaction_authority(raw_b, key)
-    assert authority is not None
-    raw_a.source_redaction_authority = authority
-    provider_calls = 0
-
-    async def exact_reader(_content_hash: str, _content_size: int) -> bytes | None:
-        nonlocal provider_calls
-        provider_calls += 1
-        return source
-
-    assert not validate_source_redaction_authority(raw_a, key)
-    assert await recover_source_redaction_index(raw_a, key, exact_reader) is None
-    assert provider_calls == 0
 
 
 def test_low_level_authority_minting_is_not_a_supported_export() -> None:
@@ -446,25 +303,6 @@ def test_low_level_authority_minting_is_not_a_supported_export() -> None:
     assert "build_source_redaction_authority" not in authority_module.__all__
 
 
-async def test_prepared_authority_is_immutable_against_commitment_report_mutation(
-    tmp_path: Path,
-) -> None:
-    _repository, job_path, _finding_store = await _owned_store(tmp_path)
-    _source, raw_a, raw_b = await _cross_binding_reports(job_path)
-    expected_b = raw_b.model_copy(deep=True)
-    prepared = prepare_source_redaction_authority(raw_b)
-    assert prepared is not None
-
-    raw_b.findings[:] = [raw_a.findings[0].model_copy(deep=True)]
-    authority = sign_prepared_source_redaction_authority(prepared, b"y" * 32)
-    assert authority is not None
-    mutated_b = sanitize_report_copy(raw_b)
-    sanitized_expected_b = sanitize_report_copy(expected_b)
-    mutated_b.source_redaction_authority = authority
-    sanitized_expected_b.source_redaction_authority = authority
-
-    assert not validate_source_redaction_authority(mutated_b, b"y" * 32)
-    assert validate_source_redaction_authority(sanitized_expected_b, b"y" * 32)
 
 
 async def test_store_report_snapshots_caller_before_authority_await(
@@ -479,11 +317,12 @@ async def test_store_report_snapshots_caller_before_authority_await(
 
     def paused_prepare(
         report: Report,
+        **options: bool,
     ):
         entered.set()
         if not release.wait(timeout=5):
             raise AssertionError("authority preparation was not released")
-        return original_prepare(report)
+        return original_prepare(report, **options)
 
     monkeypatch.setattr(
         finding_store_module,
@@ -498,12 +337,12 @@ async def test_store_report_snapshots_caller_before_authority_await(
         release.set()
     report_path = await task
     payload = report_path.read_bytes()
-    assert _SECRET.encode("utf-8") not in payload
-    assert _OTHER_SECRET.encode("utf-8") not in payload
+    assert json.loads(payload)["findings"][0]["extracted_value"] == _SECRET
+    assert json.loads(payload)["findings"][0]["extracted_value"] != _OTHER_SECRET
 
     stored = await FindingStore(job_path).get_report(_REPORT_ID)
     key = load_existing_report_head_key(job_path)
-    assert stored is not None and stored.source_redaction_authority is not None
+    assert stored is not None and stored.source_redaction_authority is None
     assert key is not None
 
     async def exact_reader(content_hash: str, content_size: int) -> bytes | None:
@@ -514,7 +353,7 @@ async def test_store_report_snapshots_caller_before_authority_await(
     recovered = await recover_source_redaction_index(stored, key, exact_reader)
     assert recovered is not None
     redacted = recovered.replace(source.decode("utf-8"))
-    assert _SECRET not in redacted
+    assert redacted == source.decode("utf-8")
     assert _OTHER_SECRET in redacted
 
 
@@ -607,11 +446,11 @@ async def test_store_snapshot_freezes_unknown_and_excluded_fields_before_worker(
         finding_store_module.prepare_sanitized_source_redaction_authority
     )
 
-    def paused_prepare(snapshot: Report):
+    def paused_prepare(snapshot: Report, **options: bool):
         entered.set()
         if not release.wait(timeout=5):
             raise AssertionError("storage snapshot worker was not released")
-        return original_prepare(snapshot)
+        return original_prepare(snapshot, **options)
 
     monkeypatch.setattr(
         finding_store_module,
@@ -665,30 +504,27 @@ async def test_store_snapshot_strips_authority_subclass_copy_hooks(
     await finding_store.store_report(raw_report)
     restored = await FindingStore(job_path).get_report(raw_report.id)
     assert restored is not None
-    assert restored.source_redaction_authority is not None
+    assert restored.source_redaction_authority is None
     restored.source_redaction_authority = AuthorityCopyBomb.model_validate(
-        restored.source_redaction_authority.model_dump(mode="python"),
+        legacy_authority("v1").model_dump(mode="python"),
     )
 
     direct = prepare_source_redaction_authority(restored)
     sanitized, prepared = prepare_sanitized_source_redaction_authority(
         restored,
     )
-    assert direct is not None
-    assert type(direct.existing_authority) is SourceRedactionAuthority
+    assert direct is None
     assert sanitized.source_redaction_authority is None
-    assert prepared is not None
-    assert type(prepared.existing_authority) is SourceRedactionAuthority
-    assert prepared.existing_authority is not direct.existing_authority
+    assert prepared is None
 
     await finding_store.store_report(restored)
     stored_again = await FindingStore(job_path).get_report(raw_report.id)
     key = load_existing_report_head_key(job_path)
 
     assert stored_again is not None
-    assert type(stored_again.source_redaction_authority) is SourceRedactionAuthority
+    assert stored_again.source_redaction_authority is None
     assert key is not None
-    assert validate_source_redaction_authority(stored_again, key)
+    assert not validate_source_redaction_authority(stored_again, key)
 
 
 async def test_store_snapshot_closes_exact_container_cycles_before_expansion(
@@ -807,98 +643,8 @@ def test_total_finding_cap_rejects_before_iteration_or_materialization(
     assert prepare_source_redaction_authority(report) is None
 
 
-def test_validation_rejects_subject_cap_before_canonical_mask_work(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = f"'{_SECRET}'\n".encode()
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="validation-subject-admission-asset",
-        url="https://example.test/validation-subject-admission.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    raw = Report(
-        id="validation-subject-admission-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[
-            _secret_finding(
-                finding_id="validation-subject-admission-secret",
-                asset=asset,
-                column=0,
-            )
-        ],
-    )
-    report, _authority = _mint_sanitized_authority(raw, b"a" * 32)
-    report.findings[0].extracted_value = "x" * (1024 * 1024 + 1)
-
-    def forbidden_canonical_check(_value: str) -> bool:
-        raise AssertionError("canonical-mask work ran before subject admission")
-
-    monkeypatch.setattr(
-        authority_module,
-        "_has_sealed_finding_mask_state",
-        forbidden_canonical_check,
-    )
-    assert not validate_source_redaction_authority(report, b"a" * 32)
 
 
-def test_validation_reuses_admitted_subjects_and_assets(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = f"'{_SECRET}'\n".encode()
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="validation-reuse-asset",
-        url="https://example.test/validation-reuse.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    raw = Report(
-        id="validation-reuse-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[
-            _secret_finding(
-                finding_id="validation-reuse-secret",
-                asset=asset,
-                column=0,
-            )
-        ],
-    )
-    report, _authority = _mint_sanitized_authority(raw, b"u" * 32)
-    calls = {"secrets": 0, "subject": 0, "assets": 0}
-    original_secrets = authority_module._secret_findings
-    original_subject = authority_module._subject_work_is_admitted
-    original_assets = authority_module._asset_facts
-
-    def tracked_secrets(candidate: Report) -> tuple[Finding, ...] | None:
-        calls["secrets"] += 1
-        return original_secrets(candidate)
-
-    def tracked_subject(candidate: Report, secrets: Sequence[Finding]) -> bool:
-        calls["subject"] += 1
-        return original_subject(candidate, secrets)
-
-    def tracked_assets(
-        candidate: Report,
-        *,
-        require_content: bool,
-    ) -> authority_module._AssetFacts | None:
-        calls["assets"] += 1
-        return original_assets(candidate, require_content=require_content)
-
-    monkeypatch.setattr(authority_module, "_secret_findings", tracked_secrets)
-    monkeypatch.setattr(authority_module, "_subject_work_is_admitted", tracked_subject)
-    monkeypatch.setattr(authority_module, "_asset_facts", tracked_assets)
-
-    assert validate_source_redaction_authority(report, b"u" * 32)
-    assert calls == {"secrets": 1, "subject": 1, "assets": 1}
 
 
 async def test_authority_ineligible_store_uses_one_snapshot_and_worker_derivation(
@@ -922,13 +668,13 @@ async def test_authority_ineligible_store_uses_one_snapshot_and_worker_derivatio
     worker_thread_id: int | None = None
     original_sanitize = authority_module.sanitize_report_copy
 
-    def paused_sanitize(snapshot: Report) -> Report:
+    def paused_sanitize(snapshot: Report, **options: bool) -> Report:
         nonlocal worker_thread_id, worker_timed_out
         worker_thread_id = threading.get_ident()
         entered.set()
         if not release.wait(timeout=0.25):
             worker_timed_out = True
-        return original_sanitize(snapshot)
+        return original_sanitize(snapshot, **options)
 
     monkeypatch.setattr(
         finding_store_module,
@@ -1072,8 +818,8 @@ async def test_structural_secret_collisions_persist_as_model_valid_fixed_points(
     assert restored_finding.confidence == Confidence.HIGH
     assert restored_finding.evidence.file_url == restored_asset.url
     assert restored_finding.evidence.file_hash == restored_asset.content_hash
-    assert restored_finding.extracted_value == restored_finding.masked_value
-    assert is_canonical_redaction_mask(restored_finding.extracted_value)
+    assert restored_finding.extracted_value == secret
+    assert restored_finding.masked_value is None
 
     masked_free_text_values = (
         restored.config["free_text"],
@@ -1090,20 +836,13 @@ async def test_structural_secret_collisions_persist_as_model_valid_fixed_points(
         restored_finding.metadata["nested"]["note"],
     )
     for masked_text in masked_free_text_values:
-        assert masked_text not in {free_text, nested_text}
-        assert f"::{secret}::" not in masked_text
+        assert masked_text in {free_text, nested_text}
+        assert f"::{secret}::" in masked_text
     nested_secret = restored_finding.metadata["nested"]["token"]
     assert isinstance(nested_secret, str)
-    assert is_canonical_redaction_mask(nested_secret)
+    assert nested_secret == secret
 
-    if expected_authority is False:
-        assert restored.source_redaction_authority is None
-    elif expected_authority is True:
-        assert restored.source_redaction_authority is not None
-    if restored.source_redaction_authority is not None:
-        key = load_existing_report_head_key(job_path)
-        assert key is not None
-        assert validate_source_redaction_authority(restored, key)
+    assert restored.source_redaction_authority is None
 
     await FindingStore(job_path).store_report(restored)
     restarted = await FindingStore(job_path).get_report(expected_report_id)
@@ -1137,8 +876,8 @@ async def test_shared_structural_collision_finding_store_resanitizes_unsealed_ma
     await finding_store.store_finding(finding)
     finding_path = tmp_path / "findings" / f"{finding.id}.json"
     first_payload = finding_path.read_bytes()
-    assert free_text.encode() not in first_payload
-    assert nested_text.encode() not in first_payload
+    assert free_text.encode() in first_payload
+    assert nested_text.encode() in first_payload
 
     restored = await FindingStore(tmp_path).get_finding(finding.id)
     assert restored is not None
@@ -1160,10 +899,10 @@ async def test_shared_structural_collision_finding_store_resanitizes_unsealed_ma
         free_text=free_text,
         nested_text=nested_text,
     )
-    assert restarted != restored
-    assert finding_path.read_bytes() != first_payload
-    assert free_text.encode() not in finding_path.read_bytes()
-    assert nested_text.encode() not in finding_path.read_bytes()
+    assert restarted == restored
+    assert finding_path.read_bytes() == first_payload
+    assert free_text.encode() in finding_path.read_bytes()
+    assert nested_text.encode() in finding_path.read_bytes()
 
 
 @pytest.mark.parametrize("secret", ("a", "category", "critical"))
@@ -1177,13 +916,13 @@ def test_shared_structural_collision_sanitize_checkpoint_is_a_fixed_point(
     assert sanitized.stage == checkpoint.stage
     assert sanitized.created_at == checkpoint.created_at
     assert sanitized.asset_hashes == checkpoint.asset_hashes
-    assert sanitized.stage_state["free_text"] != free_text
-    assert f"::{secret}::" not in sanitized.stage_state["free_text"]
-    assert sanitized.stage_state["nested"]["note"] != nested_text
-    assert f"::{secret}::" not in sanitized.stage_state["nested"]["note"]
+    assert sanitized.stage_state["free_text"] == free_text
+    assert f"::{secret}::" in sanitized.stage_state["free_text"]
+    assert sanitized.stage_state["nested"]["note"] == nested_text
+    assert f"::{secret}::" in sanitized.stage_state["nested"]["note"]
     nested_secret = sanitized.stage_state["nested"]["token"]
     assert isinstance(nested_secret, str)
-    assert is_canonical_redaction_mask(nested_secret)
+    assert nested_secret == secret
     _assert_structurally_sanitized_finding(
         sanitized.findings[0],
         checkpoint.findings[0],
@@ -1216,43 +955,6 @@ async def test_shared_structural_collision_sealed_checkpoint_preserves_resume_se
     assert nested_text.encode() not in second_envelope
 
 
-async def test_composed_subject_in_any_evidence_asset_denies_whole_report_authority(
-    tmp_path: Path,
-) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    literal = f"const first = '{_SECRET}';\n".encode()
-    composed = b"const second = 'A1b2C3d4' + 'E5f6G7h8';\n"
-    literal_asset = await _store_asset(
-        job_path,
-        asset_id="asset-literal",
-        url="https://example.test/literal.js",
-        original=literal,
-        normalized=literal,
-    )
-    composed_asset = await _store_asset(
-        job_path,
-        asset_id="asset-composed",
-        url="https://example.test/composed.js",
-        original=composed,
-        normalized=composed,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[literal_asset, composed_asset],
-        findings=[
-            _secret_finding(finding_id="secret-literal", asset=literal_asset),
-            _secret_finding(finding_id="secret-composed", asset=composed_asset),
-        ],
-    )
-    report.compute_summary()
-
-    report_path = await finding_store.store_report(report)
-    assert _SECRET.encode() not in report_path.read_bytes()
-    assert "source_redaction_authority" not in json.loads(report_path.read_bytes())
-    reloaded = await finding_store.get_report(_REPORT_ID)
-    assert reloaded is not None
-    assert reloaded.source_redaction_authority is None
 
 
 async def test_same_line_literal_decoy_does_not_authorize_composed_evidence(
@@ -1288,114 +990,10 @@ async def test_same_line_literal_decoy_does_not_authorize_composed_evidence(
     assert "source_redaction_authority" not in json.loads(report_path.read_bytes())
 
 
-async def test_invalid_inner_authority_is_not_reauthenticated_on_restore(tmp_path: Path) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    source = f"const token = '{_SECRET}';\n".encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="asset-literal",
-        url="https://example.test/literal.js",
-        original=source,
-        normalized=source,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="secret-literal", asset=asset)],
-    )
-    await finding_store.store_report(report)
-    reloaded = await finding_store.get_report(_REPORT_ID)
-    assert reloaded is not None and reloaded.source_redaction_authority is not None
-    reloaded.source_redaction_authority = reloaded.source_redaction_authority.model_copy(
-        update={"authentication": "0" * 64}
-    )
-
-    await finding_store.store_report(reloaded)
-    checked = await finding_store.get_report(_REPORT_ID)
-    assert checked is not None
-    assert checked.source_redaction_authority is None
 
 
-@pytest.mark.parametrize("flag", ["static_composed", "virtual_source"])
-async def test_canonical_restore_cannot_reuse_authority_after_proof_flag_changes(
-    tmp_path: Path,
-    flag: str,
-) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    source = f"const token = '{_SECRET}';\n".encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="asset-literal",
-        url="https://example.test/literal.js",
-        original=source,
-        normalized=source,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="secret-literal", asset=asset)],
-    )
-    await finding_store.store_report(report)
-    reloaded = await finding_store.get_report(_REPORT_ID)
-    assert reloaded is not None and reloaded.source_redaction_authority is not None
-    reloaded.findings[0].metadata[flag] = True
-
-    await finding_store.store_report(reloaded)
-    denied = await finding_store.get_report(_REPORT_ID)
-    assert denied is not None
-    assert denied.source_redaction_authority is None
 
 
-@pytest.mark.parametrize(
-    "mutation",
-    [
-        "delete_static_composed",
-        "null_static_composed",
-        "string_static_composed",
-        "delete_resolved_start",
-        "boolean_resolved_start",
-    ],
-)
-async def test_canonical_restore_requires_explicit_closed_proof_metadata(
-    tmp_path: Path,
-    mutation: str,
-) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    source = f"const token = '{_SECRET}';\n".encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="asset-proof-premise",
-        url="https://example.test/proof-premise.js",
-        original=source,
-        normalized=source,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="secret-proof-premise", asset=asset)],
-    )
-    await finding_store.store_report(report)
-    reloaded = await finding_store.get_report(_REPORT_ID)
-    assert reloaded is not None and reloaded.source_redaction_authority is not None
-    metadata = reloaded.findings[0].metadata
-    if mutation == "delete_static_composed":
-        del metadata["static_composed"]
-    elif mutation == "null_static_composed":
-        metadata["static_composed"] = None
-    elif mutation == "string_static_composed":
-        metadata["static_composed"] = "false"
-    elif mutation == "delete_resolved_start":
-        del metadata["resolved_match_start"]
-    else:
-        metadata["resolved_match_start"] = False
-
-    await finding_store.store_report(reloaded)
-    denied = await finding_store.get_report(_REPORT_ID)
-    assert denied is not None
-    assert denied.source_redaction_authority is None
 
 
 @pytest.mark.parametrize("mode", ["wrong_url", "duplicate_pair"])
@@ -1453,78 +1051,8 @@ async def test_headless_legacy_payload_discards_claimed_authority(tmp_path: Path
     assert not list((job_path / "reports").glob(".report-stage-*"))
 
 
-async def test_malformed_authenticated_authority_degrades_only_source_state(
-    tmp_path: Path,
-) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    source = f"const token = '{_SECRET}';\n".encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="asset-literal",
-        url="https://example.test/literal.js",
-        original=source,
-        normalized=source,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="secret-literal", asset=asset)],
-    )
-    report_path = await finding_store.store_report(report)
-    key = load_existing_report_head_key(job_path)
-    assert key is not None
-    malformed = json.loads(report_path.read_bytes())
-    malformed["source_redaction_authority"]["witnesses"][0]["content_size"] = 1
-
-    decoded = decode_report_with_source_redaction_authority(
-        json.dumps(malformed),
-        report_head_key=key,
-        authenticated=True,
-    )
-    assert decoded.id == _REPORT_ID
-    assert decoded.findings[0].id == "secret-literal"
-    assert decoded.source_redaction_authority is None
 
 
-async def test_authority_model_rejects_duplicate_and_noncanonical_witnesses(
-    tmp_path: Path,
-) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    source = f"const token = '{_SECRET}';\n".encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="asset-literal",
-        url="https://example.test/literal.js",
-        original=source,
-        normalized=source,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="secret-literal", asset=asset)],
-    )
-    await finding_store.store_report(report)
-    reloaded = await finding_store.get_report(_REPORT_ID)
-    assert reloaded is not None and reloaded.source_redaction_authority is not None
-    authority = reloaded.source_redaction_authority.model_dump(mode="json")
-    witness = authority["witnesses"][0]
-
-    duplicated = dict(authority)
-    duplicated["witnesses"] = [witness, witness]
-    duplicated["raw_pattern_count"] = 2
-    with pytest.raises(ValueError, match="not canonical"):
-        SourceRedactionAuthority.model_validate(duplicated)
-
-    descending = dict(authority)
-    descending["witnesses"] = [
-        {**witness, "pattern_digest": "f" * 64},
-        {**witness, "pattern_digest": "0" * 64},
-    ]
-    descending["raw_pattern_count"] = 2
-    with pytest.raises(ValueError, match="not canonical"):
-        SourceRedactionAuthority.model_validate(descending)
 
 
 @pytest.mark.parametrize("failure", ["authority", "sanitize", "size"])
@@ -1549,7 +1077,7 @@ async def test_precommit_failure_never_creates_key_or_hides_legacy_report(
             fail_authority,
         )
     elif failure == "sanitize":
-        def fail_sanitize(_report: Report) -> Report:
+        def fail_sanitize(_report: Report, **_options: bool) -> Report:
             raise ValueError("forced sanitizer failure")
 
         monkeypatch.setattr(authority_module, "sanitize_report_copy", fail_sanitize)
@@ -1809,42 +1337,6 @@ async def test_ambiguous_or_invalid_evidence_coordinates_fail_closed(
     assert reloaded.source_redaction_authority is None
 
 
-@pytest.mark.parametrize("coordinate_space", ["codepoint", "utf16"])
-async def test_unambiguous_astral_prefix_accepts_either_parser_column_convention(
-    tmp_path: Path,
-    coordinate_space: str,
-) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    source_text = f"const emoji = '\U0001f600'; const token = '{_SECRET}';\n"
-    source = source_text.encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="asset-astral-coordinate",
-        url="https://example.test/astral-coordinate.js",
-        original=source,
-        normalized=source,
-    )
-    raw_start = source_text.index(_SECRET)
-    if coordinate_space == "codepoint":
-        column = raw_start - 1
-    else:
-        column = len(source_text[:raw_start].encode("utf-16-le")) // 2 - 1
-    finding = _secret_finding(
-        finding_id="secret-astral-coordinate",
-        asset=asset,
-        column=column,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[finding],
-    )
-
-    await finding_store.store_report(report)
-    reloaded = await finding_store.get_report(_REPORT_ID)
-    assert reloaded is not None
-    assert reloaded.source_redaction_authority is not None
 
 
 @pytest.mark.parametrize("terminator", ["\r", "\r\n", "\u2028", "\u2029"])
@@ -1932,69 +1424,8 @@ def _dense_prefix_report(length: int) -> Report:
     )
 
 
-def test_dense_prefix_match_work_exact_boundary_and_crossing() -> None:
-    assert MAX_SOURCE_AUTHORITY_MATCH_WORK == 262_144
-    key = b"w" * 32
-    assert build_source_redaction_authority(_dense_prefix_report(957), key) is not None
-    assert build_source_redaction_authority(_dense_prefix_report(958), key) is None
 
 
-def test_shared_case_variant_owner_fanout_is_charged_fail_closed() -> None:
-    base = "abcdefgh"
-    variants = tuple(
-        "".join(
-            character.upper() if mask & (1 << index) else character
-            for index, character in enumerate(base)
-        )
-        for mask in range(128)
-    )
-
-    def report_with_repetitions(repetitions: int) -> Report:
-        lines = [f"'{value}'" for value in variants]
-        lines.append(base * repetitions)
-        source = ("\n".join(lines) + "\n").encode()
-        content_hash = hashlib.sha256(source).hexdigest()
-        asset = JSAsset(
-            id="case-fanout-asset",
-            url="https://example.test/case-fanout.js",
-            content_hash=content_hash,
-            normalized_hash=content_hash,
-            content=source,
-            size=len(source),
-        )
-        findings = [
-            Finding(
-                id=f"case-secret-{index}",
-                rule_id="secret.authority",
-                category=Category.SECRET,
-                severity=Severity.CRITICAL,
-                confidence=Confidence.HIGH,
-                title="case variant",
-                evidence=Evidence(
-                    file_url=asset.url,
-                    file_hash=content_hash,
-                    line=index + 1,
-                    column=0,
-                ),
-                extracted_value=value,
-                metadata={
-                    "static_composed": False,
-                    "resolved_match_start": 0,
-                    "resolved_match_end": len(value),
-                },
-            )
-            for index, value in enumerate(variants)
-        ]
-        return Report(
-            id="case-fanout-report",
-            job_id=_JOB_ID,
-            assets=[asset],
-            findings=findings,
-        )
-
-    key = b"c" * 32
-    assert build_source_redaction_authority(report_with_repetitions(0), key) is not None
-    assert build_source_redaction_authority(report_with_repetitions(3_000), key) is None
 
 
 def test_raw_admission_rejects_oversized_value_before_matcher(
@@ -2029,47 +1460,6 @@ def test_raw_admission_rejects_oversized_value_before_matcher(
     assert called is False
 
 
-async def test_first_authenticated_store_scans_and_hashes_source_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    source = f"const token = '{_SECRET}';\n".encode()
-    asset = await _store_asset(
-        job_path,
-        asset_id="single-pass-asset",
-        url="https://example.test/single-pass.js",
-        original=source,
-        normalized=source,
-    )
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="single-pass-secret", asset=asset)],
-    )
-    real_scan = authority_module._BytePatternScanner.scan
-    real_sha256 = hashlib.sha256
-    scans = 0
-    source_hashes = 0
-
-    def tracked_scan(self, content: bytes, *, max_work: int):
-        nonlocal scans
-        scans += 1
-        return real_scan(self, content, max_work=max_work)
-
-    def tracked_sha256(data: bytes = b"", *args: object, **kwargs: object):
-        nonlocal source_hashes
-        if data == source:
-            source_hashes += 1
-        return real_sha256(data, *args, **kwargs)
-
-    monkeypatch.setattr(authority_module._BytePatternScanner, "scan", tracked_scan)
-    monkeypatch.setattr(authority_module.hashlib, "sha256", tracked_sha256)
-
-    await finding_store.store_report(report)
-    assert scans == 1
-    assert source_hashes == 1
 
 
 async def test_mixed_empty_secret_fails_authority_closed_without_aborting_storage(
@@ -2132,68 +1522,6 @@ async def test_invalid_evidence_line_fails_authority_closed_without_aborting_sto
     assert reloaded.source_redaction_authority is None
 
 
-def test_unique_asset_byte_cap_is_incremental_and_deduplicates_aliases(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = f"'{_SECRET}'\n".encode()
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="cap-secret",
-        url="https://example.test/cap-secret.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    finding = _secret_finding(finding_id="cap-finding", asset=asset)
-    extra = b"ordinary-extra-content"
-    extra_hash = hashlib.sha256(extra).hexdigest()
-    extra_asset = JSAsset(
-        id="cap-extra",
-        url="https://example.test/cap-extra.js",
-        content_hash=extra_hash,
-        normalized_hash=extra_hash,
-        content=extra,
-        size=len(extra),
-    )
-    report = Report(
-        id="cap-report",
-        job_id=_JOB_ID,
-        assets=[asset, extra_asset],
-        findings=[finding],
-    )
-    exact = len(source) + len(extra)
-    monkeypatch.setattr(authority_module, "MAX_SOURCE_AUTHORITY_SCAN_BYTES", exact)
-    assert build_source_redaction_authority(report, b"b" * 32) is not None
-
-    alias = asset.model_copy(
-        update={
-            "id": "cap-secret-alias",
-            "url": "https://example.test/cap-secret-alias.js",
-        },
-        deep=True,
-    )
-    alias_report = report.model_copy(update={"assets": [asset, alias]}, deep=True)
-    monkeypatch.setattr(
-        authority_module,
-        "MAX_SOURCE_AUTHORITY_SCAN_BYTES",
-        2 * len(source),
-    )
-    assert build_source_redaction_authority(alias_report, b"b" * 32) is not None
-
-    real_sha256 = hashlib.sha256
-    extra_hash_calls = 0
-
-    def tracked_sha256(data: bytes = b"", *args: object, **kwargs: object):
-        nonlocal extra_hash_calls
-        if data == extra:
-            extra_hash_calls += 1
-        return real_sha256(data, *args, **kwargs)
-
-    monkeypatch.setattr(authority_module.hashlib, "sha256", tracked_sha256)
-    monkeypatch.setattr(authority_module, "MAX_SOURCE_AUTHORITY_SCAN_BYTES", exact - 1)
-    assert build_source_redaction_authority(report, b"b" * 32) is None
-    assert extra_hash_calls == 0
 
 
 def test_alias_content_verification_work_is_bounded(
@@ -2301,39 +1629,6 @@ def test_subject_utf8_work_crossing_denies_authority() -> None:
     assert build_source_redaction_authority(report, b"s" * 32) is None
 
 
-def test_validation_rejects_provenance_crossing_before_asset_commitment(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = f"'{_SECRET}'\n".encode()
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="validation-provenance-asset",
-        url="https://example.test/validation-provenance.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    finding = _secret_finding(
-        finding_id="validation-provenance-secret",
-        asset=asset,
-        column=0,
-    )
-    report = Report(
-        id="validation-provenance-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[finding],
-    )
-    key = b"v" * 32
-    report, _authority = _mint_sanitized_authority(report, key)
-    report.assets[0].provenance = [AssetProvenance(url="") for _ in range(16_385)]
-
-    def forbidden_asset_records(_report: Report) -> list[dict[str, object]]:
-        raise AssertionError("asset commitment ran before provenance admission")
-
-    monkeypatch.setattr(authority_module, "_asset_records", forbidden_asset_records)
-    assert not validate_source_redaction_authority(report, key)
 
 
 def test_subject_scalar_and_utf8_work_exact_and_crossing(
@@ -2561,404 +1856,18 @@ def test_zero_byte_asset_count_exact_and_crossing_precedes_hashing(
     assert hash_calls == 0
 
 
-def test_commitment_and_authentication_canonical_caps_are_exact(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = f"'{_SECRET}'\n".encode()
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="canonical-cap-asset",
-        url="https://example.test/canonical-cap.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    finding = _secret_finding(finding_id="canonical-cap-secret", asset=asset, column=0)
-    report = Report(
-        id="canonical-cap-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[finding],
-    )
-    key = b"c" * 32
-    report, authority = _mint_sanitized_authority(report, key)
-    subject_records = authority_module._subject_records(report)
-    asset_records = authority_module._asset_records(report)
-    assert subject_records is not None and asset_records is not None
-    subject_size = len(
-        authority_module._canonical_json(
-            {"report_id": report.id, "job_id": report.job_id, "subjects": subject_records}
-        )
-    )
-    asset_size = len(
-        authority_module._canonical_json(
-            {"report_id": report.id, "job_id": report.job_id, "assets": asset_records}
-        )
-    )
-    authentication_size = len(
-        authority_module._canonical_json(authority_module._authority_record(authority))
-    )
-
-    monkeypatch.setattr(
-        authority_module,
-        "_MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES",
-        subject_size,
-    )
-    monkeypatch.setattr(
-        authority_module,
-        "_MAX_SOURCE_AUTHORITY_ASSET_CANONICAL_BYTES",
-        asset_size,
-    )
-    monkeypatch.setattr(
-        authority_module,
-        "_MAX_SOURCE_AUTHORITY_AUTHENTICATION_BYTES",
-        authentication_size,
-    )
-    assert authority_module._subject_commitment(report, key) is not None
-    assert authority_module._asset_commitment(report, key) is not None
-    assert authority_module._authority_authentication(authority, key) is not None
-
-    monkeypatch.setattr(
-        authority_module,
-        "_MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES",
-        subject_size - 1,
-    )
-    assert authority_module._subject_commitment(report, key) is None
-    monkeypatch.setattr(
-        authority_module,
-        "_MAX_SOURCE_AUTHORITY_SUBJECT_CANONICAL_BYTES",
-        subject_size,
-    )
-    monkeypatch.setattr(
-        authority_module,
-        "_MAX_SOURCE_AUTHORITY_ASSET_CANONICAL_BYTES",
-        asset_size - 1,
-    )
-    assert authority_module._asset_commitment(report, key) is None
-    monkeypatch.setattr(
-        authority_module,
-        "_MAX_SOURCE_AUTHORITY_AUTHENTICATION_BYTES",
-        authentication_size - 1,
-    )
-    assert authority_module._authority_authentication(authority, key) is None
 
 
-def test_real_parser_detector_astral_column_mints_exact_authority() -> None:
-    parser_secret = "AKIAIOSFODNN7EXAMPLE"
-    source_text = f"const emoji = '\U0001f600'; const key = '{parser_secret}';\n"
-    source = source_text.encode("utf-8")
-    source_hash = hashlib.sha256(source).hexdigest()
-    file_url = "https://example.test/parser-astral.js"
-    parsed = parse_js(source_text)
-    assert parsed.success and parsed.ast is not None
-    ir = build_ir(parsed.ast, file_url, source_hash)
-    context = AnalysisContext(
-        file_url=file_url,
-        file_hash=source_hash,
-        source_content=source_text,
-    )
-    engine = RuleEngine()
-    engine.register(SecretDetector())
-    findings = engine.analyze(ir, context)
-    finding = next(item for item in findings if item.extracted_value == parser_secret)
-    assert finding.metadata.get("static_composed") is False
-    asset = JSAsset(
-        id="parser-astral-asset",
-        url=file_url,
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    report = Report(
-        id="parser-astral-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[finding],
-    )
-
-    assert build_source_redaction_authority(report, b"p" * 32) is not None
 
 
-async def test_real_detector_nested_secret_witnesses_build_validate_and_recover() -> None:
-    github_pat = "ghp_" + "A" * 36
-    database_url = f"mongodb://admin:{github_pat}@db.example.test/app"
-    source_text = f'const database_url = "{database_url}";\n'
-    source = source_text.encode("utf-8")
-    source_hash = hashlib.sha256(source).hexdigest()
-    file_url = "https://example.test/nested-secrets.js"
-    parsed = parse_js(source_text)
-    assert parsed.success and parsed.ast is not None
-    ir = build_ir(parsed.ast, file_url, source_hash)
-    context = AnalysisContext(
-        file_url=file_url,
-        file_hash=source_hash,
-        source_content=source_text,
-    )
-    engine = RuleEngine()
-    engine.register(SecretDetector())
-    findings = engine.analyze(ir, context)
-    values = {finding.extracted_value for finding in findings}
-    assert github_pat in values
-    assert database_url in values
-    asset = JSAsset(
-        id="nested-secret-asset",
-        url=file_url,
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    report = Report(
-        id="nested-secret-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=findings,
-    )
-    key = b"n" * 32
-    report, authority = _mint_sanitized_authority(report, key)
-    intervals = [(item.byte_start, item.byte_end) for item in authority.witnesses]
-    assert any(
-        left_start <= right_start
-        and right_end <= left_end
-        and (left_start, left_end) != (right_start, right_end)
-        for left_start, left_end in intervals
-        for right_start, right_end in intervals
-    )
-    assert validate_source_redaction_authority(report, key)
-
-    async def exact_reader(content_hash: str, content_size: int) -> bytes | None:
-        assert content_hash == source_hash
-        assert content_size == len(source)
-        return source
-
-    recovered = await recover_source_redaction_index(report, key, exact_reader)
-    assert recovered is not None
-    redacted = recovered.replace(source_text)
-    assert all(value not in redacted for value in values)
 
 
-async def test_crossing_secret_witnesses_build_validate_and_recover() -> None:
-    left = "xabcdefghij"
-    right = "abcdefghijklm"
-    source_text = "const value = 'xabcdefghijklmnop';\n"
-    source = source_text.encode("utf-8")
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="crossing-secret-asset",
-        url="https://example.test/crossing-secrets.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    report = Report(
-        id="crossing-secret-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[
-            _secret_finding(finding_id="crossing-left", asset=asset, secret=left),
-            _secret_finding(finding_id="crossing-right", asset=asset, secret=right),
-        ],
-    )
-    key = b"c" * 32
-    report, authority = _mint_sanitized_authority(report, key)
-    intervals = sorted(
-        (item.byte_start, item.byte_end) for item in authority.witnesses
-    )
-    assert any(
-        left_start < right_start < left_end < right_end
-        for (left_start, left_end), (right_start, right_end) in zip(
-            intervals,
-            intervals[1:],
-            strict=False,
-        )
-    )
-    assert validate_source_redaction_authority(report, key)
-
-    async def exact_reader(content_hash: str, content_size: int) -> bytes | None:
-        assert content_hash == source_hash
-        assert content_size == len(source)
-        return source
-
-    recovered = await recover_source_redaction_index(report, key, exact_reader)
-    assert recovered is not None
-    redacted = recovered.replace(source_text)
-    assert left not in redacted
-    assert right not in redacted
 
 
-@pytest.mark.parametrize("mutation", ["minus-one", "plus-one", "expanded"])
-async def test_authenticated_witness_width_sum_must_equal_raw_pattern_bytes(
-    mutation: Literal["minus-one", "plus-one", "expanded"],
-) -> None:
-    source_text = f"const token = '{_SECRET}';\n"
-    source = source_text.encode("utf-8")
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="witness-width-asset",
-        url="https://example.test/witness-width.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    report = Report(
-        id="witness-width-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="witness-width-secret", asset=asset)],
-    )
-    key = b"w" * 32
-    report, authority = _mint_sanitized_authority(report, key)
-    assert authority is not None and len(authority.witnesses) == 1
-    witness = authority.witnesses[0]
-    assert witness.byte_end - witness.byte_start == authority.raw_pattern_bytes
-    if mutation == "minus-one":
-        byte_start = witness.byte_start
-        byte_end = witness.byte_end - 1
-    elif mutation == "plus-one":
-        byte_start = witness.byte_start
-        byte_end = witness.byte_end + 1
-    else:
-        byte_start = 0
-        byte_end = len(source)
-    raw = source[byte_start:byte_end]
-    forged_witness = witness.model_copy(
-        update={
-            "byte_start": byte_start,
-            "byte_end": byte_end,
-            "pattern_digest": authority_module._pattern_digest(
-                key,
-                content_hash=witness.content_hash,
-                content_size=witness.content_size,
-                byte_start=byte_start,
-                byte_end=byte_end,
-                raw=raw,
-            ),
-        }
-    )
-    unsigned = authority.model_copy(
-        update={
-            "witnesses": (forged_witness,),
-            "authentication": "0" * 64,
-        }
-    )
-    authentication = authority_module._authority_authentication(unsigned, key)
-    assert authentication is not None
-    forged = unsigned.model_copy(update={"authentication": authentication})
-    report.source_redaction_authority = forged
-    provider_calls = 0
-
-    async def exact_reader(_content_hash: str, _content_size: int) -> bytes | None:
-        nonlocal provider_calls
-        provider_calls += 1
-        return source
-
-    assert not validate_source_redaction_authority(report, key)
-    assert await recover_source_redaction_index(report, key, exact_reader) is None
-    assert provider_calls == 0
 
 
-async def test_exact_witness_width_sum_remains_recoverable() -> None:
-    source_text = f"const token = '{_SECRET}';\n"
-    source = source_text.encode("utf-8")
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="exact-witness-width-asset",
-        url="https://example.test/exact-witness-width.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    report = Report(
-        id="exact-witness-width-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[_secret_finding(finding_id="exact-witness-width-secret", asset=asset)],
-    )
-    key = b"e" * 32
-    report, authority = _mint_sanitized_authority(report, key)
-    assert sum(
-        witness.byte_end - witness.byte_start for witness in authority.witnesses
-    ) == authority.raw_pattern_bytes
-    assert validate_source_redaction_authority(report, key)
-
-    async def exact_reader(_content_hash: str, _content_size: int) -> bytes | None:
-        return source
-
-    assert await recover_source_redaction_index(report, key, exact_reader) is not None
 
 
-async def test_recovery_rejects_non_bytes_without_escaping_prior_raw_values() -> None:
-    first_source = f"const first = '{_SECRET}';\n".encode()
-    second_source = f"const second = '{_OTHER_SECRET}';\n".encode()
-    assets = [
-        JSAsset(
-            id="recovery-first-asset",
-            url="https://example.test/recovery-first.js",
-            content_hash=hashlib.sha256(first_source).hexdigest(),
-            normalized_hash=hashlib.sha256(first_source).hexdigest(),
-            content=first_source,
-            size=len(first_source),
-        ),
-        JSAsset(
-            id="recovery-second-asset",
-            url="https://example.test/recovery-second.js",
-            content_hash=hashlib.sha256(second_source).hexdigest(),
-            normalized_hash=hashlib.sha256(second_source).hexdigest(),
-            content=second_source,
-            size=len(second_source),
-        ),
-    ]
-    report = Report(
-        id="recovery-error-boundary-report",
-        job_id=_JOB_ID,
-        assets=assets,
-        findings=[
-            _secret_finding(
-                finding_id="recovery-first-secret",
-                asset=assets[0],
-                secret=_SECRET,
-            ),
-            _secret_finding(
-                finding_id="recovery-second-secret",
-                asset=assets[1],
-                secret=_OTHER_SECRET,
-            ),
-        ],
-    )
-    key = b"r" * 32
-    report, authority = _mint_sanitized_authority(report, key)
-    assert authority is not None and len(authority.witnesses) == 2
-    content_by_hash = {
-        asset.content_hash: asset.content for asset in assets
-    }
-    provider_calls = 0
-
-    async def malformed_second_reader(
-        content_hash: str,
-        content_size: int,
-    ) -> bytes | None:
-        nonlocal provider_calls
-        expected = content_by_hash[content_hash]
-        assert len(expected) == content_size
-        provider_calls += 1
-        if provider_calls == 1:
-            return expected
-        return cast(bytes, expected.decode("utf-8"))
-
-    assert (
-        await recover_source_redaction_index(
-            report,
-            key,
-            malformed_second_reader,
-        )
-        is None
-    )
-    assert provider_calls == 2
 
 
 def test_original_sourcemap_coordinates_cannot_replace_normalized_evidence() -> None:
@@ -2991,144 +1900,7 @@ def test_original_sourcemap_coordinates_cannot_replace_normalized_evidence() -> 
     assert build_source_redaction_authority(report, b"n" * 32) is None
 
 
-def test_long_evidence_line_derives_at_most_two_columns_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    prefix = "x" * 50_000
-    source_text = f"{prefix}'{_SECRET}'\n"
-    source = source_text.encode()
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="linear-column-asset",
-        url="https://example.test/linear-column.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    finding = _secret_finding(
-        finding_id="linear-column-secret",
-        asset=asset,
-        column=len(prefix),
-    )
-    report = Report(
-        id="linear-column-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[finding],
-    )
-    real_positions = authority_module._column_positions
-    calls: list[tuple[int, int, int]] = []
-
-    def tracked_positions(line_text: str, target: int):
-        result = real_positions(line_text, target)
-        calls.append((len(line_text), target, len(result)))
-        return result
-
-    monkeypatch.setattr(authority_module, "_column_positions", tracked_positions)
-
-    assert build_source_redaction_authority(report, b"l" * 32) is not None
-    assert calls == [(len(source_text), len(prefix) + 1, 1)]
 
 
-def test_repeated_same_line_subjects_share_one_coordinate_derivation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    decoys = "".join(f"const decoy{index} = 'ordinary-{index}';" for index in range(100))
-    source_text = f"{decoys}const token = '{_SECRET}';\n"
-    source = source_text.encode()
-    source_hash = hashlib.sha256(source).hexdigest()
-    asset = JSAsset(
-        id="shared-line-asset",
-        url="https://example.test/shared-line.js",
-        content_hash=source_hash,
-        normalized_hash=source_hash,
-        content=source,
-        size=len(source),
-    )
-    base = _secret_finding(finding_id="shared-line-0", asset=asset)
-    findings = [
-        base.model_copy(update={"id": f"shared-line-{index}"}, deep=True)
-        for index in range(100)
-    ]
-    report = Report(
-        id="shared-line-report",
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=findings,
-    )
-    real_positions = authority_module._column_positions
-    derivations = 0
-
-    def tracked_positions(line_text: str, target: int):
-        nonlocal derivations
-        derivations += 1
-        result = real_positions(line_text, target)
-        assert len(result) <= 2
-        return result
-
-    monkeypatch.setattr(authority_module, "_column_positions", tracked_positions)
-
-    assert build_source_redaction_authority(report, b"d" * 32) is not None
-    assert derivations == 1
 
 
-async def test_real_generic_detector_persists_restart_safe_recoverable_authority(
-    tmp_path: Path,
-) -> None:
-    secret = "Qr7tUv9xYz3bCd5fGh8jKl2n"
-    source_text = f'const password = "{secret}";\n'
-    source = source_text.encode()
-    _repository, job_path, finding_store = await _owned_store(tmp_path)
-    asset = await _store_asset(
-        job_path,
-        asset_id="generic-detector-asset",
-        url="https://example.test/generic-detector.js",
-        original=source,
-        normalized=source,
-    )
-    parsed = parse_js(source_text)
-    assert parsed.success
-    context = AnalysisContext(
-        file_url=asset.url,
-        file_hash=asset.content_hash,
-        source_content=source_text,
-    )
-    ir = build_ir(parsed.ast, context.file_url, context.file_hash)
-    detector = SecretDetector()
-    result = next(
-        candidate
-        for candidate in detector.match(ir, context)
-        if candidate.value_type == "generic_secret"
-        and candidate.extracted_value == secret
-    )
-    finding = detector.to_finding(result, context)
-    report = Report(
-        id=_REPORT_ID,
-        job_id=_JOB_ID,
-        assets=[asset],
-        findings=[finding],
-    )
-
-    report_path = await finding_store.store_report(report)
-    persisted = report_path.read_bytes()
-    assert secret.encode() not in persisted
-    assert hashlib.sha256(secret.encode()).hexdigest().encode() not in persisted
-
-    restarted = await FindingStore(job_path).get_report(_REPORT_ID)
-    assert restarted is not None
-    assert restarted.source_redaction_authority is not None
-    assert secret not in restarted.model_dump_json()
-    key = load_existing_report_head_key(job_path)
-    assert key is not None
-
-    async def exact_reader(content_hash: str, content_size: int) -> bytes | None:
-        assert content_hash == (asset.normalized_hash or asset.content_hash)
-        assert content_size == len(source)
-        return source
-
-    recovered = await recover_source_redaction_index(restarted, key, exact_reader)
-    assert recovered is not None
-    redacted = recovered.replace(source_text)
-    assert secret not in redacted
-    assert "const password" in redacted

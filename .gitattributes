@@ -1,1 +1,3 @@
 * text=auto eol=lf
+# Byte-exact fixture: the parser test depends on its CRLF line endings.
+tests/fixtures/wpk2_acorn/crlf_astral_templates.js -text

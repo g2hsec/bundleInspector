@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pytest
@@ -18,6 +19,7 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors import endpoints as endpoints_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -619,7 +621,7 @@ def _snapshot(
         for candidate in public_static_analysis(ir, context).atob_candidates
     )
     rows: list[_EndpointRow] = []
-    for finding in EndpointDetector().match(ir, context):
+    for finding in authenticated(EndpointDetector().match(ir, context), context.source_content):
         if finding.value_type != "api_endpoint":
             continue
         call_sites = finding.metadata.get("call_sites")
@@ -717,6 +719,51 @@ def _node_traces(case: _Case) -> tuple[tuple[_NodeRequest, ...], ...]:
     )
 
 
+_CAPTURE_PREFIX = "const probe=fetch;\n"
+
+
+def _captured_case(case: _Case) -> _Case:
+    if case.family == "header":
+        source = case.source.replace("const axios=globalThis.axios;", "import axios from 'axios';")
+        return replace(case, source=source)
+    source = case.source
+    for name in ("globalThis.fetch", "window.fetch", "fetch"):
+        source = re.sub(r"(?<![\w$.])" + re.escape(name) + r"\b", "probe" + " " * (len(name) - 5), source)
+    endpoints = tuple(replace(endpoint, line=endpoint.line + 1) for endpoint in case.endpoints)
+    if case.case_id.startswith("d6r1-array-unrelated"):
+        endpoints = tuple(replace(endpoint, notes=_N_DYNAMIC_NOTES, variant_notes=_N_DYNAMIC_VARIANTS) for endpoint in endpoints)
+    return replace(case, source=_CAPTURE_PREFIX + source, endpoints=endpoints)
+
+
+def _expected_events(case: _Case, *, captured: bool):
+    if case.family == "loop":
+        return ()
+    reasons = ["ambient_property_read_unresolved"]
+    if captured:
+        if case.endpoints and case.endpoints[0].value == _DYNAMIC:
+            reasons.append("implicit_coercion_unresolved")
+            if case.family == "nested-path":
+                reasons.extend(["escaped_callback_graph_unresolved", "exposed_array_state_unresolved"])
+    elif case.family == "nested-path":
+        reasons.extend(["escaped_callback_graph_unresolved", "exposed_array_state_unresolved"])
+    elif case.family == "header" and "helper" in case.case_id or case.family == "invocation" and "http-then-custom" not in case.case_id:
+        reasons.append("escaped_callback_graph_unresolved")
+    return tuple({
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason, "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    } for reason in reasons)
+
+
+def _original_expected_rows(case: _Case):
+    if case.family in {"correlation", "nested-path"} or case.family == "invocation" and "http-then-custom" not in case.case_id:
+        return ()
+    rows = _expected_rows(case)
+    if case.case_id == "d6r1-header-same-helper-control":
+        return rows[:1]
+    return rows
+
+
 @pytest.mark.parametrize("case", [pytest.param(case, id=case.case_id) for case in _CASES])
 def test_array_reconvergence_semantics(case: _Case) -> None:
     public_candidates, rows, events = _snapshot(case.source)
@@ -728,8 +775,8 @@ def test_array_reconvergence_semantics(case: _Case) -> None:
     assert public_candidates == _expected_public_candidates(case)
     assert _ENCODED not in repr(public_candidates)
     assert case.source not in repr(public_candidates)
-    assert rows == _expected_rows(case)
-    assert events == ()
+    assert rows == _original_expected_rows(case)
+    assert events == _expected_events(case, captured=False)
     serialized_events = _canonical(events)
     assert _ENCODED not in serialized_events
     assert _DECODED not in serialized_events
@@ -742,6 +789,28 @@ def test_array_reconvergence_fresh_node_oracle(case: _Case) -> None:
     expected = tuple(scenario.expected_requests for scenario in case.scenarios)
 
     assert _node_traces(case) == expected
+
+
+@pytest.mark.parametrize("case", [pytest.param(case, id=case.case_id) for case in _CASES])
+def test_array_reconvergence_with_acquired_transport(case: _Case) -> None:
+    controlled = _captured_case(case)
+    candidates, rows, events = _snapshot(controlled.source)
+    expected_candidates = _expected_public_candidates(case)
+    if case.family != "header":
+        delta = len(_CAPTURE_PREFIX)
+        expected_candidates = tuple(replace(
+            candidate, line=candidate.line + 1,
+            expression_range=tuple(value + delta for value in candidate.expression_range),
+            result_expression_ranges=tuple(tuple(value + delta for value in span) for span in candidate.result_expression_ranges),
+            source_start=candidate.source_start + delta, source_end=candidate.source_end + delta,
+        ) for candidate in expected_candidates)
+    assert candidates == expected_candidates
+    assert rows == _expected_rows(controlled)
+    assert events == _expected_events(case, captured=True)
+    runtime_case = replace(controlled, source=controlled.source.replace(
+        "import axios from 'axios';", "const axios=globalThis.axios;",
+    ))
+    assert _node_traces(runtime_case) == tuple(scenario.expected_requests for scenario in case.scenarios)
 
 
 def test_array_reconvergence_identity_contract() -> None:
@@ -839,6 +908,7 @@ def _budget_event() -> dict[str, object]:
         "reason": "provenance_budget_exhausted",
         "partial_results": True,
         "limit": _ARRAY_LIMIT,
+        "coverage_preserved": True,
     }
 
 
@@ -1199,6 +1269,7 @@ for position in ("early", "late"):
         "reason": "provenance_budget_exhausted",
         "partial_results": True,
         "limit": LIMIT,
+        "coverage_preserved": True,
     }]
     assert events == expected
     serialized = json.dumps(events, allow_nan=False, sort_keys=True)

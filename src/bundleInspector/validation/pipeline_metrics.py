@@ -36,7 +36,6 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.parser.tree_sitter_backend import LanguageHint
 from bundleInspector.reporter.redaction import (
-    is_canonical_redaction_mask,
     snapshot_report_for_storage,
 )
 from bundleInspector.rules.base import AnalysisContext
@@ -62,63 +61,163 @@ from bundleInspector.validation.metrics import (
 
 PIPELINE_PROFILE = "bundleinspector-operational-pipeline-v1"
 PIPELINE_RESULT_SCHEMA_VERSION = 1
-PIPELINE_CANONICALIZER_VERSION = 2
+PIPELINE_CANONICALIZER_VERSION = 3
 
-EXPECTED_CORPUS_FINGERPRINT = "bae85387600aeaac23aab72b511c91221131dbe96cf09768477147940f4ed019"
+EXPECTED_CORPUS_FINGERPRINT = "8baa048881f8cab030a9380030c3007ac8accd7c23e76fe713523e88d213495e"
 EXPECTED_CASE_COUNT = 53
-EXPECTED_LABEL_COUNT = 2_793
-EXPECTED_ALL_FINDING_COUNT = 3_180
-EXPECTED_UNADJUDICATED_COUNT = 387
-EXPECTED_SHARD_BYTES = (118_220, 118_239, 118_232, 118_350)
-EXPECTED_SHARD_FINDINGS = (1_332, 541, 542, 765)
-EXPECTED_SHARD_ADJUDICATED = (1_032, 541, 455, 765)
-EXPECTED_SHARD_UNADJUDICATED = (300, 0, 87, 0)
-EXPECTED_CAP_AFFECTED = (206_775, 26_936, 42_878, 84_831)
-EXPECTED_CAP_PASSES = (8, 7, 6, 6)
-EXPECTED_REMOTE_CAP_AFFECTED = (206_779, 26_938, 42_882, 84_833)
+EXPECTED_LABEL_COUNT = 2_815
+EXPECTED_ALL_FINDING_COUNT = 3_252
+EXPECTED_UNADJUDICATED_COUNT = 437
+EXPECTED_SHARD_BYTES = (119468, 119169, 119299, 119200)
+EXPECTED_SHARD_FINDINGS = (991, 917, 588, 756)
+EXPECTED_SHARD_ADJUDICATED = (966, 834, 334, 681)
+EXPECTED_SHARD_UNADJUDICATED = (25, 83, 254, 75)
+# Correlation caps as the completeness projection reports them. Every shard also caps the
+# same-file clique pass, which is implied by file grouping and therefore not projected
+# (CMP-02: `report_finalizer.correlation_graph_completeness_issue`, and the correlation-quality
+# marker follows it): the local lane reports no cap issue, the remote lane only its runtime pass
+# cap, whose truncation is an unknown lower bound.
 EXPECTED_REMOTE_RUNTIME_CAP_PASSES = (1, 1, 1, 1)
-EXPECTED_REMOTE_REQUEST_COUNT = 350
+EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN = (2, 4, 2, 4)
+EXPECTED_REMOTE_REQUEST_COUNT = 326
 EXPECTED_SUPPORT_MODULE_REQUEST_COUNT = 100
 EXPECTED_STATIC_DISCOVERY_COUNT = 98
 EXPECTED_MANIFEST_DISCOVERY_COUNT = 16
 EXPECTED_MANIFEST_ONLY_DISCOVERY_COUNT = 8
-EXPECTED_DIRECT_SEMANTIC_SHA256 = "184d97934ec885df73cba74ff66a6fd42b68cca97c88f96737eea1a7aed0fc9b"
+EXPECTED_DIRECT_SEMANTIC_SHA256 = "5f37c9d4060dda011be22e4c3740aec7d537fd409ef493df1d9c3a72c205524b"
 EXPECTED_GATE_PROFILE_FINGERPRINT = (
     "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a"
 )
+# Exact diagnostic events for the reviewed source effects; unlisted losses still fail.
 EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
-    str,
-    tuple[Mapping[str, object], ...],
-] = {
-    "route-category-negative": (
-        {
-            "component": "route_detector",
-            "reason": "route_catalog_dynamic_mutation",
-            "partial_results": True,
-            "declaration_name": "AppNavigation",
-            "mutation_kind": "computed_member_assignment",
-            "line": 502,
-        },
-    ),
-    "flow-probable-positive": (
-        {
-            "component": "endpoint_detector",
-            "rule_id": "endpoint-detector",
-            "phase": "http_provenance",
-            "reason": "provenance_budget_exhausted",
-            "partial_results": True,
-            "limit": 64,
-        },
-        {
-            "component": "endpoint_detector",
-            "rule_id": "endpoint-detector",
-            "phase": "http_provenance",
-            "reason": "provenance_budget_exhausted",
-            "partial_results": True,
-            "limit": 32,
-        },
-    ),
-}
+    str, tuple[Mapping[str, object], ...],
+] = {'endpoint-category-negative': ({'component': 'public_config_detector',
+                                 'rule_id': 'public-config-detector',
+                                 'phase': 'static_atob_authority',
+                                 'reason': 'static_atob_effect_authority_unresolved',
+                                 'partial_results': True,
+                                 'limit': 256},
+                                {'component': 'endpoint_detector',
+                                 'rule_id': 'endpoint-detector',
+                                 'phase': 'http_provenance',
+                                 'reason': 'implicit_coercion_unresolved',
+                                 'partial_results': True,
+                                 'limit': 0, 'coverage_preserved': True}),
+ 'route-category-negative': ({'component': 'endpoint_detector',
+                              'rule_id': 'endpoint-detector',
+                              'phase': 'http_provenance',
+                              'reason': 'member_update_semantics_unresolved',
+                              'partial_results': True,
+                              'limit': 0, 'coverage_preserved': True},
+                             {'component': 'route_detector',
+                              'reason': 'route_catalog_dynamic_mutation',
+                              'partial_results': True,
+                              'declaration_name': 'AppNavigation',
+                              'mutation_kind': 'computed_member_assignment',
+                              'line': 502}),
+ 'flow-category-negative': ({'component': 'endpoint_detector',
+                             'rule_id': 'endpoint-detector',
+                             'phase': 'http_provenance',
+                             'reason': 'member_update_semantics_unresolved',
+                             'partial_results': True,
+                             'limit': 0, 'coverage_preserved': True},),
+ 'dom-sink-category-negative': ({'component': 'endpoint_detector',
+                                 'rule_id': 'endpoint-detector',
+                                 'phase': 'http_provenance',
+                                 'reason': 'member_update_semantics_unresolved',
+                                 'partial_results': True,
+                                 'limit': 0, 'coverage_preserved': True},),
+ 'flag-sdk-positive': ({'component': 'endpoint_detector',
+                        'rule_id': 'endpoint-detector',
+                        'phase': 'http_provenance',
+                        'reason': 'ambient_property_read_unresolved',
+                        'partial_results': True,
+                        'limit': 0, 'coverage_preserved': True},),
+ 'flag-prose-negative': ({'component': 'endpoint_detector',
+                          'rule_id': 'endpoint-detector',
+                          'phase': 'http_provenance',
+                          'reason': 'ambient_property_read_unresolved',
+                          'partial_results': True,
+                          'limit': 0, 'coverage_preserved': True},),
+ 'flag-generic-method-negative': ({'component': 'endpoint_detector',
+                                   'rule_id': 'endpoint-detector',
+                                   'phase': 'http_provenance',
+                                   'reason': 'ambient_property_read_unresolved',
+                                   'partial_results': True,
+                                   'limit': 0, 'coverage_preserved': True},),
+ 'upload-formdata-positive': ({'component': 'endpoint_detector',
+                               'rule_id': 'endpoint-detector',
+                               'phase': 'http_provenance',
+                               'reason': 'ambient_property_read_unresolved',
+                               'partial_results': True,
+                               'limit': 0, 'coverage_preserved': True},),
+ 'route-browser-router-positive': ({'component': 'endpoint_detector',
+                                    'rule_id': 'endpoint-detector',
+                                    'phase': 'http_provenance',
+                                    'reason': 'exposed_array_state_unresolved',
+                                    'partial_results': True,
+                                    'limit': 0, 'coverage_preserved': True},),
+ 'modern-tsx-multidetector-positive': ({'component': 'endpoint_detector',
+                                        'rule_id': 'endpoint-detector',
+                                        'phase': 'http_provenance',
+                                        'reason': 'ambient_property_read_unresolved',
+                                        'partial_results': True,
+                                        'limit': 0, 'coverage_preserved': True},
+                                       {'component': 'endpoint_detector',
+                                        'rule_id': 'endpoint-detector',
+                                        'phase': 'http_provenance',
+                                        'reason': 'member_update_semantics_unresolved',
+                                        'partial_results': True,
+                                        'limit': 0, 'coverage_preserved': True}),
+ 'minified-multidetector-positive': ({'component': 'endpoint_detector',
+                                      'rule_id': 'endpoint-detector',
+                                      'phase': 'http_provenance',
+                                      'reason': 'ambient_property_read_unresolved',
+                                      'partial_results': True,
+                                      'limit': 0, 'coverage_preserved': True},
+                                     {'component': 'endpoint_detector',
+                                      'rule_id': 'endpoint-detector',
+                                      'phase': 'http_provenance',
+                                      'reason': 'member_update_semantics_unresolved',
+                                      'partial_results': True,
+                                      'limit': 0, 'coverage_preserved': True}),
+ 'dom-sink-safe-attribute-negative': ({'component': 'endpoint_detector',
+                                       'rule_id': 'endpoint-detector',
+                                       'phase': 'http_provenance',
+                                       'reason': 'ambient_property_read_unresolved',
+                                       'partial_results': True,
+                                       'limit': 0, 'coverage_preserved': True},),
+ 'typed-web-flow-positive': ({'component': 'endpoint_detector',
+                              'rule_id': 'endpoint-detector',
+                              'phase': 'http_provenance',
+                              'reason': 'ambient_property_read_unresolved',
+                              'partial_results': True,
+                              'limit': 0, 'coverage_preserved': True},
+                             {'component': 'endpoint_detector',
+                              'rule_id': 'endpoint-detector',
+                              'phase': 'http_provenance',
+                              'reason': 'member_update_semantics_unresolved',
+                              'partial_results': True,
+                              'limit': 0, 'coverage_preserved': True}),
+ 'typed-web-flow-shadow-negative': ({'component': 'endpoint_detector',
+                                     'rule_id': 'endpoint-detector',
+                                     'phase': 'http_provenance',
+                                     'reason': 'escaped_callback_graph_unresolved',
+                                     'partial_results': True,
+                                     'limit': 0, 'coverage_preserved': True},
+                                    {'component': 'endpoint_detector',
+                                     'rule_id': 'endpoint-detector',
+                                     'phase': 'http_provenance',
+                                     'reason': 'member_update_semantics_unresolved',
+                                     'partial_results': True,
+                                     'limit': 0, 'coverage_preserved': True},
+                                    {'component': 'endpoint_detector',
+                                     'rule_id': 'endpoint-detector',
+                                     'phase': 'http_provenance',
+                                     'reason': 'ambient_property_read_unresolved',
+                                     'partial_results': True,
+                                     'limit': 0, 'coverage_preserved': True})}
+
 
 SHARD_COUNT = 4
 REPEAT_COUNT = 2
@@ -143,6 +242,7 @@ MAX_IJSON_INTEGER = (1 << 53) - 1
 
 _REMOTE_FIXTURE_ASSET_PREFIX = "/fixtures/assets"
 _ANALYSIS_ISSUE_AGGREGATION = "code-stage-message-first-details-v1"
+_ANALYSIS_ISSUE_COMPARISON = "unordered-exact-multiset-v1"
 
 _LANE_DERIVED_METADATA_KEYS = frozenset(
     {
@@ -177,6 +277,7 @@ _LANE_DERIVED_METADATA_KEYS = frozenset(
         "source_occurrences",
         "source_occurrences_total",
         "source_occurrences_truncated",
+        "test_context_reason",
         "third_party_file",
         "triage_reasons",
         "triage_state",
@@ -363,10 +464,8 @@ def _profile_payload() -> dict[str, Any]:
         "shard_findings": EXPECTED_SHARD_FINDINGS,
         "shard_adjudicated": EXPECTED_SHARD_ADJUDICATED,
         "shard_unadjudicated": EXPECTED_SHARD_UNADJUDICATED,
-        "cap_affected": EXPECTED_CAP_AFFECTED,
-        "cap_passes": EXPECTED_CAP_PASSES,
-        "remote_cap_affected": EXPECTED_REMOTE_CAP_AFFECTED,
         "remote_runtime_cap_passes": EXPECTED_REMOTE_RUNTIME_CAP_PASSES,
+        "remote_runtime_cap_unknown": EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN,
         "remote_request_count": EXPECTED_REMOTE_REQUEST_COUNT,
         "support_module_request_count": EXPECTED_SUPPORT_MODULE_REQUEST_COUNT,
         "static_discovery_count": EXPECTED_STATIC_DISCOVERY_COUNT,
@@ -401,6 +500,7 @@ def _profile_payload() -> dict[str, Any]:
         "remote_fixture": "real-threading-http-server/exact-ephemeral-loopback-origin",
         "remote_fixture_asset_prefix": _REMOTE_FIXTURE_ASSET_PREFIX,
         "analysis_issue_aggregation": _ANALYSIS_ISSUE_AGGREGATION,
+        "analysis_issue_comparison": _ANALYSIS_ISSUE_COMPARISON,
         "local_entrypoint": "bundleInspector.cli._run_local_analysis",
         "remote_entrypoint": "bundleInspector.core.orchestrator.BundleInspector.scan",
     }
@@ -408,7 +508,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "4010c4ceac095c9d3e1e7db108eda434481c3884931273242877f8af3003bc11"
+    "d014f5e0d532d4a82ac5a0d8572f321a9d625af72ec09b4f9ebdbfc6ad01888c"
 )
 
 
@@ -866,28 +966,25 @@ def _compare_case_counters(
         )
 
 
-def _expected_cap_issue(shard_index: int, *, remote: bool) -> dict[str, Any]:
-    affected = (
-        EXPECTED_REMOTE_CAP_AFFECTED[shard_index] if remote else EXPECTED_CAP_AFFECTED[shard_index]
-    )
-    exact_truncation = EXPECTED_CAP_AFFECTED[shard_index]
-    runtime_unknown = affected - exact_truncation
-    capped_passes = {
-        "_add_same_file_edges": EXPECTED_CAP_PASSES[shard_index],
-    }
-    runtime_passes = EXPECTED_REMOTE_RUNTIME_CAP_PASSES[shard_index] if remote else 0
-    if runtime_passes:
-        capped_passes["_add_runtime_edges"] = runtime_passes
+def _expected_cap_issue(shard_index: int, *, remote: bool) -> dict[str, Any] | None:
+    """The frozen correlation-cap completeness issue of one shard lane, or None for none.
+
+    The local lane caps only the implied same-file clique pass, which is not projected (CMP-02).
+    The remote lane additionally caps the runtime pass; its candidates are an unknown lower bound.
+    """
+    if not remote:
+        return None
+    runtime_unknown = EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN[shard_index]
     return {
         "code": "correlation_graph_truncated",
         "stage": "correlate",
         "message": _EXPECTED_CAP_MESSAGE,
         "retryable": False,
-        "affected_count": affected,
+        "affected_count": runtime_unknown,
         "details": {
-            "capped_passes": capped_passes,
-            "truncated_candidates": exact_truncation,
-            "truncated_candidates_lower_bound": affected,
+            "capped_passes": {"_add_runtime_edges": EXPECTED_REMOTE_RUNTIME_CAP_PASSES[shard_index]},
+            "truncated_candidates": 0,
+            "truncated_candidates_lower_bound": runtime_unknown,
             "truncated_candidates_unknown": runtime_unknown,
         },
     }
@@ -943,13 +1040,36 @@ def _verify_correlation_cap_contract(
     *,
     lane: str,
 ) -> str | None:
-    """Bind the completeness cap to the closed correlation-quality projection."""
+    """Bind the completeness cap to the closed correlation-quality projection.
+
+    Without a cap issue the marker must report complete, truncation-free correlation; with one
+    issue both must carry the same truncation arithmetic. Returns the digest of the bound pair.
+    """
     cap_issues = [issue for issue in issues if issue.get("code") == "correlation_graph_truncated"]
+    marker = correlation_quality_marker(report)
+    if not cap_issues:
+        if marker is None:
+            failures.add(f"{lane}: correlation quality projection is missing")
+            return None
+        if (
+            marker.get("state") != "complete"
+            or marker.get("reason_code") != "correlation_analysis_complete"
+            or any(
+                marker.get(key) != 0
+                for key in (
+                    "truncated_candidates",
+                    "truncated_candidates_lower_bound",
+                    "truncated_candidates_unknown",
+                )
+            )
+        ):
+            failures.add(f"{lane}: correlation quality reports truncation without a cap issue")
+            return None
+        return _sha256_json({"issue": None, "quality": marker})
     if len(cap_issues) != 1:
         return None
     issue = cap_issues[0]
     details = issue.get("details")
-    marker = correlation_quality_marker(report)
     if not isinstance(details, dict) or marker is None:
         failures.add(f"{lane}: correlation cap lacks a valid closed quality projection")
         return None
@@ -1251,16 +1371,16 @@ async def _persisted_report(
         failures,
         lane=lane,
     )
-    persisted_secrets = [
-        finding for finding in stored.findings if finding.category is Category.SECRET
-    ]
-    if persisted_secrets and prepared_authority is None:
-        failures.add(f"{lane}: persisted secrets lack prepared source-redaction authority")
-    for persisted in persisted_secrets:
-        if persisted.extracted_value != persisted.masked_value or not is_canonical_redaction_mask(
-            persisted.extracted_value
-        ):
-            failures.add(f"{lane}: one persisted secret is not canonically masked")
+    expected_secrets = Counter(
+        (finding.id, finding.extracted_value)
+        for finding in report.findings if finding.category is Category.SECRET
+    )
+    persisted_secrets = Counter(
+        (finding.id, finding.extracted_value)
+        for finding in stored.findings if finding.category is Category.SECRET
+    )
+    if persisted_secrets != expected_secrets:
+        failures.add(f"{lane}: persisted original secret values differ")
     return stored
 
 
@@ -1315,11 +1435,17 @@ async def _verify_report(
             f"({len(report.findings)} != {EXPECTED_SHARD_FINDINGS[shard.index]})"
         )
     issues = [issue.model_dump(mode="json") for issue in report.completeness.issues]
+    expected_cap = _expected_cap_issue(shard.index, remote=remote)
     expected_issue = [
         *_expected_analysis_issues(shard),
-        _expected_cap_issue(shard.index, remote=remote),
+        *([expected_cap] if expected_cap is not None else []),
     ]
-    if report.completeness.status.value != "partial" or issues != expected_issue:
+    # Isolated workers may complete in either order. Preserve every issue field
+    # and duplicate while ignoring only that scheduling-dependent list order.
+    expected_status = "partial" if expected_issue else "complete"
+    if report.completeness.status.value != expected_status or Counter(
+        _semantic_json(issue) for issue in issues
+    ) != Counter(_semantic_json(issue) for issue in expected_issue):
         failures.add(
             f"{lane}: completeness differs from the exact expected issue set; "
             f"actual_count={len(issues)}, actual_sha256={_sha256_json(issues)}"
@@ -1785,6 +1911,7 @@ async def _run_pipeline_corpus(
                 quiet=True,
                 config=local_config,
             )
+            assert type(local_report) is Report
             (
                 local_shard_digest,
                 local_shard_counters,
@@ -1817,6 +1944,7 @@ async def _run_pipeline_corpus(
             with _FixtureHTTPServer(shard, reverse=bool(repeat % 2)) as fixture:
                 with _allow_exact_validation_loopback(fixture.port):
                     remote_report = await BundleInspector(remote_config).scan([fixture.seed_url])
+                assert type(remote_report) is Report
                 static_count, manifest_count, manifest_only_count = _verify_remote_discovery(
                     remote_report,
                     fixture,

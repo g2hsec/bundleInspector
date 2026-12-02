@@ -117,7 +117,7 @@ async def test_full_passive_evidence_loop_with_audit() -> None:
 
 
 @pytest.mark.parametrize("field", ("value_type", "tag"))
-async def test_service_secret_filter_guesses_are_indistinguishable_from_misses(
+async def test_service_filters_match_original_projected_values(
     field: str,
 ) -> None:
     secret = "sk_live_SERVICE_FILTER_CANARY_1234567890"
@@ -138,7 +138,7 @@ async def test_service_secret_filter_guesses_are_indistinguishable_from_misses(
         if item.tags
     )
     projected = summary.value_type if field == "value_type" else summary.tags[0]
-    assert projected is not None and secret not in projected
+    assert projected is not None and secret in projected
     raw_correct = f"type-{secret}" if field == "value_type" else f"tag-{secret}"
     raw_wrong = raw_correct[:-1] + ("0" if raw_correct[-1] != "0" else "1")
 
@@ -161,8 +161,9 @@ async def test_service_secret_filter_guesses_are_indistinguishable_from_misses(
         analysis_id,
         query=filter_query(projected),
     )
-    assert correct.model_dump(mode="json") == wrong.model_dump(mode="json")
-    assert correct.total == 0
+    assert correct.model_dump(mode="json") == projected_match.model_dump(mode="json")
+    assert correct.total == 1
+    assert wrong.total == 0
     assert projected_match.total == 1
     assert secret not in str([event.model_dump(mode="json") for event in audit.events])
 

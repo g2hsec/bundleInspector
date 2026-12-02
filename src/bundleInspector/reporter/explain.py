@@ -32,12 +32,9 @@ _ROUTE_INVENTORY_EXPLAIN = (
 _EXPLAIN: dict[str, tuple[str, str, str]] = {
     # --- sinks / dataflow (XSS) ---
     "taint_flow": (
-        "An attacker-influenceable value reaches a dangerous DOM sink WITHOUT being encoded or sanitized "
-        "-- this is a proven source->sink dataflow, not just a pattern match.",
-        "If the value carries HTML/JS it executes in the victim's browser (DOM / stored XSS): session "
-        "theft, account takeover, or UI spoofing.",
-        "HTML-encode or sanitize before the sink -- use .text()/textContent instead of .html()/innerHTML, "
-        "or run the value through a sanitizer such as DOMPurify.",
+        "Static analysis linked an input source to a sink. The flow can be exact or approximate; runtime execution has not been verified.",
+        "Potential XSS or code injection depends on attacker control, the sink context, sanitization, and reachability. A static flow alone does not establish exploitation.",
+        "Review the source-to-sink path and validate the relevant input and sink controls before deciding remediation.",
     ),
     "dom_html_sink": (
         "Dynamic data is written into the page as raw HTML (innerHTML / .html() / document.write).",
@@ -56,14 +53,14 @@ _EXPLAIN: dict[str, tuple[str, str, str]] = {
     ),
     "code_eval_sink": (
         "Dynamic data flows into a code-execution sink (eval / new Function / setTimeout(string)).",
-        "Attacker-controlled input executes as JavaScript -- full client-side compromise.",
+        "If an attacker can control executable input and reach this sink, code injection may result. Runtime execution and exploitability are unverified.",
         "Remove eval/Function-on-strings; use a parser or a fixed dispatch table instead.",
     ),
     "open_redirect": (
         "Dynamic data flows into client-side navigation (location.href / location.assign / "
         "location.replace / window.open).",
-        "An attacker-controlled URL redirects the victim to a phishing site (open redirect), or a "
-        "`javascript:` URL runs script (DOM XSS).",
+        "An attacker-selected destination may enable an open redirect, or an accepted script URL may enable XSS. "
+        "The permitted schemes, destination controls and runtime behavior require verification.",
         "Allow only same-origin or an allow-listed set of destinations; reject `javascript:`/`data:` "
         "schemes and absolute off-site URLs.",
     ),
@@ -74,37 +71,41 @@ _EXPLAIN: dict[str, tuple[str, str, str]] = {
     ),
     # --- upload ---
     "client_side_file_validation": (
-        "File-type / extension checks are enforced only in client-side JavaScript.",
-        "An attacker bypasses the JS and uploads any file type; if the server trusts the client, this "
-        "enables malicious-file or web-shell upload.",
+        "File-type or extension checks appear in client-side JavaScript. Server-side validation has not been assessed.",
+        "Client checks can be bypassed. A vulnerability requires a corresponding failure of server-side validation or storage controls.",
         "Re-validate type, extension AND content server-side -- never trust client checks.",
     ),
     # --- secrets ---
     "potential_secret": (
-        "A credential-shaped value (key/token) is hard-coded in client-side JavaScript.",
-        "Anyone who views the bundle obtains the secret -- it is effectively public.",
-        "Move the secret server-side, rotate the exposed value, and scope it to least privilege.",
+        "A string matched a credential heuristic. Any recorded source role describes its declared use, not its validity or sensitivity.",
+        "The value may be a credential, public configuration, or ordinary data. Validity, privileges, and security impact remain unverified.",
+        "Identify the value's purpose and owner. If it is confirmed to be a private credential, revoke or rotate it and remove it from client code.",
     ),
     "private_key": (
-        "A private key appears in client-side JavaScript.",
-        "Full compromise of whatever the key protects (signing, decryption, auth).",
-        "Rotate the key immediately and keep private keys server-side only.",
+        "A private-key pattern appears in client-side JavaScript; inspect whether it contains usable key material or only a marker or fixture.",
+        "If valid private key material is exposed, systems relying on that key may be affected. Key use and privileges are unverified.",
+        "Confirm the material and owner; revoke or rotate exposed private keys and keep them server-side.",
     ),
     # --- endpoints (attack surface, not a vuln by itself) ---
     "api_path": (
-        "A server API path was discovered in the bundle.",
-        "Not a vulnerability by itself -- it maps attack surface (auth/IDOR/injection to test next).",
-        "Confirm the endpoint enforces authz and input validation server-side.",
+        "An API-shaped string was discovered in the bundle.",
+        "This location clue is not a vulnerability by itself. Its use as a request, server availability, and security impact are unverified.",
+        "Trace its use and confirm the intended service before testing authorization or input validation.",
     ),
     "api_endpoint": (
-        "A full API endpoint URL was discovered in the bundle.",
-        "Attack surface for the next testing stage (authz, IDOR, injection).",
-        "Verify server-side authorization and validation on this endpoint.",
+        "Static request analysis identified an HTTP call site. The target may include unresolved components.",
+        "The call site is request evidence; runtime dispatch, server availability, and security impact are separate questions.",
+        "Review the method, target, and request fields; verify runtime behavior and server controls within the authorized scope.",
     ),
     "graphql_operation": (
         "A GraphQL operation/field was discovered in the bundle.",
         "Reveals the GraphQL schema surface -- test for authz gaps and introspection.",
         "Enforce field-level authorization and disable introspection in production.",
+    ),
+    "graphql_document": (
+        "An executable GraphQL document was found in the bundle, but no GraphQL transport in this file is shown to send it.",
+        "This is a clue to the GraphQL surface, not an attributed operation. Whether, where and by whom it is sent, and the server's authorization, are unverified.",
+        "Locate the transport that sends the document (often another chunk) before testing the operation's authorization.",
     ),
     "websocket_url": (
         "A WebSocket endpoint was discovered in the bundle.",
@@ -112,6 +113,36 @@ _EXPLAIN: dict[str, tuple[str, str, str]] = {
         "Validate Origin and authorize every message server-side.",
     ),
     "client_route": _ROUTE_INVENTORY_EXPLAIN,
+    "current_document_navigation": (
+        "The code navigates to the current document's unmodified URL, such as a framebusting operation.",
+        "The navigation flow is retained as information. This evidence does not establish an attacker-selected destination or injection vulnerability.",
+        "Review framing and navigation requirements; no XSS remediation follows from this flow alone.",
+    ),
+    "request_site_candidate": (
+        "Request-shaped syntax was retained because the called implementation could not be established.",
+        "This candidate does not prove a native request, runtime dispatch, or a live endpoint. Conditional projections also depend on the declared decoder and table state.",
+        "Resolve the implementation and dynamic inputs before constructing a replay or assessing server behavior.",
+    ),
+    "source_map_reference": (
+        "A source-map reference appears in the source.",
+        "The reference does not establish that the map is available or that it discloses original source.",
+        "Check the map's availability and contents within the authorized scope before assessing disclosure.",
+    ),
+    "source_name_reference": (
+        "A sourceURL directive gives generated code a debugger-facing name.",
+        "A source name is not proof of an accessible resource or disclosed source code.",
+        "Use it to orient source review; validate any resource claim separately.",
+    ),
+    "module_reference": (
+        "The bundle references a module or chunk.",
+        "A module reference does not define a client route or establish a server endpoint or runtime load.",
+        "Inspect the module and routing configuration before inferring navigation or request behavior.",
+    ),
+    "hidden_endpoint": (
+        "A path-shaped string matched a diagnostic or reconnaissance pattern.",
+        "This is a location clue; debug behavior, access controls, and availability are unverified.",
+        "Trace the string's use and verify the service before classifying it as an exposed debug endpoint.",
+    ),
 }
 
 # Coarser fallback by category name (finding.category.value).
@@ -127,9 +158,9 @@ _CATEGORY_EXPLAIN: dict[str, tuple[str, str, str]] = {
         "Enforce type/size/content validation server-side.",
     ),
     "secret": (
-        "A sensitive credential-shaped value was found in client code.",
-        "Client-side secrets are readable by anyone -- treat as exposed.",
-        "Move server-side and rotate the value.",
+        "A value matched a credential pattern in client code.",
+        "If it is a valid private credential, client delivery may expose it. Validity and privileges have not been checked.",
+        "Identify its purpose and owner; revoke or rotate it if private credential exposure is confirmed.",
     ),
     "config": (
         "An intentionally client-visible provider identifier or configuration value was found.",
@@ -137,9 +168,9 @@ _CATEGORY_EXPLAIN: dict[str, tuple[str, str, str]] = {
         "Verify ownership, allowed origins, quotas, and provider restrictions; do not rotate it as a secret by default.",
     ),
     "endpoint": (
-        "A server endpoint/route was discovered in the bundle.",
-        "Attack surface for the next stage; not a vulnerability on its own.",
-        "Confirm server-side authorization and input validation.",
+        "A location, route, or request-related value was discovered in the bundle.",
+        "Use the evidence kind to distinguish a string clue, a route definition, and a request site. Availability and security impact are unverified.",
+        "Trace the value's use before assessing the corresponding service.",
     ),
     "route": (
         "A client-side route was discovered.",
@@ -179,6 +210,10 @@ _SOURCE_LABEL = {
     "url": "URL / location",
     "postmessage": "postMessage data",
     "storage": "localStorage / cookie",
+    "cookie": "Cookie (document.cookie)",
+    "referrer": "Referrer URL (document.referrer)",
+    "window_name": "Window name (window.name)",
+    "history_state": "History state (history.state)",
 }
 
 BUILTIN_EXPLANATION_IDS = frozenset(_EXPLAIN)
@@ -194,12 +229,20 @@ def explain_finding(finding: Finding) -> dict[str, str]:
         # it is code injection, so reuse the code-execution explanation (a DOM/DOMPurify fix would be
         # nonsensical there).
         if vt == "taint_flow":
+            if finding.metadata.get("navigation_target") == "current_document_url":
+                vt = "current_document_navigation"
             sink = str((getattr(finding, "metadata", {}) or {}).get("sink", "")).lower()
-            if any(k in sink for k in ("eval", "function", "settimeout", "setinterval", "execscript")):
+            if vt == "current_document_navigation":
+                pass
+            elif any(k in sink for k in ("eval", "function", "settimeout", "setinterval", "execscript")):
                 vt = "code_eval_sink"
             elif sink.startswith("location.") or sink in ("location=", "window.open()"):
                 vt = "open_redirect"
-        if is_route_inventory_finding(finding):
+        if finding.meaning.kind == "module_reference":
+            vt = "module_reference"
+        elif vt in {"route_path", "chunk_route"}:
+            vt = "api_path"
+        if is_route_inventory_finding(finding) and finding.meaning.kind != "module_reference":
             why, impact, fix = _ROUTE_INVENTORY_EXPLAIN
         else:
             why, impact, fix = _EXPLAIN.get(vt) or _CATEGORY_EXPLAIN.get(cat) or _GENERIC
@@ -215,6 +258,8 @@ def explanation_key(finding: Finding) -> str | None:
             return None
         value_type = getattr(finding, "value_type", "") or ""
         if value_type == "taint_flow":
+            if finding.metadata.get("navigation_target") == "current_document_url":
+                return "finding.explanation.current_document_navigation"
             sink = str((getattr(finding, "metadata", {}) or {}).get("sink", "")).lower()
             if any(
                 token in sink
@@ -223,7 +268,11 @@ def explanation_key(finding: Finding) -> str | None:
                 value_type = "code_eval_sink"
             elif sink.startswith("location.") or sink in {"location=", "window.open()"}:
                 value_type = "open_redirect"
-        if is_route_inventory_finding(finding):
+        if finding.meaning.kind == "module_reference":
+            value_type = "module_reference"
+        elif value_type in {"route_path", "chunk_route"}:
+            value_type = "api_path"
+        elif is_route_inventory_finding(finding):
             value_type = "client_route"
         if value_type in _EXPLAIN:
             return f"finding.explanation.{value_type}"

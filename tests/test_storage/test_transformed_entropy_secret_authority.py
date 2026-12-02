@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 
 import pytest
 
@@ -22,7 +21,6 @@ from bundleInspector.storage.models import (
 )
 from bundleInspector.storage.source_redaction_authority import (
     build_source_redaction_authority,
-    validate_source_redaction_authority,
 )
 
 _DECODED = "aX9bY2cZmN4pQ7rT8sV1wU3x00000"
@@ -103,35 +101,22 @@ def _raw_report(
         ),
     ],
 )
-def test_transformed_entropy_authority_validates_without_decoded_material(
+def test_transformed_entropy_originals_survive_projection(
     source: str,
     authority_type: type[SourceRedactionAuthority] | type[SourceRedactionAuthorityV2],
 ) -> None:
     raw = _raw_report(source)
-    authority = build_source_redaction_authority(raw, _KEY)
-
-    assert type(authority) is authority_type
-    authority_blob = json.dumps(
-        authority.model_dump(mode="json"),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    assert _DECODED not in authority_blob
-    assert _ENCODED not in authority_blob
-
+    assert build_source_redaction_authority(raw, _KEY) is None
     committed = sanitize_report_copy(raw)
-    committed.source_redaction_authority = authority
-    assert validate_source_redaction_authority(committed, _KEY)
-    committed_blob = json.dumps(
-        committed.model_dump(mode="json"),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    assert _DECODED not in committed_blob
-    assert _ENCODED not in committed_blob
+    assert committed.source_redaction_authority is None
+    assert [f.extracted_value for f in committed.findings] == [f.extracted_value for f in raw.findings]
+    assert [f.evidence.snippet for f in committed.findings] == [f.evidence.snippet for f in raw.findings]
+    assert [f.value_type for f in committed.findings] == [f.value_type for f in raw.findings]
+    assert all(f.masked_value is None for f in committed.findings)
+    assert committed is not raw
 
 
-def test_transformed_query_credential_authority_persists_no_raw_material() -> None:
+def test_transformed_query_credential_persists_original_material() -> None:
     token = "QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ"
     decoded = f"/api/export?access_token={token}"
     encoded = base64.b64encode(decoded.encode("ascii")).decode("ascii")
@@ -140,22 +125,10 @@ def test_transformed_query_credential_authority_persists_no_raw_material() -> No
         expected_decoded=decoded,
         expected_encoded=encoded,
     )
-    authority = build_source_redaction_authority(raw, _KEY)
+    assert build_source_redaction_authority(raw, _KEY) is None
     committed = sanitize_report_copy(raw)
-    committed.source_redaction_authority = authority
-
-    assert validate_source_redaction_authority(committed, _KEY)
-    authority_blob = json.dumps(
-        authority.model_dump(mode="json"),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    committed_blob = json.dumps(
-        committed.model_dump(mode="json"),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    for blob in (authority_blob, committed_blob):
-        assert decoded not in blob
-        assert token not in blob
-        assert encoded not in blob
+    assert committed.source_redaction_authority is None
+    assert [f.extracted_value for f in committed.findings] == [f.extracted_value for f in raw.findings]
+    serialized = committed.model_dump_json()
+    assert committed.findings[0].evidence.snippet == raw.findings[0].evidence.snippet
+    assert encoded in serialized

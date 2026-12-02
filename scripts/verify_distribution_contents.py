@@ -60,6 +60,8 @@ _TEXT_SUFFIXES = {
 _NAME_ONLY_FILES = {".gitignore", "license", "metadata", "pkg-info", "record", "wheel"}
 _REVIEWED_BINARY_PATHS = {"tests/heldout/frozen-governance.zip"}
 _REVIEWED_CHECKSUM_PATHS = {"tests/heldout/frozen-governance.sha256"}
+_REVIEWED_PERFORMANCE_MAP = "docs/performance/wp00-c1-c7-contract-01/inputs-cap-513/source.map"
+_REVIEWED_NATIVE_SOURCE = "native/windows_host/launcher.c"
 
 
 class DistributionVerificationError(ValueError):
@@ -149,7 +151,15 @@ def _validate_archive_path(path: str, context: str) -> str:
     return path
 
 
+def is_runtime_cache_path(path: str) -> bool:
+    """Identify private performance-run caches, including portable aliases."""
+    parts = _collision_key(path).split("/")
+    return parts[:2] == ["docs", "performance"] and "cache" in parts[2:]
+
+
 def _validate_sensitive_path(path: str, context: str) -> None:
+    if is_runtime_cache_path(path):
+        raise _fail(f"{context} contains a forbidden runtime cache: {path!r}")
     lowered_parts = tuple(part.casefold() for part in path.split("/"))
     if any(part == ".env" or part.startswith(".env.") for part in lowered_parts):
         raise _fail(f"{context} contains a forbidden environment file: {path!r}")
@@ -160,6 +170,17 @@ def _validate_payload_path(path: str, context: str) -> None:
     lowered = path.casefold()
     name = PurePosixPath(lowered).name
     suffix = PurePosixPath(lowered).suffix
+    # Retained local verification receipts and one synthetic source-map fixture.
+    # These allowances must not admit logs, XML, or maps elsewhere in the tree.
+    if path.startswith("docs/performance/") and (
+        PurePosixPath(path).suffix == ".xml"
+        or PurePosixPath(path).name in {"stdout.log", "stderr.log"}
+    ):
+        return
+    if path == _REVIEWED_PERFORMANCE_MAP:
+        return
+    if path == _REVIEWED_NATIVE_SOURCE:
+        return
     if name in _NAME_ONLY_FILES:
         return
     if suffix == ".zip" and lowered not in _REVIEWED_BINARY_PATHS:
@@ -546,12 +567,42 @@ def _verify_tar_logical_eof(archive: tarfile.TarFile, expected_offset: int) -> N
         raise _fail("sdist contains non-zero data after the logical tar EOF")
 
 
-def _verify_tar_member_layout(member: tarfile.TarInfo, expected_offset: int) -> int:
-    if (
-        member.offset != expected_offset
-        or member.offset_data != member.offset + tarfile.BLOCKSIZE
-        or member.pax_headers
-    ):
+def _verify_tar_member_layout(
+    archive: tarfile.TarFile, member: tarfile.TarInfo, expected_offset: int,
+    reviewed_files: set[str],
+) -> int:
+    if member.offset != expected_offset:
+        raise _fail(f"sdist contains a hidden metadata header or data gap: {member.name!r}")
+    if member.pax_headers:
+        # Pinned Hatchling emits a local PAX path for names over 100 bytes.
+        # Accept only reviewed ASCII regular-file names and compare the complete
+        # extension plus raw member header with their canonical representation.
+        # The parser's merged dict alone would hide duplicates/global headers,
+        # alternate raw names, non-zero padding, or extra extension records.
+        if (
+            member.name not in reviewed_files
+            or not member.name.isascii()
+            or len(member.name) <= 100
+            or member.type != tarfile.REGTYPE
+            or member.linkname
+            or member.pax_headers != {"path": member.name}
+        ):
+            raise _fail(f"sdist contains a hidden metadata header: {member.name!r}")
+        canonical = member.tobuf(format=tarfile.PAX_FORMAT, encoding="utf-8", errors="strict")
+        if member.offset_data != member.offset + len(canonical):
+            raise _fail(f"sdist contains a hidden metadata header or data gap: {member.name!r}")
+        stream = archive.fileobj
+        if stream is None:
+            raise _fail("sdist tar stream is unavailable for header verification")
+        position = stream.tell()
+        try:
+            stream.seek(member.offset)
+            encoded = stream.read(len(canonical))
+        finally:
+            stream.seek(position)
+        if encoded != canonical:
+            raise _fail(f"sdist contains noncanonical PAX path metadata: {member.name!r}")
+    elif member.offset_data != member.offset + tarfile.BLOCKSIZE:
         raise _fail(f"sdist contains a hidden metadata header or data gap: {member.name!r}")
     if member.type not in {tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE}:
         raise _fail(f"sdist member has an unreviewed raw tar type: {member.name!r}")
@@ -580,12 +631,13 @@ def verify_sdist(
                 expected_member_offset = 0
                 root_directory_seen = False
                 prefix = f"{expected_root}/"
+                reviewed_files = {prefix + name for name in policy.files}
                 for member in archive:
                     member_count += 1
                     if member_count > MAX_ARCHIVE_MEMBERS:
                         raise _fail("sdist has too many members")
                     expected_member_offset = _verify_tar_member_layout(
-                        member, expected_member_offset
+                        archive, member, expected_member_offset, reviewed_files
                     )
                     full_name = member.name
                     _validate_archive_path(full_name, "sdist")

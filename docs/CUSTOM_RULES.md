@@ -1,5 +1,8 @@
 # Custom Rules
 
+> Current source: 2026-12-01 (custom rules under the per-asset work deadline and the confidence-threshold note). Examples preserve original extracted values. Historical mask fields remain accepted but have no effect.
+
+
 BundleInspector ships a bounded custom rule loader for project-specific misses.
 JSON, YAML, and YML are accepted as UTF-8/UTF-8-SIG. PyYAML is a direct
 runtime dependency and the normal YAML backend. A dependency-free parser is
@@ -79,7 +82,7 @@ Shipped declarative support currently covers:
 - semantic property matchers can exact-match or regex-match statically resolved object-literal property values, including helper-returned strings, direct static member-path values, and constant-key computed member lookups, with optional exact or regex property-path filters and optional negative guards
 - semantic invocation matchers can exact-match or regex-match resolved plain call/constructor arguments, direct static member-path arguments, constant-key computed member lookups, and string-valued or direct static member-path object-argument properties
 - semantic clauses can also use sibling `or:` / `not:` condition groups and apply negative guards to exclude known demo/test/example matches, including negative AST guards on semantic member-path, callee, identifier-name, and property-path filters, and top-level `logic.all` / `logic.none` now accept full clause objects as well as flat condition shorthands
-- field-level `mask` handling for extracted metadata values
+- original extracted metadata values; legacy field-level `mask` is accepted but ignored
 - optional AST-path attachment via `evidence.include_ast_path`
 
 ```json
@@ -179,7 +182,7 @@ Declarative matcher fields:
 - `matcher.logic.any[].and[].regex_on_arg` / `arg_any_of` / `arg_contains_any_of`: plain argument filters support `index` or `index_any_of`, plus `index_capture_as`
 - `matcher.logic.any[].and[].regex_on_object_arg_property` / `object_arg_property_any_of` / `object_arg_property_contains_any_of`: object-argument property filters support `index` or `index_any_of`, `path`, `path_any_of`, `not_path_any_of`, `path_contains_any_of`, `not_path_contains_any_of`, `path_regex_any_of`, or `not_path_regex_any_of`, plus `path_capture_as` and `index_capture_as`
 - `extract.fields`: maps captures or static values into finding metadata
-- `extract.fields.<name>.mask`: supports patterns such as `keep_prefix_6_suffix_4`
+- `extract.fields.<name>.mask`: legacy compatibility setting (including `keep_prefix_6_suffix_4`); ignored
 - `normalize.<field>`: supports `strip_query` and `lowercase` on extracted fields
 - `evidence.include_ast_path`: stores a stable AST path in finding metadata when the matcher can determine it
 - `evidence.snippet_from`: accepted as `raw` or `normalized` and deep-merged through defaults, but currently reserved and a no-op with no runtime effect; evidence source selection still follows the normal analysis/report enrichment pipeline
@@ -209,7 +212,7 @@ rules:
                   capture_as: token
     extract:
       fields:
-        secret_value: { from_capture: token, mask: "keep_prefix_6_suffix_4" }
+        secret_value: { from_capture: token }
 ```
 
 Helper-returned object semantic example:
@@ -235,7 +238,7 @@ rules:
                   capture_as: token
     extract:
       fields:
-        secret_value: { from_capture: token, mask: "keep_prefix_6_suffix_4" }
+        secret_value: { from_capture: token }
 ```
 
 Object-argument semantic example:
@@ -261,7 +264,7 @@ rules:
                   capture_as: token
     extract:
       fields:
-        secret_value: { from_capture: token, mask: "keep_prefix_6_suffix_4" }
+        secret_value: { from_capture: token }
 ```
 
 Property-value semantic example:
@@ -287,7 +290,7 @@ rules:
                   pattern: "(?i)demo|example|mock"
     extract:
       fields:
-        secret_value: { from_capture: token, mask: "keep_prefix_6_suffix_4" }
+        secret_value: { from_capture: token }
 ```
 
 Negative-guard semantic example:
@@ -318,7 +321,7 @@ rules:
                   pattern: "(?i)^Bearer\\s+(test|demo)-"
     extract:
       fields:
-        secret_value: { from_capture: token, mask: "keep_prefix_6_suffix_4" }
+        secret_value: { from_capture: token }
 ```
 
 ## Validation, resource bounds, and partial results
@@ -346,6 +349,15 @@ with a `custom_rule_analysis_incomplete` issue. A complete report therefore
 means no enabled custom-rule work was lost to a load error, duplicate,
 timeout, match cap, or runtime failure; zero custom findings alone does not
 prove that.
+
+Under the per-asset work deadline of isolated execution and the legacy process
+pool (`parser.analysis_worker_timeout`, `parser.analysis_worker_timeout_per_mib`),
+custom rules run after the built-in detectors. A custom rule that has not
+started, or is interrupted, when the deadline's soft instant passes is named in
+a `rule_analysis_incomplete` issue whose component is the rule id (reason
+`analysis_deadline`, coverage loss); the findings it produced before are kept.
+Custom findings below `rules.min_confidence` are removed and counted in the
+informational `confidence_threshold_filtered` note like built-in findings.
 
 The practical semantic resolver is also bounded: constant propagation stops
 after convergence or 50 passes, and nested string/object resolution stops at
@@ -379,33 +391,19 @@ to work merely because a pack loads. In particular, `matcher.language` and
 
 ## Custom secret findings and source disclosure
 
-Custom-rule detection and privileged raw-source disclosure have different
-trust contracts. A custom finding can remain in the canonical report and its
-sanitized public/privileged projections even when privileged source access is
-unavailable. Source access must never be used as the test for whether the
-custom finding itself exists.
+Custom findings retain their original extracted values and metadata in canonical reports and
+selected public/privileged fields. Legacy `extract.fields.<name>.mask` settings are ignored.
+Finding presence is independent of source availability.
 
-Generation-aware persisted source disclosure requires authenticated
-`SourceRedactionAuthorityV2`. Its raw-free, ordered,
-multiplicity-preserving recipe is derived from verified decoded JavaScript
-provenance and exact normalized artifact bytes; a custom rule cannot mint,
-override, or repair that authority through finding metadata. The authority
-stores neither a raw credential nor SHA-256(raw), and recovery yields only
-request-local replacements plus protected intervals for the exact normalized
-content family. Missing, malformed, ambiguous, unsupported, or unrecoverable
-recipe evidence makes source unavailable before provider or ledger effects.
+New persisted reports do not generate `SourceRedactionAuthorityV2` masking recipes. Legacy
+reports remain readable, and values already overwritten by an older mask require reanalysis
+of the original source. Generationless services follow the same original-value policy.
 
-A generationless direct/custom service has no authenticated recipe plane. It
-denies source before anchor resolution, provider read, reservation, or commit
-when a secret is marked `static_composed=true`, when a present
-`static_composed` value is not an exact boolean, or when an exact/subclass v2
-authority cannot be recovered in that path. Missing/`false` is retained only
-as legacy compatibility for a contiguous raw secret or a verified single
-cooked literal. Do not set `false` for a composed value to force source access.
-For concatenated, templated, repeated, reversed, noncontiguous, or otherwise
-ambiguous custom evidence, fail closed and use the sanitized finding,
-request-contract, flow, provenance-availability, and correlation views
-instead.
+Privileged source access still requires an authorized grant, an available matching artifact,
+exact source/generation binding, and disclosure reservations. Custom metadata cannot create
+or widen that authority. Original source text remains subject to UTF-8 coordinate checks
+and byte budgets. Request, flow, provenance, and correlation DTOs retain their declared
+field selection and limits.
 
 ## FP/FN guidance
 

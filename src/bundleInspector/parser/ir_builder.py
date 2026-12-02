@@ -6,6 +6,7 @@ Transforms AST into analysis-friendly structures.
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from typing import Any, Literal
 
 from bundleInspector.parser.js_string_codec import (
@@ -15,6 +16,7 @@ from bundleInspector.parser.js_string_codec import (
     decode_js_string_literal,
     decode_js_template_element,
 )
+from bundleInspector.parser.tree_sitter_backend import bulk_build_gc
 from bundleInspector.storage.models import (
     DecodedSourceSpan,
     ExportDecl,
@@ -26,6 +28,11 @@ from bundleInspector.storage.models import (
     IntermediateRepresentation,
     StringLiteral,
 )
+
+# Node fields the generic child walk never descends into (positions, raw text, parser metadata).
+_UNVISITED_CHILD_KEYS = frozenset({"loc", "range", "raw", AST_SOURCE_COORDINATE_METADATA_KEY})
+# Handled-key set of a node whose handler visited no children itself.
+_NO_HANDLED_KEYS: frozenset[str] = frozenset()
 
 
 class IRBuilder:
@@ -112,10 +119,12 @@ class IRBuilder:
             self._ir.partial = True
             self._ir.errors.append("Partial parse - some data may be missing")
 
-        # Visit all nodes
-        self._visit(ast)
-        if self._build_call_graph:
-            self._finalize_call_graph()
+        # Visit all nodes. The IR facts form no reference cycles, so automatic collections are
+        # amortized for the duration of the build (see `bulk_build_gc`).
+        with bulk_build_gc():
+            self._visit(ast)
+            if self._build_call_graph:
+                self._finalize_call_graph()
 
         return self._current_ir
 
@@ -169,7 +178,7 @@ class IRBuilder:
             # Dispatch to specific handlers
             # Handlers may return a set of child keys they already visited
             # to prevent the generic loop from double-visiting them.
-            handled_keys: set[str] = set()
+            handled_keys: AbstractSet[str] = _NO_HANDLED_KEYS
             handler = getattr(self, f"_visit_{node_type}", None)
             if handler:
                 result = handler(node)
@@ -178,10 +187,7 @@ class IRBuilder:
 
             # Visit children (skip keys already handled by the specific visitor)
             for key, value in node.items():
-                if (
-                    key in ("loc", "range", "raw", AST_SOURCE_COORDINATE_METADATA_KEY)
-                    or key in handled_keys
-                ):
+                if key in _UNVISITED_CHILD_KEYS or key in handled_keys:
                     continue
 
                 if isinstance(value, dict):
@@ -561,8 +567,9 @@ class IRBuilder:
         # Cap unique identifier names to prevent unbounded memory growth. Reaching this budget
         # drops NEW identifier names from the IR (losing their def-use visibility), so record it
         # as a truncation (DQ-C04) rather than silently ignoring the name.
-        if (name not in self._ir.identifiers
-                and len(self._ir.identifiers) >= self.MAX_UNIQUE_IDENTIFIERS):
+        identifiers = self._ir.identifiers
+        if (name not in identifiers
+                and len(identifiers) >= self.MAX_UNIQUE_IDENTIFIERS):
             self._note_truncation(
                 f"IR truncated: unique-identifier cap ({self.MAX_UNIQUE_IDENTIFIERS}) reached"
             )
@@ -578,10 +585,11 @@ class IRBuilder:
             column=start.get("column", 0),
         )
 
-        if name not in self._ir.identifiers:
-            self._ir.identifiers[name] = []
-        if len(self._ir.identifiers[name]) < self.MAX_OCCURRENCES_PER_IDENTIFIER:
-            self._ir.identifiers[name].append(identifier)
+        if name not in identifiers:
+            identifiers[name] = []
+        occurrences = identifiers[name]
+        if len(occurrences) < self.MAX_OCCURRENCES_PER_IDENTIFIER:
+            occurrences.append(identifier)
 
     def _visit_FunctionDeclaration(self, node: dict) -> set:
         """Handle function declarations. Returns handled keys to prevent double-visit."""
@@ -777,10 +785,14 @@ class IRBuilder:
 
     def _enclosing_func(self, line: int) -> FunctionDef | None:
         best: FunctionDef | None = None
+        best_span = 0
         for fd in self._ir.function_defs:
-            if fd.line <= line <= fd.end_line:
-                if best is None or (fd.end_line - fd.line) < (best.end_line - best.line):
+            start_line = fd.line
+            end_line = fd.end_line
+            if start_line <= line <= end_line:
+                if best is None or (end_line - start_line) < best_span:
                     best = fd
+                    best_span = end_line - start_line
         return best
 
     def _enclosing_func_end(self, line: int) -> int:
@@ -798,13 +810,15 @@ class IRBuilder:
         best_end = -1
         best_span: int | None = None
         for fd in self._ir.function_defs:
-            if fd.start_offset < 0 or fd.end_offset < 0:
+            start_offset = fd.start_offset
+            end_offset = fd.end_offset
+            if start_offset < 0 or end_offset < 0:
                 continue
-            if fd.start_offset <= off < fd.end_offset:
-                span = fd.end_offset - fd.start_offset
+            if start_offset <= off < end_offset:
+                span = end_offset - start_offset
                 if best_span is None or span < best_span:
                     best_span = span
-                    best_end = fd.end_offset
+                    best_end = end_offset
         return best_end
 
     def _member_path(self, node: Any) -> str | None:

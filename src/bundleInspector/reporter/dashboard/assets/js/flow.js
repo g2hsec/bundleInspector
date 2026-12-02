@@ -78,10 +78,67 @@
     return wrap;
   };
 
-  function pill(kind, label, line) {
+  var indexedAssets, assetsByVersion;
+
+  function samePoint(left, right) {
+    return left && right && left.file_url === right.file_url
+      && left.line === right.line && left.column === right.column;
+  }
+
+  function matchesRecordedSink(sink, evidence, normalized) {
+    if (sink.file_hash !== evidence.file_hash) { return false; }
+    if (samePoint(sink, evidence)) { return true; }
+    // The exported JSON may display the original source first. Its saved
+    // analyzed position and its mapped position must both match this sink.
+    return samePoint(sink, normalized) && samePoint(sink.original, evidence)
+      && evidence.file_url === (evidence.original_file_url || sink.file_url)
+      && evidence.line === evidence.original_line && evidence.column === evidence.original_column;
+  }
+
+  function recordedPosition(anchor, assets) {
+    if (!anchor || anchor.coordinate_space !== "analyzed"
+        || typeof anchor.file_url !== "string" || !anchor.file_url
+        || typeof anchor.file_hash !== "string" || !anchor.file_hash) { return null; }
+    if (indexedAssets !== assets) {
+      indexedAssets = assets;
+      assetsByVersion = new Map();
+      assets.forEach(function (asset) {
+        var key = JSON.stringify([asset.url, asset.content_hash]);
+        assetsByVersion.set(key, assetsByVersion.has(key) ? null : asset);
+      });
+    }
+    var asset = assetsByVersion.get(JSON.stringify([anchor.file_url, anchor.file_hash]));
+    function validPoint(point) {
+      return point && typeof point.file_url === "string" && point.file_url
+        && Number.isSafeInteger(point.line) && point.line >= 1
+        && Number.isSafeInteger(point.column) && point.column >= 0
+        && point.column < Number.MAX_SAFE_INTEGER;
+    }
+    var point = anchor.original == null ? anchor : anchor.original;
+    if (!asset || !validPoint(anchor) || !validPoint(point)) { return null; }
+    return { asset: asset, text: point.file_url + ":" + point.line + ":" + (point.column + 1) };
+  }
+
+  // Undefined selects the legacy line-only display. Invalid explicit records have no fallback.
+  FL.recordedLocations = function (finding) {
+    var md = finding && finding.metadata || {};
+    if (!Object.prototype.hasOwnProperty.call(md, "flow_locations")) { return undefined; }
+    var anchors = md.flow_locations, evidence = finding.evidence || {};
+    if (finding.value_type !== "taint_flow" || md.proof_scope !== "static_dataflow"
+        || !anchors || !anchors.source || !anchors.sink || !BI.report || !Array.isArray(BI.report.assets)
+        || anchors.source.line !== md.source_line || anchors.sink.line !== md.sink_line
+        || !matchesRecordedSink(anchors.sink, evidence, md.normalized_evidence)) {
+      return null;
+    }
+    var source = recordedPosition(anchors.source, BI.report.assets);
+    var sink = recordedPosition(anchors.sink, BI.report.assets);
+    return source && sink ? { source: source, sink: sink } : null;
+  };
+
+  function pill(kind, label, line, position) {
     var item = el("span", "bi-flow-pill bi-flow-" + kind);
     item.appendChild(el("span", "bi-flow-kind", kind));
-    item.appendChild(el("span", null, label + (line ? " @L" + line : "")));
+    item.appendChild(el("span", null, label + (position ? " " + position.text : line ? " @L" + line : "")));
     return item;
   }
 
@@ -93,6 +150,14 @@
     var wrap = el("div", "bi-flows");
     chains.forEach(function (chain) {
       var confirmed = chain.kind === "confirmed";
+      var saved;
+      if (confirmed && typeof chain.finding_index === "number" && BI.report) {
+        var finding = BI.report.findings[chain.finding_index], evidence = finding && finding.evidence;
+        if (!evidence || finding.value_type !== "taint_flow" || evidence.file_url !== chain.file
+            || evidence.file_hash !== chain.file_hash) { return; }
+        saved = FL.recordedLocations(finding);
+        if (saved === null) { return; }
+      }
       var card = el("div", "bi-flow-card " + (confirmed ? "confirmed" : "candidate"));
       if (onSelect) {
         card.tabIndex = 0;
@@ -108,7 +173,7 @@
       }
       var head = el("div", "bi-flow-head");
       head.appendChild(el("span", "bi-badge " + (confirmed ? "bi-b-confirmed" : "bi-b-fp"),
-        confirmed ? msg("flow.confirmed", "CONFIRMED") : msg("flow.candidate", "CANDIDATE")));
+        confirmed ? msg("flow.confirmed", "STATIC FLOW") : msg("flow.candidate", "CANDIDATE")));
       head.appendChild(BI.ui.sevLabel(chain.severity || "info"));
       var file = el("span", "bi-mono bi-truncate", chain.file || "");
       file.title = chain.file || "";
@@ -116,17 +181,18 @@
       card.appendChild(head);
       var lane = el("div", "bi-flow");
       var source = confirmed ? srcLabel(chain.source_kind) : (chain.source_cat || "upload surface");
-      lane.appendChild(pill("source", source, confirmed ? chain.source_line : chain.upload_line));
+      lane.appendChild(pill("source", source, confirmed ? chain.source_line : chain.upload_line, saved && saved.source));
       if (chain.sink_source) {
         lane.appendChild(el("span", "bi-flow-arrow", "->"));
         lane.appendChild(pill("value", chain.sink_source, null));
       }
       lane.appendChild(el("span", "bi-flow-arrow", "->"));
       lane.appendChild(pill("sink", (chain.sink || "sink")
-        + (chain.sink_attr ? " (attr '" + chain.sink_attr + "')" : ""), chain.sink_line));
+        + (chain.sink_attr ? " (attr '" + chain.sink_attr + "')" : ""), chain.sink_line, saved && saved.sink));
       card.appendChild(lane);
       wrap.appendChild(card);
     });
-    return wrap;
+    return wrap.childElementCount ? wrap
+      : el("div", "bi-empty", msg("flow.locations_unavailable", "Recorded flow locations are unavailable."));
   };
 })(window.BI = window.BI || {});

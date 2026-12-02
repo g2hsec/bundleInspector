@@ -34,7 +34,7 @@ def test_chunk_analyzer_uses_ascii_arrow_not_mojibake():
     src = open(chunk_analyzer.__file__, encoding="utf-8").read()
     assert "??" not in src                      # the corrupted-arrow marker is gone
     assert "{chunk_name} -> {import_path}" in src
-    assert "Route inferred from chunk: {value} -> {route}" in src
+    assert "Chunk Module: {value}" in src
 
 
 def test_dynamic_import_scan_keeps_magic_comment_but_masks_ordinary_block_comment():
@@ -183,7 +183,7 @@ def test_actionable_chunk_and_route_evidence_is_preserved():
         and finding.metadata == {
             "chunk_name": "",
             "import_path": "./pages/Admin.tsx",
-            "inferred_route": "/admin",
+            "evidence_basis": "text", "execution": "unverified",
         }
         for finding in findings
     )
@@ -193,7 +193,7 @@ def test_actionable_chunk_and_route_evidence_is_preserved():
         and finding.metadata == {
             "chunk_name": "settings",
             "import_path": "./pages/Settings.tsx",
-            "inferred_route": "/settings",
+            "evidence_basis": "text", "execution": "unverified",
         }
         for finding in findings
     )

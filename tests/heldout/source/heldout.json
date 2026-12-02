@@ -1,5 +1,5 @@
 {
-  "baseline_sha256": "2b55c73f974fc5f6930738d342ec17d6292c035de9aa9d47e38285ef79a717cf",
+  "baseline_sha256": "1991dac1db37cb4673853543ef6fc1b400b22328064f36ae0e555e3747c28ca8",
   "cases": [
     {
       "asset_sha256": "7cddd229392472f4999703a28accfdf1c7b1eb334f37400aa6776174528ae270",
@@ -20,19 +20,19 @@
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "00f59aa66ebd9578acd553c4c57e230d4016ff019cf813b5ca9993ac775ab303",
+      "asset_sha256": "1a40f156f14635e2819c1f56974e5cf10ef93e5a3ac57f83138dc6175c66c0a6",
       "case_id": "governance-contract-batch-a",
       "group_id": "frozen-contract-batch-a",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "0657f7b59e0507ee1f02d32355b393152264c7345d47692dc0e3e7e3c3b212f1",
+      "asset_sha256": "ff2efc9ba2c901f69a1f07e941bc14d090cb022e6627496b363ec747266e4e8c",
       "case_id": "governance-contract-batch-b",
       "group_id": "frozen-contract-batch-b",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "a0ca81485dd20fef5d74d16bc8147c7eea6f946ecd4a5c1298aec84e9212e40a",
+      "asset_sha256": "796e3126da472f332045320f0f94cb9079b7015d6c6e354f087dcc50ede54543",
       "case_id": "governance-contract-batch-c",
       "group_id": "frozen-contract-batch-c",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
@@ -50,7 +50,7 @@
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
     },
     {
-      "asset_sha256": "02fa8416c31fdc6a4769b71750e2a18de08f7dc70aab5cb08afa9ee741cd1ec1",
+      "asset_sha256": "e4261de0c89f878a8aeb7a1a3c068c97faaa01366349b0acfa20c4a93bc5574e",
       "case_id": "governance-endpoint-batch",
       "group_id": "frozen-endpoint-batch",
       "vendor_family_id": "bundleinspector-frozen-governance-v1"
@@ -84,7 +84,7 @@
   "held_out_case_count": 13,
   "public_case_count": 53,
   "public_partition_sha256": "945e7a70038f967dda851cb46d69a86daf53a7cd56fd31dc8eafa27ac27b8836",
-  "public_snapshot_sha256": "5aff132e8c17dc6889978468fe88b2157162021645da0247079804008dd3a9ac",
+  "public_snapshot_sha256": "44684f73809054ff7cffbb66de08d4cad6ce1a99879b41f468b278c595e65ba2",
   "schema_version": 2,
   "source_clone_policy_version": 1,
   "split": "held-out",

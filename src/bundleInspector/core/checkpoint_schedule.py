@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
 import re
+import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -14,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeVar, cast
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 if TYPE_CHECKING:
+    from bundleInspector.config import PerformanceConfig
     from bundleInspector.core.asset_analysis_coverage import AssetAnalysisCoverageResultV2
     from bundleInspector.core.resume_checkpoint import ResumeVerificationResult
 
@@ -22,13 +25,51 @@ if TYPE_CHECKING:
 class DurableCheckpointSchedule:
     """Request full-state snapshots at geometric progress boundaries.
 
-    Observation never advances the durable frontier. The caller must await its writer and call
-    :meth:`acknowledge` only after that write succeeds.
+    Observation never advances the frontier. The caller must await its writer and call
+    :meth:`acknowledge` only after the writer has handled the publication: the snapshot is
+    stored, or it could not be stored and the writer disclosed that as a resumability loss
+    (``checkpoint_persistence_failed``, core.orchestrator / cli, R4-01). The next boundary then
+    publishes the state of that time.
     """
 
     observed_count: int = 0
     durable_count: int = 0
     _publication_due: bool = False
+    max_interval_s: float | None = None
+    _last_acknowledged_at: float | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.max_interval_s is not None:
+            if (
+                type(self.max_interval_s) not in (int, float)
+                or not math.isfinite(self.max_interval_s)
+                or self.max_interval_s <= 0
+            ):
+                raise ValueError("checkpoint interval must be finite and positive")
+            self._last_acknowledged_at = time.monotonic()
+
+    @classmethod
+    def for_performance(
+        cls,
+        config: PerformanceConfig,
+        *,
+        observed_count: int = 0,
+        durable_count: int = 0,
+    ) -> DurableCheckpointSchedule:
+        return cls(
+            observed_count=observed_count,
+            durable_count=durable_count,
+            max_interval_s=(
+                config.checkpoint_interval_s if config.execution == "isolated" else None
+            ),
+        )
+
+    def _interval_elapsed(self) -> bool:
+        return (
+            self.max_interval_s is not None
+            and self._last_acknowledged_at is not None
+            and time.monotonic() - self._last_acknowledged_at >= self.max_interval_s
+        )
 
     def observe(self) -> bool:
         """Record one completed work attempt and return whether a snapshot is due."""
@@ -37,12 +78,14 @@ class DurableCheckpointSchedule:
         self.observed_count += 1
         self._publication_due = (
             self.observed_count & (self.observed_count - 1)
-        ) == 0
+        ) == 0 or self._interval_elapsed()
         return self._publication_due
 
     @property
     def publication_due(self) -> bool:
-        """Whether the current geometric boundary requires publication."""
+        """Whether completed work has reached a geometric or elapsed boundary."""
+        if self.has_unpublished_progress and self._interval_elapsed():
+            self._publication_due = True
         return self._publication_due
 
     @property
@@ -51,11 +94,13 @@ class DurableCheckpointSchedule:
         return self.observed_count != self.durable_count
 
     def acknowledge(self) -> None:
-        """Publish the current observed frontier after a successful durable write."""
+        """Publish the current observed frontier after its writer handled the publication."""
         if not self.has_unpublished_progress:
             raise RuntimeError("checkpoint acknowledgement has no unpublished progress")
         self.durable_count = self.observed_count
         self._publication_due = False
+        if self.max_interval_s is not None:
+            self._last_acknowledged_at = time.monotonic()
 
 
 ADAPTIVE_RESUME_CANARY_SCHEMA_REVISION: Final[

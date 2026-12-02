@@ -114,7 +114,7 @@ def test_analysis_v7_uses_persisted_parser_backend_not_language_hint() -> None:
         attribute.name: attribute.value for attribute in parser_record.attributes
     }
 
-    assert manifest.schema_version == "mcp-ai-analysis-7"
+    assert manifest.schema_version == "mcp-ai-analysis-9"
     assert manifest.parser_identities == ("esprima",)
     assert parser_attributes["backend"] == "esprima"
     assert parser_attributes["language"] == "typescript"

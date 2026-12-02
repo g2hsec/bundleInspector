@@ -194,12 +194,12 @@ jobs:
                                   if hasattr(item, "text")
                               ))
                               assert listed.structuredContent == listed_payload
-                              assert listed_payload["schema_version"] == 3
+                              assert listed_payload["schema_version"] == 6
                               revision = listed_payload["revision"]
                               assert isinstance(revision, str) and len(revision) == 64
                               assert set(revision) <= set("0123456789abcdef")
                               public_job_id = listed_payload["jobs"][0]["job_id"]
-                              assert listed_payload["jobs"][0]["schema_version"] == 3
+                              assert listed_payload["jobs"][0]["schema_version"] == 6
                               assert public_job_id != "wheel-job-1"
                               status = await client.call_tool(
                                   "get_job_status",
@@ -212,7 +212,7 @@ jobs:
                                   if hasattr(item, "text")
                               ))
                               assert status.structuredContent == status_payload
-                              assert status_payload["schema_version"] == 3
+                              assert status_payload["schema_version"] == 6
                               report = await client.call_tool(
                                   "get_report_page",
                                   {"job_id": public_job_id, "limit": 1},
@@ -224,7 +224,7 @@ jobs:
                                   if hasattr(item, "text")
                               ))
                               assert report.structuredContent == report_payload
-                              assert report_payload["schema_version"] == 3
+                              assert report_payload["schema_version"] == 6
                               report_revision = report_payload["revision"]
                               assert isinstance(report_revision, str)
                               assert len(report_revision) == 64
@@ -243,7 +243,7 @@ jobs:
                               assert content.mimeType == "application/json"
                               payload = json.loads(content.text)
                               assert payload == status_payload
-                              assert payload["schema_version"] == 3
+                              assert payload["schema_version"] == 6
                               assert payload["job_id"] == public_job_id
                               encoded = json.dumps(
                                   [listed_payload, payload, report_payload],
@@ -570,12 +570,12 @@ jobs:
                               )
                           )
                           assert listed.structuredContent == listed_payload
-                          assert listed_payload["schema_version"] == 3
+                          assert listed_payload["schema_version"] == 6
                           revision = listed_payload["revision"]
                           assert isinstance(revision, str) and len(revision) == 64
                           assert set(revision) <= set("0123456789abcdef")
                           public_job_id = listed_payload["jobs"][0]["job_id"]
-                          assert listed_payload["jobs"][0]["schema_version"] == 3
+                          assert listed_payload["jobs"][0]["schema_version"] == 6
                           assert public_job_id != "wheel-job-1"
                           status = await client.call_tool(
                               "get_job_status",
@@ -590,7 +590,7 @@ jobs:
                               )
                           )
                           assert status.structuredContent == status_payload
-                          assert status_payload["schema_version"] == 3
+                          assert status_payload["schema_version"] == 6
                           report = await client.call_tool(
                               "get_report_page",
                               {"job_id": public_job_id, "limit": 1},
@@ -604,7 +604,7 @@ jobs:
                               )
                           )
                           assert report.structuredContent == report_payload
-                          assert report_payload["schema_version"] == 3
+                          assert report_payload["schema_version"] == 6
                           report_revision = report_payload["revision"]
                           assert isinstance(report_revision, str)
                           assert len(report_revision) == 64
@@ -623,7 +623,7 @@ jobs:
                           assert content.mimeType == "application/json"
                           payload = json.loads(content.text)
                           assert payload == status_payload
-                          assert payload["schema_version"] == 3
+                          assert payload["schema_version"] == 6
                           assert payload["job_id"] == public_job_id
                           encoded = json.dumps(
                               [listed_payload, payload, report_payload],

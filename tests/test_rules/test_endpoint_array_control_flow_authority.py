@@ -17,6 +17,7 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors import endpoints as endpoints_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -45,6 +46,7 @@ class _Case:
     expected_confidence: str
     scenarios: tuple[_Scenario, ...]
     cap_limit: int | None = None
+    ambient_source: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +73,19 @@ _FLAG_SAFE_DECODED = (
     _Scenario("flag-true", (_DECODED,)),
 )
 
+_EXACT_SAFE_CASES = frozenset({
+    "d6-loop-while-guaranteed-one", "d6-loop-for-guaranteed-one",
+    "d6-control-scalar-array-correlation-safe", "d6-get-for-of-index-one-kill",
+    "d6-bigint-pattern-exact-key-overwritten",
+    "d6-bigint-boundary-infinity-collision-preserved",
+})
+_MUTABLE_DECODER_CASES = frozenset({
+    "d6-get-array-pattern-throw-path-kills-intrinsic",
+    "d6-get-array-pattern-normal-path-kills-intrinsic",
+    "d6-get-for-of-throw-path-kills-intrinsic",
+    "d6-get-for-of-normal-path-kills-intrinsic",
+})
+
 
 def _case(
     case_id: str,
@@ -81,7 +96,20 @@ def _case(
     *,
     cap_limit: int | None = None,
 ) -> _Case:
-    confidence = "high" if expected_value == _DECODED else "low"
+    # Use lexical scenario inputs and an explicit fallback string. The original
+    # host properties could be getters that replace fetch or invoke callbacks;
+    # the Node oracle's plain data slots did not establish that in source.
+    ambient_source = source
+    source = (
+        'import{flag,maybe}from"fixture-controls";const send=fetch;'
+        + source.replace("globalThis.flag", "flag")
+        .replace("globalThis.safe", '"/api/safe"')
+        .replace("globalThis.maybe", "maybe")
+        .replace("fetch(", "send(").replace("fetch.apply", "send.apply")
+    )
+    if case_id in _EXACT_SAFE_CASES:
+        expected_value = _SAFE
+    confidence = "low" if expected_value == _DYNAMIC else "high"
     return _Case(
         case_id,
         family,
@@ -90,6 +118,7 @@ def _case(
         confidence,
         scenarios,
         cap_limit,
+        ambient_source,
     )
 
 
@@ -480,61 +509,21 @@ def _public_candidate(
     )
 
 
-_DIRECT_PUBLIC_CANDIDATE = _public_candidate(
-    column=20,
-    expression_range=(15, 47),
-    result_expression_range=(15, 47),
-    source_start=20,
-    source_end=46,
-)
-_GETTER_PUBLIC_CANDIDATES = {
-    "d6-get-array-pattern-throw-path-kills-intrinsic": _public_candidate(
-        column=217,
-        expression_range=(39, 55),
-        result_expression_range=(210, 244),
-        source_start=217,
-        source_end=243,
-    ),
-    "d6-get-array-pattern-normal-path-kills-intrinsic": _public_candidate(
-        column=216,
-        expression_range=(39, 55),
-        result_expression_range=(209, 243),
-        source_start=216,
-        source_end=242,
-    ),
-    "d6-get-for-of-throw-path-kills-intrinsic": _public_candidate(
-        column=230,
-        expression_range=(39, 55),
-        result_expression_range=(223, 257),
-        source_start=230,
-        source_end=256,
-    ),
-    "d6-get-for-of-normal-path-kills-intrinsic": _public_candidate(
-        column=229,
-        expression_range=(39, 55),
-        result_expression_range=(222, 256),
-        source_start=229,
-        source_end=255,
-    ),
-    "d6-get-for-of-index-one-kill": _public_candidate(
-        column=18,
-        expression_range=(13, 45),
-        result_expression_range=(13, 45),
-        source_start=18,
-        source_end=44,
-    ),
-    "d6-get-for-of-index-one-promote": _public_candidate(
-        column=18,
-        expression_range=(13, 45),
-        result_expression_range=(13, 45),
-        source_start=18,
-        source_end=44,
-    ),
-}
-
-
 def _expected_public_candidates(case: _Case) -> tuple[_PublicCandidate, ...]:
-    return (_GETTER_PUBLIC_CANDIDATES.get(case.case_id, _DIRECT_PUBLIC_CANDIDATE),)
+    if case.case_id in _MUTABLE_DECODER_CASES:
+        # An executed getter can replace the captured decoder on one path.
+        # No unconditional native decoding fact survives that join.
+        return ()
+    call_start = case.source.index(f'atob("{_ENCODED}")')
+    call_end = call_start + len(f'atob("{_ENCODED}")')
+    literal_start = call_start + len("atob(")
+    return (_public_candidate(
+        column=literal_start,
+        expression_range=(call_start, call_end),
+        result_expression_range=(call_start, call_end),
+        source_start=literal_start,
+        source_end=call_end - 1,
+    ),)
 
 
 def _budget_event(limit: int) -> dict[str, object]:
@@ -545,11 +534,32 @@ def _budget_event(limit: int) -> dict[str, object]:
         "reason": "provenance_budget_exhausted",
         "partial_results": True,
         "limit": limit,
+        "coverage_preserved": True,
     }
 
 
 def _expected_events(case: _Case) -> tuple[dict[str, object], ...]:
-    return (_budget_event(case.cap_limit),) if case.cap_limit is not None else ()
+    events: list[dict[str, object]] = []
+    if case.case_id in _MUTABLE_DECODER_CASES:
+        events.append({
+            "component": "public_config_detector",
+            "rule_id": "public-config-detector",
+            "phase": "static_atob_authority",
+            "reason": "static_atob_effect_authority_unresolved",
+            "partial_results": True,
+            "limit": 256,
+        })
+    if case.cap_limit is not None:
+        events.append(_budget_event(case.cap_limit))
+        if case.family == "bigint-key":
+            events.append({
+                **_budget_event(0), "reason": "member_update_semantics_unresolved",
+            })
+    if case.expected_value == _DYNAMIC:
+        # A bounded array/decoder join no longer proves a primitive value.
+        # Its later request conversion must retain the separate uncertainty.
+        events.append({**_budget_event(0), "reason": "implicit_coercion_unresolved"})
+    return tuple(events)
 
 
 def _snapshot(
@@ -584,7 +594,7 @@ def _snapshot(
         for candidate in public_static_analysis(ir, context).atob_candidates
     )
     endpoint_rows: list[tuple[str, str, int, int, tuple[tuple[int, int], ...]]] = []
-    for finding in EndpointDetector().match(ir, context):
+    for finding in authenticated(EndpointDetector().match(ir, context), context.source_content):
         if finding.value_type != "api_endpoint":
             continue
         raw_call_sites = finding.metadata.get("call_sites")
@@ -617,7 +627,7 @@ def _snapshot(
 def _expected_endpoint_rows(
     case: _Case,
 ) -> tuple[tuple[str, str, int, int, tuple[tuple[int, int], ...]], ...]:
-    sink_column = case.source.rindex("fetch")
+    sink_column = case.source.rindex("send")
     return (
         (
             case.expected_value,
@@ -633,6 +643,7 @@ _NODE_DRIVER = r"""
 const vm = require("node:vm");
 const source = process.argv[1];
 const scenarios = JSON.parse(process.argv[2]);
+(async () => {
 const traces = [];
 for (const scenario of scenarios) {
   const hits = [];
@@ -650,10 +661,21 @@ for (const scenario of scenarios) {
   if (scenario === "flag-one") sandbox.flag = 1;
   if (scenario === "maybe-return") sandbox.maybe = () => 0;
   if (scenario === "maybe-throw") sandbox.maybe = () => { throw new Error("controlled"); };
-  vm.runInNewContext(source, sandbox, { filename: "fixture.js", timeout: 2000 });
+  const context = vm.createContext(sandbox);
+  const dependency = new vm.SyntheticModule(['flag', 'maybe'], function () {
+    this.setExport('flag', sandbox.flag);
+    this.setExport('maybe', sandbox.maybe);
+  }, {context});
+  const module = new vm.SourceTextModule(source, {context, identifier: 'fixture.js'});
+  await module.link(specifier => {
+    if (specifier !== 'fixture-controls') throw new Error(specifier);
+    return dependency;
+  });
+  await module.evaluate({timeout: 2000});
   traces.push(hits);
 }
 process.stdout.write(JSON.stringify(traces));
+})().catch(error => { console.error(error); process.exitCode = 1; });
 """
 
 
@@ -661,7 +683,10 @@ def _node_traces(case: _Case) -> tuple[tuple[str, ...], ...]:
     modes = json.dumps([scenario.mode for scenario in case.scenarios])
     try:
         completed = __import__("subprocess").run(
-            ["node", "-e", _NODE_DRIVER, case.source, modes],
+            [
+                "node", "--experimental-vm-modules", "--no-warnings", "-e",
+                _NODE_DRIVER, case.source, modes,
+            ],
             check=False,
             capture_output=True,
             text=True,
@@ -698,6 +723,14 @@ def test_array_control_flow_fresh_node_oracle(case: _Case) -> None:
     assert _node_traces(case) == expected
 
 
+def test_original_ambient_condition_does_not_acquire_native_fetch_after_get() -> None:
+    case = _CONTROL_FLOW_CASES[0]
+    public_candidates, endpoints, events = _snapshot(case.ambient_source)
+    assert len(public_candidates) == 1
+    assert endpoints == ()
+    assert "ambient_property_read_unresolved" in {event["reason"] for event in events}
+
+
 def test_array_control_flow_identity_contract() -> None:
     assert len(_CASES) == 34
     assert Counter(case.family for case in _CASES) == {
@@ -710,7 +743,10 @@ def test_array_control_flow_identity_contract() -> None:
         "bigint-key": 6,
     }
     assert len({case.case_id for case in _CASES}) == len(_CASES)
-    source_hashes = [hashlib.sha256(case.source.encode()).hexdigest() for case in _CASES]
+    # Preserve the identity of the original ambient-input fixtures as well.
+    source_hashes = [
+        hashlib.sha256(case.ambient_source.encode()).hexdigest() for case in _CASES
+    ]
     assert len(set(source_hashes)) == len(_CASES)
     identity_payload = [
         [case.case_id, source_hash] for case, source_hash in zip(_CASES, source_hashes, strict=True)
@@ -740,8 +776,9 @@ def test_array_control_flow_identity_contract() -> None:
         _BIGINT_DIGIT_LIMIT: 2,
     }
     assert Counter(case.expected_value for case in _CASES) == {
-        _DYNAMIC: 26,
+        _DYNAMIC: 20,
         _DECODED: 8,
+        _SAFE: 6,
     }
     assert sum(len(case.scenarios) for case in _CASES) == 54
     assert len(_BOUNDARY_BIGINT) == _BIGINT_DIGIT_LIMIT
@@ -992,9 +1029,14 @@ def test_cap_events_are_singleton_bounded_and_private() -> None:
     for case in cap_cases:
         assert case.cap_limit is not None
         _public, _endpoints, events = _snapshot(case.source)
-        assert events == (_budget_event(case.cap_limit),)
+        assert events == _expected_events(case)
+        assert sum(event["reason"] == "provenance_budget_exhausted" for event in events) == 1
+        assert len({event["reason"] for event in events}) == len(events)
         serialized = json.dumps(events, allow_nan=False, sort_keys=True)
-        assert len(serialized) < 256
+        assert all(len(json.dumps(event, allow_nan=False, sort_keys=True)) < 256 for event in events)
+        # One budget event plus ordered-Get and conversion uncertainty.
+        assert len(events) <= 3
+        assert len(serialized) < 768
         assert case.case_id not in serialized
         assert case.source not in serialized
         assert _ENCODED not in serialized

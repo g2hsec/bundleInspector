@@ -28,6 +28,8 @@ crawler:
   use_headless: true
   explore_routes: true
   max_route_exploration: 15
+  route_param_placeholder: null    # e.g. "1" to also visit /reports/:id as /reports/1
+  probe_chunk_directories: true    # blind chunk-directory listing probes in the manifest phase
   interactive_clicking: false
   block_state_changing_requests: true
   max_retries: 2
@@ -44,8 +46,10 @@ parser:
   build_call_graph: true
   beautify: true
   resolve_sourcemaps: true
+  probe_sourcemaps: true           # request <script>.map when no map is declared (first-party only)
   beautify_max_bytes: 1000000
-  analysis_worker_timeout: 30.0
+  analysis_worker_timeout: 30.0          # base per-asset deadline (s); see CONFIG_REFERENCE "Per-asset work deadline"
+  analysis_worker_timeout_per_mib: 90.0  # seconds added per MiB of input (0 = flat; effective <= min(600, 4 x base))
 
 rules:
   enabled_categories:
@@ -57,7 +61,7 @@ rules:
     - sink
     - upload
   min_confidence: "low"            # low | medium | high
-  mask_secrets: true
+  mask_secrets: false  # Legacy option; original values are always retained.
   secret_visible_chars: 4
   entropy_threshold: 4.0
   extract_headers: true

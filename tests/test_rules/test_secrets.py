@@ -59,16 +59,24 @@ class TestSecretDetector:
         return engine.analyze(ir, context)
 
     def test_detect_aws_key(self, detector, context):
-        """Test detection of AWS access key."""
+        """Test detection of AWS access key.
+
+        FAKE_AWS_ACCESS_KEY is AWS's published documentation example, which is demoted to LOW and
+        tagged (SEC-01); a real-shaped synthetic key keeps CRITICAL severity.
+        """
+        real_shaped_key = "AKIA" "4HXQ7TZPLM2N8RWK"
         source = """
         const AWS_KEY = "__AWS_ACCESS_KEY__";
-        """.replace("__AWS_ACCESS_KEY__", FAKE_AWS_ACCESS_KEY)
+        const DOC_KEY = "__AWS_DOC_KEY__";
+        """.replace("__AWS_ACCESS_KEY__", real_shaped_key).replace(
+            "__AWS_DOC_KEY__", FAKE_AWS_ACCESS_KEY
+        )
         findings = self._analyze(source, detector, context)
 
-        assert len(findings) >= 1
-        aws_finding = next((f for f in findings if "aws" in f.value_type.lower()), None)
-        assert aws_finding is not None
-        assert aws_finding.severity == Severity.CRITICAL
+        aws_findings = {f.extracted_value: f for f in findings if "aws" in f.value_type.lower()}
+        assert aws_findings[real_shaped_key].severity == Severity.CRITICAL
+        assert aws_findings[FAKE_AWS_ACCESS_KEY].severity == Severity.LOW
+        assert "documentation_example" in aws_findings[FAKE_AWS_ACCESS_KEY].tags
 
     def test_detect_jwt(self, detector, context):
         """Test detection of JWT token."""
@@ -193,7 +201,7 @@ class TestSecretDetector:
         # High entropy string should be flagged
         assert len(findings) >= 1
 
-    def test_nearby_standalone_context_token_retains_entropy_confidence(
+    def test_unrelated_argument_does_not_promote_entropy_confidence(
         self, detector, context
     ):
         secret = "aX9bY2cZmN4pQ7rT8sV1wU3xT5yS"
@@ -204,8 +212,9 @@ class TestSecretDetector:
             for result in findings
             if result.value_type == "potential_secret" and result.extracted_value == secret
         )
-        assert finding.confidence == Confidence.HIGH
-        assert "entropy-no-context" not in finding.tags
+        assert finding.confidence == Confidence.LOW
+        assert "entropy-no-context" in finding.tags
+        assert finding.metadata["downgrade_reason"] == "no_secret_context"
 
     def test_entropy_context_does_not_rescan_the_full_source_line(
         self, detector, context, monkeypatch
@@ -479,23 +488,34 @@ class TestSecretDetector:
 
     def test_dqc01_provider_secret_kept_under_nonsecret_var_and_example(self, context):
         """DQ-C01 regression: the exact audit repro -- a KNOWN-provider secret assigned to a
-        NON_SECRET_VAR_NAME (id/path/defaultToken) or on an `// example:` line -- must be KEPT
-        (demoted to LOW + context-suppressed), never hard-dropped. A generic-entropy candidate in the
-        same context is still dropped."""
+        NON_SECRET_VAR_NAME (id/path/defaultToken) or on an `// example:` line -- must be KEPT,
+        never hard-dropped. A generic-entropy candidate in the same context is still dropped.
+
+        SEC-02: a self-identifying provider format is not re-typed by a data-type slot name
+        (id/path/default), so those stay at full confidence; documentation context (the
+        `// example:` line) still demotes to LOW + context-suppressed."""
         pat = FAKE_GITHUB_PAT
         for src in (
             'const id = "AKIAABCDEFGHIJKLMNOP";',
             f'const defaultToken = "{pat}";',
             f'const path = "{pat}";',
-            f'const t = "{pat}"; // example: production fallback',
         ):
             secrets = [
                 f for f in self._engine_analyze(src, context) if f.category.value == "secret"
             ]
             assert secrets, f"provider secret hard-dropped (DQ-C01 regression): {src}"
             assert all(
-                f.confidence == Confidence.LOW and "context-suppressed" in f.tags for f in secrets
+                f.confidence == Confidence.HIGH and "context-suppressed" not in f.tags
+                for f in secrets
             )
+        example_line = f'const t = "{pat}"; // example: production fallback'
+        secrets = [
+            f for f in self._engine_analyze(example_line, context) if f.category.value == "secret"
+        ]
+        assert secrets, f"provider secret hard-dropped (DQ-C01 regression): {example_line}"
+        assert all(
+            f.confidence == Confidence.LOW and "context-suppressed" in f.tags for f in secrets
+        )
         # negative: a generic-entropy candidate in a comment is still dropped (unchanged behavior)
         generic = '// x = "ABCDEFGHIJKLMNOPQRSTUVWX123456"'
         assert not any(f.category.value == "secret" for f in self._engine_analyze(generic, context))

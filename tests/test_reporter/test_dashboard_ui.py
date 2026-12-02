@@ -19,6 +19,7 @@ from playwright.sync_api import Browser, Page, expect, sync_playwright
 from bundleInspector.core.report_finalizer import finalize_report
 from bundleInspector.core.runtime_observation import mark_runtime_observation
 from bundleInspector.reporter.dashboard_reporter import DashboardReporter
+from bundleInspector.reporter.json_reporter import JSONReporter
 from bundleInspector.storage.models import (
     AnalysisCompleteness,
     Category,
@@ -272,6 +273,50 @@ def _observe_page(page: Page) -> tuple[list[str], list[str]]:
     return errors, requests
 
 
+@pytest.mark.parametrize(("exported_json", "stale"), [
+    (False, None), (False, "source_hash"), (True, None), (True, "normalized_column"),
+])
+def test_archived_flow_uses_each_endpoints_own_file(
+    browser: Browser, tmp_path: Path, exported_json: bool, stale: str | None,
+) -> None:
+    from tests.test_reporter.test_semantic_report_contract import _recorded_flow_report
+
+    original = _recorded_flow_report()
+    payload = JSONReporter().generate(original) if exported_json else original.model_dump_json()
+    report = Report.model_validate_json(payload)
+    flow = report.findings[0]
+    # The ordinary sink shares the primary location and occurs first in the report.
+    other = flow.model_copy(update={"id": "other", "title": "Sink only", "value_type": "dom_html_sink", "metadata": {}})
+    report.findings.insert(0, other)
+    if stale == "source_hash":
+        flow.metadata["flow_locations"]["source"]["file_hash"] = "obsolete"
+    elif stale == "normalized_column":
+        flow.metadata["normalized_evidence"]["column"] += 1
+    artifact = _write_dashboard(tmp_path / "saved-flow.html", report)
+    page = browser.new_page()
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    page.locator(".bi-nav[data-section='client']").click()
+    card = page.locator(".bi-flow-card")
+    if stale:
+        expect(card).to_have_count(0)
+        expect(page.get_by_text("Recorded flow locations are unavailable.")).to_be_visible()
+    else:
+        expect(card).to_contain_text("file:///src/label.js:4:6")
+        expect(card).to_contain_text("view.ts:25:4")
+        for asset, label in (("file:///src/label.js", "file:///src/label.js:4:6"),
+                             ("file:///dist/view.js", "view.ts:25:4")):
+            card.click()
+            dialog = page.get_by_role("dialog")
+            button = dialog.get_by_role("button", name="Open asset " + asset)
+            expect(button).to_have_text(label)
+            button.click()
+            expect(dialog).to_contain_text(asset)
+            page.keyboard.press("Escape")
+    assert not errors
+    assert all(url == artifact.as_uri() for url in requests)
+
+
 def test_file_dashboard_live_interactions_accessibility_and_offline_contract(
     browser: Browser,
     tmp_path: Path,
@@ -298,7 +343,8 @@ def test_file_dashboard_live_interactions_accessibility_and_offline_contract(
     expect(page.locator(".bi-nav[data-section='findings'] .bi-nav-count")).to_have_text("8")
     expect(page.locator(".bi-meta > div", has_text="Raw detector inventory")).to_contain_text("9")
     expect(page.locator(".bi-kpi", has_text="Review needed")).to_contain_text("7")
-    expect(page.locator(".bi-kpi", has_text="Confirmed")).to_contain_text("1")
+    expect(page.locator(".bi-kpi", has_text="Static flow")).to_contain_text("1")
+    expect(page.locator(".bi-kpi", has_text="Confirmed")).to_have_count(0)
     expect(page.locator(".bi-kpi", has_text="Demoted, not dropped")).to_contain_text("1")
 
     page.get_by_role("button", name="Findings", exact=True).click()
@@ -473,8 +519,8 @@ def test_file_dashboard_builtin_explanations_and_search_aliases_are_bilingual(
     page.get_by_role("button", name="Findings", exact=True).click()
     search = page.get_by_test_id("global-search")
     rows = page.locator(".bi-vt-row")
-    english_title = "Confirmed source-to-sink data flow"
-    korean_title = "확인된 소스-싱크 데이터 흐름"
+    english_title = "Static source-to-sink data flow"
+    korean_title = "정적 소스-싱크 데이터 흐름"
 
     for query in ("taint_flow", english_title, korean_title):
         search.fill(query)
@@ -502,12 +548,11 @@ def test_file_dashboard_builtin_explanations_and_search_aliases_are_bilingual(
     expect(page.get_by_test_id("locale-selector")).to_have_value("ko")
     expect(dialog.locator(".bi-dr-title")).to_have_text("Confirmed vendor taint")
     korean_bodies = {
-        "중요한 이유": "공격자가 영향을 줄 수 있는 값이 인코딩이나 정제 없이 위험한 DOM 싱크에 "
-        "도달한 것으로 확인되었습니다.",
-        "영향": "값에 HTML 또는 JavaScript가 포함되면 피해자의 브라우저에서 실행되어 DOM XSS나 "
-        "저장형 XSS로 이어질 수 있습니다.",
-        "해결 방법": "소스의 신뢰 경계를 확인하고 싱크 문맥에 맞게 값을 인코딩하거나 정제한 뒤 "
-        "사용하세요.",
+        "중요한 이유": "정적 분석에서 입력과 사용 지점 사이의 흐름을 찾았습니다. 정확한 흐름과 "
+        "근사 흐름을 구분하며, 런타임 실행은 확인하지 않았습니다.",
+        "영향": "공격자 제어 가능성, 사용 문맥, 정화 처리와 도달 가능성을 확인해야 보안 영향을 "
+        "판단할 수 있습니다.",
+        "해결 방법": "입력부터 사용 지점까지 추적하고 해당 문맥의 방어 처리를 검증하세요.",
     }
     for (english_heading, english_body), (korean_heading, korean_body) in zip(
         english_bodies.items(), korean_bodies.items(), strict=True
@@ -827,6 +872,32 @@ def test_dashboard_mobile_and_reduced_motion_contract(browser: Browser, tmp_path
     context.close()
 
 
+def test_drawer_uses_canonical_meaning(
+    browser: Browser, tmp_path: Path,
+) -> None:
+    report = Report(findings=[_finding(
+        "Conditional request candidate", value_type="request_site_candidate",
+        value="/api/items", metadata={"evidence_basis": "conditional_table_projection"},
+    )])
+    artifact = _write_dashboard(tmp_path / "canonical-meaning.html", report)
+    html = artifact.read_text(encoding="utf-8")
+    embedded = json.loads(html.split(_REPORT_MARKER, 1)[1].split("</script>", 1)[0])
+    model = json.loads(html.split(_MODEL_MARKER, 1)[1].split("</script>", 1)[0])
+    assert "meaning" not in model["fragments"]["0"]
+    assert "conditional_projection_unverified" in embedded["findings"][0]["meaning"]["limitations"]
+    page = browser.new_page()
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    page.get_by_role("button", name="Findings", exact=True).click()
+    page.locator(".bi-vt-row").first.click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    expect(page.locator(".bi-dr-meta", has_text="Evidence kind")).to_contain_text("Request site in code")
+    expect(page.locator(".bi-dr-meta", has_text="Execution evidence")).to_contain_text("Runtime execution unverified")
+    expect(page.locator(".bi-dr-meta", has_text="Security impact")).to_contain_text("Not assessed")
+    assert errors == [] and requests == [artifact.as_uri()]
+    page.close()
+
+
 def test_large_dashboard_budget_and_virtualized_dom(browser: Browser, tmp_path: Path) -> None:
     findings = [
         _finding(
@@ -944,4 +1015,38 @@ def test_supported_graph_envelope_has_no_raw_force_gate(browser: Browser, tmp_pa
     long_tasks = page.evaluate("window.__dashboardLongTasks || []")
     assert max(long_tasks, default=0) <= 55
     assert errors == []
+    page.close()
+
+
+
+@pytest.mark.parametrize("locale", ["en", "ko"])
+def test_original_secret_is_visible_as_text_in_table_and_drawer(
+    browser: Browser, tmp_path: Path, locale: str,
+) -> None:
+    original = 'unmasked-canary-</script><img src=x onerror="window.__rawExecuted=1">'
+    report = _rich_report()
+    secret = next(finding for finding in report.findings if finding.title == "AWS credential")
+    secret.extracted_value = original
+    secret.masked_value = "LEGACY-MASK-MUST-NOT-BE-DISPLAYED"
+    artifact = tmp_path / f"unmasked-{locale}.html"
+    artifact.write_text(
+        DashboardReporter(
+            locale=locale, mask_secrets=True, secret_visible_chars=0,
+        ).generate(report),
+        encoding="utf-8",
+    )
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    page.locator(".bi-nav[data-section='secrets']").click()
+    expect(page.get_by_text(original, exact=True)).to_be_visible()
+    expect(page.get_by_text("LEGACY-MASK-MUST-NOT-BE-DISPLAYED", exact=True)).to_have_count(0)
+    page.locator(".bi-nav[data-section='findings']").click()
+    page.get_by_test_id("global-search").fill("AWS credential")
+    page.locator(".bi-vt-row", has_text="AWS credential").click()
+    expect(page.get_by_role("dialog")).to_contain_text(original)
+    expect(page.locator("img[onerror]")).to_have_count(0)
+    assert page.evaluate("window.__rawExecuted === undefined")
+    assert errors == []
+    assert requests == [artifact.as_uri()]
     page.close()

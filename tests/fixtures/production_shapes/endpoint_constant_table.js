@@ -1,0 +1,1 @@
+const API={LOGIN:"/auth/login",REFRESH:"/auth/refresh-token",ADMIN_EXPORT:"/admin/export/csv",USER:e=>`/users/${e}/permissions`};const http=axios.create({baseURL:"/gateway"});function login(e){return http.post(API.LOGIN,e)}function perms(e){return http.get(API.USER(e))}function exp(){return http.get(API.ADMIN_EXPORT,{responseType:"blob"})}

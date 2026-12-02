@@ -20,24 +20,39 @@ Precision is the whole point. The analysis is:
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
-from collections.abc import Iterator, Sequence
-from typing import Any, NamedTuple
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any, NamedTuple, TypeVar
 
+from bundleInspector.core.analysis_deadline import deadline_checkpoint, soft_deadline_passed
 from bundleInspector.parser.eval_scope import (
     DirectEvalVarBindingAnalysis,
     analyze_sloppy_direct_eval_var_bindings,
 )
+from bundleInspector.parser.js_string_codec import MAX_JS_LITERAL_SOURCE_CHARACTERS
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.detectors.public_config import (
+    PublicStaticAnalysis,
     _static_atob_values_from_analysis,
     public_static_analysis,
 )
 from bundleInspector.rules.detectors.sinks import (
+    _BROWSER_HOST_GLOBALS,
     _DANGEROUS_ATTRS,
+    _MODULE_INTEROP_HELPERS,
+    _REACT_SHAPE_FACTORY_NAMES,
+    _VUE_FACTORY_EXPORTS,
+    _VUE_FACTORY_NAMES,
+    _VUE_SOURCES,
     _expr_source,
     _flatten_concat,
+    _is_dangerous_attr,
     _literal_str,
+    _opaque_module_id,
+    _shape_identified_import_source,
+    _unwrap_bundler_callee,
+    _vue_runtime_hyperscript_locals,
 )
 from bundleInspector.storage.models import (
     Category,
@@ -172,6 +187,45 @@ _DOM_QUERY_METHODS = {
     "getelementbyid",
     "queryselector",
 }
+# Element/collection producers on a DOM element receiver (`el.querySelector(...)`).
+_ELEMENT_QUERY_METHODS = {
+    "getelementsbyclassname",
+    "getelementsbytagname",
+    "queryselector",
+    "queryselectorall",
+}
+# Live collections exposed by `document`, with the element type of their members.
+_DOCUMENT_COLLECTION_TAGS = {
+    "anchors": "a",
+    "embeds": "embed",
+    "forms": "form",
+    "images": "img",
+    "links": "a",
+    "plugins": "embed",
+    "scripts": "script",
+}
+# Collection members that are not elements.
+_DOM_COLLECTION_MEMBERS = {"entries", "foreach", "item", "keys", "length", "nameditem", "values"}
+# URL-valued element properties that load/execute (script/iframe/embed/object/base/link) or
+# navigate including `javascript:` URLs (a/area/form/formAction), keyed by element type. Media
+# elements (img/video/audio/source/track) only fetch and are not code-execution sinks.
+_URL_PROPERTY_SINKS_BY_TAG: dict[str, frozenset[str]] = {
+    "a": frozenset({"href"}),
+    "area": frozenset({"href"}),
+    "base": frozenset({"href"}),
+    "button": frozenset({"formAction"}),
+    "embed": frozenset({"src"}),
+    "form": frozenset({"action"}),
+    "frame": frozenset({"src"}),
+    "iframe": frozenset({"src"}),
+    "input": frozenset({"formAction"}),
+    "link": frozenset({"href"}),
+    "object": frozenset({"data"}),
+    "script": frozenset({"src"}),
+}
+# For an element of statically unknown type only the unambiguous URL properties are considered.
+_UNKNOWN_ELEMENT_URL_PROPERTIES = frozenset({"action", "formAction", "href", "src"})
+_DOM_HTML_PROPERTIES = ("innerHTML", "outerHTML", "srcdoc")
 _DOM_RECEIVER_NAMES = {
     "__bundleinspector_jsx_element__",
     "a",
@@ -232,6 +286,29 @@ _SOURCE_SEVERITY = {
     "filereader": (Severity.MEDIUM, Confidence.MEDIUM, "uploaded file (FileReader)"),
     "postmessage": (Severity.HIGH, Confidence.HIGH, "cross-origin message"),
     "browser_storage": (Severity.MEDIUM, Confidence.MEDIUM, "browser storage"),
+    # A referring page chooses its own Referrer-Policy (e.g. `unsafe-url`), so the full referring
+    # URL -- path and query included -- is attacker-chosen for any cross-site navigation.
+    "referrer": (Severity.HIGH, Confidence.MEDIUM, "document.referrer"),
+    # Cookies are attacker-influenced only indirectly (cookie tossing from a sibling subdomain,
+    # injected Set-Cookie, or values the application itself copies from the URL).
+    "cookie": (Severity.MEDIUM, Confidence.MEDIUM, "document.cookie"),
+    # `window.name` survives cross-origin navigations: any site that opens or navigates the
+    # browsing context chooses it.
+    "window_name": (Severity.HIGH, Confidence.MEDIUM, "window.name"),
+    # `history.state` is written only by same-origin script (pushState/replaceState); it carries
+    # attacker data only when the application stored such data there first.
+    "history_state": (Severity.LOW, Confidence.LOW, "history.state"),
+}
+# String-valued browser sources whose value is preserved by `String(x)` / `x.toString()`.
+_STRING_SOURCE_LABELS = frozenset({"location", "referrer", "cookie", "window_name"})
+# Exact (case-sensitive) `document` properties that are browser sources, and their kinds.
+_DOCUMENT_SOURCE_PROPERTIES = {
+    "URL": "location",
+    "baseURI": "location",
+    "cookie": "cookie",
+    "documentURI": "location",
+    "location": "location",
+    "referrer": "referrer",
 }
 
 _READER_OBJ = "__filereader_object__"  # env marker: a var bound to new FileReader()
@@ -259,6 +336,30 @@ _STATIC_EVAL_THROW_KEY = ("control", "static-eval-throw")
 _STATIC_EVAL_NO_NORMAL_KEY = ("control", "static-eval-no-normal")
 _STATIC_EVAL_ABSTAIN_KEY = ("control", "static-eval-abstain")
 _MAX_WORK = 400000
+# The node-step budget does not bound wall time on large bundles: one join, path-condition
+# invalidation, conditional fork or call/callback effect merge-back walks every env entry, and a
+# bundle env holds thousands of bindings (2026-11-30 probe: 30M entry visits / 80 s on a 316 KB
+# bundle). These O(env) loops are charged here, deterministically (largest fully analyzed bench
+# bundle: 3.2M); spending the budget is a work-cap hit.
+_MAX_ENV_WORK = 8_000_000
+# After a budget is exhausted, every entry the budget cut or never reached (remaining top-level
+# statements, dormant functions) is re-analyzed on its own with a fresh, bounded budget instead
+# of being erased: each entry gets 1/_DEGRADED_ENTRY_BUDGET_DIVISOR of the step and env budgets,
+# and all degraded entries together at most one more full step and env budget. Entry costs are
+# heavy-tailed (316-415 KB bundles: median 33 steps, p90 ~1.5k, ~6% inline whole module graphs),
+# so a small per-entry share reaches nearly every entry instead of a few heavy ones.
+_DEGRADED_ENTRY_BUDGET_DIVISOR = 200
+# The scope pre-pass is one linear walk; it registers every scope, binding and function entry.
+# Sharing the 400k evaluation step budget truncated it on large bundles, so functions past the
+# cut were never registered and no degraded entry could reach them. Its own bound only stops
+# pathological inputs (same scale as the DOM sink direct-syntax bound).
+_MAX_SCOPE_PREPASS_NODES = 3_000_000
+# The work deadline (core.analysis_deadline) is read once per 4,096 evaluation steps, once per
+# 2**16 units of O(env) work and once per 4,096 scope pre-pass nodes. At its soft instant the
+# analysis stops through the step cap (the existing budget path: flows found so far are kept,
+# probable, and no degraded entry starts); the pre-pass stops only at the finish instant.
+_DEADLINE_SAMPLE_MASK = 4095
+_ENV_DEADLINE_SHIFT = 16
 _MAX_DEPTH = 60
 _MAX_EXCEPTION_STATES = 1024
 _MAX_LOOP_ITERATIONS = 16
@@ -266,6 +367,135 @@ _MAX_DIRECT_EVAL_SOURCE_CHARS = 8_192
 _MAX_DIRECT_EVAL_AST_NODES = 1_024
 _DIRECT_EVAL_SHADOW = "__direct_eval_shadow__"
 _NONREPLACEABLE_BROWSER_GLOBAL_WRITES = {"document", "location"}
+# Assumption identifiers carried by flows whose source->sink chain is sound only if an in-file
+# construct the analysis cannot resolve behaves as assumed (WORKPLAN 2.1 P2/P3). Such flows are
+# never `confirmed`, carry tag `provenance-assumed` and metadata `provenance_assumptions`, and
+# their confidence is capped at MEDIUM.
+_EVAL_BINDINGS_ASSUMPTION = "eval_preserves_bindings"
+_JSX_FACTORY_ASSUMPTION = "jsx_factory_shape_is_react"
+_VNODE_FACTORY_ASSUMPTION = "vnode_factory_shape_is_vue"
+_VUE2_RENDER_DATA_ASSUMPTION = "vue2_render_data_shape"
+_ROUTER_HOOK_ASSUMPTION = "router_hook_shape"
+_MODULE_ORDER_ASSUMPTION = "module_evaluation_order"
+_MODULE_STATE_ASSUMPTION = "module_state_unchanged_until_call"
+_SANITIZE_METHOD_ASSUMPTION = "sanitize_method_identity_unknown"
+_DOMPURIFY_IDENTITY_ASSUMPTION = "dompurify_identity_by_module_evidence"
+_PROVENANCE_ASSUMPTION_NOTES = {
+    _EVAL_BINDINGS_ASSUMPTION: (
+        "an earlier eval() on this path executes code the analysis could not resolve; the flow "
+        "assumes that code does not rebind or replace the values and sinks it uses"
+    ),
+    _JSX_FACTORY_ASSUMPTION: (
+        "the JSX factory is identified by its call shape on a bundler module value "
+        "(e.g. `(0, r.jsx)(...)`), assumed to be React/Preact"
+    ),
+    _VNODE_FACTORY_ASSUMPTION: (
+        "the virtual-node factory is identified by its call shape (factory name or the compiled "
+        "dynamic-props signature), assumed to be Vue's"
+    ),
+    _VUE2_RENDER_DATA_ASSUMPTION: (
+        "the `domProps` render data object is assumed to be consumed by Vue 2's createElement"
+    ),
+    _ROUTER_HOOK_ASSUMPTION: (
+        "the router hook is identified by its name on a bundler module value, assumed to return "
+        "the current URL location"
+    ),
+    _MODULE_ORDER_ASSUMPTION: (
+        "the exporting module imports the importing module back (an import cycle); the flow "
+        "assumes the exporting module body has run before the sink"
+    ),
+    _MODULE_STATE_ASSUMPTION: (
+        "the function is not called by the module body itself; the flow assumes it runs after "
+        "the module body, while the writable module-level binding it reads still holds the value "
+        "the module body left"
+    ),
+    _SANITIZE_METHOD_ASSUMPTION: (
+        "the value passes through `.sanitize()` of a bundler module whose identity is not "
+        "established; the flow assumes that method does not neutralize markup (DOMPurify's would)"
+    ),
+    _DOMPURIFY_IDENTITY_ASSUMPTION: (
+        "the value passes through `.sanitize()` of a bundler module identified as DOMPurify by "
+        "its module name or signatures; the flow assumes it is DOMPurify, whose output is still "
+        "dangerous at this sink"
+    ),
+}
+# R3-08: `<binding>.sanitize(dirty[, config])` on a bundler interop binding (a webpack registry
+# value `r.Z` / `o()` of `o = n.n(r)`, a renamed ES import `d` of `import {p as d} from
+# "./purify.es-2b3c.js"`, a `require` result). DOMPurify's identity is ESTABLISHED by evidence when
+# the module specifier names DOMPurify (a `dompurify` / `isomorphic-dompurify` path segment, or a
+# file / chunk whose name starts with `purify` / `dompurify`), when the webpack module the request
+# names is in this file and its factory carries DOMPurify's signatures, or when the binding holds
+# the result of an in-file function -- named or called in place -- whose body carries them (an
+# inlined, scope-hoisted DOMPurify).
+# Such a call is an HTML sanitizer like the typed `import DOMPurify from "dompurify"`, under the
+# identity assumption `_DOMPURIFY_IDENTITY_ASSUMPTION`: named in the value's step and carried by
+# every flow the value still reaches (a code or URL sink, where DOMPurify does not neutralize;
+# never `confirmed`). Without such evidence the identity is only NAME-shaped: the flow is kept
+# (never erased) and, at a sink an HTML sanitizer would neutralize, carries
+# `_SANITIZE_METHOD_ASSUMPTION`, tag `sanitizer_possible`, metadata `sanitizer_possible` (call and
+# reason) and confidence LOW. Receivers that are not bundler bindings (locals, parameters,
+# `this.x`, free globals other than `DOMPurify`) and calls with more than two arguments keep the
+# generic rule.
+_SANITIZER_POSSIBLE_KEY = "sanitizer_possible"
+_SANITIZER_POSSIBLE_TAG = "sanitizer_possible"
+_DOMPURIFY_PACKAGE_NAMES = frozenset({"dompurify", "isomorphic-dompurify"})
+_DOMPURIFY_FILE_NAME_RE = re.compile(r"(?:dom)?purify(?:[._-][a-z0-9_.-]{0,96})?")
+# Names DOMPurify's own code carries in every build (hook names, configuration keys, the trusted
+# types policy attribute); minification keeps string literals and property names.
+_DOMPURIFY_SIGNATURES = frozenset(
+    {
+        "afterSanitizeAttributes",
+        "afterSanitizeElements",
+        "afterSanitizeShadowDOM",
+        "beforeSanitizeAttributes",
+        "beforeSanitizeElements",
+        "beforeSanitizeShadowDOM",
+        "uponSanitizeAttribute",
+        "uponSanitizeElement",
+        "uponSanitizeShadowNode",
+        "ALLOWED_URI_REGEXP",
+        "RETURN_TRUSTED_TYPE",
+        "SAFE_FOR_TEMPLATES",
+        "SANITIZE_NAMED_PROPS",
+        "data-tt-policy-suffix",
+    }
+)
+_MIN_DOMPURIFY_SIGNATURES = 3
+# Nodes of one function body searched for the signatures (DOMPurify's factory has ~20,000).
+_MAX_DOMPURIFY_SCAN_NODES = 250_000
+# Members, zero-argument getter calls and wrappers between `.sanitize` and the binding.
+_MAX_SANITIZE_RECEIVER_DEPTH = 8
+_MAX_REQUEST_TEXT = 120
+# Module-level bindings holding a source value when the module body has completed are seeded into
+# the entry analysis of every external entry point the module body never ran (it can only run when
+# external code invokes it) -- only those such a run can read (`_module_state_readable_names`).
+# Real modules hold a handful; omitting a readable one at the bound is disclosed.
+_MAX_MODULE_STATE_BINDINGS = 256
+# Function and class bodies: what runs after the module body, when something calls into them.
+_MODULE_STATE_DEFERRED_BODIES = frozenset(
+    {"ArrowFunctionExpression", "ClassBody", "FunctionDeclaration", "FunctionExpression"}
+)
+# Nodes whose non-computed `property` / `key` child names a property, never a binding.
+_MODULE_STATE_PROPERTY_NAME_KEYS = {
+    "MemberExpression": "property",
+    "MethodDefinition": "key",
+    "Property": "key",
+    "PropertyDefinition": "key",
+}
+# Key of a seeded module-level value: the unresolved module-level eval its assumption stems from.
+_MODULE_STATE_EVAL_REASON_KEY = "module_state_eval_reason"
+# Nesting of class bodies / object literals followed below an exported value (`export default
+# {methods: {render() {}}}`) when collecting the functions external code can call.
+_MAX_ENTRY_VALUE_DEPTH = 16
+# Router hooks returning the current URL location / its search parameters.
+_ROUTER_HOOK_SOURCES = {
+    "useLocation": frozenset(
+        {"@reach/router", "@remix-run/react", "react-router", "react-router-dom", "react-use"}
+    ),
+    "useSearchParams": frozenset(
+        {"@remix-run/react", "next/navigation", "react-router", "react-router-dom"}
+    ),
+}
 
 _STATE_LABELS = {
     _READER_OBJ,
@@ -298,6 +528,41 @@ _EVENT_CONSTRUCTOR_NAMES = {
     "MouseEvent",
     "PointerEvent",
 }
+
+# Callee node types that can wrap or be the result of another call: `f()()`, `new F()()`,
+# `(f())()`, `(0, f())()`.
+_CALL_RESULT_CALLEE_TYPES = frozenset(
+    {
+        "CallExpression",
+        "ChainExpression",
+        "NewExpression",
+        "ParenthesizedExpression",
+        "SequenceExpression",
+    }
+)
+
+# ---------------------------------------------------------------- cross-module (ES module) facts
+# A DOM source read in one ES module and written to a sink in another is connected after every
+# file was analyzed (correlator.cross_module_taint). This detector contributes the per-file facts:
+# exported bindings that hold a source value, and sinks reached by a relatively imported binding.
+# They are stored under this `AnalysisContext.metadata` key; no finding is created for them.
+MODULE_FACTS_METADATA_KEY = "cross_module_taint"
+MODULE_FACTS_VERSION = 1
+# Value kind of a relatively imported named binding. It exists only in the import replay (see
+# `_ModuleReplay`), never in the analysis that produces this file's own flows.
+_MODULE_IMPORT_LABEL = "module_import"
+_RELATIVE_SPECIFIER_PREFIXES = ("./", "../")
+# Exported / relatively imported bindings considered per file, and records kept per file. Real
+# modules stay far below both; reaching a bound is disclosed (`incomplete`).
+_MAX_MODULE_BINDINGS = 4096
+_MAX_MODULE_RECORDS = 64
+# The replays repeat the top-level program run and the entry analysis of the external entry points
+# the module body never ran that read the followed import, with this share of the step and env
+# budgets.
+_MODULE_REPLAY_BUDGET_DIVISOR = 4
+# `String(x)` / `x.toString()` / `x.valueOf()` keep the taint of a string-valued browser source.
+# An imported value is coerced provisionally: whether it survives depends on the exported kind.
+_STRING_COERCIBLE_LABELS = _STRING_SOURCE_LABELS | {_MODULE_IMPORT_LABEL}
 
 _PathAtom = tuple[Any, ...]
 _AbruptState = tuple[str, dict, dict | None]
@@ -369,6 +634,91 @@ _LOCATION_DATA_PROPS = {
 }
 
 
+# Content attributes whose value is a URL the element loads, executes or navigates to.
+_URL_ATTRIBUTE_NAMES = frozenset({"href", "src", "action", "formaction", "xlink:href"})
+# Steps of a `location` value that is the current document's URL as a string.
+_CURRENT_DOCUMENT_URL_STEPS = frozenset(
+    {"document.URL", "document.documentURI", "document.baseURI"}
+)
+# A literal that fixes the scheme AND the authority of the URL it starts: `scheme://host` followed
+# by a path, query or fragment delimiter. Bounded quantifiers over disjoint classes: linear.
+_FIXED_AUTHORITY_URL_PREFIX_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://[^/?#\\\s@]{1,253}[/?#]"
+)
+
+
+def _location_value_kind(info: Any) -> str | None:
+    """What an unmodified `location`-derived value is: the Location object itself (`object`), the
+    current document URL string (`document_url`), its fragment (`fragment`, "" or "#..."), its
+    query (`query`, "" or "?..."), its `origin`, `pathname` or another same-origin `component`;
+    None for anything else, including any transformed value."""
+    if (
+        not isinstance(info, dict)
+        or info.get("label") != "location"
+        or info.get("router_location")
+    ):
+        return None
+    step = info.get("step")
+    loc_prop = info.get("loc_prop")
+    if not isinstance(step, str):
+        return None
+    if loc_prop is None:
+        if step == "location" or step.endswith(".location"):
+            return "object"
+        return "document_url" if step in _CURRENT_DOCUMENT_URL_STEPS else None
+    if step != f".{loc_prop}":
+        return None
+    return {
+        "href": "document_url",
+        "hash": "fragment",
+        "search": "query",
+        "origin": "origin",
+        "pathname": "pathname",
+        "protocol": "component",
+        "host": "component",
+        "hostname": "component",
+        "port": "component",
+    }.get(str(loc_prop))
+
+
+def _is_url_value_sink(sink_label: str, attr: str) -> bool:
+    """A URL-valued element sink: a URL property write (`a.href=`, `element.src=`, ...) or a URL
+    attribute written through `setAttribute()` / `.attr()` (not a navigation sink)."""
+    if attr not in _URL_ATTRIBUTE_NAMES or sink_label.startswith("location"):
+        return False
+    return sink_label.endswith("=") or sink_label in {
+        f".setattribute({attr})",
+        f".attr({attr})",
+    }
+
+
+def _is_plain_read(node: Any) -> bool:
+    """An identifier or a chain of plain member reads on one (no call, no computed key)."""
+    while isinstance(node, dict) and node.get("type") in {
+        "ParenthesizedExpression",
+        "ChainExpression",
+    }:
+        node = node.get("expression")
+    while isinstance(node, dict) and node.get("type") == "MemberExpression":
+        if node.get("computed") and (node.get("property") or {}).get("type") != "Literal":
+            return False
+        node = node.get("object")
+    return isinstance(node, dict) and node.get("type") == "Identifier"
+
+
+def _fixed_url_prefix(text: str) -> bool:
+    """Whether a URL that starts with the literal `text` has a scheme and an origin `text` alone
+    decides, whatever follows: a fragment-, query- or dot-relative reference, a path-absolute
+    reference (`/x`, never `//`), or an absolute URL whose authority is closed by `/`, `?`, `#`."""
+    if text.startswith(("#", "?", "./", "../")):
+        return True
+    if text.startswith("/"):
+        # `//host` (and `/\host`, or a tab/newline the URL parser drops) would let the next
+        # part choose the host.
+        return len(text) >= 2 and text[1] not in "/\\\t\r\n"
+    return _FIXED_AUTHORITY_URL_PREFIX_RE.match(text) is not None
+
+
 def _nav_fp_safe(info: Any) -> bool:
     """A location source reading a same-origin component (pathname/origin/...) is not attacker-
     controllable -- navigating to it is not an open redirect."""
@@ -393,6 +743,47 @@ def _is_built_html(arg: Any) -> bool:
         _flatten_concat(arg, parts)
         return any("<" in _literal_str(p) for p in parts)
     return False
+
+
+_TAG_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
+# Leading type selector of a compound selector ("script", "a.cta", "iframe#x", "a:hover").
+_SELECTOR_TAG_RE = re.compile(r"([a-z][a-z0-9-]{0,63})(?:[#.:]|$)")
+_SELECTOR_COMBINATOR_RE = re.compile(r"[\s>+~]+")
+
+
+def _selector_tag(selector: Any) -> str | None:
+    """Element type a querySelector(All) result is guaranteed to have, from the LAST compound of
+    a simple selector; None when it cannot be decided (lists, attribute/functional selectors)."""
+    if not isinstance(selector, str) or not selector or len(selector) > 512:
+        return None
+    if any(character in selector for character in ",[]()\"'\\"):
+        return None
+    compounds = [part for part in _SELECTOR_COMBINATOR_RE.split(selector.strip()) if part]
+    if not compounds:
+        return None
+    match = _SELECTOR_TAG_RE.match(compounds[-1].lower())
+    return match.group(1) if match else None
+
+
+def _is_selector_building(arg: Any) -> bool:
+    """A string built with a leading literal that does not start with "<" (`"#" + id`,
+    `` `.item-${x}` ``): jQuery can only ever treat it as a selector, never as HTML."""
+    if not isinstance(arg, dict):
+        return False
+    leading = ""
+    if arg.get("type") == "TemplateLiteral":
+        quasis = arg.get("quasis") or []
+        if not arg.get("expressions") or not quasis or not isinstance(quasis[0], dict):
+            return False
+        leading = (quasis[0].get("value") or {}).get("raw") or ""
+    elif arg.get("type") == "BinaryExpression" and arg.get("operator") == "+":
+        parts: list = []
+        _flatten_concat(arg, parts)
+        leading = _literal_str(parts[0]) if parts else ""
+    else:
+        return False
+    stripped = leading.lstrip()
+    return bool(stripped) and not stripped.startswith("<")
 
 
 def _callee_last_name(callee: Any) -> str:
@@ -422,6 +813,349 @@ def _position_of(node: Any) -> _SourcePosition:
         line if isinstance(line, int) else 0,
         column if isinstance(column, int) else 0,
     )
+
+
+def _member_value(info: dict[str, Any], member: str | None, step: str) -> dict[str, Any]:
+    """A member of the tainted value `info`: a property read or a destructured field.
+
+    Whether a member of an imported value is tainted depends on the kind of the exported value
+    (a `location` value keeps only its URL components), which only the cross-module linker
+    knows. A module-import value therefore also records the member path it was read through.
+    """
+    derived = {**info, "step": step}
+    derived.pop(_MESSAGE_EVENT_KEY, None)
+    derived.pop(_MESSAGE_ORIGIN_KEY, None)
+    event = info.get(_MESSAGE_EVENT_KEY)
+    if member == "origin" and isinstance(event, int):
+        derived[_MESSAGE_ORIGIN_KEY] = event
+    if info.get("label") == _MODULE_IMPORT_LABEL:
+        derived["member_path"] = (*info.get("member_path", ()), member or "*")
+    return derived
+
+
+def _string_coerced_value(info: dict[str, Any], line: int, step: str) -> dict[str, Any]:
+    """Result of `String(x)` / `x.toString()` / `x.valueOf()` for a string-coercible value."""
+    coerced = {**info, "line": line, "step": step}
+    if info.get("label") == _MODULE_IMPORT_LABEL:
+        coerced["string_coerced"] = True
+    return coerced
+
+
+def _module_binding_name(node: Any) -> str:
+    """Exported/imported name of an import or export specifier side: an identifier, or the string
+    literal of `export {a as "x-y"}` / `import {"x-y" as a}`."""
+    if not isinstance(node, dict):
+        return ""
+    name = node.get("name") if node.get("type") == "Identifier" else node.get("value")
+    return name if isinstance(name, str) else ""
+
+
+class _ModuleImport(NamedTuple):
+    """One relatively imported named binding: `import {imported as local} from "<specifier>"`."""
+
+    specifier: str
+    imported: str
+    local: str
+    line: int
+    column: int
+
+
+class _ModuleInterface(NamedTuple):
+    """ES module interface of one file, read from its top-level statements only."""
+
+    # (exported name, local binding, export line, export column) of `export const x`, `export {x}`
+    exports: tuple[tuple[str, str, int, int], ...]
+    imports: tuple[_ModuleImport, ...]
+    # Names this module exports without owning their value: `export {x} from`, or an imported
+    # binding exported again. A link through them would be a multi-hop chain (not followed).
+    indirect_exports: frozenset[str]
+    export_all: bool
+    # Relative specifiers of the static imports and re-exports, in source order: the modules
+    # evaluated before this one. An import cycle makes that order depend on the entry module.
+    relative_specifiers: tuple[str, ...]
+    truncated: bool
+
+    @property
+    def has_bindings(self) -> bool:
+        return bool(self.exports or self.imports or self.indirect_exports or self.export_all)
+
+
+class _ModuleProgram(NamedTuple):
+    """What a file's own program-level run established for its cross-module facts."""
+
+    interface: _ModuleInterface
+    # Exported bindings that hold a source value once the module body has run.
+    exports: tuple[dict[str, Any], ...]
+    # Relatively imported bindings whose value the module body read.
+    import_reads: frozenset[tuple[int, str]]
+    budget_exhausted: bool
+    # State the scope pre-pass left behind; every replay restarts from it.
+    prepass_caps: tuple[bool, bool]
+    callable_property_names: dict[int, str]
+    # Relatively imported bindings read inside external entry points the module body never ran ->
+    # those functions, in analysis order (filled once their entries have run).
+    entry_import_readers: Mapping[tuple[int, str], tuple[dict, ...]] = {}
+
+
+def _pattern_identifiers(pattern: Any) -> Iterator[dict]:
+    """Identifier nodes a declaration pattern binds (`x`, `{a, b: [c]}`, `[d = 1, ...e]`)."""
+    stack = [pattern]
+    steps = 0
+    while stack and steps < _MAX_MODULE_BINDINGS:
+        steps += 1
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        kind = node.get("type")
+        if kind == "Identifier":
+            yield node
+        elif kind == "ObjectPattern":
+            for prop in node.get("properties") or ():
+                if isinstance(prop, dict):
+                    stack.append(
+                        prop.get("value") if prop.get("type") == "Property" else prop.get("argument")
+                    )
+        elif kind == "ArrayPattern":
+            stack.extend(node.get("elements") or ())
+        elif kind == "RestElement":
+            stack.append(node.get("argument"))
+        elif kind == "AssignmentPattern":
+            stack.append(node.get("left"))
+
+
+def _module_interface(ast: dict) -> _ModuleInterface:
+    """Named exports of local bindings and relative named imports of an ES module.
+
+    Out of scope, and therefore never linked: default and namespace imports, package specifiers,
+    dynamic `import()`, type-only bindings and names the module only passes on (re-exports).
+    """
+    exports: dict[str, tuple[str, int, int]] = {}
+    imports: list[_ModuleImport] = []
+    indirect: set[str] = set()
+    import_locals: set[str] = set()
+    relative_specifiers: dict[str, None] = {}
+    export_all = False
+    truncated = False
+    body = ast.get("body")
+    for statement in body if isinstance(body, list) else ():
+        if not isinstance(statement, dict):
+            continue
+        if len(exports) + len(imports) + len(indirect) >= _MAX_MODULE_BINDINGS:
+            truncated = True
+            break
+        kind = statement.get("type")
+        if kind in {"ExportAllDeclaration", "ExportNamedDeclaration", "ImportDeclaration"}:
+            module_source = statement.get("source")
+            module_specifier = (
+                module_source.get("value") if isinstance(module_source, dict) else None
+            )
+            if (
+                isinstance(module_specifier, str)
+                and module_specifier.startswith(_RELATIVE_SPECIFIER_PREFIXES)
+                and statement.get("importKind") != "type"
+                and statement.get("exportKind") != "type"
+                and len(relative_specifiers) < _MAX_MODULE_BINDINGS
+            ):
+                relative_specifiers[module_specifier] = None
+        if kind == "ImportDeclaration":
+            source = statement.get("source")
+            specifier = source.get("value") if isinstance(source, dict) else None
+            followed = (
+                isinstance(specifier, str)
+                and specifier.startswith(_RELATIVE_SPECIFIER_PREFIXES)
+                and statement.get("importKind") != "type"
+            )
+            for item in statement.get("specifiers") or ():
+                if not isinstance(item, dict):
+                    continue
+                local = _module_binding_name(item.get("local"))
+                if not local:
+                    continue
+                import_locals.add(local)
+                imported = _module_binding_name(item.get("imported"))
+                if (
+                    followed
+                    and isinstance(specifier, str)
+                    and item.get("type") == "ImportSpecifier"
+                    and item.get("importKind") != "type"
+                    and imported
+                    and imported != "default"
+                ):
+                    imports.append(_ModuleImport(specifier, imported, local, *_position_of(item)))
+        elif kind == "ExportAllDeclaration":
+            namespace = _module_binding_name(statement.get("exported"))
+            if namespace:
+                indirect.add(namespace)
+            else:
+                export_all = True
+        elif kind == "ExportNamedDeclaration" and statement.get("exportKind") != "type":
+            declaration = statement.get("declaration")
+            if isinstance(declaration, dict):
+                declared = (
+                    [
+                        identifier
+                        for declarator in declaration.get("declarations") or ()
+                        if isinstance(declarator, dict)
+                        for identifier in _pattern_identifiers(declarator.get("id"))
+                    ]
+                    if declaration.get("type") == "VariableDeclaration"
+                    else [declaration.get("id")]
+                    if declaration.get("type") in {"ClassDeclaration", "FunctionDeclaration"}
+                    else []
+                )
+                for identifier in declared:
+                    name = _module_binding_name(identifier)
+                    if name:
+                        exports.setdefault(name, (name, *_position_of(identifier)))
+                continue
+            re_exported = isinstance(statement.get("source"), dict)
+            for item in statement.get("specifiers") or ():
+                if not isinstance(item, dict) or item.get("exportKind") == "type":
+                    continue
+                local = _module_binding_name(item.get("local"))
+                exported = _module_binding_name(item.get("exported")) or local
+                if not exported:
+                    continue
+                if re_exported or not local:
+                    indirect.add(exported)
+                else:
+                    exports.setdefault(exported, (local, *_position_of(item)))
+    for name, (local, _line, _column) in tuple(exports.items()):
+        if local in import_locals:
+            # An imported binding exported again: this module does not own the value.
+            del exports[name]
+            indirect.add(name)
+    # The default export is not a named binding.
+    exports.pop("default", None)
+    indirect.discard("default")
+    return _ModuleInterface(
+        exports=tuple((name, *exports[name]) for name in sorted(exports)),
+        imports=tuple(imports),
+        indirect_exports=frozenset(indirect),
+        export_all=export_all,
+        relative_specifiers=tuple(relative_specifiers),
+        truncated=truncated,
+    )
+
+
+_SEVERITY_ORDER = (Severity.INFO, Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL)
+_CONFIDENCE_ORDER = (Confidence.LOW, Confidence.MEDIUM, Confidence.HIGH)
+
+
+def _cap_severity(value: Severity, cap: Severity | None) -> Severity:
+    if cap is None or _SEVERITY_ORDER.index(value) <= _SEVERITY_ORDER.index(cap):
+        return value
+    return cap
+
+
+def _dompurify_module_specifier(specifier: str) -> bool:
+    """Whether a module specifier names DOMPurify: a `dompurify` / `isomorphic-dompurify` path
+    segment (`dompurify`, `dompurify/dist/purify.es.mjs`, `./node_modules/dompurify/...`), or a
+    file / chunk named `purify` / `dompurify` with optional suffixes (`./purify.es-2b3c.js`)."""
+    path = specifier.split("?", 1)[0].split("#", 1)[0].replace("\\", "/")
+    segments = [segment.lower() for segment in path.split("/") if segment not in {"", ".", ".."}]
+    if not segments:
+        return False
+    if any(segment in _DOMPURIFY_PACKAGE_NAMES for segment in segments):
+        return True
+    return _DOMPURIFY_FILE_NAME_RE.fullmatch(segments[-1]) is not None
+
+
+def _module_request_value(node: Any) -> str | int | None:
+    """The literal a module request names: a non-negative integer id or a non-empty string."""
+    if not isinstance(node, dict) or node.get("type") != "Literal":
+        return None
+    value = node.get("value")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value and len(value) <= 512:
+        return value
+    return None
+
+
+def _cap_confidence(value: Confidence, cap: Confidence | None) -> Confidence:
+    if cap is None or _CONFIDENCE_ORDER.index(value) <= _CONFIDENCE_ORDER.index(cap):
+        return value
+    return cap
+
+
+class _SinkProfile(NamedTuple):
+    """Sink-specific evidence limits applied by `TaintFlowDetector._emit`.
+
+    `probable` marks a sink whose danger is conditional (unknown element type, library-version
+    dependent parsing) so the flow cannot be `confirmed`; `assumptions` names in-file identities
+    the sink recognition relies on (they also force `probable`).
+    """
+
+    severity_cap: Severity | None = None
+    confidence_cap: Confidence | None = None
+    probable: bool = False
+    assumptions: tuple[str, ...] = ()
+    note: str = ""
+    metadata: tuple[tuple[str, Any], ...] = ()
+
+
+_JQUERY_SELECTOR_SINK_PROFILE = _SinkProfile(
+    severity_cap=Severity.MEDIUM,
+    confidence_cap=Confidence.LOW,
+    probable=True,
+    note=(
+        "jQuery parses the argument as HTML only when it starts with '<' (anywhere in the string "
+        "before jQuery 1.9); otherwise it is used as a selector."
+    ),
+    metadata=(("sink_semantics", "jquery_selector_or_html"),),
+)
+_UNKNOWN_ELEMENT_URL_SINK_PROFILE = _SinkProfile(
+    severity_cap=Severity.MEDIUM,
+    confidence_cap=Confidence.LOW,
+    probable=True,
+    note=(
+        "The element type is not known statically: the property loads or executes the URL only "
+        "for script/iframe/embed/object/link/base elements and navigates (javascript: URLs "
+        "included) for a/area/form elements."
+    ),
+    metadata=(("sink_semantics", "element_url_property"),),
+)
+_REACT_SHAPE_SINK_PROFILE = _SinkProfile(
+    assumptions=(_JSX_FACTORY_ASSUMPTION,),
+    metadata=(("sink_evidence", "factory_shape"),),
+)
+_VNODE_SHAPE_SINK_PROFILE = _SinkProfile(
+    assumptions=(_VNODE_FACTORY_ASSUMPTION,),
+    metadata=(("sink_evidence", "factory_shape"),),
+)
+_VUE2_DOMPROPS_SINK_PROFILE = _SinkProfile(
+    assumptions=(_VUE2_RENDER_DATA_ASSUMPTION,),
+    metadata=(("sink_evidence", "render_data_shape"),),
+)
+_LINK_HREF_SINK_PROFILE = _SinkProfile(
+    severity_cap=Severity.MEDIUM,
+    note="A <link> href loads an attacker-chosen stylesheet/resource (style injection).",
+    metadata=(("sink_semantics", "linked_resource_url"),),
+)
+# A cross-module record names the profile of its sink; the profile itself is never serialized.
+_SINK_PROFILE_NAMES: dict[str, _SinkProfile] = {
+    "jquery_selector": _JQUERY_SELECTOR_SINK_PROFILE,
+    "link_href": _LINK_HREF_SINK_PROFILE,
+    "react_shape": _REACT_SHAPE_SINK_PROFILE,
+    "unknown_element_url": _UNKNOWN_ELEMENT_URL_SINK_PROFILE,
+    "vnode_shape": _VNODE_SHAPE_SINK_PROFILE,
+    "vue2_domprops": _VUE2_DOMPROPS_SINK_PROFILE,
+}
+# env key family: an exact origin guard for the message event identified by the token passed.
+_ORIGIN_CHECKED_KEY = "postmessage-origin-checked"
+# Keys of the MessageEvent a registered handler receives, both holding its event token: the event
+# object itself (and its exact aliases), and the value of that event's own `origin` property. A
+# value read through the event (`e.data`, a field of the payload, a parsed copy) carries neither,
+# so a sender-supplied `origin` field is never taken for `MessageEvent.origin` (`_member_value`).
+_MESSAGE_EVENT_KEY = "message_event"
+_MESSAGE_ORIGIN_KEY = "message_event_origin"
+# A serialized tuple origin as `MessageEvent.origin` reports it: lowercase scheme, "://", host
+# with optional port, and nothing else (no path/query/fragment/userinfo). "null" never matches.
+# Bounded quantifiers over disjoint character classes: linear, no backtracking blow-up.
+_TRUSTED_ORIGIN_RE = re.compile(r"[a-z][a-z0-9+.\-]{0,31}://[^/?#\s\\@]{1,253}")
 
 
 class _Scope:
@@ -478,118 +1212,74 @@ class TaintFlowDetector(BaseRule):
     category = Category.SINK
     severity = Severity.HIGH
 
+    # Instance state that describes one file only: every attribute `match` and the passes it runs
+    # assign (scope and execution tables, the file's AST graph, results, caches). One detector
+    # serves every file of its engine (`RuleEngine.register_defaults`), of a worker process or of a
+    # validation run; `_forget_previous_file` removes all of it when the next `match` begins, so a
+    # file this detector abstains on (a partial or regex-fallback AST, no raw AST, a context not
+    # bound to the IR) never keeps the previous file's graph alive (review R4 S-1).
+    _PER_FILE_STATE: tuple[str, ...] = (
+        "_abrupt_frames", "_ajax_client_bindings", "_all_funcs", "_allocation_seq",
+        "_analyzing", "_approx", "_break_frames", "_callable_property_names",
+        "_class_constructors", "_class_getters", "_class_methods", "_class_owner_by_scope",
+        "_class_setters", "_class_supers", "_collect_direct_invocations",
+        "_deadline_reached", "_depth_cap_hit", "_direct_invocation_overrides",
+        "_dompurify_evidence_cache", "_dynamic_with_scope_unresolved",
+        "_entry_import_readers", "_env_cap_hit", "_env_work", "_env_work_limit",
+        "_es_import_bindings", "_eval_ambiguous_findings", "_eval_incomplete_reasons",
+        "_event_object_bindings", "_event_param_bindings", "_exception_cap_hit",
+        "_exception_frames", "_execution_context_stack", "_external_entries",
+        "_factory_call_bindings", "_factory_call_functions", "_findings",
+        "_func_by_binding", "_func_by_name", "_func_scope", "_function_class_owner",
+        "_function_scope_ids", "_global_event_write_scopes", "_import_sources",
+        "_instance_getters", "_instance_methods", "_instance_setters", "_loop_cap_hit",
+        "_module_import_bindings", "_module_import_reads", "_module_requests",
+        "_module_state_complete", "_module_state_entry", "_module_state_names",
+        "_module_state_program", "_module_state_seed", "_node_scope",
+        "_opaque_module_bindings", "_parameter_bindings", "_path_conditions",
+        "_path_state_seen", "_program_const_names", "_program_cursor",
+        "_program_diverged_index", "_program_executed_functions", "_program_lexical_names",
+        "_program_root_id", "_program_var_names", "_program_writable_names",
+        "_promise_settlement_frames", "_prototype_methods", "_provenance_origins",
+        "_provenance_reassignments", "_react_direct_factory_bindings",
+        "_react_namespace_bindings", "_recursion_hit", "_router_hook_import_bindings",
+        "_router_namespace_import_sources", "_sanitizer_function_bindings",
+        "_sanitizer_namespace_bindings", "_scope_prepass_cap_hit", "_scopes", "_seen",
+        "_shape_import_bindings", "_static_class_getters", "_static_class_methods",
+        "_static_class_setters", "_static_intrinsic_values", "_static_string_arrays",
+        "_strict_scope_ids", "_this_alias_bindings", "_var_scope_ids",
+        "_vue_factory_import_bindings", "_vue_namespace_import_bindings",
+        "_vue_runtime_hyperscript_bindings", "_work", "_work_cap_hit", "_work_limit",
+        "_yield_frames",
+    )
+
+    def _forget_previous_file(self) -> None:
+        """Start a `match` from a fresh detector's state.
+
+        Only the names are removed: containers are never mutated, because results of the earlier
+        file may still hold them, and the state of a file stays readable after its `match` until
+        the next `match` begins.
+        """
+        state = object.__getattribute__(self, "__dict__")
+        for name in TaintFlowDetector._PER_FILE_STATE:
+            if name in state:
+                object.__delattr__(self, name)
+
     def match(
         self, ir: IntermediateRepresentation, context: AnalysisContext
     ) -> Iterator[RuleResult]:
-        ast = ir.raw_ast or {}
-        if not isinstance(ast, dict) or not ast:
+        TaintFlowDetector._forget_previous_file(self)
+        analyzable = self._analyzable_ast(ir, context)
+        if analyzable is None:
             return
-        analysis = public_static_analysis(ir, context)
-        if not analysis.source_binding_valid or context.file_hash != ir.file_hash:
-            return
-        # A "confirmed" verdict asserts a COMPLETE def-use chain -- every sanitizer/kill on the
-        # path was seen in source order. A degraded parse breaks that precondition and can turn a
-        # neutralized flow into a FALSE source->sink: the esprima chunk-fallback
-        # (_partial_parse_esprima) silently DROPS statements that fail to parse (a dropped
-        # `x = "safe"` kill leaves earlier taint live to the sink), and the regex fallback has no
-        # real AST at all; both also carry chunk-relative (wrong) line numbers. A false "confirmed"
-        # is the worst outcome here -- fp_annotate never demotes it and the report badges it as a
-        # proven vulnerability. Precision is the whole point of this detector, so ABSTAIN on a
-        # degraded parse (consistent with the RecursionError abstention below) rather than assert
-        # an unsound confirmation. The DOM-sink INDICATOR (DomSinkDetector) still surfaces the
-        # sink, unconfirmed, so the sink surface is not lost.
-        #
-        # Abstain ONLY on a degraded PARSE (regex/chunk fallback), i.e. when the raw AST -- this
-        # detector's own input (`ir.raw_ast`, walked below) -- is incomplete/unsound. Do NOT abstain
-        # merely because `ir.partial` was set by an IR-BUILD cap (DQ-C04 `_note_truncation`): that
-        # truncates the IR's DERIVED node lists (identifiers/function_calls) while `ir.raw_ast` stays
-        # complete, so abstaining there would suppress every SOUND confirmation in the whole file over
-        # one unrelated deep construct. `ir.partial` from a real degraded parse is set (ir_builder)
-        # only when these same ast flags are present, so this remains equivalent for that case.
-        if ast.get("partial") or ast.get("regex_fallback"):
-            return
+        ast, analysis = analyzable
+        module_program: _ModuleProgram | None = None
         try:
-            self._static_intrinsic_values = _static_atob_values_from_analysis(analysis)
-            self._scopes: list[_Scope] = []
-            self._func_scope: dict[int, int] = {}
-            self._node_scope: dict[int, int] = {}
-            self._function_scope_ids: set[int] = {0}
-            self._var_scope_ids: set[int] = {0}
-            self._strict_scope_ids: set[int] = set()
-            self._func_by_name: dict[str, list[dict]] = {}
-            self._func_by_binding: dict[tuple[int, str], list[dict]] = {}
-            self._all_funcs: list[dict] = []
-            self._class_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._class_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._class_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._class_constructors: dict[tuple[int, str], list[dict]] = {}
-            self._static_class_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._static_class_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._static_class_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._prototype_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._function_class_owner: dict[int, tuple[tuple[int, str], bool]] = {}
-            self._class_owner_by_scope: dict[int, tuple[tuple[int, str], bool]] = {}
-            self._class_supers: dict[tuple[int, str], tuple[int, str]] = {}
-            self._instance_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._instance_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._instance_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
-            self._callable_property_names: dict[int, str] = {}
-            self._work_cap_hit = False
-            self._depth_cap_hit = False
-            self._exception_cap_hit = False
-            self._loop_cap_hit = False
-            self._recursion_hit = False
-            self._allocation_seq = 0
-            self._eval_incomplete_reasons: set[str] = set()
-            self._dynamic_with_scope_unresolved = False
-            # Bindings destructured from an event-handler param as `target`/`currentTarget`
-            # (`({target}) => target.value`) -> keyed (scope_id, local_name); a DOM-input root.
-            self._event_param_bindings: set[tuple[int, str]] = set()
-            self._event_object_bindings: set[tuple[int, str]] = set()
-            self._react_direct_factory_bindings: set[tuple[int, str]] = set()
-            self._react_namespace_bindings: set[tuple[int, str]] = set()
-            self._ajax_client_bindings: dict[tuple[int, str], str] = {}
-            self._sanitizer_function_bindings: set[tuple[int, str]] = set()
-            self._sanitizer_namespace_bindings: set[tuple[int, str]] = set()
-            self._provenance_origins: dict[
-                tuple[int, str],
-                dict[int, list[_SourcePosition]],
-            ] = {}
-            self._provenance_reassignments: dict[
-                tuple[int, str],
-                dict[int, list[_SourcePosition]],
-            ] = {}
-            self._global_event_write_scopes: dict[int, set[str]] = {}
+            self._reset_scope_state(analysis)
             self._build_scopes(ast)
-            # Each direct synchronous local call records the source position at which its caller
-            # entered the callee. Provenance in an enclosing execution scope must be evaluated at
-            # that call position, never at the callee body's lexical line. An empty context is
-            # intentional for independently analyzed/dormant functions: without a known call,
-            # enclosing import/require/global state is not strong enough for a confirmed flow.
-            self._execution_context_stack: list[dict[int, _SourcePosition]] = [{}]
-
-            self._findings: list[RuleResult] = []
-            self._seen: set[tuple] = set()
-            self._analyzing: set[int] = set()
-            self._exception_frames: list[list[dict]] = []
-            self._break_frames: list[list[dict]] = []
-            self._abrupt_frames: list[list[_AbruptState] | None] = []
-            self._path_conditions: list[dict[_PathAtom, bool]] = []
-            self._path_state_seen = False
-            self._promise_settlement_frames: list[
-                list[tuple[str, dict | None, dict[_PathAtom, bool]]]
-            ] = []
-            self._yield_frames: list[list[dict | None]] = []
-            self._work = 0
-            self._collect_direct_invocations = True
-            self._direct_invocation_overrides: dict[
-                int,
-                list[frozenset[int]],
-            ] = {}
-            # >0 while executing a construct the intra-file evaluator cannot model soundly (loop
-            # body: first-iteration order / backedges / multi-iteration are approximated). A sink
-            # recorded while this is set is `probable`, never `confirmed` (DQ-C03 / INV-05).
-            self._approx = 0
+            self._external_entries: set[int] = self._external_entry_functions(ast)
+            module_prepass = self._module_prepass(ast)
+            self._reset_execution_state(ast)
 
             # Program top-level + every function as an entry point, with explicit parameter
             # defaults evaluated but ordinary parameters untainted. This finds dormant
@@ -603,102 +1293,55 @@ class TaintFlowDetector(BaseRule):
                 0,
                 effect_env=program_env,
             )
-            stable_event_env = {
-                key: dict(value)
-                for key, value in program_env.items()
-                if isinstance(value, dict)
-                and (
-                    value.get("label") == _EVENT_CONSTRUCTOR_REF
-                    or (
-                        isinstance(key, tuple)
-                        and len(key) == 2
-                        and key[0] == "web-global-event-constructor"
-                    )
+            if module_prepass is not None:
+                module_program = self._module_program(module_prepass, program_env)
+            remaining_statements: list[dict] = []
+            program_body = ast.get("body")
+            if self._work > self._work_limit and isinstance(program_body, list):
+                # The budget stopped the top level: statements it never started are degraded
+                # entries (the one it stopped in had its nested functions as their own entries),
+                # up to and including a statement proven to always diverge.
+                reachable_end = (
+                    len(program_body)
+                    if self._program_diverged_index is None
+                    else self._program_diverged_index + 1
                 )
-            }
+                remaining_statements = [
+                    statement
+                    for statement in program_body[self._program_cursor + 1 : reachable_end]
+                    if isinstance(statement, dict)
+                ]
+            stable_event_env = self._stable_event_env(program_env)
+            omitted_module_state = self._enter_module_state(program_env)
+            if omitted_module_state:
+                self._note_incomplete(
+                    context,
+                    "taint_module_state_binding_limit",
+                    bindings_omitted=omitted_module_state,
+                    max_module_state_bindings=_MAX_MODULE_STATE_BINDINGS,
+                )
             self._collect_direct_invocations = False
+            pending_functions: list[dict] = []
             for fnode in self._all_funcs:
-                function_scope = self._scopes[self._func_scope[id(fnode)]]
-                seed: dict = {key: dict(value) for key, value in stable_event_env.items()}
-                enclosing_scope = function_scope.parent
-                while enclosing_scope is not None:
-                    if enclosing_scope.id != 0:
-                        for event_name in self._global_event_write_scopes.get(
-                            enclosing_scope.id,
-                            (),
-                        ):
-                            seed[self._event_constructor_slot(event_name)] = {
-                                "label": _CLEAN_VALUE,
-                                "line": 0,
-                            }
-                    enclosing_scope = enclosing_scope.parent
-                invocation_overrides = self._direct_invocation_overrides.get(
-                    id(fnode),
-                    [],
+                if self._work > self._work_limit:
+                    pending_functions.append(fnode)
+                    continue
+                self._run_dormant_entry(fnode, stable_event_env)
+                if self._work > self._work_limit:
+                    pending_functions.append(fnode)
+            primary_work = self._work
+            primary_env_work = self._env_work
+            primary_env_cap_hit = self._env_cap_hit
+            primary_deadline_reached = self._deadline_reached
+            degraded_details = (
+                self._run_degraded_entries(
+                    remaining_statements,
+                    pending_functions,
+                    stable_event_env,
                 )
-                for parameter_index, param in enumerate(fnode.get("params") or []):
-                    if not isinstance(param, dict):
-                        continue
-                    if invocation_overrides and param.get("type") != "AssignmentPattern":
-                        for parameter_name in self._pattern_names(param):
-                            seed[
-                                self._binding(
-                                    parameter_name,
-                                    function_scope,
-                                )
-                            ] = {
-                                "label": _CLEAN_VALUE,
-                                "line": _line_of(param),
-                            }
-                        continue
-                    definitely_overridden = bool(invocation_overrides) and all(
-                        parameter_index in overrides for overrides in invocation_overrides
-                    )
-                    if definitely_overridden:
-                        for parameter_name in self._pattern_names(param):
-                            seed[
-                                self._binding(
-                                    parameter_name,
-                                    function_scope,
-                                )
-                            ] = {
-                                "label": _CLEAN_VALUE,
-                                "line": _line_of(param),
-                            }
-                        continue
-                    if param.get("type") == "AssignmentPattern":
-                        self._assign_destructure(
-                            param,
-                            None,
-                            function_scope,
-                            seed,
-                            0,
-                        )
-                        default = param.get("right")
-                        if not (
-                            isinstance(default, dict)
-                            and default.get("type") in {"ObjectExpression", "ArrayExpression"}
-                        ):
-                            for parameter_name in self._pattern_names(param.get("left")):
-                                binding = self._binding(
-                                    parameter_name,
-                                    function_scope,
-                                )
-                                marker = seed.get(binding)
-                                if not (
-                                    isinstance(marker, dict)
-                                    and marker.get("label")
-                                    in {
-                                        _OBJECT_REF,
-                                        _CONST_VALUE,
-                                        _CLEAN_VALUE,
-                                    }
-                                ):
-                                    seed[binding] = {
-                                        "label": _CLEAN_VALUE,
-                                        "line": _line_of(default),
-                                    }
-                self._run_function(fnode, function_scope.id, seed, 0)
+                if remaining_statements or pending_functions
+                else None
+            )
             budget_incomplete = (
                 self._work_cap_hit
                 or self._depth_cap_hit
@@ -709,8 +1352,11 @@ class TaintFlowDetector(BaseRule):
                 self._note_incomplete(
                     context,
                     "taint_analysis_budget_exhausted",
-                    work=self._work,
+                    work=primary_work,
                     max_work=_MAX_WORK,
+                    env_work=primary_env_work,
+                    max_env_work=_MAX_ENV_WORK,
+                    env_work_cap_hit=primary_env_cap_hit,
                     max_depth=_MAX_DEPTH,
                     work_cap_hit=self._work_cap_hit,
                     depth_cap_hit=self._depth_cap_hit,
@@ -718,6 +1364,17 @@ class TaintFlowDetector(BaseRule):
                     max_exception_states=_MAX_EXCEPTION_STATES,
                     loop_cap_hit=self._loop_cap_hit,
                     max_loop_iterations=_MAX_LOOP_ITERATIONS,
+                    scope_prepass_cap_hit=self._scope_prepass_cap_hit,
+                    max_scope_prepass_nodes=_MAX_SCOPE_PREPASS_NODES,
+                    **({"deadline_reached": True} if primary_deadline_reached else {}),
+                )
+            if degraded_details is not None:
+                # Budget exhaustion degrades to per-entry analysis instead of erasing the rest of
+                # the file; the entries stay surfaced (probable) unless a bound was reached.
+                self._note_incomplete(
+                    context,
+                    "taint_budget_degraded_entry_analysis",
+                    **degraded_details,
                 )
             if self._recursion_hit:
                 self._note_incomplete(
@@ -726,11 +1383,15 @@ class TaintFlowDetector(BaseRule):
                     max_call_depth=30,
                 )
             for reason in sorted(self._eval_incomplete_reasons):
+                # Flows behind the unresolved eval are surfaced as PROBABLE (never erased), and
+                # the DOM sink indicators stay reported: a precision note, not lost coverage
+                # (WORKPLAN 2.2).
                 self._note_incomplete(
                     context,
                     reason,
                     max_source_chars=_MAX_DIRECT_EVAL_SOURCE_CHARS,
                     max_ast_nodes=_MAX_DIRECT_EVAL_AST_NODES,
+                    coverage_preserved=True,
                 )
             if self._dynamic_with_scope_unresolved:
                 self._note_incomplete(
@@ -744,6 +1405,1128 @@ class TaintFlowDetector(BaseRule):
         except RecursionError:
             self._note_incomplete(context, "taint_analysis_recursion_error")
             return
+        if module_program is not None:
+            if self._entry_import_readers:
+                module_program = module_program._replace(
+                    entry_import_readers={
+                        binding: tuple(readers.values())
+                        for binding, readers in self._entry_import_readers.items()
+                    }
+                )
+            # After every finding of this file was delivered: the facts are derived by separate
+            # replays and can neither change nor withhold the file's own flows.
+            facts = self._module_facts(ast, context, module_program)
+            if facts is not None:
+                context.metadata[MODULE_FACTS_METADATA_KEY] = facts
+
+    def _analyzable_ast(
+        self,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+    ) -> tuple[dict, PublicStaticAnalysis] | None:
+        """The AST this detector may analyze with its source binding, or None to abstain."""
+        ast = ir.raw_ast or {}
+        if not isinstance(ast, dict) or not ast:
+            return None
+        analysis = public_static_analysis(ir, context)
+        if not analysis.source_binding_valid or context.file_hash != ir.file_hash:
+            # The public verifier is the single source-binding authority: a budget-capped binding
+            # it could still seal to this source arrives here as valid (degraded, disclosed by its
+            # own event), so an invalid verdict is always a binding it refused.
+            return None
+        # A "confirmed" verdict asserts a COMPLETE def-use chain -- every sanitizer/kill on the
+        # path was seen in source order. A degraded parse breaks that precondition and can turn a
+        # neutralized flow into a FALSE source->sink: the esprima chunk-fallback
+        # (_partial_parse_esprima) silently DROPS statements that fail to parse (a dropped
+        # `x = "safe"` kill leaves earlier taint live to the sink), and the regex fallback has no
+        # real AST at all; both also carry chunk-relative (wrong) line numbers. A false "confirmed"
+        # is the worst outcome here -- fp_annotate never demotes it and the report badges it as a
+        # proven vulnerability. Precision is the whole point of this detector, so ABSTAIN on a
+        # degraded parse (consistent with the RecursionError abstention in `match`) rather than assert
+        # an unsound confirmation. The DOM-sink INDICATOR (DomSinkDetector) still surfaces the
+        # sink, unconfirmed, so the sink surface is not lost.
+        #
+        # Abstain ONLY on a degraded PARSE (regex/chunk fallback), i.e. when the raw AST -- this
+        # detector's own input (`ir.raw_ast`) -- is incomplete/unsound. Do NOT abstain
+        # merely because `ir.partial` was set by an IR-BUILD cap (DQ-C04 `_note_truncation`): that
+        # truncates the IR's DERIVED node lists (identifiers/function_calls) while `ir.raw_ast` stays
+        # complete, so abstaining there would suppress every SOUND confirmation in the whole file over
+        # one unrelated deep construct. `ir.partial` from a real degraded parse is set (ir_builder)
+        # only when these same ast flags are present, so this remains equivalent for that case.
+        if ast.get("partial") or ast.get("regex_fallback"):
+            return None
+        return ast, analysis
+
+    # ------------------------------------------------------------ cross-module (ES module) facts
+
+    def _module_prepass(
+        self,
+        ast: dict,
+    ) -> tuple[_ModuleInterface, tuple[bool, bool], dict[int, str]] | None:
+        """Interface of an ES module plus the pre-pass state its replays restart from.
+
+        None for a file without module bindings: it has no cross-module facts and pays nothing.
+        """
+        interface = _module_interface(ast)
+        if not interface.has_bindings:
+            return None
+        self._module_import_bindings.update(((0, item.local), None) for item in interface.imports)
+        return (
+            interface,
+            (self._work_cap_hit, self._depth_cap_hit),
+            dict(self._callable_property_names),
+        )
+
+    def _module_program(
+        self,
+        module_prepass: tuple[_ModuleInterface, tuple[bool, bool], dict[int, str]],
+        program_env: dict,
+    ) -> _ModuleProgram:
+        """Cross-module state of the program-level run that just ended in `program_env`."""
+        interface, prepass_caps, callable_property_names = module_prepass
+        budget_exhausted = self._work > self._work_limit
+        incomplete = (
+            budget_exhausted
+            or self._work_cap_hit
+            or self._depth_cap_hit
+            or self._exception_cap_hit
+            or self._loop_cap_hit
+            or self._recursion_hit
+        )
+        # A module body that never completes normally exports nothing an importer can observe.
+        completes = (
+            self._program_diverged_index is None
+            and _STATIC_EVAL_THROW_KEY not in program_env
+            and _STATIC_EVAL_NO_NORMAL_KEY not in program_env
+        )
+        eval_abstention = program_env.get(_STATIC_EVAL_ABSTAIN_KEY)
+        eval_assumption = (
+            eval_abstention.get("assumption") if isinstance(eval_abstention, dict) else None
+        )
+        exports: list[dict[str, Any]] = []
+        for name, local, export_line, export_column in interface.exports if completes else ():
+            binding = (0, local)
+            info = program_env.get(binding)
+            if (
+                not isinstance(info, dict)
+                or info.get("label") not in _SOURCE_SEVERITY
+                # A FileReader event value: only its `.result` is data.
+                or info.get("reader")
+            ):
+                continue
+            source_assumptions = info.get("provenance_assumptions")
+            assumptions = [
+                item
+                for item in (
+                    *(source_assumptions if isinstance(source_assumptions, (list, tuple)) else ()),
+                    eval_assumption,
+                    # The importer's sink decides whether it applies (`cross_module_flow`).
+                    _SANITIZE_METHOD_ASSUMPTION
+                    if isinstance(info.get(_SANITIZER_POSSIBLE_KEY), dict)
+                    else None,
+                )
+                if isinstance(item, str)
+            ]
+            source_line = info.get("line")
+            located = isinstance(source_line, int) and source_line > 0
+            loc_prop = info.get("loc_prop")
+            exports.append(
+                {
+                    "name": name,
+                    "local": local,
+                    "kind": info["label"],
+                    "step": str(info.get("step", "input")),
+                    # The source read; the export itself when the read has no position.
+                    "source_line": source_line if located else export_line,
+                    "source_column": None if located else export_column,
+                    "export_line": export_line,
+                    "export_column": export_column,
+                    "loc_prop": loc_prop if isinstance(loc_prop, str) else None,
+                    "sanitizers": sorted(str(item) for item in info.get("sanitizers") or ()),
+                    # `confirmed` needs the value the importer observes to be exactly this one:
+                    # a complete straight-line module body, and no assignment from a function
+                    # (a live binding can change after the module body has run).
+                    "approximate": bool(
+                        incomplete
+                        or info.get("approx")
+                        or self._info_conditions(info)
+                        or assumptions
+                        or any(
+                            execution_scope != 0
+                            for execution_scope in self._provenance_reassignments.get(binding, ())
+                        )
+                    ),
+                    "assumptions": list(dict.fromkeys(assumptions)),
+                }
+            )
+        return _ModuleProgram(
+            interface=interface,
+            exports=tuple(exports),
+            import_reads=frozenset(self._module_import_reads),
+            budget_exhausted=budget_exhausted,
+            prepass_caps=prepass_caps,
+            callable_property_names=callable_property_names,
+        )
+
+    def _module_facts(
+        self,
+        ast: dict,
+        context: AnalysisContext,
+        program: _ModuleProgram,
+    ) -> dict[str, Any] | None:
+        """Facts of this file for the cross-module linker (`correlator.cross_module_taint`).
+
+        Every relatively imported binding the module body read is followed by one replay of the
+        program-level run in which that binding alone is a module-import value, so each import is
+        analyzed exactly as the file itself analyzes a tainted variable: all other imports stay
+        unknown, as they are in the file's own analysis. An external entry point the module body
+        never ran (an exported function, see `_external_entry_functions`) that reads the import
+        is followed too: the replay runs its entry after the module body, as the file's own
+        analysis does with its module-level state (an imported binding is immutable in the
+        importing module; whether the exporter's value can change is part of the export fact).
+        """
+        interface = program.interface
+        exports = [dict(record) for record in program.exports]
+        import_sinks: list[dict[str, Any]] = []
+        incomplete: set[str] = set()
+        eval_reasons: set[str] = set()
+        if interface.truncated:
+            incomplete.add("module_binding_limit")
+        work_left = _MAX_WORK // _MODULE_REPLAY_BUDGET_DIVISOR
+        env_work_left = _MAX_ENV_WORK // _MODULE_REPLAY_BUDGET_DIVISOR
+        followed = [
+            item
+            for item in interface.imports
+            if (0, item.local) in program.import_reads
+            or (0, item.local) in program.entry_import_readers
+        ]
+        if followed and program.budget_exhausted:
+            # The module body did not fit the full budget: no replay can cover it.
+            incomplete.add("program_budget_exhausted")
+            followed = []
+        try:
+            for item in followed:
+                if work_left <= 0 or env_work_left <= 0:
+                    incomplete.add("replay_budget_exhausted")
+                    break
+                if soft_deadline_passed():
+                    # Past the work deadline's soft instant no replay starts.
+                    incomplete.add("analysis_deadline")
+                    break
+                if len(import_sinks) >= _MAX_MODULE_RECORDS:
+                    incomplete.add("record_limit")
+                    break
+                replay = _ModuleReplay.fork(
+                    self,
+                    program,
+                    ast,
+                    work_limit=work_left,
+                    env_work_limit=env_work_left,
+                    follow=item,
+                )
+                entries = program.entry_import_readers.get((0, item.local), ())
+                replay_env = replay.run(ast)
+                if entries:
+                    replay.run_entries(replay_env, entries)
+                work_left -= min(replay._work, replay._work_limit)
+                env_work_left -= min(replay._env_work, replay._env_work_limit)
+                eval_reasons.update(replay._eval_incomplete_reasons)
+                if replay._unnamed_sink_profile:
+                    incomplete.add("sink_profile_unsupported")
+                bounded = replay.bounded
+                if bounded:
+                    incomplete.add(
+                        "replay_budget_exhausted"
+                        if replay._work > replay._work_limit
+                        else "replay_bounds_reached"
+                    )
+                if replay._deadline_reached:
+                    incomplete.add("analysis_deadline")
+                records = replay.sink_records
+                allowed = _MAX_MODULE_RECORDS - len(import_sinks)
+                if len(records) > allowed:
+                    incomplete.add("record_limit")
+                for record in records[:allowed]:
+                    import_sinks.append(
+                        {
+                            "specifier": item.specifier,
+                            "imported": item.imported,
+                            "local": item.local,
+                            "import_line": item.line,
+                            "import_column": item.column,
+                            **record,
+                            # A cut replay may have missed a later overwrite or sanitizer.
+                            "approximate": bool(record["approximate"] or bounded),
+                        }
+                    )
+            unlocated = [record for record in exports if record["source_column"] is None]
+            if unlocated and work_left > 0 and env_work_left > 0 and soft_deadline_passed():
+                # Past the work deadline's soft instant: the columns stay unresolved (0).
+                incomplete.add("analysis_deadline")
+            elif unlocated and work_left > 0 and env_work_left > 0:
+                column_replay = _ModuleColumnReplay.fork(
+                    self,
+                    program,
+                    ast,
+                    work_limit=work_left,
+                    env_work_limit=env_work_left,
+                )
+                replay_env = column_replay.run(ast)
+                if column_replay._deadline_reached:
+                    incomplete.add("analysis_deadline")
+                for record in unlocated:
+                    record["source_column"] = column_replay.source_column(
+                        replay_env.get((0, record["local"])),
+                        record["kind"],
+                        record["source_line"],
+                    )
+        except RecursionError:
+            incomplete.add("replay_recursion_error")
+        for record in exports:
+            if record["source_column"] is None:
+                record["source_column"] = 0
+        for reason in sorted(eval_reasons):
+            # Same disclosure as for the file's own flows behind an unresolved eval: the sinks
+            # stay recorded (probable), nothing is erased.
+            self._note_incomplete(
+                context,
+                reason,
+                max_source_chars=_MAX_DIRECT_EVAL_SOURCE_CHARS,
+                max_ast_nodes=_MAX_DIRECT_EVAL_AST_NODES,
+                coverage_preserved=True,
+            )
+        if incomplete:
+            # Flows of this file are unaffected; a source->sink link to another module may be
+            # missing.
+            self._note_incomplete(
+                context,
+                "cross_module_facts_incomplete",
+                limits=sorted(incomplete),
+                max_work=_MAX_WORK // _MODULE_REPLAY_BUDGET_DIVISOR,
+                max_env_work=_MAX_ENV_WORK // _MODULE_REPLAY_BUDGET_DIVISOR,
+                max_module_bindings=_MAX_MODULE_BINDINGS,
+                max_module_records=_MAX_MODULE_RECORDS,
+            )
+        facts: dict[str, Any] = {"version": MODULE_FACTS_VERSION}
+        if exports:
+            facts["exports"] = exports
+            if interface.relative_specifiers:
+                facts["relative_imports"] = list(interface.relative_specifiers)
+        if import_sinks:
+            facts["import_sinks"] = import_sinks
+        if interface.indirect_exports:
+            facts["indirect_exports"] = sorted(interface.indirect_exports)
+        if interface.export_all:
+            facts["export_all"] = True
+        return facts if len(facts) > 1 else None
+
+    @classmethod
+    def cross_module_flow(
+        cls,
+        exported: Mapping[str, Any],
+        sink: Mapping[str, Any],
+        *,
+        source_module: str,
+        circular: bool = False,
+    ) -> RuleResult | None:
+        """Verdict for one exported source value reaching one sink through a relative named import.
+
+        `exported` and `sink` are an `exports` and an `import_sinks` record of the facts `match`
+        stores for the exporting and for the importing file. That file could not apply the rules
+        that depend on the kind of the imported value; they are applied here, with the semantics
+        the file's own analysis uses: member reads of a `location` value, string coercion,
+        same-origin navigation components and the sanitizers of both files. None: no flow.
+        `circular`: the exporting module imports the importing one back, so which module body
+        runs first depends on the entry module; such a flow is never `confirmed`.
+        """
+        label = exported["kind"]
+        info: dict[str, Any] = {
+            "label": label,
+            "line": exported["source_line"],
+            "step": exported["step"],
+        }
+        if isinstance(exported.get("loc_prop"), str):
+            info["loc_prop"] = exported["loc_prop"]
+        if label == "location":
+            for member in sink["member_path"]:
+                # Only the URL components of a location value are data (see `_eval_member`).
+                if member not in _LOCATION_DATA_PROPS:
+                    return None
+                info["loc_prop"] = member
+        if sink["string_coerced"] and label not in _STRING_SOURCE_LABELS:
+            return None
+        sanitizers = {*exported["sanitizers"], *sink["sanitizers"]}
+        if sanitizers:
+            info["sanitizers"] = tuple(sorted(sanitizers))
+        sink_label = sink["sink"]
+        attr = sink["sink_attr"]
+        if sink["nav_filtered"] and _nav_fp_safe(info):
+            return None
+        if cls._sanitizer_safe_for_sink(info, sink_label, attr):
+            return None
+        profile_name = sink["sink_profile"]
+        profile = _SINK_PROFILE_NAMES.get(profile_name) if profile_name is not None else None
+        if profile_name is not None and profile is None:
+            return None
+        if exported["approximate"] or sink["approximate"]:
+            info["approx"] = True
+        current_document_url = False
+        whole_value = sink.get("value_form") == "whole"
+        if (
+            whole_value
+            and sink_label == "$() selector"
+            and not sink["member_path"]
+            and _location_value_kind(
+                {"label": label, "step": exported["step"], "loc_prop": exported.get("loc_prop")}
+            )
+            == "object"
+        ):
+            # `$(location)`: jQuery wraps the Location object; only a string is parsed.
+            return None
+        if whole_value and _is_url_value_sink(sink_label, attr):
+            # The same URL-sink rule as inside one file (`_url_value_control`) for a URL that is
+            # exactly the exported value, or one member of an exported Location object.
+            kind = _location_value_kind(
+                {"label": label, "step": exported["step"], "loc_prop": exported.get("loc_prop")}
+            )
+            members = sink["member_path"]
+            if members:
+                kind = (
+                    _location_value_kind(
+                        {"label": label, "step": f".{members[0]}", "loc_prop": members[0]}
+                    )
+                    if kind == "object" and len(members) == 1
+                    else None
+                )
+            if kind in {"fragment", "query", "origin", "pathname", "component"}:
+                return None
+            current_document_url = kind in {"object", "document_url"}
+        result = cls()._emit(
+            {"loc": {"start": {"line": sink["sink_line"], "column": sink["sink_column"]}}},
+            attr,
+            sink_label,
+            info,
+            sink["sink_source"],
+            provenance_assumptions=tuple(
+                dict.fromkeys(
+                    (
+                        *(
+                            assumption
+                            for assumption in exported["assumptions"]
+                            # An exported value's `.sanitize()` matters only where DOMPurify
+                            # would neutralize the importer's sink.
+                            if assumption != _SANITIZE_METHOD_ASSUMPTION
+                            or cls._html_sanitizer_neutralizes(sink_label, attr)
+                        ),
+                        *sink["assumptions"],
+                        *((_MODULE_ORDER_ASSUMPTION,) if circular else ()),
+                    )
+                )
+            ),
+            sink_profile=profile,
+            current_document_navigation=current_document_url,
+            source_module=source_module,
+            module_link=(
+                f"module link: export `{exported['name']}` -> import `{sink['local']}` "
+                f"from \"{sink['specifier']}\""
+            ),
+        )
+        result.tags.append("cross_module")
+        result.metadata["cross_module"] = True
+        return result
+
+    def _reset_scope_state(self, analysis: PublicStaticAnalysis) -> None:
+        """Empty tables of the scope pre-pass (`_build_scopes`); read-only once it has run."""
+        self._static_intrinsic_values = _static_atob_values_from_analysis(analysis)
+        self._scopes: list[_Scope] = []
+        self._func_scope: dict[int, int] = {}
+        self._node_scope: dict[int, int] = {}
+        self._function_scope_ids: set[int] = {0}
+        self._var_scope_ids: set[int] = {0}
+        self._strict_scope_ids: set[int] = set()
+        self._func_by_name: dict[str, list[dict]] = {}
+        self._func_by_binding: dict[tuple[int, str], list[dict]] = {}
+        self._all_funcs: list[dict] = []
+        self._class_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._class_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._class_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._class_constructors: dict[tuple[int, str], list[dict]] = {}
+        self._static_class_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._static_class_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._static_class_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._function_class_owner: dict[int, tuple[tuple[int, str], bool]] = {}
+        self._class_owner_by_scope: dict[int, tuple[tuple[int, str], bool]] = {}
+        self._class_supers: dict[tuple[int, str], tuple[int, str]] = {}
+        self._callable_property_names: dict[int, str] = {}
+        self._work_cap_hit = False
+        self._scope_prepass_cap_hit = False
+        self._depth_cap_hit = False
+        self._dynamic_with_scope_unresolved = False
+        # Bindings destructured from an event-handler param as `target`/`currentTarget`
+        # (`({target}) => target.value`) -> keyed (scope_id, local_name); a DOM-input root.
+        self._event_param_bindings: set[tuple[int, str]] = set()
+        self._event_object_bindings: set[tuple[int, str]] = set()
+        self._react_direct_factory_bindings: set[tuple[int, str]] = set()
+        self._react_namespace_bindings: set[tuple[int, str]] = set()
+        self._ajax_client_bindings: dict[tuple[int, str], str] = {}
+        self._sanitizer_function_bindings: set[tuple[int, str]] = set()
+        self._sanitizer_namespace_bindings: set[tuple[int, str]] = set()
+        self._provenance_origins: dict[
+            tuple[int, str],
+            dict[int, list[_SourcePosition]],
+        ] = {}
+        self._provenance_reassignments: dict[
+            tuple[int, str],
+            dict[int, list[_SourcePosition]],
+        ] = {}
+        self._global_event_write_scopes: dict[int, set[str]] = {}
+        # Program-level declarations split by whether they create global-object properties
+        # (`var`/function declarations in a classic script) or lexical bindings (`let`,
+        # `const`, `class`, imports). Only the former can replace a browser global such as
+        # `window.name`.
+        self._program_var_names: set[str] = set()
+        self._program_lexical_names: set[str] = set()
+        # Program-level `const` declarations (their value never changes after the initializer)
+        # and the other program-level variable declarations (`var`, `let`, `using`).
+        self._program_const_names: set[str] = set()
+        self._program_writable_names: set[str] = set()
+        # Ids of the functions external code can call by contract (`_external_entry_functions`).
+        self._external_entries = set()
+        # `_module_state_readable_names` of this file's AST by node id: computed once, shared with
+        # the file's import replays (they copy this state).
+        self._module_state_names: dict[int, tuple[dict, frozenset[str] | None]] = {}
+        # Bindings of ES `import` declarations: hoisted, initialized before any code of the module
+        # runs and read-only to it (an assignment throws), so they hold their imported value at
+        # every use, in every function (`_provenance_binding_active`, `_external_import_root`).
+        self._es_import_bindings: set[tuple[int, str]] = set()
+        # The subset from modules other than React's and Vue's own (`_external_import_root`).
+        self._shape_import_bindings: set[tuple[int, str]] = set()
+        # R3-08 (`_bundler_sanitize_identity`): the specifier of every ES import binding, the module
+        # request a single-definition binding holds (`n(7856)`, `require("./purify.js")`, followed
+        # over aliases such as `o = n.n(r)`), single-definition bindings holding the result of a
+        # call of a named function (`const purify = createDOMPurify()`), and a cache of the
+        # in-file webpack module factories and of DOMPurify signature scans (shared with the
+        # file's import replays, which copy this state). `_factory_call_functions`: the same for an
+        # inline function called in place (`var pi = function t() {...}()`, an inlined DOMPurify).
+        self._import_sources: dict[tuple[int, str], str] = {}
+        self._module_requests: dict[tuple[int, str], str | int] = {}
+        self._factory_call_bindings: dict[tuple[int, str], tuple[str, int]] = {}
+        self._factory_call_functions: dict[tuple[int, str], dict] = {}
+        self._dompurify_evidence_cache: dict[Any, Any] = {}
+        # Function parameters (caller-supplied, never typed by themselves) and single-
+        # definition bindings whose value only a module registry outside this file determines
+        # (`var r = n(85893)`, `o = n.n(r)`): see `_compute_declarator_facts`.
+        self._parameter_bindings: set[tuple[int, str]] = set()
+        self._opaque_module_bindings: set[tuple[int, str]] = set()
+        self._this_alias_bindings: set[tuple[int, str]] = set()
+        self._static_string_arrays: dict[tuple[int, str], frozenset[str]] = {}
+        # Exact framework imports (import bindings are immutable, so no temporal provenance
+        # is needed): Vue virtual-node factories and router hooks.
+        self._vue_factory_import_bindings: set[tuple[int, str]] = set()
+        self._vue_namespace_import_bindings: set[tuple[int, str]] = set()
+        # `h` imported next to Vue-only runtime helpers from a module that is not named `vue`
+        # (a hashed runtime chunk): Vue's hyperscript by co-import evidence, never typed.
+        self._vue_runtime_hyperscript_bindings: set[tuple[int, str]] = set()
+        self._router_hook_import_bindings: dict[tuple[int, str], str] = {}
+        self._router_namespace_import_sources: dict[tuple[int, str], str] = {}
+        # Relatively imported named bindings (cross-module facts): binding -> the module-import
+        # value an import replay follows, None in the file's own analysis.
+        self._module_import_bindings: dict[tuple[int, str], dict[str, Any] | None] = {}
+
+    def _reset_execution_state(
+        self,
+        ast: dict,
+        *,
+        work_limit: int | None = None,
+        env_work_limit: int | None = None,
+    ) -> None:
+        """Fresh evaluation state for one analysis of `ast` over the pre-pass tables.
+
+        The budgets default to the module limits read at call time.
+        """
+        self._prototype_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._instance_methods: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._instance_getters: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._instance_setters: dict[tuple[int, str], dict[str, list[dict]]] = {}
+        self._exception_cap_hit = False
+        self._loop_cap_hit = False
+        self._recursion_hit = False
+        self._allocation_seq = 0
+        self._eval_incomplete_reasons: set[str] = set()
+        self._module_import_reads: set[tuple[int, str]] = set()
+        # Each direct synchronous local call records the source position at which its caller
+        # entered the callee. Provenance in an enclosing execution scope must be evaluated at
+        # that call position, never at the callee body's lexical line. An empty context is
+        # intentional for independently analyzed/dormant functions: without a known call,
+        # enclosing import/require/global state is not strong enough for a confirmed flow.
+        self._execution_context_stack: list[dict[int, _SourcePosition]] = [{}]
+
+        self._findings: list[RuleResult] = []
+        self._seen: set[tuple] = set()
+        # Flow keys recorded only under eval ambiguity -> index in `_findings`, so that an
+        # eval-free derivation of the same flow can supersede the probable record.
+        self._eval_ambiguous_findings: dict[tuple, int] = {}
+        self._analyzing: set[int] = set()
+        self._exception_frames: list[list[dict]] = []
+        self._break_frames: list[list[dict]] = []
+        self._abrupt_frames: list[list[_AbruptState] | None] = []
+        self._path_conditions: list[dict[_PathAtom, bool]] = []
+        self._path_state_seen = False
+        self._promise_settlement_frames: list[
+            list[tuple[str, dict | None, dict[_PathAtom, bool]]]
+        ] = []
+        self._yield_frames: list[list[dict | None]] = []
+        self._work = 0
+        # Step and O(env) budgets of the entry currently analyzed (the whole primary pass, then
+        # each degraded entry); see _MAX_ENV_WORK / _run_degraded_entries.
+        self._work_limit = _MAX_WORK if work_limit is None else work_limit
+        self._env_work = 0
+        self._env_work_limit = _MAX_ENV_WORK if env_work_limit is None else env_work_limit
+        self._env_cap_hit = False
+        # Set once the work deadline's soft instant stopped this analysis; see `_deadline_cut`.
+        self._deadline_reached = False
+        # Index of the last top-level statement the primary pass started within budget.
+        self._program_root_id = id(ast)
+        self._program_cursor = -1
+        self._program_diverged_index: int | None = None
+        self._collect_direct_invocations = True
+        # Functions whose body the program-level run executed (called, run as a callback or
+        # run inside such a call): they are never seeded with the completed module state.
+        self._program_executed_functions: set[int] = set()
+        # See `_enter_module_state`; set once the program-level run has ended.
+        self._module_state_complete = False
+        self._module_state_seed: dict[tuple[int, str], dict[str, Any]] = {}
+        # The program whose function / class bodies bound what that state may hold.
+        self._module_state_program = ast
+        # The function whose module-state entry is running, and the relatively imported bindings
+        # such entries read -> the reading functions (by id, in analysis order).
+        self._module_state_entry: dict | None = None
+        self._entry_import_readers: dict[tuple[int, str], dict[int, dict]] = {}
+        self._direct_invocation_overrides: dict[
+            int,
+            list[frozenset[int]],
+        ] = {}
+        # >0 while executing a construct the intra-file evaluator cannot model soundly (loop
+        # body: first-iteration order / backedges / multi-iteration are approximated). A sink
+        # recorded while this is set is `probable`, never `confirmed` (DQ-C03 / INV-05).
+        self._approx = 0
+
+    @staticmethod
+    def _stable_event_env(program_env: dict) -> dict:
+        """Event-constructor state of a completed program run that every entry starts from."""
+        return {
+            key: dict(value)
+            for key, value in program_env.items()
+            if isinstance(value, dict)
+            and (
+                value.get("label") == _EVENT_CONSTRUCTOR_REF
+                or (
+                    isinstance(key, tuple)
+                    and len(key) == 2
+                    and key[0] == "web-global-event-constructor"
+                )
+            )
+        }
+
+    def _external_entry_functions(self, ast: dict) -> set[int]:
+        """Functions that code outside this file can call by contract, as node ids.
+
+        These are the functions the module declares for external use: exported functions (ES
+        `export` forms, CommonJS `module.exports` / `exports.x`), methods and function-valued
+        properties of an exported class or object literal, functions stored directly on a
+        browser global host (`window.x = function () {}`), and -- in a classic script, where they
+        become globals -- top-level function declarations. A function value that only lives in a
+        local binding, is handed to another function as a callback, or is returned from a call is
+        not one: whether anything ever runs it is not stated by this file, and the analysis keeps
+        treating such closures as it did before (no flow from enclosing state).
+        """
+        body = ast.get("body") if isinstance(ast, dict) else None
+        if not isinstance(body, list):
+            return set()
+        module = any(
+            isinstance(statement, dict)
+            and statement.get("type")
+            in {
+                "ExportAllDeclaration",
+                "ExportDefaultDeclaration",
+                "ExportNamedDeclaration",
+                "ImportDeclaration",
+            }
+            for statement in body
+        )
+        program_scope = self._scopes[0]
+        # Top-level declarations by name, for `export {x}` / `export default x` / `exports.x = x`.
+        declared: dict[str, list[Any]] = {}
+        exported: list[Any] = []
+        exported_names: list[str] = []
+
+        def note_declaration(node: Any) -> list[Any]:
+            if not isinstance(node, dict):
+                return []
+            node_type = node.get("type")
+            if node_type in {"FunctionDeclaration", "ClassDeclaration"}:
+                name = (node.get("id") or {}).get("name")
+                if isinstance(name, str):
+                    declared.setdefault(name, []).append(node)
+                return [node]
+            if node_type == "VariableDeclaration":
+                values = []
+                for declarator in node.get("declarations") or []:
+                    if not isinstance(declarator, dict):
+                        continue
+                    name = (declarator.get("id") or {}).get("name")
+                    init = declarator.get("init")
+                    if isinstance(name, str) and isinstance(init, dict):
+                        declared.setdefault(name, []).append(init)
+                        values.append(init)
+                return values
+            return []
+
+        def external_value(node: Any) -> None:
+            if isinstance(node, dict) and node.get("type") == "Identifier":
+                name = node.get("name")
+                if isinstance(name, str):
+                    exported_names.append(name)
+            else:
+                exported.append(node)
+
+        for statement in body:
+            if not isinstance(statement, dict):
+                continue
+            statement_type = statement.get("type")
+            if statement_type == "FunctionDeclaration" and not module:
+                exported.append(statement)
+            if statement_type == "ExportNamedDeclaration":
+                exported.extend(note_declaration(statement.get("declaration")))
+                if statement.get("source") is None:
+                    for specifier in statement.get("specifiers") or []:
+                        local = specifier.get("local") if isinstance(specifier, dict) else None
+                        external_value(local)
+                continue
+            if statement_type == "ExportDefaultDeclaration":
+                declaration = statement.get("declaration")
+                note_declaration(declaration)
+                external_value(declaration)
+                continue
+            note_declaration(statement)
+            expression = (
+                statement.get("expression") if statement_type == "ExpressionStatement" else None
+            )
+            if not (
+                isinstance(expression, dict)
+                and expression.get("type") == "AssignmentExpression"
+                and expression.get("operator") == "="
+            ):
+                continue
+            target = expression.get("left")
+            root = target
+            while isinstance(root, dict) and root.get("type") == "MemberExpression":
+                root = root.get("object")
+            root_name = (
+                root.get("name")
+                if isinstance(root, dict) and root.get("type") == "Identifier"
+                else None
+            )
+            if (
+                isinstance(target, dict)
+                and target.get("type") == "MemberExpression"
+                and isinstance(root_name, str)
+                and (
+                    root_name in _LOCATION_GLOBAL_HOSTS
+                    or root_name in {"module", "exports"}
+                )
+                and self._global_identifier(root_name, program_scope)
+            ):
+                external_value(expression.get("right"))
+
+        for name in exported_names:
+            exported.extend(declared.get(name, ()))
+        entries: set[int] = set()
+        pending = [(node, 0) for node in exported]
+        while pending:
+            node, depth = pending.pop()
+            if not isinstance(node, dict) or depth > _MAX_ENTRY_VALUE_DEPTH:
+                continue
+            node_type = node.get("type")
+            if node_type in {"FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"}:
+                entries.add(id(node))
+            elif node_type in {"ClassDeclaration", "ClassExpression"}:
+                for member in (node.get("body") or {}).get("body") or []:
+                    if isinstance(member, dict):
+                        pending.append((member.get("value"), depth + 1))
+            elif node_type == "ObjectExpression":
+                for prop in node.get("properties") or []:
+                    if isinstance(prop, dict) and prop.get("type") == "Property":
+                        pending.append((prop.get("value"), depth + 1))
+        return entries
+
+    def _enter_module_state(self, program_env: dict) -> int:
+        """Prepare the module-level state for the external entry points the module body never ran.
+
+        Called once, right after the program-level run, whose final env is `program_env`. An
+        external entry point (`_external_entry_functions`) that the module body neither called nor
+        registered (directly, as a callback, or inside any call the run analyzed) runs only when
+        code outside that run invokes it: after the module body has completed, i.e. with the
+        module-level values `program_env` holds. Only a complete run qualifies; a cut, diverging
+        or throwing module body leaves that state unknown, and such entries keep starting from an
+        empty enclosing env.
+
+        A `const` binding cannot change after its initializer, so a sink reached straight-line
+        from it is as proven as one reached from a direct source read in the function. Any other
+        module-level binding can be rewritten later (by another call, or by another script for
+        a global), so its value carries `_MODULE_STATE_ASSUMPTION` and its flows are probable.
+        Proven negatives stay negative: a value the module body overwrote or sanitized is no
+        source value here, and a parameter or local of the same name is a different binding.
+
+        Only what such a run can read is seeded: nothing when no external entry point is left for
+        after the module body, otherwise the source-holding bindings whose name a function or
+        class body references (`_module_state_readable_names`). Returns how many of those
+        `_MAX_MODULE_STATE_BINDINGS` left out; a binding no entry run can read is never counted.
+        """
+        self._module_state_seed = {}
+        self._module_state_complete = not (
+            self._work > self._work_limit
+            or self._work_cap_hit
+            or self._depth_cap_hit
+            or self._exception_cap_hit
+            or self._loop_cap_hit
+            or self._recursion_hit
+            or self._program_diverged_index is not None
+            or _STATIC_EVAL_THROW_KEY in program_env
+            or _STATIC_EVAL_NO_NORMAL_KEY in program_env
+        )
+        if not self._module_state_complete:
+            return 0
+        if self._external_entries <= self._program_executed_functions:
+            # Every external entry point already ran inside the module body (or there is none):
+            # `_run_dormant_entry` seeds no function, so nothing reads the module state.
+            return 0
+        candidates = [
+            (binding, info)
+            for binding, info in program_env.items()
+            if isinstance(binding, tuple)
+            and len(binding) == 2
+            and binding[0] == 0
+            and isinstance(binding[1], str)
+            and isinstance(info, dict)
+            and info.get("label") in _SOURCE_SEVERITY
+        ]
+        if not candidates:
+            return 0
+        program = self._module_state_program
+        known = self._module_state_names.get(id(program))
+        if known is None or known[0] is not program:
+            known = (program, self._module_state_readable_names(program))
+            self._module_state_names[id(program)] = known
+        readable = known[1]
+        eval_abstention = program_env.get(_STATIC_EVAL_ABSTAIN_KEY)
+        eval_assumption = (
+            eval_abstention.get("assumption") if isinstance(eval_abstention, dict) else None
+        )
+        eval_reason = eval_abstention.get("reason") if isinstance(eval_abstention, dict) else None
+        omitted = 0
+        for binding, info in candidates:
+            if readable is not None and binding[1] not in readable:
+                continue
+            if len(self._module_state_seed) >= _MAX_MODULE_STATE_BINDINGS:
+                omitted += 1
+                continue
+            source_assumptions = info.get("provenance_assumptions")
+            assumptions = [
+                item
+                for item in (
+                    *(source_assumptions if isinstance(source_assumptions, (list, tuple)) else ()),
+                    eval_assumption,
+                    None
+                    if binding[1] in self._program_const_names
+                    and binding[1] not in self._program_writable_names
+                    else _MODULE_STATE_ASSUMPTION,
+                )
+                if isinstance(item, str)
+            ]
+            seeded = dict(info)
+            if assumptions:
+                seeded["provenance_assumptions"] = list(dict.fromkeys(assumptions))
+            if isinstance(eval_reason, str):
+                # A flow from this value is disclosed like one behind the eval itself (`_record`).
+                seeded[_MODULE_STATE_EVAL_REASON_KEY] = eval_reason
+            self._module_state_seed[binding] = seeded
+        return omitted
+
+    @staticmethod
+    def _module_state_readable_names(program: Any) -> frozenset[str] | None:
+        """Names through which the run of an external entry point can read module-level state,
+        or None when that set is not bounded by the file's identifiers.
+
+        Such a run reads the module scope only by evaluating an identifier: in the entry's own
+        body and nested closures, in an in-file function or method the analysis follows from it
+        (`g()`, `new A().m()`), or in a field initializer of a class it constructs. All of these
+        lie inside a function or class body; code outside every such body is the module body,
+        which has completed before the entry runs, so a binding it alone references is never
+        read by an entry. A non-computed member property or property / method / field key names
+        a property, not a binding. An `eval` reference inside a body can read a binding by a
+        name no identifier spells: then every name counts. One pass over the file's AST.
+        """
+        names: set[str] = set()
+        stack: list[tuple[Any, bool]] = [(program, False)]
+        while stack:
+            node, deferred = stack.pop()
+            if not isinstance(node, dict):
+                continue
+            node_type = node.get("type")
+            if deferred and node_type in {"Identifier", "JSXIdentifier"}:
+                name = node.get("name")
+                if name == "eval":
+                    return None
+                if isinstance(name, str):
+                    names.add(name)
+                continue
+            deferred = deferred or node_type in _MODULE_STATE_DEFERRED_BODIES
+            property_key = (
+                _MODULE_STATE_PROPERTY_NAME_KEYS.get(node_type)
+                if isinstance(node_type, str)
+                and not node.get("computed")
+                and not node.get("shorthand")
+                else None
+            )
+            for key, value in node.items():
+                if key in ("loc", "range", "raw") or key == property_key:
+                    continue
+                if isinstance(value, dict):
+                    stack.append((value, deferred))
+                elif isinstance(value, list):
+                    stack.extend((item, deferred) for item in value if isinstance(item, dict))
+        return frozenset(names)
+
+    def _run_dormant_entry(self, fnode: dict, stable_event_env: dict) -> None:
+        """Analyze one function as an independent entry: explicit parameter defaults are
+        evaluated, ordinary parameters stay untainted. The enclosing state is unknown, except
+        for an external entry point (`_external_entry_functions`) the module body never ran: it
+        starts from the completed module-level state (`_enter_module_state`)."""
+        function_scope = self._scopes[self._func_scope[id(fnode)]]
+        seed: dict = {key: dict(value) for key, value in stable_event_env.items()}
+        module_state_entry = (
+            self._module_state_complete
+            and id(fnode) in self._external_entries
+            and id(fnode) not in self._program_executed_functions
+        )
+        if module_state_entry and self._module_state_seed:
+            self._charge_env_work(len(self._module_state_seed))
+            for binding, value in self._module_state_seed.items():
+                seed[binding] = dict(value)
+        enclosing_scope = function_scope.parent
+        while enclosing_scope is not None:
+            if enclosing_scope.id != 0:
+                for event_name in self._global_event_write_scopes.get(
+                    enclosing_scope.id,
+                    (),
+                ):
+                    seed[self._event_constructor_slot(event_name)] = {
+                        "label": _CLEAN_VALUE,
+                        "line": 0,
+                    }
+            enclosing_scope = enclosing_scope.parent
+        invocation_overrides = self._direct_invocation_overrides.get(
+            id(fnode),
+            [],
+        )
+        for parameter_index, param in enumerate(fnode.get("params") or []):
+            if not isinstance(param, dict):
+                continue
+            if invocation_overrides and param.get("type") != "AssignmentPattern":
+                for parameter_name in self._pattern_names(param):
+                    seed[
+                        self._binding(
+                            parameter_name,
+                            function_scope,
+                        )
+                    ] = {
+                        "label": _CLEAN_VALUE,
+                        "line": _line_of(param),
+                    }
+                continue
+            definitely_overridden = bool(invocation_overrides) and all(
+                parameter_index in overrides for overrides in invocation_overrides
+            )
+            if definitely_overridden:
+                for parameter_name in self._pattern_names(param):
+                    seed[
+                        self._binding(
+                            parameter_name,
+                            function_scope,
+                        )
+                    ] = {
+                        "label": _CLEAN_VALUE,
+                        "line": _line_of(param),
+                    }
+                continue
+            if param.get("type") == "AssignmentPattern":
+                self._assign_destructure(
+                    param,
+                    None,
+                    function_scope,
+                    seed,
+                    0,
+                )
+                default = param.get("right")
+                if not (
+                    isinstance(default, dict)
+                    and default.get("type") in {"ObjectExpression", "ArrayExpression"}
+                ):
+                    for parameter_name in self._pattern_names(param.get("left")):
+                        binding = self._binding(
+                            parameter_name,
+                            function_scope,
+                        )
+                        marker = seed.get(binding)
+                        if not (
+                            isinstance(marker, dict)
+                            and marker.get("label")
+                            in {
+                                _OBJECT_REF,
+                                _CONST_VALUE,
+                                _CLEAN_VALUE,
+                            }
+                        ):
+                            seed[binding] = {
+                                "label": _CLEAN_VALUE,
+                                "line": _line_of(default),
+                            }
+        previous_entry = self._module_state_entry
+        self._module_state_entry = fnode if module_state_entry else None
+        try:
+            self._run_function(fnode, function_scope.id, seed, 0)
+        finally:
+            self._module_state_entry = previous_entry
+
+    def _run_degraded_entries(
+        self,
+        remaining_statements: list[dict],
+        pending_functions: list[dict],
+        stable_event_env: dict,
+    ) -> dict[str, Any]:
+        """Re-analyze, entry by entry, everything an exhausted budget cut or never reached.
+
+        The unstarted top-level statements run in order in one shared env (program semantics,
+        stopping after a statement that always diverges), each statement with its own fresh step
+        and env budget; then every pending dormant function runs as its own entry with an empty
+        enclosing env and a fresh budget. Together they spend at most one more full step budget
+        and one more full env budget. Flows found here are recorded normally and, like
+        everything after a budget hit, end up probable.
+        """
+        entry_work_limit = max(1, _MAX_WORK // _DEGRADED_ENTRY_BUDGET_DIVISOR)
+        entry_env_work_limit = max(1, _MAX_ENV_WORK // _DEGRADED_ENTRY_BUDGET_DIVISOR)
+        total_work_limit = _MAX_WORK
+        total_env_work_limit = _MAX_ENV_WORK
+        spent = env_spent = analyzed = truncated = skipped = unreachable = 0
+        recursion_limited = 0
+
+        def start_entry() -> bool:
+            nonlocal skipped
+            available = total_work_limit - spent
+            env_available = total_env_work_limit - env_spent
+            if available <= 0 or env_available <= 0:
+                skipped += 1
+                return False
+            if self._deadline_reached or soft_deadline_passed():
+                # Past the work deadline's soft instant no entry starts: the entry stays
+                # pending, counted as skipped (coverage is not preserved).
+                self._deadline_reached = True
+                skipped += 1
+                return False
+            self._work = 0
+            self._work_limit = min(entry_work_limit, available)
+            self._env_work = 0
+            self._env_work_limit = min(entry_env_work_limit, env_available)
+            return True
+
+        def contain_recursion() -> None:
+            # One pathological entry must not abort the whole analysis and with it every
+            # finding of the primary pass: every frame stack is unwound by its own finally
+            # block, so the entry just ends truncated.
+            nonlocal recursion_limited
+            recursion_limited += 1
+            self._work = self._work_limit + 1
+
+        def finish_entry() -> None:
+            nonlocal spent, env_spent, analyzed, truncated
+            analyzed += 1
+            if self._work > self._work_limit:
+                truncated += 1
+            spent += min(self._work, self._work_limit)
+            env_spent += min(self._env_work, self._env_work_limit)
+
+        if remaining_statements:
+            program_scope = self._scopes[0]
+            program_env: dict = {}
+            self._analyzing.add(0)
+            self._abrupt_frames.append(None)
+            try:
+                for index, statement in enumerate(remaining_statements):
+                    if not start_entry():
+                        continue
+                    try:
+                        self._exec(statement, program_scope, program_env, 0)
+                    except RecursionError:
+                        contain_recursion()
+                    finish_entry()
+                    if self._always_diverges_in_env(statement, program_scope, program_env):
+                        unreachable = len(remaining_statements) - index - 1
+                        break
+            finally:
+                self._abrupt_frames.pop()
+                self._analyzing.discard(0)
+        for fnode in pending_functions:
+            if not start_entry():
+                continue
+            try:
+                self._run_dormant_entry(fnode, stable_event_env)
+            except RecursionError:
+                contain_recursion()
+            finish_entry()
+        details: dict[str, Any] = {
+            "entries_pending": len(remaining_statements) + len(pending_functions),
+            "entries_analyzed": analyzed,
+            "entries_truncated": truncated,
+            "entries_skipped": skipped,
+            "entries_unreachable": unreachable,
+            "entries_recursion_limited": recursion_limited,
+            "max_entry_work": entry_work_limit,
+            "max_entry_env_work": entry_env_work_limit,
+            "max_total_work": total_work_limit,
+            "max_total_env_work": total_env_work_limit,
+            "coverage_preserved": truncated == 0 and skipped == 0,
+        }
+        if self._deadline_reached:
+            details["deadline_reached"] = True
+        return details
+
+    def _charge_env_work(self, entries: int) -> None:
+        """Charge one O(env) loop; exhausting the env budget stops the current entry."""
+        previous = self._env_work
+        self._env_work = previous + entries
+        if self._env_work > self._env_work_limit and self._work <= self._work_limit:
+            self._env_cap_hit = True
+            self._work_cap_hit = True
+            self._work = self._work_limit + 1
+        elif (
+            self._env_work >> _ENV_DEADLINE_SHIFT != previous >> _ENV_DEADLINE_SHIFT
+            and self._work <= self._work_limit
+        ):
+            self._deadline_cut()
+
+    def _deadline_cut(self) -> bool:
+        """Stop the current entry through the step cap once the soft instant has passed.
+
+        The work deadline (core.analysis_deadline) degrades the analysis exactly as an exhausted
+        step budget does; `_deadline_reached` names the cause in the budget events.
+        """
+        if not soft_deadline_passed():
+            return False
+        self._deadline_reached = True
+        self._work_cap_hit = True
+        self._work = self._work_limit + 1
+        return True
 
     @staticmethod
     def _note_incomplete(context: AnalysisContext, reason: str, **details: Any) -> None:
@@ -875,9 +2658,12 @@ class TaintFlowDetector(BaseRule):
         while stack:
             node, scope = stack.pop()
             n += 1
-            if n > _MAX_WORK:
+            if n > _MAX_SCOPE_PREPASS_NODES:
                 self._work_cap_hit = True
+                self._scope_prepass_cap_hit = True
                 break
+            if not n & _DEADLINE_SAMPLE_MASK:
+                deadline_checkpoint()
             if not isinstance(node, dict):
                 continue
             t = node.get("type")
@@ -909,6 +2695,7 @@ class TaintFlowDetector(BaseRule):
                 for p in node.get("params", []) or []:
                     for nm in self._pattern_names(p):
                         child.names.add(nm)
+                        self._parameter_bindings.add((child.id, nm))
                     for nm in self._event_target_bindings(p):
                         self._event_param_bindings.add((child.id, nm))
                     event_param = p
@@ -929,6 +2716,8 @@ class TaintFlowDetector(BaseRule):
                 if isinstance(fid, dict) and fid.get("name"):
                     function_name_scope = child if t == "FunctionExpression" else scope
                     function_name_scope.names.add(fid["name"])
+                    if t == "FunctionDeclaration" and function_name_scope.id == 0:
+                        self._program_var_names.add(fid["name"])
                     self._func_by_name.setdefault(fid["name"].lower(), []).append(node)
                     self._func_by_binding.setdefault(
                         (function_name_scope.id, fid["name"]),
@@ -981,14 +2770,22 @@ class TaintFlowDetector(BaseRule):
             self._node_scope[id(node)] = child.id
 
             if t == "VariableDeclaration":
-                target = (
-                    child
-                    if node.get("kind") in ("let", "const", "using")
-                    else self._nearest_var_scope(child)
+                lexical_declaration = node.get("kind") in ("let", "const", "using")
+                target = child if lexical_declaration else self._nearest_var_scope(child)
+                program_names = (
+                    self._program_lexical_names if lexical_declaration else self._program_var_names
+                )
+                program_kind_names = (
+                    self._program_const_names
+                    if node.get("kind") == "const"
+                    else self._program_writable_names
                 )
                 for decl in node.get("declarations", []) or []:
                     for nm in self._pattern_names(decl.get("id")):
                         target.names.add(nm)
+                        if target.id == 0:
+                            program_names.add(nm)
+                            program_kind_names.add(nm)
             elif t == "ImportDeclaration":
                 source_node = node.get("source") or {}
                 source = (
@@ -1003,6 +2800,11 @@ class TaintFlowDetector(BaseRule):
                 }
                 ajax_source = source if source in {"axios", "jquery"} else ""
                 sanitizer_source = source == "dompurify"
+                if source not in _VUE_SOURCES:
+                    self._vue_runtime_hyperscript_bindings.update(
+                        (scope.id, local_name)
+                        for local_name in _vue_runtime_hyperscript_locals(node)
+                    )
                 for specifier in node.get("specifiers", []) or []:
                     local = specifier.get("local") if isinstance(specifier, dict) else None
                     name = (
@@ -1013,11 +2815,33 @@ class TaintFlowDetector(BaseRule):
                     if not name:
                         continue
                     scope.names.add(name)
+                    if scope.id == 0:
+                        self._program_lexical_names.add(name)
                     binding = (scope.id, name)
+                    self._es_import_bindings.add(binding)
+                    if isinstance(source, str) and source:
+                        self._import_sources[binding] = source
+                    if isinstance(source, str) and _shape_identified_import_source(source):
+                        self._shape_import_bindings.add(binding)
                     specifier_type = specifier.get("type")
                     imported_node = specifier.get("imported") or {}
                     imported = imported_node.get("name") or imported_node.get("value") or ""
                     imported_lower = imported.lower() if isinstance(imported, str) else ""
+                    if source in _VUE_SOURCES:
+                        if (
+                            specifier_type in {"ImportDefaultSpecifier", "ImportNamespaceSpecifier"}
+                            or imported_lower == "default"
+                        ):
+                            self._vue_namespace_import_bindings.add(binding)
+                        elif imported in _VUE_FACTORY_EXPORTS:
+                            self._vue_factory_import_bindings.add(binding)
+                    for hook_name, hook_sources in _ROUTER_HOOK_SOURCES.items():
+                        if source not in hook_sources:
+                            continue
+                        if specifier_type == "ImportNamespaceSpecifier":
+                            self._router_namespace_import_sources[binding] = source
+                        elif imported == hook_name:
+                            self._router_hook_import_bindings[binding] = hook_name
                     if react_source:
                         if (
                             specifier_type
@@ -1104,6 +2928,8 @@ class TaintFlowDetector(BaseRule):
                 class_name = class_id.get("name")
                 if isinstance(class_name, str) and class_name:
                     scope.names.add(class_name)
+                    if scope.id == 0:
+                        self._program_lexical_names.add(class_name)
                     binding = (scope.id, class_name)
                     self._register_class_members(node, binding)
                     super_class = node.get("superClass") or {}
@@ -1362,6 +3188,7 @@ class TaintFlowDetector(BaseRule):
             for scoped_positions in index.values():
                 for positions in scoped_positions.values():
                     positions.sort()
+        self._compute_declarator_facts(require_provenance_nodes)
 
         self._class_owner_by_scope = {
             scope_id: owner
@@ -1402,6 +3229,427 @@ class TaintFlowDetector(BaseRule):
                         changed = True
             if not changed:
                 break
+
+    def _is_module_loader_identifier(self, node: Any, scope: _Scope) -> bool:
+        """A bundler module-registry `require`: a webpack/browserify module-factory parameter or
+        the webpack runtime's own `__webpack_require__` function."""
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return False
+        name = node.get("name") or ""
+        if not isinstance(name, str) or not name:
+            return False
+        if name.startswith(("__webpack_require__", "__nested_webpack_require_")):
+            return True
+        resolved = scope.resolve(name)
+        return resolved is not None and (resolved, name) in self._parameter_bindings
+
+    def _free_global_unwritten(self, name: str) -> bool:
+        return not self._provenance_reassignments.get((0, name))
+
+    def _opaque_module_dependency(
+        self,
+        node: Any,
+        scope: _Scope,
+        depth: int = 0,
+    ) -> tuple[str, tuple[int, str] | None] | None:
+        """Classify an initializer as a module-registry value only external code determines.
+
+        Returns ("seed", None) when it is one by itself (`n(85893)`, `n.n(n(1))`, `n(1).default`,
+        an unwritten free global), ("alias", binding) when it is one exactly if `binding` is, and
+        None otherwise (in-file values, named/path module requests, anything else).
+        """
+        if not isinstance(node, dict) or depth > 8:
+            return None
+        node_type = node.get("type")
+        if node_type in {"ParenthesizedExpression", "ChainExpression"}:
+            return self._opaque_module_dependency(node.get("expression"), scope, depth + 1)
+        if node_type == "SequenceExpression":
+            expressions = node.get("expressions") or []
+            if expressions and all(
+                isinstance(prefix, dict) and prefix.get("type") == "Literal"
+                for prefix in expressions[:-1]
+            ):
+                return self._opaque_module_dependency(expressions[-1], scope, depth + 1)
+            return None
+        if node_type == "MemberExpression":
+            return self._opaque_module_dependency(node.get("object"), scope, depth + 1)
+        if node_type == "Identifier":
+            name = node.get("name") or ""
+            if not isinstance(name, str) or not name:
+                return None
+            resolved = scope.resolve(name)
+            if resolved is None:
+                return (
+                    ("seed", None)
+                    if name not in _BROWSER_HOST_GLOBALS and self._free_global_unwritten(name)
+                    else None
+                )
+            return "alias", (resolved, name)
+        if node_type != "CallExpression":
+            return None
+        callee = node.get("callee") or {}
+        arguments = node.get("arguments") or []
+        first = arguments[0] if arguments and isinstance(arguments[0], dict) else None
+        if callee.get("type") == "Identifier":
+            if self._is_module_loader_identifier(callee, scope):
+                return ("seed", None) if len(arguments) == 1 and _opaque_module_id(first) else None
+            if callee.get("name") in _MODULE_INTEROP_HELPERS and len(arguments) == 1:
+                return self._opaque_module_dependency(first, scope, depth + 1)
+            return None
+        if callee.get("type") != "MemberExpression" or first is None:
+            return None
+        method = self._static_member_name(callee)
+        if method in {"n", "t"} and self._is_module_loader_identifier(callee.get("object"), scope):
+            # webpack compat helpers: `n.n(module)` (default-export getter) and
+            # `n.t(id, mode)` (namespace object of module `id`).
+            if _opaque_module_id(first):
+                return "seed", None
+            return self._opaque_module_dependency(first, scope, depth + 1)
+        if method in _MODULE_INTEROP_HELPERS:
+            return self._opaque_module_dependency(first, scope, depth + 1)
+        return None
+
+    def _module_request_literal(
+        self,
+        node: Any,
+        scope: _Scope,
+        depth: int = 0,
+    ) -> str | int | None:
+        """The module a bundler / CommonJS request names when `node` is one -- or a member, an
+        interop wrapper or a webpack compat helper of one: `n(7856)`, `n(7856).Z`, `n.n(n(7856))`,
+        `require("./purify.es.js")`, `n("./node_modules/dompurify/dist/purify.js")`. None for any
+        other value (a bare binding is followed by the caller's alias edges)."""
+        if not isinstance(node, dict) or depth > _MAX_SANITIZE_RECEIVER_DEPTH:
+            return None
+        node_type = node.get("type")
+        if node_type in {"ParenthesizedExpression", "ChainExpression"}:
+            return self._module_request_literal(node.get("expression"), scope, depth + 1)
+        if node_type == "SequenceExpression":
+            expressions = node.get("expressions") or []
+            if expressions and all(
+                isinstance(prefix, dict) and prefix.get("type") == "Literal"
+                for prefix in expressions[:-1]
+            ):
+                return self._module_request_literal(expressions[-1], scope, depth + 1)
+            return None
+        if node_type == "MemberExpression":
+            return self._module_request_literal(node.get("object"), scope, depth + 1)
+        if node_type != "CallExpression":
+            return None
+        callee = node.get("callee") or {}
+        arguments = node.get("arguments") or []
+        first = arguments[0] if arguments and isinstance(arguments[0], dict) else None
+        if callee.get("type") == "Identifier":
+            name = callee.get("name")
+            if self._is_module_loader_identifier(callee, scope) or (
+                name == "require" and scope.resolve("require") is None
+            ):
+                return _module_request_value(first) if len(arguments) == 1 else None
+            if name in _MODULE_INTEROP_HELPERS and len(arguments) == 1:
+                return self._module_request_literal(first, scope, depth + 1)
+            return None
+        if callee.get("type") != "MemberExpression" or first is None:
+            return None
+        method = self._static_member_name(callee)
+        if method in {"n", "t"} and self._is_module_loader_identifier(callee.get("object"), scope):
+            value = _module_request_value(first)
+            return value if value is not None else self._module_request_literal(
+                first, scope, depth + 1
+            )
+        if method in _MODULE_INTEROP_HELPERS:
+            return self._module_request_literal(first, scope, depth + 1)
+        return None
+
+    def _webpack_module_factories(self) -> dict[str, list[dict]]:
+        """Module factories of this file by module id (`{7856: function (e, t, n) {...}}` in a
+        webpack chunk or `__webpack_modules__`): one pass over the file, cached per file."""
+        cached = self._dompurify_evidence_cache.get("factories")
+        if isinstance(cached, dict):
+            return cached
+        factories: dict[str, list[dict]] = {}
+        stack: list[Any] = [self._module_state_program]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, list):
+                stack.extend(item for item in current if isinstance(item, (dict, list)))
+                continue
+            if not isinstance(current, dict):
+                continue
+            if current.get("type") == "ObjectExpression":
+                for prop in current.get("properties") or []:
+                    if not isinstance(prop, dict) or prop.get("type") != "Property":
+                        continue
+                    value = prop.get("value")
+                    key = _module_request_value(prop.get("key"))
+                    if (
+                        key is not None
+                        and isinstance(value, dict)
+                        and value.get("type") in {"FunctionExpression", "ArrowFunctionExpression"}
+                    ):
+                        factories.setdefault(str(key), []).append(value)
+            stack.extend(
+                value
+                for name, value in current.items()
+                if name not in {"loc", "range", "raw"} and isinstance(value, (dict, list))
+            )
+        self._dompurify_evidence_cache["factories"] = factories
+        return factories
+
+    def _dompurify_body(self, function: dict) -> bool:
+        """Whether a function body carries at least `_MIN_DOMPURIFY_SIGNATURES` distinct
+        DOMPurify signatures (string literals or identifier / property names). Bounded, cached."""
+        key = ("body", id(function))
+        cached = self._dompurify_evidence_cache.get(key)
+        if isinstance(cached, bool):
+            return cached
+        found: set[str] = set()
+        stack: list[Any] = [function.get("body")]
+        visited = 0
+        while (
+            stack
+            and visited < _MAX_DOMPURIFY_SCAN_NODES
+            and len(found) < _MIN_DOMPURIFY_SIGNATURES
+        ):
+            current = stack.pop()
+            visited += 1
+            if isinstance(current, list):
+                stack.extend(item for item in current if isinstance(item, (dict, list)))
+                continue
+            if not isinstance(current, dict):
+                continue
+            node_type = current.get("type")
+            candidate = (
+                current.get("value")
+                if node_type == "Literal"
+                else current.get("name")
+                if node_type == "Identifier"
+                else None
+            )
+            if isinstance(candidate, str) and candidate in _DOMPURIFY_SIGNATURES:
+                found.add(candidate)
+            stack.extend(
+                value
+                for name, value in current.items()
+                if name not in {"loc", "range", "raw"} and isinstance(value, (dict, list))
+            )
+        result = len(found) >= _MIN_DOMPURIFY_SIGNATURES
+        self._dompurify_evidence_cache[key] = result
+        return result
+
+    def _module_request_identity(self, request: str | int) -> tuple[str, str]:
+        """("dompurify", evidence) or ("possible", reason) for a value a module request names."""
+        shown = repr(request)[:_MAX_REQUEST_TEXT]
+        if isinstance(request, str) and _dompurify_module_specifier(request):
+            return "dompurify", f"module request {shown} names DOMPurify"
+        factories = self._webpack_module_factories().get(str(request), [])
+        if len(factories) == 1 and self._dompurify_body(factories[0]):
+            return "dompurify", f"module {shown} in this file carries DOMPurify's signatures"
+        if not factories:
+            return "possible", f"module {shown} is not in this file"
+        return "possible", f"module {shown} is not identified as DOMPurify"
+
+    def _bundler_sanitize_identity(
+        self,
+        receiver: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> tuple[str, str] | None:
+        """Classify the receiver of a `.sanitize(dirty[, config])` call (R3-08).
+
+        ("dompurify", evidence) when DOMPurify's identity is established by evidence, ("possible",
+        reason) when the receiver is a bundler interop binding whose identity is not established,
+        None when it is no bundler binding at all (the generic rule applies).
+        """
+        node = receiver
+        for _ in range(_MAX_SANITIZE_RECEIVER_DEPTH):
+            if not isinstance(node, dict):
+                return None
+            node_type = node.get("type")
+            if node_type in {"ParenthesizedExpression", "ChainExpression"}:
+                node = node.get("expression")
+            elif node_type == "SequenceExpression":
+                expressions = node.get("expressions") or []
+                node = expressions[-1] if expressions else None
+            elif node_type == "MemberExpression":
+                node = node.get("object")
+            elif node_type == "CallExpression":
+                request = self._module_request_literal(node, scope)
+                if request is not None:
+                    return self._module_request_identity(request)
+                if node.get("arguments"):
+                    return None
+                # A zero-argument getter of a module value: webpack 4's `o()` of `o = n.n(r)`.
+                node = node.get("callee")
+            else:
+                break
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return None
+        name = node.get("name") or ""
+        if not isinstance(name, str) or not name or self._direct_eval_shadows(name, scope, env):
+            return None
+        resolved = scope.resolve(name)
+        if resolved is None:
+            return None
+        binding = (resolved, name)
+        source = self._import_sources.get(binding)
+        if source is not None and not self._provenance_reassignments.get(binding):
+            shown = repr(source)[:_MAX_REQUEST_TEXT]
+            if _dompurify_module_specifier(source):
+                return "dompurify", f"imported from {shown}, which names DOMPurify"
+            return "possible", f"imported from {shown}, a module not identified as DOMPurify"
+        request = self._module_requests.get(binding)
+        if request is not None:
+            return self._module_request_identity(request)
+        inline_factory = self._factory_call_functions.get(binding)
+        if inline_factory is not None:
+            if self._dompurify_body(inline_factory):
+                return "dompurify", (
+                    "the function called in place in this file carries DOMPurify's signatures"
+                )
+            return None
+        factory_call = self._factory_call_bindings.get(binding)
+        if factory_call is not None:
+            factory_name, factory_scope_id = factory_call
+            factory_binding = self._binding(factory_name, self._scopes[factory_scope_id])
+            definitions = self._func_by_binding.get(factory_binding, [])
+            if len(definitions) == 1 and self._dompurify_body(definitions[0]):
+                return "dompurify", (
+                    f"`{factory_name}()` in this file carries DOMPurify's signatures"
+                )
+            return None
+        if binding in self._opaque_module_bindings:
+            return "possible", "a bundler module value not identified as DOMPurify"
+        return None
+
+    def _compute_declarator_facts(
+        self,
+        declarators: list[tuple[dict, int]],
+    ) -> None:
+        """Static facts about single-definition, never-reassigned declarator bindings.
+
+        - module-registry values (`_opaque_module_bindings`), propagated over alias edges with a
+          worklist that keeps this linear in the number of declarators;
+        - aliases of the enclosing `this` (`var _vm = this`), e.g. a Vue 2 component instance;
+        - string-literal arrays (`const _hoisted_1 = ["innerHTML"]`), visible to every function
+          even where the dormant per-function analysis has no closure state.
+        """
+        counts: dict[tuple[int, str], int] = {}
+        dependencies: dict[tuple[int, str], tuple[str, tuple[int, str] | None] | None] = {}
+        initializers: dict[tuple[int, str], Any] = {}
+        declaration_scopes: dict[tuple[int, str], _Scope] = {}
+        for declaration, scope_id in declarators:
+            identifier = declaration.get("id") or {}
+            name = identifier.get("name") if identifier.get("type") == "Identifier" else None
+            if not isinstance(name, str) or not name:
+                continue
+            declaration_scope = self._scopes[scope_id]
+            resolved = declaration_scope.resolve(name)
+            binding = (resolved if resolved is not None else declaration_scope.id, name)
+            counts[binding] = counts.get(binding, 0) + 1
+            initializers[binding] = declaration.get("init")
+            declaration_scopes[binding] = declaration_scope
+            dependencies[binding] = self._opaque_module_dependency(
+                declaration.get("init"),
+                declaration_scope,
+            )
+        dependents: dict[tuple[int, str], list[tuple[int, str]]] = {}
+        worklist: list[tuple[int, str]] = []
+        for binding, dependency in dependencies.items():
+            if (
+                counts.get(binding) != 1
+                or self._provenance_reassignments.get(binding)
+                or binding in self._parameter_bindings
+                or binding in self._func_by_binding
+            ):
+                continue
+            initializer = initializers.get(binding)
+            if isinstance(initializer, dict) and initializer.get("type") == "ThisExpression":
+                self._this_alias_bindings.add(binding)
+            elif isinstance(initializer, dict) and initializer.get("type") == "ArrayExpression":
+                elements = initializer.get("elements") or []
+                strings = [_literal_str(element) for element in elements]
+                if elements and all(strings):
+                    self._static_string_arrays[binding] = frozenset(strings)
+            if dependency is None:
+                continue
+            kind, target = dependency
+            if kind == "seed":
+                self._opaque_module_bindings.add(binding)
+                worklist.append(binding)
+            elif target is not None:
+                dependents.setdefault(target, []).append(binding)
+        while worklist:
+            current = worklist.pop()
+            for dependent in dependents.pop(current, ()):
+                if dependent not in self._opaque_module_bindings:
+                    self._opaque_module_bindings.add(dependent)
+                    worklist.append(dependent)
+        # R3-08: the module request an eligible binding holds, directly or over alias edges.
+        request_aliases: dict[tuple[int, str], tuple[int, str]] = {}
+        for binding, dependency in dependencies.items():
+            if (
+                counts.get(binding) != 1
+                or self._provenance_reassignments.get(binding)
+                or binding in self._parameter_bindings
+                or binding in self._func_by_binding
+            ):
+                continue
+            initializer = initializers.get(binding)
+            request = self._module_request_literal(initializer, declaration_scopes[binding])
+            if request is not None:
+                self._module_requests[binding] = request
+                continue
+            if dependency is not None and dependency[0] == "alias" and dependency[1] is not None:
+                request_aliases[binding] = dependency[1]
+            if isinstance(initializer, dict) and initializer.get("type") == "CallExpression":
+                factory = initializer.get("callee") or {}
+                while isinstance(factory, dict) and factory.get("type") == "ParenthesizedExpression":
+                    factory = factory.get("expression") or {}
+                factory_name = factory.get("name") if factory.get("type") == "Identifier" else None
+                if isinstance(factory_name, str) and factory_name:
+                    self._factory_call_bindings[binding] = (
+                        factory_name,
+                        declaration_scopes[binding].id,
+                    )
+                elif factory.get("type") in {"FunctionExpression", "ArrowFunctionExpression"}:
+                    self._factory_call_functions[binding] = factory
+        for binding, target in request_aliases.items():
+            visited = {binding}
+            while (
+                target not in self._module_requests
+                and target in request_aliases
+                and target not in visited
+            ):
+                visited.add(target)
+                target = request_aliases[target]
+            aliased_request = self._module_requests.get(target)
+            if aliased_request is not None:
+                self._module_requests[binding] = aliased_request
+
+    def _external_import_root(self, binding: tuple[int, str]) -> bool:
+        """An ES import binding from any module other than React's own entry points (a Vite/
+        Rollup vendor chunk such as `import {j as e} from "./vendor-abc123.js"`, a re-exporting
+        package): like a module-registry value, only the other module determines what it is.
+        Used for the React factory shape only -- the `dangerouslySetInnerHTML` prop is React's
+        (and Preact's) own, while a Vue-style `innerHTML` prop is too generic."""
+        return binding in self._shape_import_bindings and not self._provenance_reassignments.get(
+            binding
+        )
+
+    def _opaque_module_root(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """Whether an identifier at a use site holds a module-registry value (see above) or is an
+        unwritten free global; neither has in-file evidence about what it is."""
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return False
+        name = node.get("name") or ""
+        if not isinstance(name, str) or not name or self._direct_eval_shadows(name, scope, env):
+            return False
+        resolved = scope.resolve(name)
+        if resolved is None:
+            return name not in _BROWSER_HOST_GLOBALS and self._global_provenance_active(
+                name, node, scope
+            )
+        return (resolved, name) in self._opaque_module_bindings
 
     def _nearest_function_scope(self, scope: _Scope) -> _Scope:
         cur = scope
@@ -1566,12 +3814,16 @@ class TaintFlowDetector(BaseRule):
     ) -> None:
         if analysis.kind in {"no_eval", "invalid"}:
             return
+        # The abstention marker never erases a later flow (TNT-05): flows recorded while it is
+        # active are surfaced as PROBABLE. `assumption` names the in-file uncertainty such a flow
+        # depends on; a marker without one only makes the following path conditional.
         if analysis.kind == "unresolved":
             env[_STATIC_EVAL_ABSTAIN_KEY] = {
                 "label": _CLEAN_VALUE,
                 "line": line,
                 "origin_node_id": node_id,
                 "reason": "eval_source_unresolved",
+                "assumption": _EVAL_BINDINGS_ASSUMPTION,
             }
             declared_names = set[str]()
         elif analysis.kind == "limit_exhausted":
@@ -1580,6 +3832,7 @@ class TaintFlowDetector(BaseRule):
                 "line": line,
                 "origin_node_id": node_id,
                 "reason": "eval_scope_limit_exhausted",
+                "assumption": _EVAL_BINDINGS_ASSUMPTION,
             }
             declared_names = set[str]()
         else:
@@ -1621,16 +3874,17 @@ class TaintFlowDetector(BaseRule):
                 "line": line,
             }
 
-        if (
+        uncertain_effects = bool(
             analysis.possible_bare_writes
             or analysis.possible_global_member_writes
             or analysis.has_unknown_effects
-            or analysis.completion_outcomes == {"normal", "throw"}
-        ):
+        )
+        if uncertain_effects or analysis.completion_outcomes == {"normal", "throw"}:
             env[_STATIC_EVAL_ABSTAIN_KEY] = {
                 "label": _CLEAN_VALUE,
                 "line": line,
                 "origin_node_id": node_id,
+                "assumption": _EVAL_BINDINGS_ASSUMPTION if uncertain_effects else None,
             }
 
     def _capture_static_eval_throw(
@@ -1723,6 +3977,10 @@ class TaintFlowDetector(BaseRule):
         assignment to invalidate a captured binding. A later assignment can never alter an
         earlier use.
         """
+        if binding in self._es_import_bindings and not self._provenance_reassignments.get(binding):
+            # A typed ES import has its provenance at every use, also inside a function analyzed
+            # as an entry without a known call position (an exported component, a handler).
+            return binding in self._provenance_origins
         cutoffs = self._execution_cutoffs(node, scope)
         ranks = {execution_scope: rank for rank, (execution_scope, _) in enumerate(cutoffs)}
         eligible_origins: list[tuple[int, _SourcePosition]] = []
@@ -2112,7 +4370,12 @@ class TaintFlowDetector(BaseRule):
         if not isinstance(node, dict) or node.get("type") != "Identifier":
             return False
         marker = env.get(self._binding(node.get("name", ""), scope))
-        return isinstance(marker, dict) and marker.get("label") == "location"
+        # A router hook's location object carries URL data but is not a navigable `Location`.
+        return (
+            isinstance(marker, dict)
+            and marker.get("label") == "location"
+            and not marker.get("router_location")
+        )
 
     def _is_browser_global_value_expr(
         self,
@@ -2672,6 +4935,158 @@ class TaintFlowDetector(BaseRule):
         obj = node.get("object") or {}
         return self._is_global_browser_host_expr(obj, scope, env)
 
+    @staticmethod
+    def _static_member_name(node: Any) -> str:
+        """Exact property name of `a.b` / `a["b"]`; "" for a dynamic computed key."""
+        if not isinstance(node, dict) or node.get("type") != "MemberExpression":
+            return ""
+        prop = node.get("property") or {}
+        if node.get("computed"):
+            value = prop.get("value") if prop.get("type") == "Literal" else None
+            return value if isinstance(value, str) else ""
+        name = prop.get("name")
+        return name if isinstance(name, str) else ""
+
+    def _window_name_written(self, env: dict) -> bool:
+        """Whether in-file code may have replaced the browsing-context name before this read.
+
+        `window.name` is attacker-chosen only until the page itself assigns it. A program-level
+        `var`/function `name` or an implicit-global `name = ...` anywhere in the file, and any
+        member write through a window host or an alias of one on the current path, conservatively
+        end that provenance. Lexical program bindings (`let`/`const`/`class`/imports) named `name`
+        do not touch the global-object property and are ignored.
+        """
+        if "name" in self._program_var_names:
+            return True
+        if "name" not in self._program_lexical_names and self._provenance_reassignments.get(
+            (0, "name")
+        ):
+            # An implicit-global `name = ...` (no program-level lexical `name`) writes the
+            # global-object property.
+            return True
+        for key in env:
+            if not (isinstance(key, tuple) and len(key) == 4 and key[0] == "heap"):
+                continue
+            if key[3] != "name":
+                continue
+            if key[1] == 0 and key[2] in _LOCATION_GLOBAL_HOSTS:
+                return True
+            host_marker = env.get((key[1], key[2]))
+            if (
+                isinstance(host_marker, dict)
+                and host_marker.get("label") == _BROWSER_GLOBAL_REF
+                and "step" not in host_marker
+            ):
+                return True
+        return False
+
+    def _is_global_history_expr(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """Recognize only the real, unshadowed `History` object (`history`, `window.history`)."""
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") == "Identifier":
+            name = node.get("name") or ""
+            return (
+                name == "history"
+                and self._global_identifier(name, scope)
+                and not self._direct_eval_shadows(name, scope, env)
+            )
+        if (
+            self._static_member_name(node) != "history"
+            or node.get("optional")
+            or self._direct_eval_shadows("history", scope, env)
+        ):
+            return False
+        return self._is_global_browser_host_expr(node.get("object"), scope, env)
+
+    def _browser_property_source(
+        self,
+        node: dict,
+        obj: Any,
+        base: dict | None,
+        exact_property: str,
+        scope: _Scope,
+        env: dict,
+    ) -> dict | None:
+        """`window.name` (window/self/top/parent/globalThis or an alias) and `history.state`."""
+        if exact_property == "name":
+            direct_host = self._is_global_browser_host_expr(obj, scope, env)
+            aliased_host = bool(
+                isinstance(obj, dict)
+                and obj.get("type") == "Identifier"
+                and scope.resolve(obj.get("name", "")) is not None
+                and isinstance(base, dict)
+                and base.get("label") == _BROWSER_GLOBAL_REF
+                and "step" not in base
+            )
+            if (direct_host or aliased_host) and not self._window_name_written(env):
+                host = obj.get("name") if direct_host and isinstance(obj, dict) else "window"
+                return {
+                    "label": "window_name",
+                    "line": _line_of(node),
+                    "step": f"{host}.name",
+                }
+            return None
+        if exact_property == "state" and self._is_global_history_expr(obj, scope, env):
+            return {
+                "label": "history_state",
+                "line": _line_of(node),
+                "step": "history.state",
+            }
+        return None
+
+    def _dom_element_marker(
+        self,
+        node: Any,
+        tag: str | None,
+        *,
+        web_api: str = "dom_element",
+    ) -> dict[str, Any]:
+        marker: dict[str, Any] = {
+            "label": _OBJECT_REF,
+            "root": self._new_heap_root(),
+            "container": "object",
+            "web_api": web_api,
+            "line": _line_of(node),
+        }
+        if tag:
+            marker["tag"] = tag
+        return marker
+
+    def _dom_query_result(
+        self,
+        method: str,
+        args: list,
+        scope: _Scope,
+        env: dict,
+        node: dict,
+    ) -> dict[str, Any]:
+        """Typed element / element collection returned by a DOM factory or query, with the
+        element type when the call proves it (`createElement("script")`, `querySelector("a.x")`,
+        `getElementsByTagName("iframe")`)."""
+        known, value = self._const_value(args[0], scope, env) if args else (False, None)
+        text = value if known and isinstance(value, str) else None
+        if method == "createelement":
+            tag = text.lower() if text is not None else None
+            return self._dom_element_marker(
+                node,
+                tag if tag is not None and _TAG_NAME_RE.fullmatch(tag) else None,
+            )
+        if method == "queryselector":
+            return self._dom_element_marker(node, _selector_tag(text))
+        if method == "queryselectorall":
+            return self._dom_element_marker(node, _selector_tag(text), web_api="dom_collection")
+        if method == "getelementsbytagname":
+            tag = text.lower() if text is not None else None
+            return self._dom_element_marker(
+                node,
+                tag if tag is not None and _TAG_NAME_RE.fullmatch(tag) else None,
+                web_api="dom_collection",
+            )
+        if method in {"getelementsbyclassname", "getelementsbyname"}:
+            return self._dom_element_marker(node, None, web_api="dom_collection")
+        return self._dom_element_marker(node, None)
+
     def _object_marker(
         self,
         node: Any,
@@ -2818,11 +5233,256 @@ class TaintFlowDetector(BaseRule):
             root.lower() in _REACT_MEMBER_ROOTS and self._global_provenance_active(root, obj, scope)
         )
 
+    def _is_this_reference(self, node: Any, scope: _Scope) -> bool:
+        if not isinstance(node, dict):
+            return False
+        if node.get("type") == "ThisExpression":
+            return True
+        if node.get("type") != "Identifier":
+            return False
+        name = node.get("name") or ""
+        resolved = scope.resolve(name) if name else None
+        return resolved is not None and (resolved, name) in self._this_alias_bindings
+
+    def _callee_exact_name(self, callee: Any) -> str:
+        if not isinstance(callee, dict):
+            return ""
+        if callee.get("type") == "Identifier":
+            name = callee.get("name")
+            return name if isinstance(name, str) else ""
+        return self._static_member_name(callee)
+
+    def _callee_root_identifier(self, callee: Any) -> dict | None:
+        """Identifier at the root of `r.a.createElement`, `a().createElement`, `(0,o.default).x`."""
+        current = callee
+        for _ in range(16):
+            current = _unwrap_bundler_callee(current)
+            if not isinstance(current, dict):
+                return None
+            current_type = current.get("type")
+            if current_type == "Identifier":
+                return current
+            if current_type == "MemberExpression":
+                current = current.get("object")
+            elif current_type == "CallExpression":
+                current = current.get("callee")
+            else:
+                return None
+        return None
+
+    def _vue_dynamic_props_signature(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """The Vue 3 template compiler's dynamic-props list naming `innerHTML` (`v-html`),
+        inline or hoisted (`const _hoisted_1 = ["innerHTML"]`)."""
+        names = self._static_strings(node, scope, env)
+        return names is not None and "innerHTML" in names
+
+    def _vnode_factory_evidence(
+        self,
+        callee: Any,
+        args: list,
+        scope: _Scope,
+        env: dict,
+    ) -> tuple[str | None, str | None]:
+        """(React evidence, Vue evidence) for a virtual-node factory call: "typed" for proven
+        import provenance, "shape" for a factory name on a bundler module value (or the compiled
+        Vue dynamic-props signature), None otherwise. A factory-named callee whose root has
+        in-file evidence of being something else (a parameter, a local function or object, an
+        import from another module, a reassigned/killed binding) gets no evidence."""
+        inner = _unwrap_bundler_callee(callee)
+        if not isinstance(inner, dict) or inner.get("type") not in {
+            "Identifier",
+            "MemberExpression",
+        }:
+            return None, None
+        name = self._callee_exact_name(inner)
+        react: str | None = None
+        vue: str | None = None
+        if self._is_react_factory_call(inner, name.lower(), scope):
+            react = "typed"
+        root = self._callee_root_identifier(inner)
+        root_name = root.get("name", "") if isinstance(root, dict) else ""
+        root_scope = scope.resolve(root_name) if root_name else None
+        root_binding = (root_scope, root_name) if root_scope is not None else (0, root_name)
+        typed_react_root = (
+            root_binding in self._react_namespace_bindings
+            or root_binding in self._react_direct_factory_bindings
+        )
+        opaque_root = self._opaque_module_root(root, scope, env)
+        if (
+            react is None
+            and name in _REACT_SHAPE_FACTORY_NAMES
+            and not typed_react_root
+            and (opaque_root or self._external_import_root(root_binding))
+        ):
+            react = "shape"
+        # An import binding is immutable, so a factory import of Vue's runtime identifies the
+        # call under any local alias (`import {h as _h} from "vue"`).
+        imported_callee = inner.get("type") == "Identifier" and root_scope is not None
+        if imported_callee and root_binding in self._vue_factory_import_bindings:
+            vue = "typed"
+        elif name in _VUE_FACTORY_NAMES:
+            if (
+                inner.get("type") == "MemberExpression"
+                and root is inner.get("object")
+                and root_binding in self._vue_namespace_import_bindings
+            ):
+                vue = "typed"
+            elif opaque_root:
+                vue = "shape"
+        if vue is None and imported_callee and root_binding in self._vue_runtime_hyperscript_bindings:
+            vue = "shape"
+        if vue is None and len(args) >= 5 and self._vue_dynamic_props_signature(args[4], scope, env):
+            vue = "shape"
+        return react, vue
+
+    def _vnode_sinks(
+        self,
+        callee: Any,
+        args: list,
+        scope: _Scope,
+        env: dict,
+    ) -> list[tuple[dict[str, Any], str, str, _SinkProfile | None]]:
+        """HTML-bearing props of a virtual-node factory call: React `dangerouslySetInnerHTML`
+        `__html`, Vue `innerHTML` props, and Vue 2 render data `domProps.innerHTML`."""
+        props = args[1] if len(args) >= 2 else None
+        if not isinstance(props, dict) or props.get("type") != "ObjectExpression":
+            return []
+        react, vue = self._vnode_factory_evidence(callee, args, scope, env)
+        sinks: list[tuple[dict[str, Any], str, str, _SinkProfile | None]] = []
+        for prop in props.get("properties", []) or []:
+            if not isinstance(prop, dict) or prop.get("type") != "Property":
+                continue
+            value = prop.get("value")
+            if not isinstance(value, dict):
+                continue
+            key_name = _exact_prop_name({"property": prop.get("key")})
+            if prop.get("computed") and (prop.get("key") or {}).get("type") != "Literal":
+                continue
+            if react is not None and key_name.lower() == "dangerouslysetinnerhtml":
+                if value.get("type") != "ObjectExpression":
+                    continue
+                for html_prop in value.get("properties", []) or []:
+                    if (
+                        isinstance(html_prop, dict)
+                        and html_prop.get("type") == "Property"
+                        and _prop_name({"property": html_prop.get("key")}) == "__html"
+                        and isinstance(html_prop.get("value"), dict)
+                    ):
+                        sinks.append(
+                            (
+                                html_prop["value"],
+                                "",
+                                "dangerouslySetInnerHTML",
+                                None if react == "typed" else _REACT_SHAPE_SINK_PROFILE,
+                            )
+                        )
+            elif vue is not None and key_name == "innerHTML":
+                sinks.append(
+                    (
+                        value,
+                        "",
+                        "vnode innerHTML",
+                        None if vue == "typed" else _VNODE_SHAPE_SINK_PROFILE,
+                    )
+                )
+            elif key_name == "domProps" and value.get("type") == "ObjectExpression":
+                for dom_prop in value.get("properties", []) or []:
+                    if (
+                        isinstance(dom_prop, dict)
+                        and dom_prop.get("type") == "Property"
+                        and _exact_prop_name({"property": dom_prop.get("key")}) == "innerHTML"
+                        and isinstance(dom_prop.get("value"), dict)
+                    ):
+                        sinks.append(
+                            (
+                                dom_prop["value"],
+                                "",
+                                "domProps.innerHTML",
+                                _VUE2_DOMPROPS_SINK_PROFILE,
+                            )
+                        )
+        return sinks
+
+    def _router_hook_source(
+        self,
+        node: dict,
+        callee: Any,
+        scope: _Scope,
+        env: dict,
+    ) -> dict | None:
+        """`useLocation()` / `useSearchParams()` of a router: the current URL (TNT-09).
+
+        Exact router imports are proven; the same hook name on a bundler module value is assumed
+        (`(0, o.useLocation)()`). Local definitions are resolved and executed before this point.
+        """
+        inner = _unwrap_bundler_callee(callee)
+        if not isinstance(inner, dict):
+            return None
+        hook: str | None = None
+        assumed = False
+        if inner.get("type") == "Identifier":
+            name = inner.get("name") or ""
+            resolved = scope.resolve(name) if name else None
+            binding = (resolved if resolved is not None else 0, name)
+            hook = self._router_hook_import_bindings.get(binding)
+            if hook is None and name in _ROUTER_HOOK_SOURCES and self._opaque_module_root(
+                inner, scope, env
+            ):
+                hook, assumed = name, True
+        elif inner.get("type") == "MemberExpression":
+            name = self._static_member_name(inner)
+            if name not in _ROUTER_HOOK_SOURCES:
+                return None
+            owner = inner.get("object") or {}
+            owner_name = owner.get("name", "") if owner.get("type") == "Identifier" else ""
+            resolved = scope.resolve(owner_name) if owner_name else None
+            namespace_source = self._router_namespace_import_sources.get(
+                (resolved if resolved is not None else 0, owner_name)
+            )
+            if namespace_source is not None and namespace_source in _ROUTER_HOOK_SOURCES[name]:
+                hook = name
+            elif self._opaque_module_root(self._callee_root_identifier(inner), scope, env):
+                hook, assumed = name, True
+        if hook is None:
+            return None
+        location: dict[str, Any] = {
+            "label": "location",
+            "line": _line_of(node),
+            "step": f"{hook}()",
+            "router_location": True,
+        }
+        if assumed:
+            location["provenance_assumptions"] = [_ROUTER_HOOK_ASSUMPTION]
+        if hook == "useLocation":
+            return location
+        # react-router returns [searchParams, setSearchParams]; next/navigation returns the
+        # (read-only) URLSearchParams itself. The marker models both shapes.
+        params = {
+            "label": _OBJECT_REF,
+            "root": self._new_heap_root(),
+            "container": "object",
+            "web_api": "url_search_params",
+            "value_taint": location,
+            "line": _line_of(node),
+        }
+        root = self._new_heap_root()
+        env[("heap", *root, "0")] = params
+        env[("heap", *root, "1")] = {"label": _CLEAN_VALUE, "line": _line_of(node)}
+        env[("heap-meta", *root, "length")] = 2
+        return {
+            "label": _OBJECT_REF,
+            "root": root,
+            "container": "array",
+            "web_api": "url_search_params",
+            "value_taint": location,
+            "line": _line_of(node),
+        }
+
     def _const_value(
-        self, node: Any, scope: _Scope | None = None, env: dict | None = None
+        self, node: Any, scope: _Scope | None = None, env: dict | None = None, *, depth: int = 0
     ) -> tuple[bool, Any]:
         """Return a side-effect-free literal value when it can be proven statically."""
-        if not isinstance(node, dict):
+        if not isinstance(node, dict) or depth > _MAX_DEPTH:
             return False, None
         raw_range = node.get("range")
         if (
@@ -2845,18 +5505,25 @@ class TaintFlowDetector(BaseRule):
             if name == "undefined" and scope.resolve(name) is None:
                 return True, None
         if t == "UnaryExpression" and node.get("operator") == "!":
-            known, value = self._const_value(node.get("argument"), scope, env)
+            known, value = self._const_value(node.get("argument"), scope, env, depth=depth + 1)
             return (True, not bool(value)) if known else (False, None)
         if t == "UnaryExpression" and node.get("operator") == "void":
             return True, None
         if t == "UnaryExpression" and node.get("operator") in {"+", "-"}:
-            known, value = self._const_value(node.get("argument"), scope, env)
+            known, value = self._const_value(node.get("argument"), scope, env, depth=depth + 1)
             if known and isinstance(value, (int, float)) and not isinstance(value, bool):
                 return True, value if node.get("operator") == "+" else -value
-        if t == "BinaryExpression" and node.get("operator") in {"===", "!=="}:
-            left_known, left = self._const_value(node.get("left"), scope, env)
-            right_known, right = self._const_value(node.get("right"), scope, env)
+        if t == "BinaryExpression" and node.get("operator") in {"+", "===", "!=="}:
+            left_known, left = self._const_value(node.get("left"), scope, env, depth=depth + 1)
+            right_known, right = self._const_value(node.get("right"), scope, env, depth=depth + 1)
             if left_known and right_known:
+                if node["operator"] == "+":
+                    if (
+                        isinstance(left, str) and isinstance(right, str)
+                        and len(left) + len(right) <= MAX_JS_LITERAL_SOURCE_CHARACTERS
+                    ):
+                        return True, left + right
+                    return False, None
                 same = self._strict_literal_key(left) == self._strict_literal_key(right)
                 return True, same if node.get("operator") == "===" else not same
         return False, None
@@ -2884,12 +5551,14 @@ class TaintFlowDetector(BaseRule):
         if depth > 30:
             self._depth_cap_hit = True
             return None
-        if self._work > _MAX_WORK:
+        if self._work > self._work_limit:
             self._work_cap_hit = True
             return None
         if fsid in self._analyzing:
             self._recursion_hit = True
             return None
+        if self._collect_direct_invocations and fsid != 0:
+            self._program_executed_functions.add(id(fnode))
         scope = self._scopes[fsid]
         env = dict(seed_env)
         body = fnode if fnode.get("type") == "Program" else fnode.get("body")
@@ -2918,8 +5587,9 @@ class TaintFlowDetector(BaseRule):
         if depth > _MAX_DEPTH:
             self._depth_cap_hit = True
             return None
-        self._work += 1
-        if self._work > _MAX_WORK:
+        work = self._work + 1
+        self._work = work
+        if work > self._work_limit or not work & _DEADLINE_SAMPLE_MASK and self._deadline_cut():
             self._work_cap_hit = True
             return None
         t = node.get("type")
@@ -2927,7 +5597,11 @@ class TaintFlowDetector(BaseRule):
 
         if t in ("Program", "BlockStatement", "StaticBlock"):
             ret = None
-            for s in node.get("body", []) or []:
+            program_root = id(node) == self._program_root_id
+            for index, s in enumerate(node.get("body", []) or []):
+                if program_root and self._work < self._work_limit:
+                    # This top-level statement takes its first step within budget.
+                    self._program_cursor = index
                 r = self._exec(s, scope, env, depth)
                 if r is not None:
                     ret = r
@@ -2937,6 +5611,10 @@ class TaintFlowDetector(BaseRule):
                 # reachable -- and thus falsely "confirmed" -- flow. `_always_diverges` is conservative
                 # (only stops when every path provably diverges), so it never drops a reachable sink.
                 if self._always_diverges_in_env(s, scope, env):
+                    if program_root:
+                        # Everything after this statement is proven unreachable: never a
+                        # degraded entry.
+                        self._program_diverged_index = index
                     break
             return ret
         if t == "VariableDeclaration":
@@ -2972,6 +5650,11 @@ class TaintFlowDetector(BaseRule):
             else_feasible = self._condition_is_feasible(else_condition, env)
             env_then = self._env_for_condition(env, then_condition)
             env_else = self._env_for_condition(env, else_condition)
+            origin_when_true, origin_when_false = self._origin_guard_tokens(
+                node.get("test"), scope, env
+            )
+            self._mark_origin_checked(env_then, origin_when_true)
+            self._mark_origin_checked(env_else, origin_when_false)
             r1 = r2 = None
             self._approx += 1
             try:
@@ -3464,6 +6147,21 @@ class TaintFlowDetector(BaseRule):
             return None
         if t == "FunctionDeclaration":
             return None  # analyzed as its own entry point / at call sites
+        if t == "ExportNamedDeclaration":
+            # `export const x = ...` / `export class C {}` run like the unexported declaration;
+            # `export {a as b}` and re-exports (`export {x} from "./m"`) execute nothing.
+            declaration = node.get("declaration")
+            if isinstance(declaration, dict):
+                return self._exec(declaration, scope, env, depth)
+            return None
+        if t == "ExportDefaultDeclaration":
+            declaration = node.get("declaration")
+            if not isinstance(declaration, dict):
+                return None
+            if declaration.get("type") in {"ClassDeclaration", "FunctionDeclaration"}:
+                return self._exec(declaration, scope, env, depth)
+            self._eval(declaration, scope, env, depth)
+            return None
         if t == "BreakStatement":
             if self._break_frames:
                 snapshot = dict(env)
@@ -4172,29 +6870,40 @@ class TaintFlowDetector(BaseRule):
     def _invalidate_path_condition(self, binding: tuple[int, str], env: dict) -> None:
         if not self._path_state_seen and not self._path_conditions:
             return
-        for key, value in list(env.items()):
+        self._charge_env_work(len(env))
+        # One pass: only entries that carry conditions can change (a filtered condition map
+        # equals the original iff nothing was removed), and an active path marker keeps its
+        # label/binding when its own conditions are filtered.
+        updates: list[tuple[Any, dict]] = []
+        active = False
+        for key, value in env.items():
             if not isinstance(value, dict):
                 continue
-            conditions = self._info_conditions(value)
+            if (
+                not active
+                and value.get("label") == _PATH_CONDITION
+                and value.get("binding") == binding
+            ):
+                active = True
+            conditions = value.get("conditions")
+            if not isinstance(conditions, dict) or not conditions:
+                continue
             remaining = {
                 atom: required
                 for atom, required in conditions.items()
                 if self._path_atom_binding(atom) != binding
             }
-            if remaining == conditions:
+            if len(remaining) == len(conditions):
                 continue
             updated = dict(value)
             if remaining:
                 updated["conditions"] = remaining
             else:
                 updated.pop("conditions", None)
+            updates.append((key, updated))
+        for key, updated in updates:
             env[key] = updated
-        active = any(
-            isinstance(marker, dict)
-            and marker.get("label") == _PATH_CONDITION
-            and marker.get("binding") == binding
-            for marker in env.values()
-        ) or any(
+        active = active or any(
             any(self._path_atom_binding(atom) == binding for atom in layer)
             for layer in self._path_conditions
         )
@@ -4210,10 +6919,15 @@ class TaintFlowDetector(BaseRule):
         self._path_state_seen = True
         atom, required = condition
         binding = self._path_atom_binding(atom)
+        self._charge_env_work(len(env))
         out = dict(env)
-        for key, value in list(out.items()):
-            conditions = self._info_conditions(value)
-            if self._conditions_conflict(conditions, {atom: required}):
+        required_conditions = {atom: required}
+        for key, value in env.items():
+            # An entry without conditions never conflicts with a single required atom.
+            conditions = value.get("conditions") if isinstance(value, dict) else None
+            if not isinstance(conditions, dict) or not conditions:
+                continue
+            if self._conditions_conflict(conditions, required_conditions):
                 out.pop(key, None)
         out[("path", atom)] = {
             "label": _PATH_CONDITION,
@@ -4234,11 +6948,22 @@ class TaintFlowDetector(BaseRule):
         the union makes x look tainted at the second sink), so a sink fed by conditionally-tainted
         data can only be `probable`, never `confirmed`. Tag such taint `approx` (on a COPY, never
         mutating the shared branch dict) so _emit downgrades it."""
+        self._charge_env_work(sum(len(branch) for branch in branch_envs))
         n = len(branch_envs)
         marker_labels = _STATE_LABELS
         keys = {key for branch in branch_envs for key in branch}
         merged: dict = {}
         for k in keys:
+            if k == _STATIC_EVAL_ABSTAIN_KEY:
+                # An unresolved eval on ANY joined path may have run before what follows, so the
+                # ambiguity survives the join (union, never intersection).
+                abstention = next(
+                    (branch[k] for branch in branch_envs if isinstance(branch.get(k), dict)),
+                    None,
+                )
+                if abstention is not None:
+                    merged[k] = abstention
+                continue
             if isinstance(k, tuple) and len(k) == 2 and k[0] == "web-global-event-constructor":
                 event_name = k[1]
                 branch_values = [
@@ -4375,17 +7100,27 @@ class TaintFlowDetector(BaseRule):
             else:
                 env[key] = tagged or rt  # gen
         elif tt in ("ObjectPattern", "ArrayPattern"):
+            if rt is not None and (
+                rt.get("label") == _MODULE_IMPORT_LABEL or _MESSAGE_EVENT_KEY in rt
+            ):
+                # Which member each name binds decides whether an imported value stays tainted,
+                # and only the `origin` member of a message event is that event's origin (see
+                # `_member_value`), so such a pattern is bound member by member.
+                self._assign_tainted_destructure(target, rt, scope, env, 0)
+                return
             for nm in self._pattern_names(target):
                 key = self._binding(nm, scope)
                 if rt is None:
                     env.pop(key, None)
                 else:
                     tagged = self._tag_current_conditions(rt, env) or rt
-                    env[key] = {
+                    bound = {
                         **tagged,
                         "step": f"destructure {nm}",
                         "line": rt.get("line", 0),
                     }
+                    bound.pop(_MESSAGE_ORIGIN_KEY, None)
+                    env[key] = bound
 
     @staticmethod
     def _pattern_property_name(prop: Any) -> str | None:
@@ -4751,16 +7486,22 @@ class TaintFlowDetector(BaseRule):
                                 "step": (f"{special_source.get('host')}.document"),
                             }
                             recognized = True
-                    elif special_source.get("label") == _DOCUMENT_REF:
-                        if normalized in {
-                            "cookie",
-                            "documenturi",
-                            "location",
-                            "referrer",
-                            "url",
-                        }:
+                        elif (
+                            name == "name"
+                            and "step" not in special_source
+                            and not self._window_name_written(env)
+                        ):
                             value = {
-                                "label": "location",
+                                "label": "window_name",
+                                "line": _line_of(prop),
+                                "step": f"{special_source.get('host')}.name",
+                            }
+                            recognized = True
+                    elif special_source.get("label") == _DOCUMENT_REF:
+                        document_source = _DOCUMENT_SOURCE_PROPERTIES.get(name)
+                        if document_source is not None:
+                            value = {
+                                "label": document_source,
                                 "line": _line_of(prop),
                                 "step": f"document.{name}",
                             }
@@ -4794,6 +7535,17 @@ class TaintFlowDetector(BaseRule):
                     )
                 return True
 
+        if (
+            heap_root is None
+            and isinstance(source, dict)
+            and "type" not in source
+            and isinstance(source.get("label"), str)
+            and source.get("label") not in _STATE_LABELS
+        ):
+            # Destructuring a tainted value (a MessageEvent, a parsed server response, ...) binds
+            # members of that same attacker-controlled data.
+            self._assign_tainted_destructure(target, source, scope, env, depth + 1)
+            return True
         if heap_root is None and isinstance(source, dict) and source.get("label") == _OBJECT_REF:
             candidate = source.get("root")
             heap_root = candidate if isinstance(candidate, tuple) else None
@@ -4948,6 +7700,98 @@ class TaintFlowDetector(BaseRule):
             )
         return True
 
+    def _assign_tainted_destructure(
+        self,
+        target: Any,
+        info: dict[str, Any],
+        scope: _Scope,
+        env: dict,
+        depth: int,
+    ) -> None:
+        """Bind every leaf of `target` to a member of the tainted value `info`.
+
+        Mirrors member reads on tainted data: each member is the same source with a
+        `destructure <name>` step, except `length` (a number). A default value makes the binding
+        only conditionally tainted.
+        """
+        if depth > _MAX_DEPTH:
+            self._depth_cap_hit = True
+            return
+        if not isinstance(target, dict):
+            return
+        target_type = target.get("type")
+        if target_type == "AssignmentPattern":
+            self._assign_tainted_destructure(
+                target.get("left"),
+                {**info, "approx": True},
+                scope,
+                env,
+                depth + 1,
+            )
+            return
+        if target_type in {"Identifier", "MemberExpression"}:
+            self._assign_pattern(target, info, scope, env)
+            return
+        if target_type == "ObjectPattern":
+            for prop in target.get("properties", []) or []:
+                if not isinstance(prop, dict):
+                    continue
+                if prop.get("type") == "RestElement":
+                    self._assign_tainted_destructure(
+                        prop.get("argument"),
+                        _member_value(info, None, "destructure rest"),
+                        scope,
+                        env,
+                        depth + 1,
+                    )
+                    continue
+                name = self._pattern_property_name(prop)
+                if name is None and prop.get("computed"):
+                    key_node = prop.get("key") or {}
+                    self._eval(key_node, scope, env, depth + 1)
+                    known_name, name_value = self._const_value(key_node, scope, env)
+                    if known_name and isinstance(name_value, (str, int)) and not isinstance(
+                        name_value, bool
+                    ):
+                        name = str(name_value)
+                child = prop.get("value")
+                if name == "length":
+                    if isinstance(child, dict):
+                        self._assign_pattern(child, None, scope, env)
+                    continue
+                self._assign_tainted_destructure(
+                    child,
+                    _member_value(
+                        info,
+                        name,
+                        f"destructure {name if name is not None else '[computed]'}",
+                    ),
+                    scope,
+                    env,
+                    depth + 1,
+                )
+            return
+        if target_type == "ArrayPattern":
+            for index, child in enumerate(target.get("elements", []) or []):
+                if not isinstance(child, dict):
+                    continue
+                if child.get("type") == "RestElement":
+                    self._assign_tainted_destructure(
+                        child.get("argument"),
+                        _member_value(info, None, "destructure rest"),
+                        scope,
+                        env,
+                        depth + 1,
+                    )
+                    continue
+                self._assign_tainted_destructure(
+                    child,
+                    _member_value(info, str(index), f"destructure [{index}]"),
+                    scope,
+                    env,
+                    depth + 1,
+                )
+
     @staticmethod
     def _clear_heap_root(env: dict, root: tuple[int, str]) -> None:
         direct = env.get(root)
@@ -5042,6 +7886,9 @@ class TaintFlowDetector(BaseRule):
             "Image",
         }:
             marker["web_api"] = "dom_element"
+            if intrinsic_name == "Image":
+                # `new Image()` is an <img>: its `src` only fetches, it never executes.
+                marker["tag"] = "img"
             return marker
         if intrinsic_name in _EVENT_CONSTRUCTOR_NAMES:
             marker["web_api"] = "event"
@@ -5353,8 +8200,9 @@ class TaintFlowDetector(BaseRule):
         if depth > _MAX_DEPTH:
             self._depth_cap_hit = True
             return None
-        self._work += 1
-        if self._work > _MAX_WORK:
+        work = self._work + 1
+        self._work = work
+        if work > self._work_limit or not work & _DEADLINE_SAMPLE_MASK and self._deadline_cut():
             self._work_cap_hit = True
             return None
         t = node.get("type")
@@ -5414,6 +8262,18 @@ class TaintFlowDetector(BaseRule):
             binding = self._binding(node.get("name", ""), scope)
             info = env.get(binding)
             if info is None:
+                if self._module_import_bindings and binding in self._module_import_bindings:
+                    # A relatively imported named binding: its value lives in another module.
+                    # The file's own analysis only notes the read (the value stays unknown); an
+                    # import replay evaluates the one binding it follows to a module-import
+                    # value.
+                    self._module_import_reads.add(binding)
+                    entry = self._module_state_entry
+                    if entry is not None:
+                        self._entry_import_readers.setdefault(binding, {})[id(entry)] = entry
+                    imported_value = self._module_import_bindings[binding]
+                    if imported_value is not None:
+                        return dict(imported_value)
                 if node.get("name") == "DOMPurify" and scope.resolve("DOMPurify") is None:
                     return {
                         "label": _SANITIZER_REF,
@@ -5554,7 +8414,13 @@ class TaintFlowDetector(BaseRule):
                 # still be checked) and keep a nav-unsafe part if present.
                 lt = self._eval(node.get("left"), scope, env, depth)
                 rt = self._eval(node.get("right"), scope, env, depth)
-                return self._combine_concat_taint([lt, rt])
+                taint = self._combine_concat_taint([lt, rt])
+                if taint is not None:
+                    return taint
+                known, constant = self._const_value(node, scope, env)
+                if known:
+                    return {"label": _CONST_VALUE, "value": constant, "line": _line_of(node)}
+                return None
             self._eval(node.get("left"), scope, env, depth)
             self._eval(node.get("right"), scope, env, depth)
             return None
@@ -5574,6 +8440,11 @@ class TaintFlowDetector(BaseRule):
             right_feasible = self._condition_is_feasible(right_condition, env)
             env_left = self._env_for_condition(env, left_condition)
             env_right = self._env_for_condition(env, right_condition)
+            origin_when_true, origin_when_false = self._origin_guard_tokens(
+                node.get("test"), scope, env
+            )
+            self._mark_origin_checked(env_left, origin_when_true)
+            self._mark_origin_checked(env_right, origin_when_false)
             left = right = None
             self._approx += 1
             try:
@@ -5655,6 +8526,13 @@ class TaintFlowDetector(BaseRule):
             if not execute_feasible:
                 return left
             right_env = self._env_for_condition(env, execute_condition)
+            origin_when_true, origin_when_false = self._origin_guard_tokens(
+                left_node, scope, env
+            )
+            self._mark_origin_checked(
+                right_env,
+                origin_when_true if execute_truth else origin_when_false,
+            )
             self._approx += 1
             try:
                 if execute_condition is not None:
@@ -5871,6 +8749,9 @@ class TaintFlowDetector(BaseRule):
                     "line": _line_of(node),
                     "step": f"DOM element .{resolved_property}",
                 }
+            if web_api == "dom_collection" and resolved_property not in _DOM_COLLECTION_MEMBERS:
+                # An indexed (`[0]`, `[i]`) or named member of a live element collection.
+                return self._dom_element_marker(node, object_base.get("tag"))
             xhr_root = object_base.get("root")
             is_xhr = web_api == "xhr" or self._xhr_instance(xhr_root, env)
             if is_xhr and isinstance(xhr_root, tuple):
@@ -6101,6 +8982,16 @@ class TaintFlowDetector(BaseRule):
                     "line": _line_of(node),
                 }
             return None
+        browser_source = self._browser_property_source(
+            node,
+            obj,
+            base,
+            exact_property,
+            scope,
+            env,
+        )
+        if browser_source is not None:
+            return browser_source
         prop = resolved_property
         if base is not None:
             if (
@@ -6126,15 +9017,20 @@ class TaintFlowDetector(BaseRule):
                     "step": f"{host}.document",
                 }
             if base.get("label") == _DOCUMENT_REF:
-                if (
-                    prop in {"cookie", "documenturi", "location", "referrer", "url"}
-                    and exact_property.lower() == prop
-                ):
+                document_source = _DOCUMENT_SOURCE_PROPERTIES.get(exact_property)
+                if document_source is not None:
                     return {
-                        "label": "location",
+                        "label": document_source,
                         "line": _line_of(node),
                         "step": f"document.{exact_property}",
                     }
+                collection_tag = _DOCUMENT_COLLECTION_TAGS.get(exact_property)
+                if collection_tag is not None:
+                    return self._dom_element_marker(
+                        node,
+                        collection_tag,
+                        web_api="dom_collection",
+                    )
                 return {**base, "step": f".{exact_property or prop}"}
             if base.get("label") == _ITERATOR_RESULT_REF:
                 value = base.get("value")
@@ -6161,7 +9057,7 @@ class TaintFlowDetector(BaseRule):
                 if prop not in _LOCATION_DATA_PROPS:
                     return None
                 return {**base, "step": f".{prop}", "loc_prop": prop}
-            return {**base, "step": f".{prop}"}
+            return _member_value(base, exact_property or prop, f".{prop}")
         if prop in _RESPONSE_MEMBERS:
             if base is not None:
                 return {**base, "label": "ajax_response", "step": f".{prop}"}
@@ -6171,13 +9067,17 @@ class TaintFlowDetector(BaseRule):
                 "line": _line_of(node),
                 "step": "location",
             }
-        if exact_property in {
-            "cookie",
-            "URL",
-            "documentURI",
-            "referrer",
-        } and self._is_global_document_expr(obj, scope, env):
-            return {"label": "location", "line": _line_of(node), "step": "document.*"}
+        fallback_document_source = (
+            _DOCUMENT_SOURCE_PROPERTIES.get(exact_property) if exact_property != "location" else None
+        )
+        if fallback_document_source is not None and self._is_global_document_expr(
+            obj, scope, env
+        ):
+            return {
+                "label": fallback_document_source,
+                "line": _line_of(node),
+                "step": f"document.{exact_property}",
+            }
         return None
 
     def _read_resolved_write_target(
@@ -6193,7 +9093,7 @@ class TaintFlowDetector(BaseRule):
             self._depth_cap_hit = True
             return None
         self._work += 1
-        if self._work > _MAX_WORK:
+        if self._work > self._work_limit:
             self._work_cap_hit = True
             return None
         scope = self._scope_for_node(target.node, scope)
@@ -6335,7 +9235,29 @@ class TaintFlowDetector(BaseRule):
                 )
             )
             callback = rt if isinstance(rt, dict) and rt.get("label") == _FUNCTION_REF else right
-            if browser_receiver and self._resolve_callable(callback, scope, env):
+            # `window.onmessage = handler` receives cross-origin MessageEvents exactly like
+            # `window.addEventListener("message", handler)`.
+            window_message_handler = event_handler_name == "onmessage" and (
+                (
+                    receiver_name in {"globalthis", "self", "window"}
+                    and self._global_identifier(str(receiver.get("name") or ""), scope)
+                    and not self._direct_eval_shadows(str(receiver.get("name") or ""), scope, env)
+                )
+                or (
+                    isinstance(target.owner_value, dict)
+                    and target.owner_value.get("label") == _BROWSER_GLOBAL_REF
+                    and "step" not in target.owner_value
+                )
+            )
+            if window_message_handler and self._resolve_callable(callback, scope, env):
+                self._run_callback_result(
+                    callback,
+                    {0: self._postmessage_event_source(node)},
+                    scope,
+                    env,
+                    depth,
+                )
+            elif browser_receiver and self._resolve_callable(callback, scope, env):
                 self._run_callback_result(
                     callback,
                     {
@@ -6468,28 +9390,52 @@ class TaintFlowDetector(BaseRule):
                 return None
         # HTML-bearing DOM properties are sinks even when the key is a proven static
         # computed value (`const key = "innerHTML"; element[key] = value`).
-        resolved_left_property = target.member
-        if left.get("type") == "MemberExpression" and resolved_left_property in (
-            "innerhtml",
-            "outerhtml",
-            "srcdoc",
+        if (
+            target.owner_is_dom_target_allow_global
+            and target.property_value in _DOM_HTML_PROPERTIES
         ):
             # `=` sets and `+=` APPENDS raw HTML -- both put the tainted value into the DOM as HTML.
             if (
                 write_taint is not None
                 and operator in ("=", "+=", "&&=", "||=", "??=")
-                and target.owner_is_dom_target_allow_global
             ):
                 self._record(
                     node,
                     right,
-                    "srcdoc" if resolved_left_property == "srcdoc" else "",
-                    f"{resolved_left_property}=",
+                    "srcdoc" if target.property_value == "srcdoc" else "",
+                    f"{target.member}=",
                     write_taint,
                     scope,
                     env,
                 )
             return write_taint
+        # URL-valued element properties: script.src / iframe.src / a.href / form.action / ...
+        # (TNT-04). The member write below still updates the heap state.
+        url_sink = self._element_url_sink(target)
+        if (
+            url_sink is not None
+            and write_taint is not None
+            and operator in ("=", "+=", "&&=", "||=", "??=")
+            and not _nav_fp_safe(write_taint)
+        ):
+            url_control = self._url_value_control(right, scope, env)
+            if operator == "+=" and url_control == "current_document":
+                # Appended to the element's existing URL: the page's URL does not start it.
+                url_control = "fixed"
+            if url_control != "fixed":
+                url_sink_label, url_attr, url_profile = url_sink
+                self._record(
+                    node,
+                    right,
+                    url_attr,
+                    url_sink_label,
+                    write_taint,
+                    scope,
+                    env,
+                    sink_profile=url_profile,
+                    nav_filtered=True,
+                    current_document_url=url_control == "current_document",
+                )
         # navigation / open-redirect assignment sink: location.href = X, window.location = X.
         # Only member forms (a bare `location = x` is a common React-router local var -> ambiguous).
         if operator == "=" and left.get("type") == "MemberExpression":
@@ -6505,7 +9451,9 @@ class TaintFlowDetector(BaseRule):
                 )
             ):
                 if rt is not None and not _nav_fp_safe(rt):
-                    self._record(node, right, "", "location.href=", rt, scope, env)
+                    self._record(
+                        node, right, "", "location.href=", rt, scope, env, nav_filtered=True
+                    )
                 return rt
             if (
                 lp == "location"
@@ -6525,7 +9473,9 @@ class TaintFlowDetector(BaseRule):
                 )
             ):
                 if rt is not None and not _nav_fp_safe(rt):
-                    self._record(node, right, "", "location=", rt, scope, env)
+                    self._record(
+                        node, right, "", "location=", rt, scope, env, nav_filtered=True
+                    )
                 return rt
         # env update for a simple / destructuring target (flow-sensitive kill/gen)
         if isinstance(operator, str):
@@ -6619,6 +9569,207 @@ class TaintFlowDetector(BaseRule):
                         elif root in self._instance_methods:
                             self._instance_methods[root].pop(method_name, None)
         return write_taint
+
+    def _location_read_kind(self, node: Any, scope: _Scope, env: dict) -> str | None:
+        """`_location_value_kind` of a side-effect-free read (an identifier or a chain of plain
+        member reads); None for any other expression, which is never re-evaluated here."""
+        current = node
+        while isinstance(current, dict) and current.get("type") == "MemberExpression":
+            if current.get("computed") and (current.get("property") or {}).get("type") != "Literal":
+                return None
+            current = current.get("object")
+        if not isinstance(current, dict) or current.get("type") != "Identifier":
+            return None
+        return _location_value_kind(self._eval(node, scope, env, 0))
+
+    def _current_url_part_kind(self, node: Any, scope: _Scope, env: dict) -> str | None:
+        """Kind of one part of a URL expression that the page, not the attacker, starts:
+        `object` / `document_url` (the Location object or the current URL as read; also
+        `location.href.split("#" | "?")[0]` and `new URL(<current URL>).href`, which keep its
+        scheme and authority), `origin`, `pathname`, `component` (protocol, host, hostname,
+        port), `fragment` / `query` ("" or a string starting with "#" / "?"); None otherwise."""
+        if not isinstance(node, dict):
+            return None
+        node_type = node.get("type")
+        if node_type in {"ParenthesizedExpression", "ChainExpression"}:
+            return self._current_url_part_kind(node.get("expression"), scope, env)
+        kind = self._location_read_kind(node, scope, env)
+        if kind is not None:
+            return kind
+        if self._current_url_string_call(node, scope, env):
+            return "document_url"
+        if node_type != "MemberExpression":
+            return None
+        owner = node.get("object") or {}
+        member = _exact_prop_name(node)
+        url_callee = owner.get("callee") or {}
+        url_arguments = owner.get("arguments") or []
+        if (
+            member in {"origin", "href"}
+            and owner.get("type") == "NewExpression"
+            and url_callee.get("type") == "Identifier"
+            and url_callee.get("name") == "URL"
+            and self._global_identifier("URL", scope)
+            and url_arguments
+            and self._current_url_part_kind(url_arguments[0], scope, env)
+            in {"object", "document_url"}
+        ):
+            return "origin" if member == "origin" else "document_url"
+        # The current URL up to its first "#" / "?": scheme and authority unchanged.
+        index = node.get("property") or {}
+        split_callee = owner.get("callee") or {} if owner.get("type") == "CallExpression" else {}
+        separator = (owner.get("arguments") or [None])[0] if split_callee else None
+        if (
+            node.get("computed")
+            and index.get("type") == "Literal"
+            and index.get("value") == 0
+            and self._static_member_name(split_callee) == "split"
+            and _literal_str(separator).startswith(("#", "?"))
+            and self._current_url_part_kind(split_callee.get("object"), scope, env)
+            in {"object", "document_url"}
+        ):
+            return "document_url"
+        return None
+
+    def _current_url_string_call(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """`location.toString()` / `String(location)` (also on `location.href`, `document.URL`):
+        the unmodified current URL as a string."""
+        if not isinstance(node, dict) or node.get("type") != "CallExpression":
+            return False
+        callee = node.get("callee") or {}
+        arguments = node.get("arguments") or []
+        if callee.get("type") == "MemberExpression" and not arguments:
+            target = callee.get("object")
+            if self._static_member_name(callee) not in {"toString", "valueOf"}:
+                return False
+        elif (
+            callee.get("type") == "Identifier"
+            and callee.get("name") == "String"
+            and self._global_identifier("String", scope)
+            and len(arguments) == 1
+        ):
+            target = arguments[0]
+        else:
+            return False
+        return self._location_read_kind(target, scope, env) in {"object", "document_url"}
+
+    def _url_value_control(self, node: Any, scope: _Scope, env: dict) -> str:
+        """Who decides the scheme and origin of a URL written to a URL-valued sink.
+
+        `current_document`: the value is the current document URL as read (no attacker-chosen
+        destination; reported like a navigation to that URL, informational). `fixed`: what the
+        attacker controls can neither start the URL nor reach its authority -- it is only a
+        fragment or query (`location.hash`, `location.search`) or follows text the page fixes
+        (a literal such as `"/items/"` or `"https://a.test/?q="`, the current URL, the page's
+        origin followed by a path) -- so no `javascript:` URL and no other origin can result
+        and the write is not a DOM-XSS sink, just as the same-origin location components are
+        not (`_nav_fp_safe`). `attacker`: anything else (reported as before).
+        """
+        while isinstance(node, dict) and node.get("type") in {
+            "ParenthesizedExpression",
+            "ChainExpression",
+        }:
+            node = node.get("expression")
+        if not isinstance(node, dict):
+            return "attacker"
+        node_type = node.get("type")
+        kind = self._current_url_part_kind(node, scope, env)
+        if kind in {"object", "document_url"}:
+            exact = self._location_read_kind(node, scope, env) in {
+                "object",
+                "document_url",
+            } or self._current_url_string_call(node, scope, env)
+            return "current_document" if exact else "fixed"
+        if kind is not None:
+            return "fixed"
+        parts: list[Any] = []
+        if node_type == "BinaryExpression" and node.get("operator") == "+":
+            _flatten_concat(node, parts)
+        elif node_type == "TemplateLiteral":
+            quasis = node.get("quasis") or []
+            expressions = node.get("expressions") or []
+            for index, quasi in enumerate(quasis):
+                cooked = ((quasi or {}).get("value") or {}).get("cooked")
+                if isinstance(cooked, str) and cooked:
+                    parts.append({"type": "Literal", "value": cooked})
+                if index < len(expressions):
+                    parts.append(expressions[index])
+        if len(parts) < 2:
+            return "attacker"
+        kinds: list[str | None] = []
+        for part in parts:
+            if isinstance(part, dict) and part.get("type") == "Literal":
+                kinds.append("literal")
+            else:
+                kinds.append(self._current_url_part_kind(part, scope, env))
+        if None not in kinds:
+            # Every attacker-influenced character is inside a fragment/query that starts with
+            # "#" / "?" (or is empty) or behind the current URL's own scheme and authority.
+            return "fixed"
+        head, head_kind = parts[0], kinds[0]
+        if head_kind == "literal":
+            return "fixed" if _fixed_url_prefix(_literal_str(head)) else "attacker"
+        if head_kind in {"object", "document_url"}:
+            # A non-empty absolute URL: whatever follows cannot reach its scheme or authority.
+            return "fixed"
+        if head_kind == "origin" and kinds[1] == "literal":
+            return "fixed" if _literal_str(parts[1]).startswith(("/", "?", "#")) else "attacker"
+        # A possibly empty fragment/query, an origin or pathname ("/") left open, or an unknown
+        # start: an attacker-controlled part could begin the URL or its authority.
+        return "attacker"
+
+    @staticmethod
+    def _element_url_sink(
+        target: _ResolvedWriteTarget,
+    ) -> tuple[str, str, _SinkProfile | None] | None:
+        """(sink label, attribute, profile) when the write target is a URL-valued property of a
+        typed DOM element that loads, executes or navigates; None otherwise (media src, unknown
+        receivers, non-URL properties)."""
+        marker = target.owner_marker
+        property_name = target.property_value
+        if not (
+            isinstance(marker, dict)
+            and marker.get("web_api") == "dom_element"
+            and isinstance(property_name, str)
+        ):
+            return None
+        tag = marker.get("tag")
+        if isinstance(tag, str):
+            allowed = _URL_PROPERTY_SINKS_BY_TAG.get(tag)
+            if allowed is None or property_name not in allowed:
+                return None
+            return (
+                f"{tag}.{property_name.lower()}=",
+                property_name.lower(),
+                _LINK_HREF_SINK_PROFILE if tag == "link" else None,
+            )
+        if property_name not in _UNKNOWN_ELEMENT_URL_PROPERTIES:
+            return None
+        return (
+            f"element.{property_name.lower()}=",
+            property_name.lower(),
+            _UNKNOWN_ELEMENT_URL_SINK_PROFILE,
+        )
+
+    def _is_jquery_namespace(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """The jQuery function itself (`$` / `jQuery`): the unshadowed global, an exact
+        `jquery` import/require, the plugin-IIFE parameter idiom `(function($){...})(jQuery)`,
+        or a module-registry value. A `$` bound to any other in-file value is not jQuery (a local
+        function is resolved and executed before sinks are considered)."""
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return False
+        name = node.get("name") or ""
+        if name not in {"$", "jQuery"} or self._direct_eval_shadows(name, scope, env):
+            return False
+        resolved = scope.resolve(name)
+        if resolved is None:
+            return self._global_provenance_active(name, node, scope)
+        binding = (resolved, name)
+        if self._ajax_client_bindings.get(binding) == "jquery":
+            return self._provenance_binding_active(binding, node, scope)
+        if binding in self._parameter_bindings:
+            return not self._provenance_reassignments.get(binding)
+        return binding in self._opaque_module_bindings
 
     def _jquery_receiver(self, obj: Any, scope: _Scope, env: dict) -> bool:
         """DQ-T02: True if `obj` is a jQuery object, so `obj.val()`/`obj.data()` is a form-input
@@ -6885,6 +10036,17 @@ class TaintFlowDetector(BaseRule):
                 definitions = receiver_methods.get(last, [])
                 if len(definitions) == 1:
                     resolved_exact_callable = definitions[0], dict(env)
+        if callee.get("type") in _CALL_RESULT_CALLEE_TYPES:
+            invoked_result = _unwrap_bundler_callee(callee)
+            if isinstance(invoked_result, dict) and invoked_result.get("type") in {
+                "CallExpression",
+                "NewExpression",
+            }:
+                # The callee is the result of another call (`new Function(code)()`,
+                # `Function(code)()`, `eval(code)()`, `factory()()`). It runs before the arguments
+                # are evaluated, so its own sinks and effects belong to this call; the function it
+                # returns is not resolved.
+                self._eval(invoked_result, scope, env, depth + 1)
         arg_values: list[dict | None] = []
         arg_taints: list[dict | None] = []
         argument_taints: dict[int, dict | None] = {}
@@ -7016,13 +10178,13 @@ class TaintFlowDetector(BaseRule):
             and not self._direct_eval_shadows("String", scope, env)
             and arg_taints
             and isinstance(arg_taints[0], dict)
-            and arg_taints[0].get("label") == "location"
+            and arg_taints[0].get("label") in _STRING_COERCIBLE_LABELS
         ):
-            return {
-                **arg_taints[0],
-                "line": _line_of(node),
-                "step": "String(location)",
-            }
+            return _string_coerced_value(
+                arg_taints[0],
+                _line_of(node),
+                f"String({arg_taints[0].get('label')})",
+            )
         if callee.get("type") == "MemberExpression" and last in {"tostring", "valueof"}:
             receiver = callee_receiver_value
             if receiver is None:
@@ -7032,12 +10194,12 @@ class TaintFlowDetector(BaseRule):
                     env,
                     depth + 1,
                 )
-            if isinstance(receiver, dict) and receiver.get("label") == "location":
-                return {
-                    **receiver,
-                    "line": _line_of(node),
-                    "step": f"location.{last}()",
-                }
+            if isinstance(receiver, dict) and receiver.get("label") in _STRING_COERCIBLE_LABELS:
+                return _string_coerced_value(
+                    receiver,
+                    _line_of(node),
+                    f"{receiver.get('label')}.{last}()",
+                )
         if (
             last == "defineproperty"
             and callee.get("type") == "MemberExpression"
@@ -7092,7 +10254,7 @@ class TaintFlowDetector(BaseRule):
 
         # --- SINK checks (value taint against current env) ---
         if resolved_exact_callable is None:
-            for value_node, attr, sink_label in self._call_sinks(
+            for value_node, attr, sink_label, sink_profile in self._call_sinks(
                 node,
                 callee,
                 args,
@@ -7106,8 +10268,31 @@ class TaintFlowDetector(BaseRule):
                 # navigation sinks ignore same-origin location components (redirect to
                 # location.pathname is not an open redirect); other sinks are unaffected.
                 nav = sink_label.startswith("location.") or sink_label == "window.open()"
-                if vt is not None and not (nav and _nav_fp_safe(vt)):
-                    self._record(node, value_node, attr, sink_label, vt, scope, env)
+                if vt is None or (nav and _nav_fp_safe(vt)):
+                    continue
+                # A URL attribute written through setAttribute()/.attr() follows the rule of the
+                # URL-valued properties: only a value whose start the attacker controls is a
+                # script-injection sink (`_url_value_control`).
+                url_control = (
+                    self._url_value_control(value_node, scope, env)
+                    if attr in _URL_ATTRIBUTE_NAMES
+                    and sink_label in {f".setattribute({attr})", f".attr({attr})"}
+                    else "attacker"
+                )
+                if url_control == "fixed":
+                    continue
+                self._record(
+                    node,
+                    value_node,
+                    attr,
+                    sink_label,
+                    vt,
+                    scope,
+                    env,
+                    sink_profile=sink_profile,
+                    nav_filtered=nav,
+                    current_document_url=url_control == "current_document",
+                )
 
         if adapted_callable is not None:
             this_root = None
@@ -7266,14 +10451,11 @@ class TaintFlowDetector(BaseRule):
         if callee.get("type") == "MemberExpression":
             receiver_node = callee.get("object") or {}
             if self._is_global_document_expr(receiver_node, scope, env):
-                if last in _DOM_QUERY_METHODS:
-                    return {
-                        "label": _OBJECT_REF,
-                        "root": self._new_heap_root(),
-                        "container": "object",
-                        "web_api": "dom_element",
-                        "line": _line_of(node),
-                    }
+                if last in _DOM_QUERY_METHODS or last in {
+                    "getelementsbyname",
+                    *_ELEMENT_QUERY_METHODS,
+                }:
+                    return self._dom_query_result(last, args, scope, env, node)
                 if last == "createrange":
                     return {
                         "label": _OBJECT_REF,
@@ -7284,6 +10466,17 @@ class TaintFlowDetector(BaseRule):
                     }
 
             receiver_marker = self._object_marker(receiver_node, scope, env, depth)
+            receiver_api = (
+                receiver_marker.get("web_api") if isinstance(receiver_marker, dict) else None
+            )
+            if receiver_api == "dom_element" and last in _ELEMENT_QUERY_METHODS:
+                return self._dom_query_result(last, args, scope, env, node)
+            if (
+                receiver_api == "dom_collection"
+                and last in {"item", "nameditem"}
+                and isinstance(receiver_marker, dict)
+            ):
+                return self._dom_element_marker(node, receiver_marker.get("tag"))
             if isinstance(receiver_marker, dict) and self._handle_xhr_call(
                 receiver_marker,
                 last,
@@ -7578,22 +10771,9 @@ class TaintFlowDetector(BaseRule):
                     )
                     if not isinstance(source_root, tuple):
                         continue
-                    for property_name in ("innerHTML", "outerHTML", "srcdoc"):
-                        info = next(
-                            (
-                                value
-                                for key, value in env.items()
-                                if isinstance(key, tuple)
-                                and len(key) == 4
-                                and key[0] == "heap"
-                                and key[1:3] == source_root
-                                and str(key[3]).lower() == property_name.lower()
-                                and isinstance(value, dict)
-                                and value.get("label") not in _STATE_LABELS
-                            ),
-                            None,
-                        )
-                        if isinstance(info, dict):
+                    for property_name in _DOM_HTML_PROPERTIES:
+                        info = env.get(("heap", *source_root, property_name))
+                        if isinstance(info, dict) and info.get("label") not in _STATE_LABELS:
                             self._record(
                                 node,
                                 source_node,
@@ -8023,13 +11203,7 @@ class TaintFlowDetector(BaseRule):
             ):
                 self._run_callback_result(
                     callback,
-                    {
-                        0: {
-                            "label": "postmessage",
-                            "line": _line_of(node),
-                            "step": "message event data",
-                        }
-                    },
+                    {0: self._postmessage_event_source(node)},
                     scope,
                     env,
                     depth,
@@ -8107,6 +11281,10 @@ class TaintFlowDetector(BaseRule):
                 return reduced
 
         # --- RETURN taint ---
+        # SOURCE: router location / search-params hooks (TNT-09)
+        router_source = self._router_hook_source(node, callee, scope, env)
+        if router_source is not None:
+            return router_source
         # SOURCE: ajax/fetch response (jqXHR / resolved value)
         if self._is_direct_ajax_source_expr(node, scope, env):
             return {"label": "ajax_response", "line": _line_of(node), "step": "AJAX/fetch response"}
@@ -8161,6 +11339,26 @@ class TaintFlowDetector(BaseRule):
             if sanitizer_shadow is not None
             else self._sanitizer_kind(callee, last, scope, env, depth)
         )
+        # R3-08: `.sanitize(dirty[, config])` on a bundler interop binding (see
+        # `_DOMPURIFY_IDENTITY_ASSUMPTION`).
+        bundler_sanitize = (
+            self._bundler_sanitize_identity(callee.get("object"), scope, env)
+            if sanitizer_kind is None
+            and sanitizer_shadow is None
+            and last == "sanitize"
+            and 1 <= len(args) <= 2
+            and callee.get("type") == "MemberExpression"
+            else None
+        )
+        sanitizer_step = f"verified {last}()"
+        identity_assumed = False
+        if bundler_sanitize is not None and bundler_sanitize[0] == "dompurify":
+            sanitizer_kind = "html"
+            sanitizer_step = (
+                f"verified {last}() ({_DOMPURIFY_IDENTITY_ASSUMPTION}: {bundler_sanitize[1]})"
+            )
+            identity_assumed = True
+            bundler_sanitize = None
         if sanitizer_kind is not None:
             candidates = list(arg_taints)
             if callee.get("type") == "MemberExpression":
@@ -8169,10 +11367,34 @@ class TaintFlowDetector(BaseRule):
                 if info is not None and info.get("label") not in _STATE_LABELS:
                     sanitizers = set(info.get("sanitizers") or ())
                     sanitizers.add(sanitizer_kind)
+                    sanitized = {
+                        **info,
+                        "step": sanitizer_step,
+                        "sanitizers": tuple(sorted(sanitizers)),
+                    }
+                    if identity_assumed:
+                        prior = info.get("provenance_assumptions")
+                        sanitized["provenance_assumptions"] = list(
+                            dict.fromkeys(
+                                (
+                                    *(prior if isinstance(prior, (list, tuple)) else ()),
+                                    _DOMPURIFY_IDENTITY_ASSUMPTION,
+                                )
+                            )
+                        )
+                    return sanitized
+            return None
+        if bundler_sanitize is not None:
+            # Name-shaped only: the flow is kept; `_record` demotes it at sinks DOMPurify would
+            # neutralize.
+            call_text = f"{_expr_source(callee)[:_MAX_REQUEST_TEXT]}()"
+            for info in arg_taints:
+                if info is not None:
                     return {
                         **info,
-                        "step": f"verified {last}()",
-                        "sanitizers": tuple(sorted(sanitizers)),
+                        "step": f"unidentified {call_text}",
+                        "approx": True,
+                        _SANITIZER_POSSIBLE_KEY: {"call": call_text, "reason": bundler_sanitize[1]},
                     }
             return None
         if last in _SANITIZERS and sanitizer_shadow is None:
@@ -8191,6 +11413,21 @@ class TaintFlowDetector(BaseRule):
                     "sanitizers": tuple(sorted(sanitizers)),
                 }
             return None
+        # JSON.parse of attacker data yields attacker-controlled structure (message handlers
+        # routinely `JSON.parse(e.data)`). Only the real, unshadowed JSON global; `Date.parse`,
+        # `qs.parse`, ... are unrelated.
+        json_owner = callee.get("object") if callee.get("type") == "MemberExpression" else None
+        if (
+            last == "parse"
+            and self._static_member_name(callee) == "parse"
+            and isinstance(json_owner, dict)
+            and json_owner.get("type") == "Identifier"
+            and json_owner.get("name") == "JSON"
+            and self._global_identifier("JSON", scope)
+            and not self._direct_eval_shadows("JSON", scope, env)
+        ):
+            first_taint = arg_taints[0] if arg_taints else None
+            return {**first_taint, "step": "JSON.parse()"} if first_taint is not None else None
         # JSON.stringify does NOT HTML-escape (`<`/`>`/`&` pass through unchanged), so a tainted
         # value stringified into .html()/innerHTML is still DOM-XSS -- preserve the ARGUMENT taint
         # (it is not a sanitizer). Narrow: only `stringify`, only when an argument is tainted.
@@ -8200,6 +11437,17 @@ class TaintFlowDetector(BaseRule):
                     return {**at, "step": "JSON.stringify()"}
             return None
 
+        # Vue 2 compiled templates stringify every binding through the component instance's
+        # `_s` helper (`domProps:{innerHTML:_vm._s(x)}`); it is toString, so it keeps taint. Only
+        # on `this` or an exact alias of it, never on an arbitrary receiver.
+        if (
+            last == "_s"
+            and callee.get("type") == "MemberExpression"
+            and self._static_member_name(callee) == "_s"
+            and self._is_this_reference(callee.get("object"), scope)
+        ):
+            first_taint = arg_taints[0] if arg_taints else None
+            return {**first_taint, "step": "Vue _s()"} if first_taint is not None else None
         # string/array transform preserves receiver taint
         if callee.get("type") == "MemberExpression" and last in _TRANSFORMS:
             recv = self._eval(callee.get("object"), scope, env, depth)
@@ -8232,6 +11480,11 @@ class TaintFlowDetector(BaseRule):
         depth: int,
         receiver_root: tuple[int, str] | None = None,
     ) -> dict | None:
+        if self._work > self._work_limit:
+            # The entry budget is spent: nothing below would be analyzed, and the closure/heap
+            # merge-back loops (O(env) each) are what made exhausted entries slow to unwind.
+            self._work_cap_hit = True
+            return None
         fnode, captured_env = resolved_callable
         fsid = self._func_scope.get(id(fnode))
         if fsid is None:
@@ -8305,6 +11558,9 @@ class TaintFlowDetector(BaseRule):
             returned_root = result.get("root")
             if isinstance(returned_root, tuple) and len(returned_root) == 2:
                 shared_roots.add(returned_root)
+        # One pass over caller and callee env per shared root, plus the closure and global-event
+        # passes below.
+        self._charge_env_work((len(env) + len(seed)) * (len(shared_roots) + 2))
         for root in shared_roots:
             heap_keys = {
                 key
@@ -8979,6 +12235,11 @@ class TaintFlowDetector(BaseRule):
         abrupt_target: list[_AbruptState] | None = None,
         this_root: tuple[int, str] | None = None,
     ) -> tuple[bool, dict | None]:
+        if self._work > self._work_limit:
+            # Spent entry budget: per-element callback loops must not keep copying and merging
+            # the env for callbacks that can no longer be analyzed.
+            self._work_cap_hit = True
+            return False, None
         resolved = self._resolve_callable(fn, scope, env)
         if resolved is None:
             return False, None
@@ -9006,6 +12267,8 @@ class TaintFlowDetector(BaseRule):
             abrupt_target=abrupt_target,
         )
         if effect_target is not None:
+            # External-key, heap-root and heap-key passes over the caller and callback env.
+            self._charge_env_work((len(effect_target) + len(seed)) * 3)
             external_keys = {
                 key
                 for mapping in (effect_target, seed)
@@ -9476,7 +12739,7 @@ class TaintFlowDetector(BaseRule):
         scope: _Scope,
         env: dict,
         depth: int,
-    ) -> Iterator[tuple[dict[str, Any], str, str]]:
+    ) -> Iterator[tuple[dict[str, Any], str, str, _SinkProfile | None]]:
         last = _callee_last_name(callee)
         if (
             last in ("write", "writeln")
@@ -9484,7 +12747,7 @@ class TaintFlowDetector(BaseRule):
             and self._is_global_document_expr(callee.get("object"), scope, env)
         ):
             if args:
-                yield (args[0], "", "document.write()")
+                yield (args[0], "", "document.write()", None)
         elif last in {"insertadjacenthtml", "sethtmlunsafe", "createcontextualfragment"}:
             receiver = (
                 self._object_marker(callee.get("object"), scope, env, depth)
@@ -9493,36 +12756,15 @@ class TaintFlowDetector(BaseRule):
             )
             receiver_kind = receiver.get("web_api") if isinstance(receiver, dict) else None
             if last == "insertadjacenthtml" and len(args) >= 2 and receiver_kind == "dom_element":
-                yield (args[1], "", "insertAdjacentHTML()")
+                yield (args[1], "", "insertAdjacentHTML()", None)
             elif last == "sethtmlunsafe" and args and receiver_kind == "dom_element":
-                yield (args[0], "", "setHTMLUnsafe()")
+                yield (args[0], "", "setHTMLUnsafe()", None)
             elif last == "createcontextualfragment" and args and receiver_kind == "range":
-                yield (args[0], "", "createContextualFragment()")
-        elif len(args) >= 2 and self._is_react_factory_call(callee, last, scope):
-            props = args[1]
-            if isinstance(props, dict) and props.get("type") == "ObjectExpression":
-                for prop in props.get("properties", []) or []:
-                    if (
-                        not isinstance(prop, dict)
-                        or prop.get("type") != "Property"
-                        or _prop_name({"property": prop.get("key")}) != "dangerouslysetinnerhtml"
-                    ):
-                        continue
-                    value = prop.get("value") or {}
-                    if not isinstance(value, dict) or value.get("type") != "ObjectExpression":
-                        continue
-                    for html_prop in value.get("properties", []) or []:
-                        if (
-                            isinstance(html_prop, dict)
-                            and html_prop.get("type") == "Property"
-                            and _prop_name({"property": html_prop.get("key")}) == "__html"
-                            and isinstance(html_prop.get("value"), dict)
-                        ):
-                            yield (
-                                html_prop["value"],
-                                "",
-                                "dangerouslySetInnerHTML",
-                            )
+                yield (args[0], "", "createContextualFragment()", None)
+        elif len(args) >= 2 and (vnode_sinks := self._vnode_sinks(callee, args, scope, env)):
+            # React `dangerouslySetInnerHTML` (typed provenance, or the JSX-factory call shape on
+            # a bundler module value), Vue `innerHTML` vnode props and Vue 2 `domProps`.
+            yield from vnode_sinks
         elif (
             last == "set"
             and len(args) >= 3
@@ -9536,14 +12778,13 @@ class TaintFlowDetector(BaseRule):
             and self._is_dom_sink_target(args[0], scope, env, depth)
         ):
             known_name, property_name = self._const_value(args[1], scope, env)
-            if known_name and isinstance(property_name, str):
-                normalized = property_name.lower()
-                if normalized in {"innerhtml", "outerhtml", "srcdoc"}:
-                    yield (
-                        args[2],
-                        "srcdoc" if normalized == "srcdoc" else "",
-                        f"{normalized}=",
-                    )
+            if known_name and isinstance(property_name, str) and property_name in _DOM_HTML_PROPERTIES:
+                yield (
+                    args[2],
+                    "srcdoc" if property_name == "srcdoc" else "",
+                    f"{property_name.lower()}=",
+                    None,
+                )
         elif (
             last == "assign"
             and len(args) >= 2
@@ -9568,24 +12809,20 @@ class TaintFlowDetector(BaseRule):
                             scope,
                             env,
                         )
-                        normalized = (
-                            property_name.lower()
-                            if known_name and isinstance(property_name, str)
-                            else ""
-                        )
+                        if not known_name:
+                            continue
                     else:
-                        normalized = _prop_name({"property": prop.get("key")})
+                        property_name = _exact_prop_name({"property": prop.get("key")})
                     value = prop.get("value")
-                    if normalized in {"innerhtml", "outerhtml", "srcdoc"} and isinstance(
-                        value, dict
-                    ):
+                    if isinstance(property_name, str) and property_name in _DOM_HTML_PROPERTIES and isinstance(value, dict):
                         yield (
                             value,
-                            "srcdoc" if normalized == "srcdoc" else "",
-                            f"{normalized}=",
+                            "srcdoc" if property_name == "srcdoc" else "",
+                            f"{property_name.lower()}=",
+                            None,
                         )
         elif last in _HTML_CALL_SINKS and args:
-            yield (args[0], "", f".{last}()")
+            yield (args[0], "", f".{last}()", None)
         elif (
             last == "eval"
             and args
@@ -9603,7 +12840,7 @@ class TaintFlowDetector(BaseRule):
                 )
             )
         ):
-            yield (args[0], "", "eval()")
+            yield (args[0], "", "eval()", None)
         elif (
             last == "function"
             and args
@@ -9615,7 +12852,7 @@ class TaintFlowDetector(BaseRule):
                 member_hosts=_GLOBAL_HOSTS,
             )
         ):
-            yield (args[-1], "", "Function()")
+            yield (args[-1], "", "Function()", None)
         elif (
             last in ("settimeout", "setinterval", "setimmediate", "execscript")
             and args
@@ -9627,7 +12864,7 @@ class TaintFlowDetector(BaseRule):
                 member_hosts=_GLOBAL_HOSTS,
             )
         ):
-            yield (args[0], "", f"{last}()")
+            yield (args[0], "", f"{last}()", None)
         # navigation / open-redirect sinks -- location.assign/replace(<tainted>), window.open(<tainted>).
         # Object-rooted at location (excludes str.replace / Object.assign) and window/self (excludes
         # xhr.open / a local open()).
@@ -9641,7 +12878,7 @@ class TaintFlowDetector(BaseRule):
             )
             and args
         ):
-            yield (args[0], "", f"location.{last}()")
+            yield (args[0], "", f"location.{last}()", None)
         elif (
             last == "open"
             and callee.get("type") == "MemberExpression"
@@ -9653,7 +12890,7 @@ class TaintFlowDetector(BaseRule):
             )
             and args
         ):
-            yield (args[0], "", "window.open()")
+            yield (args[0], "", "window.open()", None)
         # jQuery factory HTML parsing: $('<div>'+tainted) runs innerHTML on a detached node -> DOM-XSS.
         # Only when the arg is CONSTRUCTED HTML (contains `<`), never a selector like $('#'+id).
         elif (
@@ -9662,7 +12899,7 @@ class TaintFlowDetector(BaseRule):
             and args
             and _is_built_html(args[0])
         ):
-            yield (args[0], "", "$() html")
+            yield (args[0], "", "$() html", None)
         # jQuery reverse-insertion: $('<div>'+tainted).appendTo(target) -- the built HTML is the
         # receiver, so the outer call's own name isn't a sink; reach into the $() receiver.
         elif last in _REVERSE_INSERT_METHODS and callee.get("type") == "MemberExpression":
@@ -9674,7 +12911,7 @@ class TaintFlowDetector(BaseRule):
             ):
                 jargs = ob.get("arguments") or []
                 if jargs and _is_built_html(jargs[0]):
-                    yield (jargs[0], "", f".{last}()")
+                    yield (jargs[0], "", f".{last}()", None)
         elif last in _ATTR_SINK_CALLS and len(args) >= 2:
             a0 = args[0]
             an = a0.get("value") if isinstance(a0, dict) and a0.get("type") == "Literal" else ""
@@ -9696,20 +12933,40 @@ class TaintFlowDetector(BaseRule):
                     or conventional_dom_receiver
                 )
             ) or (last in {"attr", "prop"} and self._jquery_receiver(receiver, scope, env))
-            if typed_receiver and isinstance(an, str) and an.lower() in _DANGEROUS_ATTRS:
-                yield (args[1], an.lower(), f".{last}({an.lower()})")
-        # jQuery `$(builtHtml)` / `jQuery(builtHtml)`: passing an HTML *string* to the jQuery
-        # factory parses it into elements (running `<img onerror>` etc.), so a tainted value
-        # concatenated/interpolated into a string that contains a literal `<` is a real DOM-XSS
-        # sink. Restricted to built-HTML shape (a `<` in the literal parts) so selector building
-        # -- `$("#"+id)`, `$("."+cls)` -- never matches. Bare `$(tainted)` is NOT flagged.
+            attribute = an.lower() if isinstance(an, str) else ""
+            # setAttribute()/.attr() write the content attribute, so any inline event handler
+            # (`on*`) compiles; `.prop()` writes the IDL property, where strings never compile.
+            dangerous = (
+                _is_dangerous_attr(attribute) if last != "prop" else attribute in _DANGEROUS_ATTRS
+            )
+            if typed_receiver and dangerous:
+                yield (args[1], attribute, f".{last}({attribute})", None)
+        # jQuery.globalEval(code) runs `code` as a global script.
+        elif (
+            last == "globaleval"
+            and callee.get("type") == "MemberExpression"
+            and self._static_member_name(callee) == "globalEval"
+            and self._is_jquery_namespace(callee.get("object"), scope, env)
+            and args
+        ):
+            yield (args[0], "", "$.globalEval()", None)
+        # Bare `$(tainted)` / `jQuery(tainted)`: jQuery parses a string argument as HTML when it
+        # starts with "<" (any position before jQuery 1.9), otherwise treats it as a selector. An
+        # attacker-controlled string therefore reaches the HTML parser, but the danger depends on
+        # the jQuery version and the value's first character -> PROBABLE, capped MEDIUM/LOW.
+        # Built HTML is handled above; selector building with a literal prefix (`$("#"+id)`)
+        # can never start with "<" and is not a sink.
+        # `$(location)` wraps the Location OBJECT (a common idiom for `.attr("href")`); jQuery
+        # parses only a string argument as a selector or HTML.
         elif (
             callee.get("type") == "Identifier"
-            and last in ("$", "jquery")
             and args
-            and self._is_built_html(args[0])
+            and not _is_built_html(args[0])
+            and not _is_selector_building(args[0])
+            and self._is_jquery_namespace(callee, scope, env)
+            and self._location_read_kind(args[0], scope, env) != "object"
         ):
-            yield (args[0], "", "$() html")
+            yield (args[0], "", "$() selector", _JQUERY_SELECTOR_SINK_PROFILE)
 
     @staticmethod
     def _is_built_html(arg: Any) -> bool:
@@ -9731,6 +12988,25 @@ class TaintFlowDetector(BaseRule):
 
     # ------------------------------------------------------------ finding emission
 
+    @classmethod
+    def _possible_sanitizer_for_sink(
+        cls,
+        info: dict,
+        sink_label: str,
+        attr: str,
+    ) -> dict | None:
+        """The `.sanitize()` marker of a value (R3-08) when DOMPurify would neutralize this sink
+        (an HTML / markup sink); None at code and URL sinks, where it would not."""
+        marker = info.get(_SANITIZER_POSSIBLE_KEY)
+        if not isinstance(marker, dict):
+            return None
+        return marker if cls._html_sanitizer_neutralizes(sink_label, attr) else None
+
+    @classmethod
+    def _html_sanitizer_neutralizes(cls, sink_label: str, attr: str) -> bool:
+        """Whether an HTML sanitizer's output is safe at this sink (markup, not code or URL)."""
+        return cls._sanitizer_safe_for_sink({"sanitizers": ("html",)}, sink_label, attr)
+
     @staticmethod
     def _sanitizer_safe_for_sink(info: dict, sink_label: str, attr: str) -> bool:
         sanitizers = set(info.get("sanitizers") or ())
@@ -9747,6 +13023,7 @@ class TaintFlowDetector(BaseRule):
             "setinterval()",
             "setimmediate()",
             "execscript()",
+            "$.globalEval()",
         } or attr.startswith("on")
         if code_sink:
             return False
@@ -9762,6 +13039,258 @@ class TaintFlowDetector(BaseRule):
             return False
         return bool(sanitizers & {"html", "uri", "uri_component"})
 
+    def _is_current_document_url(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """Recognize a direct, unmodified current-document URL at a navigation sink.
+
+        This is not a sanitizer for HTML, nor a claim about transformed components,
+        aliases, other browsing contexts, or an attacker-selected destination.
+        """
+        if not isinstance(node, dict):
+            return False
+
+        def global_name(value: Any, names: set[str]) -> bool:
+            if not isinstance(value, dict) or value.get("type") != "Identifier":
+                return False
+            name = value.get("name", "")
+            return bool(
+                name in names
+                and self._global_provenance_active(name, value, scope)
+                and not self._direct_eval_shadows(name, scope, env)
+            )
+
+        def member(value: Any, name: str) -> bool:
+            if not isinstance(value, dict) or value.get("type") != "MemberExpression":
+                return False
+            prop = value.get("property") or {}
+            return bool(
+                not value.get("optional")
+                and (
+                    not value.get("computed") and prop.get("name") == name
+                    or value.get("computed") and prop.get("type") == "Literal"
+                    and prop.get("value") == name
+                )
+            )
+
+        if member(node, "href"):
+            node = node.get("object")
+        if global_name(node, {"location"}):
+            return True
+        if not member(node, "location"):
+            return False
+        owner = node.get("object")
+        return global_name(owner, {"window", "self", "globalThis", "document"})
+
+    @staticmethod
+    def _is_navigation_sink(sink_label: str) -> bool:
+        return sink_label.startswith("location.") or sink_label in {"location=", "window.open()"}
+
+    @staticmethod
+    def _postmessage_origin_checked(info: dict, env: dict) -> bool:
+        """Whether every path to this sink passed an exact origin guard for the flow's event."""
+        if info.get("label") != "postmessage":
+            return False
+        token = info.get("event_token")
+        return isinstance(token, int) and (_ORIGIN_CHECKED_KEY, token) in env
+
+    @staticmethod
+    def _postmessage_event_source(registration: dict) -> dict[str, Any]:
+        """The MessageEvent a registered handler receives; `event_token` identifies the event so
+        an origin guard on it can be related to the flows its data reaches."""
+        return {
+            "label": "postmessage",
+            "line": _line_of(registration),
+            "step": "message event data",
+            "event_token": id(registration),
+            _MESSAGE_EVENT_KEY: id(registration),
+        }
+
+    def _message_origin_token(self, node: Any, scope: _Scope, env: dict) -> int | None:
+        """Event token when `node` is exactly a message event's own `origin` (`e.origin` on the
+        event object or an exact alias of it, or a binding that holds that property unmodified,
+        e.g. `const {origin} = e`). An `origin` read from anything else -- the payload
+        (`e.data.origin`, `msg.origin`, a parsed or destructured payload field), another object --
+        is data the sender chose and proves nothing about the sender."""
+        if not isinstance(node, dict):
+            return None
+        value: Any = None
+        if node.get("type") == "MemberExpression":
+            owner = node.get("object") or {}
+            if self._static_member_name(node) != "origin" or owner.get("type") != "Identifier":
+                return None
+            # A plain binding lookup: re-evaluating an arbitrary owner expression could repeat
+            # its side effects (calls, getters) inside a branch test.
+            value = env.get(self._binding(owner.get("name", ""), scope))
+            marker = _MESSAGE_EVENT_KEY
+        elif node.get("type") == "Identifier":
+            value = env.get(self._binding(node.get("name", ""), scope))
+            if not isinstance(value, dict) or value.get("step") not in {
+                ".origin",
+                "destructure origin",
+            }:
+                return None
+            marker = _MESSAGE_ORIGIN_KEY
+        else:
+            return None
+        if not isinstance(value, dict) or value.get("label") != "postmessage":
+            return None
+        token = value.get("event_token")
+        if not isinstance(token, int) or value.get(marker) != token:
+            return None
+        return token
+
+    def _trusted_origin_value(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """An exact serialized origin literal (`https://a.example`) or the page's own origin."""
+        known, value = self._const_value(node, scope, env)
+        if known:
+            return isinstance(value, str) and _TRUSTED_ORIGIN_RE.fullmatch(value) is not None
+        if not isinstance(node, dict) or self._static_member_name(node) != "origin":
+            return False
+        owner = node.get("object") or {}
+        if self._is_global_location_expr(owner, scope, env):
+            return True
+        owner_name = owner.get("name") if owner.get("type") == "Identifier" else None
+        return bool(
+            owner_name in _BROWSER_GLOBAL_IDENTIFIERS
+            and self._global_identifier(str(owner_name), scope)
+            and not self._direct_eval_shadows(str(owner_name), scope, env)
+        )
+
+    def _static_strings(self, node: Any, scope: _Scope, env: dict) -> list[str] | None:
+        """Exact string elements of an array literal of literals or of an exact array binding,
+        computed without evaluating (and so without re-running) any element expression."""
+        if isinstance(node, dict) and node.get("type") == "ArrayExpression":
+            strings: list[str] = []
+            for element in node.get("elements") or []:
+                known, value = self._const_value(element, scope, env)
+                if not known or not isinstance(value, str):
+                    return None
+                strings.append(value)
+            return strings
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return None
+        name = node.get("name") or ""
+        resolved = scope.resolve(name) if name else None
+        hoisted = self._static_string_arrays.get((resolved, name)) if resolved is not None else None
+        if hoisted is not None:
+            return sorted(hoisted)
+        values = self._exact_iterable_values(node, scope, env, 0)
+        if values is None:
+            return None
+        bound: list[str] = []
+        for value in values:
+            if not (
+                isinstance(value, dict)
+                and value.get("label") == _CONST_VALUE
+                and isinstance(value.get("value"), str)
+            ):
+                return None
+            bound.append(value["value"])
+        return bound
+
+    def _trusted_origin_list(self, node: Any, scope: _Scope, env: dict) -> bool:
+        """A non-empty array (literal or exact array binding) of trusted origins only."""
+        values = self._static_strings(node, scope, env)
+        return bool(values) and all(
+            _TRUSTED_ORIGIN_RE.fullmatch(value) is not None for value in values or ()
+        )
+
+    def _origin_allowlist_token(
+        self,
+        call: Any,
+        method: str,
+        scope: _Scope,
+        env: dict,
+    ) -> int | None:
+        """Token for `[trusted, ...].<method>(e.origin)` (`includes` / `indexOf`)."""
+        if not isinstance(call, dict) or call.get("type") != "CallExpression":
+            return None
+        callee = call.get("callee") or {}
+        arguments = call.get("arguments") or []
+        if self._static_member_name(callee) != method or not arguments:
+            return None
+        token = self._message_origin_token(arguments[0], scope, env)
+        if token is None or not self._trusted_origin_list(callee.get("object"), scope, env):
+            return None
+        return token
+
+    def _origin_guard_tokens(
+        self,
+        test: Any,
+        scope: _Scope,
+        env: dict,
+        depth: int = 0,
+    ) -> tuple[frozenset[int], frozenset[int]]:
+        """Message-event tokens whose origin is proven to be exactly trusted when `test` is truthy
+        and when it is falsy. Only exact equality / allowlist membership counts; prefix, suffix,
+        substring, regex and helper-function checks are bypassable or unknown and prove nothing."""
+        none: frozenset[int] = frozenset()
+        if not isinstance(test, dict) or depth > 16:
+            return none, none
+        node_type = test.get("type")
+        if node_type in {"ParenthesizedExpression", "ChainExpression"}:
+            return self._origin_guard_tokens(test.get("expression"), scope, env, depth + 1)
+        if node_type == "UnaryExpression" and test.get("operator") == "!":
+            when_true, when_false = self._origin_guard_tokens(
+                test.get("argument"), scope, env, depth + 1
+            )
+            return when_false, when_true
+        if node_type == "LogicalExpression":
+            left_true, left_false = self._origin_guard_tokens(
+                test.get("left"), scope, env, depth + 1
+            )
+            right_true, right_false = self._origin_guard_tokens(
+                test.get("right"), scope, env, depth + 1
+            )
+            if test.get("operator") == "&&":
+                return left_true | right_true, left_false & right_false
+            if test.get("operator") == "||":
+                return left_true & right_true, left_false | right_false
+            return none, none
+        if node_type == "CallExpression":
+            token = self._origin_allowlist_token(test, "includes", scope, env)
+            return (frozenset({token}), none) if token is not None else (none, none)
+        if node_type != "BinaryExpression":
+            return none, none
+        operator = test.get("operator")
+        left = test.get("left")
+        right = test.get("right")
+        if operator in {"===", "==", "!==", "!="}:
+            token = None
+            if self._trusted_origin_value(right, scope, env):
+                token = self._message_origin_token(left, scope, env)
+            if token is None and self._trusted_origin_value(left, scope, env):
+                token = self._message_origin_token(right, scope, env)
+            if token is not None:
+                checked = frozenset({token})
+                return (checked, none) if operator in {"===", "=="} else (none, checked)
+        # `[trusted].indexOf(e.origin)` compared with -1 / 0, in either operand order.
+        flipped = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
+        index_call, bound, relation = left, right, operator
+        token = self._origin_allowlist_token(index_call, "indexOf", scope, env)
+        if token is None:
+            index_call, bound = right, left
+            relation = flipped.get(str(operator), operator)
+            token = self._origin_allowlist_token(index_call, "indexOf", scope, env)
+        if token is None:
+            return none, none
+        known, number = self._const_value(bound, scope, env)
+        if not known or isinstance(number, bool) or not isinstance(number, (int, float)):
+            return none, none
+        member = frozenset({token})
+        if (relation in {"!==", "!="} and number == -1) or (
+            (relation == ">" and number == -1) or (relation == ">=" and number == 0)
+        ):
+            return member, none
+        if (relation in {"===", "=="} and number == -1) or (relation == "<" and number == 0):
+            return none, member
+        return none, none
+
+    @staticmethod
+    def _mark_origin_checked(env: dict, tokens: frozenset[int]) -> None:
+        for token in tokens:
+            # A constant marker value keeps re-checks idempotent across branch joins.
+            env[(_ORIGIN_CHECKED_KEY, token)] = {"label": _CLEAN_VALUE, "line": 0}
+
     def _record(
         self,
         sink_node: dict,
@@ -9771,28 +13300,86 @@ class TaintFlowDetector(BaseRule):
         info: dict,
         scope: _Scope,
         env: dict,
+        *,
+        sink_profile: _SinkProfile | None = None,
+        nav_filtered: bool = False,
+        current_document_url: bool = False,
     ) -> None:
+        # `nav_filtered`: the caller already dropped same-origin-only location values for this
+        # navigation / URL-property sink (`_nav_fp_safe`). Informational here; the import replay
+        # needs it because the kind of an imported value is unknown until the modules are linked.
+        # `current_document_url`: a URL-property sink receives the unmodified current document URL
+        # (`_url_value_control`); it is reported like a navigation to that URL.
+        # An eval() on this path whose code or effects are unresolved could rebind what the flow
+        # uses. That is in-file ambiguity, not proven absence: the flow is surfaced as PROBABLE
+        # with the eval assumption instead of being erased (TNT-05, WORKPLAN 2.1 P2/P4).
         eval_abstention = env.get(_STATIC_EVAL_ABSTAIN_KEY)
-        if isinstance(eval_abstention, dict) and eval_abstention.get("origin_node_id") != id(
-            sink_node
-        ):
+        eval_ambiguous = isinstance(eval_abstention, dict) and eval_abstention.get(
+            "origin_node_id"
+        ) != id(sink_node)
+        assumptions: tuple[str, ...] = ()
+        if eval_ambiguous and isinstance(eval_abstention, dict):
             reason = eval_abstention.get("reason")
             if isinstance(reason, str):
                 self._eval_incomplete_reasons.add(reason)
-            return
+            assumption = eval_abstention.get("assumption")
+            if isinstance(assumption, str):
+                assumptions = (assumption,)
         if info.get("label") in _STATE_LABELS:
             return
+        source_assumptions = info.get("provenance_assumptions")
+        if isinstance(source_assumptions, (list, tuple)):
+            # A source identified only by its call shape (e.g. a router hook on a bundler module
+            # value) carries its own assumption into every flow it reaches.
+            assumptions = (
+                *assumptions,
+                *(item for item in source_assumptions if isinstance(item, str)),
+            )
         if self._sanitizer_safe_for_sink(info, sink_label, attr):
             return
+        sanitizer_possible = self._possible_sanitizer_for_sink(info, sink_label, attr)
+        if sanitizer_possible is not None:
+            assumptions = (*assumptions, _SANITIZE_METHOD_ASSUMPTION)
+        module_eval_reason = info.get(_MODULE_STATE_EVAL_REASON_KEY)
+        if isinstance(module_eval_reason, str):
+            self._eval_incomplete_reasons.add(module_eval_reason)
         current_conditions = self._current_conditions(env)
         if self._conditions_conflict(self._info_conditions(info), current_conditions):
             return
         tainted_src = self._tainted_source_str(value_node, scope, env)
         key = (_line_of(sink_node), sink_label, attr, tainted_src[:48])
+        superseded_index: int | None = None
         if key in self._seen:
+            superseded_index = self._eval_ambiguous_findings.get(key)
+            if eval_ambiguous or superseded_index is None:
+                return
+        finding = self._emit(
+            sink_node, attr, sink_label, info, tainted_src,
+            current_document_navigation=current_document_url
+            or (
+                info.get("label") == "location"
+                and not info.get("router_location")
+                and self._is_navigation_sink(sink_label)
+                and self._is_current_document_url(value_node, scope, env)
+            ),
+            ambiguous=eval_ambiguous,
+            provenance_assumptions=assumptions,
+            sink_profile=sink_profile,
+            origin_checked=self._postmessage_origin_checked(info, env),
+            approximate_context=self._approx > 0,
+            sanitizer_possible=sanitizer_possible,
+        )
+        if superseded_index is not None:
+            # A context free of eval ambiguity (e.g. the dormant entry analysis of the same
+            # function) re-derives this exact flow; its own verdict supersedes the ambiguous one,
+            # exactly as when the ambiguous record was not emitted at all.
+            del self._eval_ambiguous_findings[key]
+            self._findings[superseded_index] = finding
             return
         self._seen.add(key)
-        self._findings.append(self._emit(sink_node, attr, sink_label, info, tainted_src))
+        if eval_ambiguous:
+            self._eval_ambiguous_findings[key] = len(self._findings)
+        self._findings.append(finding)
 
     def _tainted_source_str(self, node: Any, scope: _Scope, env: dict, depth: int = 0) -> str:
         if not isinstance(node, dict) or depth > 20:
@@ -9830,23 +13417,70 @@ class TaintFlowDetector(BaseRule):
         return _expr_source(node)
 
     def _emit(
-        self, sink_node: dict, attr: str, sink_label: str, info: dict, sink_source: str
+        self, sink_node: dict, attr: str, sink_label: str, info: dict, sink_source: str,
+        *, current_document_navigation: bool = False,
+        ambiguous: bool = False,
+        provenance_assumptions: tuple[str, ...] = (),
+        sink_profile: _SinkProfile | None = None,
+        origin_checked: bool = False,
+        approximate_context: bool = False,
+        source_module: str = "",
+        module_link: str = "",
+        sanitizer_possible: Mapping[str, Any] | None = None,
     ) -> RuleResult:
+        # `approximate_context`: the sink was reached inside a construct the evaluator only
+        # approximates (see `_approx`). `source_module` / `module_link` are set only for a flow
+        # whose source is read in another ES module (`cross_module_flow`).
         label = info.get("label", "dom_input")
         sev, conf, human = _SOURCE_SEVERITY.get(
             label, (Severity.MEDIUM, Confidence.MEDIUM, "tainted input")
         )
+        assumptions = tuple(
+            dict.fromkeys(
+                (
+                    *provenance_assumptions,
+                    *(sink_profile.assumptions if sink_profile is not None else ()),
+                )
+            )
+        )
+        if sink_profile is not None:
+            sev = _cap_severity(sev, sink_profile.severity_cap)
+            conf = _cap_confidence(conf, sink_profile.confidence_cap)
+        if assumptions:
+            conf = _cap_confidence(conf, Confidence.MEDIUM)
+        if origin_checked:
+            # TNT-06: the handler verified event.origin against an exact trusted origin before
+            # this sink, so exploitation needs control of that origin's content.
+            conf = Confidence.LOW
+        possibly_sanitized = _SANITIZE_METHOD_ASSUMPTION in assumptions
+        if possibly_sanitized:
+            # R3-08: an unidentified `.sanitize()` (most likely DOMPurify) is on the path.
+            conf = _cap_confidence(conf, Confidence.LOW)
+        navigation = self._is_navigation_sink(sink_label)
+        if current_document_navigation:
+            sev = Severity.INFO
         src_line = info.get("line", 0)
         sink_line = _line_of(sink_node)
         # DQ-C03 / INV-05: `confirmed` asserts a soundly reachable straight-line def-use chain. If
         # the flow traversed a construct the evaluator only approximates -- a loop body
         # (self._approx) or a conditional cross-branch merge (info["approx"]) -- it is downgraded to
-        # `probable`. fp_annotate/reporters/chain_view treat only `confirmed` flows as proven.
-        approximate = self._approx > 0 or bool(info.get("approx"))
+        # `probable`. A flow that depends on an assumption about unresolved in-file code (an
+        # eval() on its path, a framework factory identified only by its call shape, a sink whose
+        # danger depends on the runtime element or library) is never `confirmed` either.
+        # fp_annotate/reporters/chain_view treat only `confirmed` flows as proven.
+        approximate = (
+            approximate_context
+            or bool(info.get("approx"))
+            or ambiguous
+            or bool(assumptions)
+            or (sink_profile is not None and sink_profile.probable)
+        )
         confirmed = not approximate
         verdict = "CONFIRMED" if confirmed else "PROBABLE"
         path = [
-            f"source: {human} ({info.get('step', 'input')}) @L{src_line}",
+            f"source: {human} ({info.get('step', 'input')}) @L{src_line}"
+            + (f" in {source_module}" if source_module else ""),
+            *((module_link,) if module_link else ()),
             f"tainted value `{sink_source}`",
             f"sink: {sink_label}" + (f" ['{attr}' attribute]" if attr else "") + f" @L{sink_line}",
         ]
@@ -9856,6 +13490,50 @@ class TaintFlowDetector(BaseRule):
             + f" via `{sink_source}`. Chain: "
             + " -> ".join(path)
         )
+        desc += (
+            ". The destination is the unmodified current document URL; this flow alone "
+            "does not establish an injection or open-redirect vulnerability."
+            if current_document_navigation
+            else ". Static flow evidence does not establish runtime execution or exploitability."
+        )
+        if source_module:
+            desc += (
+                " The source is read in another module; the link follows a relative named "
+                "import that resolves to exactly one analyzed file."
+            )
+        for assumption in assumptions:
+            note = _PROVENANCE_ASSUMPTION_NOTES.get(assumption)
+            if note:
+                desc += f" Assumption: {note}."
+        if sink_profile is not None and sink_profile.note:
+            desc += f" {sink_profile.note}"
+        if origin_checked:
+            desc += (
+                " The message handler compares event.origin with an exact trusted origin before "
+                "this sink; exploitation requires content control of that origin."
+            )
+        tags = [
+            "taint_flow",
+            "dataflow_navigation" if navigation else "dataflow_xss",
+            f"source:{label}",
+        ]
+        extra_metadata: dict[str, Any] = {}
+        if assumptions:
+            tags.append("provenance-assumed")
+            extra_metadata["provenance_assumptions"] = list(assumptions)
+        if origin_checked:
+            extra_metadata["origin_checked"] = True
+        if possibly_sanitized:
+            tags.append(_SANITIZER_POSSIBLE_TAG)
+            extra_metadata[_SANITIZER_POSSIBLE_KEY] = {
+                "call": str((sanitizer_possible or {}).get("call") or ""),
+                "reason": str(
+                    (sanitizer_possible or {}).get("reason")
+                    or "a bundler module's `.sanitize()` whose identity is not established"
+                ),
+            }
+        if sink_profile is not None:
+            extra_metadata.update(dict(sink_profile.metadata))
         return RuleResult(
             rule_id=self.id,
             category=self.category,
@@ -9868,7 +13546,7 @@ class TaintFlowDetector(BaseRule):
             line=sink_line,
             column=((sink_node.get("loc") or {}).get("start") or {}).get("column", 0),
             ast_node_type="",
-            tags=["taint_flow", "dataflow_xss", f"source:{label}"],
+            tags=tags,
             metadata={
                 "flow_path": path,
                 "source_kind": label,
@@ -9879,5 +13557,212 @@ class TaintFlowDetector(BaseRule):
                 "sink_source": sink_source,
                 "confirmed": confirmed,
                 "evidence": "confirmed" if confirmed else "probable",
+                "proof_scope": "static_dataflow",
+                "security_impact": "not_established" if current_document_navigation else "unverified",
+                **({"navigation_target": "current_document_url"} if current_document_navigation else {}),
+                **extra_metadata,
             },
         )
+
+
+_ReplayT = TypeVar("_ReplayT", bound="_ModuleReplay")
+
+
+class _ModuleReplay(TaintFlowDetector):
+    """One more program-level run of an analyzed file, for its cross-module facts.
+
+    A replay shares the read-only scope tables of the analysis it was forked from and starts from
+    a fresh evaluation state, so it cannot change that analysis. It never produces findings:
+    `_record` keeps the sinks reached by the module-import value this run follows, and leaves the
+    file's own flows to the file's own analysis.
+    """
+
+    _sink_records: list[dict[str, Any]]
+    _sink_record_index: dict[tuple[int, str, str, str], int]
+    _eval_ambiguous_records: set[tuple[int, str, str, str]]
+    _unnamed_sink_profile: bool
+
+    @classmethod
+    def fork(
+        cls: type[_ReplayT],
+        origin: TaintFlowDetector,
+        program: _ModuleProgram,
+        ast: dict,
+        *,
+        work_limit: int,
+        env_work_limit: int,
+        follow: _ModuleImport | None = None,
+    ) -> _ReplayT:
+        """A replay of `origin`'s file; `follow` is the one import whose value it tracks."""
+        replay = cls.__new__(cls)
+        replay.__dict__.update(origin.__dict__)
+        replay._work_cap_hit, replay._depth_cap_hit = program.prepass_caps
+        replay._callable_property_names = dict(program.callable_property_names)
+        replay._module_import_bindings = dict.fromkeys(origin._module_import_bindings)
+        if follow is not None:
+            replay._module_import_bindings[(0, follow.local)] = {
+                "label": _MODULE_IMPORT_LABEL,
+                "line": follow.line,
+                "step": f"import {follow.imported}",
+            }
+        replay._reset_execution_state(ast, work_limit=work_limit, env_work_limit=env_work_limit)
+        replay._sink_records = []
+        replay._sink_record_index = {}
+        replay._eval_ambiguous_records = set()
+        replay._unnamed_sink_profile = False
+        return replay
+
+    def run(self, ast: dict) -> dict:
+        """Run the module body; returns its final env."""
+        program_env: dict = {}
+        self._run_function(ast, 0, program_env, 0, effect_env=program_env)
+        return program_env
+
+    def run_entries(self, program_env: dict, entries: Sequence[dict]) -> None:
+        """After `run`: the entries of `entries` (external entry points the module body never
+        ran, in the order of the file's own analysis), from the completed module state."""
+        stable_event_env = self._stable_event_env(program_env)
+        self._enter_module_state(program_env)
+        self._collect_direct_invocations = False
+        for fnode in entries:
+            if self._work > self._work_limit:
+                break
+            self._run_dormant_entry(fnode, stable_event_env)
+
+    @property
+    def bounded(self) -> bool:
+        """Whether a budget or bound cut this run (its records are then approximate)."""
+        return bool(
+            self._work > self._work_limit
+            or self._work_cap_hit
+            or self._depth_cap_hit
+            or self._exception_cap_hit
+            or self._loop_cap_hit
+            or self._recursion_hit
+        )
+
+    @property
+    def sink_records(self) -> list[dict[str, Any]]:
+        return [
+            {key: value for key, value in record.items() if key != "eval_ambiguous"}
+            for record in self._sink_records
+        ]
+
+    def _record(
+        self,
+        sink_node: dict,
+        value_node: dict,
+        attr: str,
+        sink_label: str,
+        info: dict,
+        scope: _Scope,
+        env: dict,
+        *,
+        sink_profile: _SinkProfile | None = None,
+        nav_filtered: bool = False,
+        current_document_url: bool = False,
+    ) -> None:
+        # `current_document_url` never holds for an imported value (it is not a location value).
+        if info.get("label") != _MODULE_IMPORT_LABEL:
+            return
+        # From here on: `TaintFlowDetector._record` for a value whose kind is not known yet.
+        eval_abstention = env.get(_STATIC_EVAL_ABSTAIN_KEY)
+        eval_ambiguous = isinstance(eval_abstention, dict) and eval_abstention.get(
+            "origin_node_id"
+        ) != id(sink_node)
+        assumptions: tuple[str, ...] = ()
+        if eval_ambiguous and isinstance(eval_abstention, dict):
+            reason = eval_abstention.get("reason")
+            if isinstance(reason, str):
+                self._eval_incomplete_reasons.add(reason)
+            assumption = eval_abstention.get("assumption")
+            if isinstance(assumption, str):
+                assumptions = (assumption,)
+        if self._sanitizer_safe_for_sink(info, sink_label, attr):
+            return
+        if self._possible_sanitizer_for_sink(info, sink_label, attr) is not None:
+            assumptions = (*assumptions, _SANITIZE_METHOD_ASSUMPTION)
+        if self._conditions_conflict(self._info_conditions(info), self._current_conditions(env)):
+            return
+        profile_name: str | None = None
+        if sink_profile is not None:
+            profile_name = next(
+                (name for name, known in _SINK_PROFILE_NAMES.items() if known is sink_profile),
+                None,
+            )
+            if profile_name is None:
+                self._unnamed_sink_profile = True
+                return
+        tainted_src = self._tainted_source_str(value_node, scope, env)
+        line, column = _position_of(sink_node)
+        key = (line, sink_label, attr, tainted_src[:48])
+        superseded = self._sink_record_index.get(key)
+        if superseded is not None and (eval_ambiguous or key not in self._eval_ambiguous_records):
+            return
+        record = {
+            "sink": sink_label,
+            "sink_attr": attr,
+            "sink_line": line,
+            "sink_column": column,
+            "sink_source": tainted_src,
+            "member_path": [str(member) for member in info.get("member_path", ())],
+            "string_coerced": bool(info.get("string_coerced")),
+            "sanitizers": sorted(str(item) for item in info.get("sanitizers") or ()),
+            "approximate": bool(self._approx > 0 or info.get("approx") or eval_ambiguous),
+            "assumptions": list(assumptions),
+            "nav_filtered": nav_filtered,
+            "sink_profile": profile_name,
+        }
+        if (
+            _is_url_value_sink(sink_label, attr) or sink_label == "$() selector"
+        ) and _is_plain_read(value_node):
+            # The sink receives the imported value itself: its kind (the current URL, a fragment,
+            # the Location object) decides the verdict once the modules are linked, as it does in
+            # one file (`cross_module_flow`).
+            record["value_form"] = "whole"
+        if superseded is not None:
+            # A derivation free of eval ambiguity supersedes the ambiguous record of the same sink.
+            self._eval_ambiguous_records.discard(key)
+            self._sink_records[superseded] = record
+            return
+        self._sink_record_index[key] = len(self._sink_records)
+        if eval_ambiguous:
+            self._eval_ambiguous_records.add(key)
+        self._sink_records.append(record)
+
+
+class _ModuleColumnReplay(_ModuleReplay):
+    """A replay that follows no import and remembers where each source value was read.
+
+    The analysis keeps the line of a source read only; the column of the read node completes the
+    source location of an exported value.
+    """
+
+    _POSITION_KEY = "source_position"
+
+    def _eval(self, node: Any, scope: _Scope, env: dict, depth: int) -> dict | None:
+        value = super()._eval(node, scope, env, depth)
+        if (
+            isinstance(value, dict)
+            and self._POSITION_KEY not in value
+            and value.get("label") in _SOURCE_SEVERITY
+        ):
+            position = _position_of(node)
+            if position[0] > 0 and position[0] == value.get("line"):
+                # The first node that yields the value on its own line is the source read.
+                value[self._POSITION_KEY] = position
+        return value
+
+    def source_column(self, value: Any, kind: str, line: int) -> int | None:
+        """Column of the source read behind `value`, when this run saw that same read."""
+        if not isinstance(value, dict) or value.get("label") != kind:
+            return None
+        position = value.get(self._POSITION_KEY)
+        if (
+            isinstance(position, tuple)
+            and len(position) == 2
+            and position[0] == line
+            and isinstance(position[1], int)
+        ):
+            return position[1]
+        return None

@@ -757,8 +757,8 @@ async def _run_transcript(
     assert re.fullmatch(r"[0-9a-f]{32}", source_slice.scoped_digest)
     assert source_slice.start_line == 2
     assert source_slice.end_line == 4
-    assert _SECRET_CANARY not in source_slice.text
-    assert source_slice.redacted is True
+    assert _SECRET_CANARY in source_slice.text
+    assert source_slice.redacted is False
     assert source_slice.disclosure_committed_bytes == planned_item.byte_length
     assert source_slice.disclosure_remaining_bytes == (
         plan.budget_bytes - planned_item.byte_length
@@ -811,8 +811,6 @@ async def _run_transcript(
 
     forbidden = (
         *_RAW_KEYS,
-        _LOCAL_PATH_CANARY,
-        _SECRET_CANARY,
         *(f"raw-{candidate.value}-{suffix}" for candidate in AnalysisKind for suffix in (
             "asset-id",
             "endpoint-id",

@@ -410,8 +410,8 @@
       "type": "integer"
     },
     "schema_version": {
-      "const": "mcp-ai-analysis-7",
-      "default": "mcp-ai-analysis-7",
+      "const": "mcp-ai-analysis-9",
+      "default": "mcp-ai-analysis-9",
       "title": "Schema Version",
       "type": "string"
     },

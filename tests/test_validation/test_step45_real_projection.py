@@ -47,12 +47,12 @@ _KEY = b"step45-real-projection-key-material"
 _GENERIC_QUERY_TOKEN = "QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ"
 _GENERIC_QUERY_DECODED = f"/api/projection/export?access_token={_GENERIC_QUERY_TOKEN}"
 _GENERIC_QUERY_ENCODED = base64.b64encode(_GENERIC_QUERY_DECODED.encode("ascii")).decode("ascii")
-_GENERIC_QUERY_REDACTED = "/api/projection/export?access_token=***redacted***"
 
 
-def _actual_report() -> Report:
+def _actual_report(*, capture_decoder: bool = True) -> Report:
     source = "\n".join(
         (
+            "const decode=atob;" if capture_decoder else "",
             (
                 "enum Pages {"
                 'Admin="/projection/routes/admin",'
@@ -65,7 +65,7 @@ def _actual_report() -> Report:
             'import * as LDClient from "launchdarkly-js-client-sdk";',
             'const projectionFlags=LDClient.initialize("synthetic-step45-client-id");',
             f'projectionFlags.variation("{_FLAG_KEY}",false);',
-            f'const providerCredential=atob("{_ENCODED_CREDENTIAL}");',
+            f'const providerCredential={"decode" if capture_decoder else "atob"}("{_ENCODED_CREDENTIAL}");',
             "function renderProjection(){target.innerHTML=location.hash;}",
         )
     )
@@ -203,6 +203,23 @@ def _actual_generic_credential_report() -> Report:
     return report
 
 
+def test_opaque_sdk_call_cannot_authorize_later_global_credential_decode() -> None:
+    report = _actual_report(capture_decoder=False)
+    providers = [finding for finding in report.findings
+                 if finding.value_type in {"aws_access_key", "github_pat"}]
+    assert [finding.extracted_value for finding in providers
+            if "static-transform-authority-assumed" not in finding.tags] == [_ROUTE_AWS]
+    # SEC-06 (00_WORKPLAN 2.1 P3): the opaque SDK call is external code. It cannot authorize a
+    # qualified decode, but the direct-literal provider credentials are reported under the explicit
+    # decoder assumption (never HIGH), with the encoded literal as their only subject.
+    assumed = [finding for finding in providers if "static-transform-authority-assumed" in finding.tags]
+    assert sorted(finding.value_type for finding in assumed) == ["aws_access_key", "github_pat"]
+    assert all(finding.extracted_value == _ENCODED_CREDENTIAL
+               and finding.confidence.value != "high"
+               and finding.metadata["static_transform_authority"] == "assumed"
+               for finding in assumed)
+
+
 def test_actual_rule_engine_semantics_survive_safe_dashboard_and_privileged_projection() -> None:
     report = _actual_report()
     routes = [finding for finding in report.findings if is_route_inventory_finding(finding)]
@@ -282,7 +299,7 @@ def test_actual_rule_engine_semantics_survive_safe_dashboard_and_privileged_proj
     assert len(dashboard_credential_routes) == 1
     dashboard_credential_route = next(iter(dashboard_credential_routes))
     assert _CREDENTIAL_QUERY_KEY in dashboard_credential_route
-    assert _ROUTE_AWS not in dashboard_credential_route
+    assert _ROUTE_AWS in dashboard_credential_route
     assert _ENDPOINT in dashboard_endpoint_values
     assert any(
         item["value_type"] == "flag_sdk" and item["value"] == _FLAG_KEY
@@ -343,7 +360,7 @@ def test_actual_rule_engine_semantics_survive_safe_dashboard_and_privileged_proj
     assert len(privileged_credential_routes) == 1
     privileged_credential_route = next(iter(privileged_credential_routes))
     assert _CREDENTIAL_QUERY_KEY in privileged_credential_route
-    assert _ROUTE_AWS not in privileged_credential_route
+    assert _ROUTE_AWS in privileged_credential_route
     assert all(
         projector.request_contract(
             report,
@@ -378,13 +395,19 @@ def test_actual_rule_engine_semantics_survive_safe_dashboard_and_privileged_proj
     assert len(public_credential_routes) == 1
     public_credential_route = next(iter(public_credential_routes))
     assert _CREDENTIAL_QUERY_KEY in public_credential_route
-    assert _ROUTE_AWS not in public_credential_route
+    assert _ROUTE_AWS in public_credential_route
     privileged_blob = json.dumps(
         {
             "routes": [summary.model_dump(mode="json") for summary in route_summaries],
             "endpoint": endpoint_summary.model_dump(mode="json"),
             "flag": flag_summary.model_dump(mode="json"),
             "contract": endpoint_contract.model_dump(mode="json"),
+            "secrets": [
+                projector.project_finding_summary(
+                    report, finding, replacements, scope=report.id,
+                ).model_dump(mode="json")
+                for finding in provider_secrets
+            ],
         },
         allow_nan=False,
         sort_keys=True,
@@ -396,14 +419,8 @@ def test_actual_rule_engine_semantics_survive_safe_dashboard_and_privileged_proj
         privileged_blob,
     )
     all_blobs = (committed_blob, *projection_blobs)
-    forbidden_material = (
-        _DECODED_CREDENTIAL,
-        _AWS,
-        _ROUTE_AWS,
-        _GITHUB,
-        _ENCODED_CREDENTIAL,
-    )
-    # Authenticated storage retains validated source-redaction provenance; external DTOs do not.
+    original_material = (_ROUTE_AWS, _ENCODED_CREDENTIAL)
+    # Storage retains source provenance; external DTOs still select only declared fields.
     retained_storage_provenance = (
         "decoded_match_sha256",
         "decoded_value_sha256",
@@ -433,19 +450,19 @@ def test_actual_rule_engine_semantics_survive_safe_dashboard_and_privileged_proj
         "reconstruction_recipe",
     )
     for blob in all_blobs:
-        assert all(material not in blob for material in forbidden_material)
+        assert all(material in blob for material in original_material)
     assert all(field in committed_blob for field in retained_storage_provenance)
     assert all(field not in committed_blob for field in ephemeral_storage_fields)
     for blob in projection_blobs:
         assert all(field not in blob for field in forbidden_projection_fields)
 
 
-def test_actual_generic_atob_credential_is_private_in_every_projection() -> None:
+def test_actual_generic_atob_credential_is_original_in_every_projection() -> None:
     report = _actual_generic_credential_report()
     endpoint = [finding for finding in report.findings if finding.value_type == "api_endpoint"]
     secrets = [finding for finding in report.findings if finding.category is Category.SECRET]
 
-    assert [finding.extracted_value for finding in endpoint] == [_GENERIC_QUERY_REDACTED]
+    assert [finding.extracted_value for finding in endpoint] == [_GENERIC_QUERY_DECODED]
     assert len(secrets) == 1
     transformed = secrets[0]
     assert transformed.value_type == "potential_secret"
@@ -481,12 +498,8 @@ def test_actual_generic_atob_credential_is_private_in_every_projection() -> None
 
     decoded_hash = hashlib.sha256(_GENERIC_QUERY_DECODED.encode("utf-8")).hexdigest()
     match_hash = hashlib.sha256(_GENERIC_QUERY_TOKEN.encode("utf-8")).hexdigest()
-    forbidden_material = (
-        _GENERIC_QUERY_DECODED,
-        _GENERIC_QUERY_TOKEN,
-        _GENERIC_QUERY_ENCODED,
-        decoded_hash,
-        match_hash,
+    original_material = (
+        _GENERIC_QUERY_DECODED, _GENERIC_QUERY_TOKEN, _GENERIC_QUERY_ENCODED,
     )
     forbidden_fields = (
         "decoded_match_sha256",
@@ -500,15 +513,22 @@ def test_actual_generic_atob_credential_is_private_in_every_projection() -> None
         "reconstruction_recipe",
     )
     for blob in (dashboard_blob, public_blob, privileged_blob):
-        assert all(material not in blob for material in forbidden_material)
+        assert all(material in blob for material in original_material)
         assert all(field not in blob for field in forbidden_fields)
+        assert decoded_hash not in blob and match_hash not in blob
 
 
 def test_actual_dynamic_route_loss_reaches_safe_dashboard_and_mcp_completeness() -> None:
     report = _actual_dynamic_route_report()
     assert not any(is_route_inventory_finding(finding) for finding in report.findings)
     assert report.completeness.status.value == "partial"
-    assert len(report.completeness.issues) == 1
+    assert len(report.completeness.issues) == 2
+    expected_http_details = {
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": "member_update_semantics_unresolved",
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    }
     expected_details = {
         "component": "route_detector",
         "reason": "route_catalog_dynamic_mutation",
@@ -517,19 +537,26 @@ def test_actual_dynamic_route_loss_reaches_safe_dashboard_and_mcp_completeness()
         "mutation_kind": "computed_member_assignment",
         "line": 2,
     }
-    assert report.completeness.issues[0].details == expected_details
+    assert [issue.details for issue in report.completeness.issues] == [expected_http_details, expected_details]
 
     dashboard = build_view_model(report)
-    dashboard_issue = dashboard["coverage"]["issues"][0]
+    assert [issue["details"] for issue in dashboard["coverage"]["issues"]] == [expected_http_details, expected_details]
+    dashboard_issue = dashboard["coverage"]["issues"][1]
     assert dashboard_issue["code"] == "rule_analysis_incomplete"
     assert dashboard_issue["details"] == expected_details
 
-    public_issue = PublicReportProjector(_KEY).project(report).completeness.issues[0]
+    public_issues = PublicReportProjector(_KEY).project(report).completeness.issues
+    assert [issue.code for issue in public_issues] == ["rule_analysis_incomplete", "route_catalog_dynamic_mutation"]
+    assert public_issues[0].details == {}
+    public_issue = public_issues[1]
     public_payload = public_issue.model_dump_json()
     assert public_issue.code == "route_catalog_dynamic_mutation"
     assert public_issue.details == {"partial_results": True}
 
-    privileged_issue = PrivilegedAnalysisProjector(_KEY).completeness(report).issues[0]
+    privileged_issues = PrivilegedAnalysisProjector(_KEY).completeness(report).issues
+    assert [issue.code for issue in privileged_issues] == ["rule_analysis_incomplete", "route_catalog_dynamic_mutation"]
+    assert privileged_issues[0].telemetry is None
+    privileged_issue = privileged_issues[1]
     privileged_payload = privileged_issue.model_dump_json()
     projected_code = (
         privileged_issue.code.value

@@ -17,7 +17,7 @@ DESIGN -- graded by how a file is *served*, not by the endpoint's name (comprehe
   commonly serves a barcode PDF/image -- a real arbitrary-file-download / traversal / IDOR surface --
   so it must NOT be blanket-excluded; one that returns JSON is not a file. Two tiers:
 
-  CONFIRMED (it IS a file download):
+  STRONG SIGNAL (static evidence suggesting a file download; runtime unverified):
     (1) a file-download KEYWORD in the path   (fileDown/getFile/atchFileDown/excelDown/download.php),
     (2) a STRONG file PARAMETER               (atchFileId/fileSn/fileNm/streFileNm/fileStreCours/...),
     (3) an office/archive/export EXTENSION    (pdf/xlsx/hwp/zip/csv/...),
@@ -45,10 +45,14 @@ romanized-Hangul parameter names. Recognized here (not just surface):
 from __future__ import annotations
 
 import re
-from typing import Any
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any
 
 from bundleInspector.core.finding_semantics import is_replayable_http_finding
 from bundleInspector.storage.models import Finding, Report
+
+if TYPE_CHECKING:
+    from bundleInspector.reporter.journal_command import JournalCommandReport
 
 
 def _norm(name: str) -> str:
@@ -421,7 +425,7 @@ def classify_download_surface(finding: Finding) -> dict[str, Any] | None:
             for toks in seg_toks
         )
 
-        # CONFIRMED (it IS a file download / server fetch): a file-download keyword, a strong file
+        # Strong static signals suggest a file download / server fetch: a keyword, a strong file
         # param, an office/archive extension, a file-RESPONSE mechanism, or a fetch/proxy keyword +
         # url param (image-proxy SSRF). The mechanism is snippet-based and can bleed from a
         # neighboring call in a minified single-line bundle, so it does NOT count on a mutation-named
@@ -442,7 +446,7 @@ def classify_download_surface(finding: Finding) -> dict[str, Any] | None:
 
         if is_asset or not (confirmed or possible):
             return None
-        certainty = "confirmed" if confirmed else "possible"
+        certainty = "strong_signal" if confirmed else "possible"
 
         risks: list[str] = []
         if any(r in ("file_name", "file_path", "directory") for r in roles.values()):
@@ -467,29 +471,33 @@ def classify_download_surface(finding: Finding) -> dict[str, Any] | None:
             signals["mechanism"] = mechanism
 
         return {
-            "is_download": True,
-            "certainty": certainty,          # "confirmed" (is a file dl) | "possible" (verify)
+            "is_download": True,  # Legacy classification flag, not a runtime observation.
+            "certainty": certainty,
+            "proof_scope": "static_download_signals",
+            "execution": "unverified",
+            "security_impact": "unverified",
             "confidence": confidence,
             "risks": risks,
             "primary_risk": risks[0],
             "risk_severity": _RISK_SEV.get(risks[0], "low"),
             "params": by_role,
             "signals": signals,
-            "note": _note(risks[0], by_role, ext, certainty, mechanism),
+            "note": _note(risks[0], by_role, ext, certainty, mechanism)
+                    + " Runtime file delivery and security impact are unverified.",
         }
     except Exception:
         return None
 
 
 def _note(primary: str, by_role: dict[str, list[str]], ext: str,
-          certainty: str = "confirmed", mechanism: str = "") -> str:
+          certainty: str = "strong_signal", mechanism: str = "") -> str:
     def _p(*roles: str) -> str:
         out: list[str] = []
         for r in roles:
             out.extend(by_role.get(r, []))
         return ", ".join(f"`{x}`" for x in out)
 
-    mech = f" (file response detected: {mechanism})" if mechanism else ""
+    mech = f" (static response-mechanism clue: {mechanism})" if mechanism else ""
     # A "possible" surface is unverified -- lead with the verify-it-serves-a-file caveat, since a
     # coupon/report/gift "download" may return JSON (not a file) OR a barcode PDF/image (a real
     # arbitrary-file-download / traversal / IDOR surface).
@@ -544,16 +552,26 @@ def risk_label(risk: str) -> str:
     return _RISK_LABEL.get(risk, risk)
 
 
-def download_surfaces(report: Report) -> list[tuple[Finding, dict[str, Any]]]:
-    """(finding, descriptor) for every tagged download surface: CONFIRMED before POSSIBLE, then most
-    severe risk first."""
-    out: list[tuple[Finding, dict[str, Any]]] = []
-    for f in getattr(report, "findings", []) or []:
-        md = f.metadata if isinstance(f.metadata, dict) else {}
-        d = md.get("download_surface")
-        if isinstance(d, dict):
-            out.append((f, d))
-    out.sort(key=lambda fd: (0 if fd[1].get("certainty") == "confirmed" else 1,
-                             _RISK_ORDER.index(fd[1]["primary_risk"])
-                             if fd[1]["primary_risk"] in _RISK_ORDER else 99))
-    return out
+def _download_surface_sort_key(item: tuple[Finding, dict[str, Any]]) -> tuple[int, int]:
+    descriptor = item[1]
+    risk = descriptor["primary_risk"]
+    return (
+        0 if descriptor.get("certainty") in {"strong_signal", "confirmed"} else 1,
+        _RISK_ORDER.index(risk) if risk in _RISK_ORDER else 99,
+    )
+
+
+def iter_download_surfaces(
+    report: Report | JournalCommandReport,
+) -> Iterator[tuple[Finding, dict[str, Any]]]:
+    """Yield existing descriptors without retaining or sorting finding records."""
+    for finding in getattr(report, "findings", []) or []:
+        metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
+        descriptor = metadata.get("download_surface")
+        if isinstance(descriptor, dict):
+            yield finding, descriptor
+
+
+def download_surfaces(report: Report | JournalCommandReport) -> list[tuple[Finding, dict[str, Any]]]:
+    """Order static download signals before possible surfaces, then by review priority."""
+    return sorted(iter_download_surfaces(report), key=_download_surface_sort_key)

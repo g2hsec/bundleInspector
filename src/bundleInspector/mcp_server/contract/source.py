@@ -2,7 +2,7 @@
 
 Closed, frozen wire DTOs for ``plan_source_disclosure`` / ``get_source_slice`` /
 ``cancel_source_disclosure_plan``. Byte offsets index the immutable artifact snapshot, not a filesystem
-path; the slice text is credential-redacted; the disclosure state carries the cumulative unique-byte
+path; the slice text preserves original values; the disclosure state carries the cumulative unique-byte
 budget so an AI can see how much of an asset it may still read.
 """
 
@@ -241,9 +241,9 @@ class CancelPlanView(ContractModel):
 
 
 class SourceSlice(ContractModel):
-    """A bounded, credential-redacted UTF-8 slice with a keyed scoped digest (doc 09 sec. 5.3)."""
+    """A bounded, original UTF-8 slice with a keyed scoped digest (doc 09 sec. 5.3)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     evidence_ref: EvidenceRef
     disclosure_plan_id: str = Field(strict=True, min_length=1, max_length=160)
@@ -256,7 +256,7 @@ class SourceSlice(ContractModel):
     text: str = Field(
         max_length=DEFAULT_SLICE_BYTES,
         description=(
-            "Credential-redacted source text. The schema maxLength caps characters at 16,384; "
+            "Original source text without masking. The schema maxLength caps characters at 16,384; "
             "runtime validation separately caps the UTF-8 encoding at 16 KiB (16,384 bytes)."
         ),
     )

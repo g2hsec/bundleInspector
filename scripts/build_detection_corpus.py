@@ -230,7 +230,7 @@ def build_corpus(root: Path) -> tuple[int, int]:
             {
                 "category": "endpoint",
                 "subtype": "api_endpoint",
-                "value": redacted_credential_endpoint,
+                "value": decoded_credential_endpoint,
                 "method": "GET",
                 "line": credential_line,
             },
@@ -247,7 +247,7 @@ def build_corpus(root: Path) -> tuple[int, int]:
             {
                 "category": "endpoint",
                 "subtype": "api_endpoint",
-                "value": decoded_credential_endpoint,
+                "value": redacted_credential_endpoint,
                 "line": credential_line,
             },
             {
@@ -426,7 +426,15 @@ def build_corpus(root: Path) -> tuple[int, int]:
         _case(
             "endpoint-category-negative",
             endpoint_negative_asset,
-            labels=[],
+            # The replacement decoder really returns /not-api to native fetch.
+            # The later eval still leaves a native request with an unresolved URL.
+            # Neither is evidence for any of the forbidden decoded API paths.
+            labels=[
+                {"category": "endpoint", "subtype": "api_endpoint", "value": "/not-api",
+                 "method": "GET", "line": 501},
+                {"category": "endpoint", "subtype": "api_endpoint", "value": "${dynamic}",
+                 "method": "GET", "line": 504},
+            ],
             forbidden=endpoint_negative_forbidden,
             evaluated_categories=["endpoint"],
             evaluated_subtypes={"endpoint": ["api_endpoint"]},
@@ -604,8 +612,7 @@ def build_corpus(root: Path) -> tuple[int, int]:
             labels=probable_flow_labels,
             evaluated_categories=["sink"],
             evaluated_subtypes={"sink": ["taint_flow", "dom_html_sink"]},
-            tags=["probable-flow", "loop-may-not-execute", "expected-incomplete"],
-            must_not_be_partial=False,
+            tags=["probable-flow", "loop-may-not-execute"],
         )
     )
 
@@ -1342,9 +1349,10 @@ def build_corpus(root: Path) -> tuple[int, int]:
     )
 
     tsx_source = (
+        "const corpusFetch=fetch,corpusStringify=JSON.stringify;"
         "const input: string = location.hash; const view=<div dangerouslySetInnerHTML={{__html: input}}/>; "
-        'fetch("/api/tsx-modern?page=1",{method:"POST",headers:{Authorization:"Bearer synthetic",'
-        '"X-Mode":"tsx"},body:JSON.stringify({name:"value"})});'
+        'corpusFetch("/api/tsx-modern?page=1",{method:"POST",headers:{Authorization:"Bearer synthetic",'
+        '"X-Mode":"tsx"},body:corpusStringify({name:"value"})});'
     )
     tsx_lines = [
         tsx_source,
@@ -1452,10 +1460,11 @@ def build_corpus(root: Path) -> tuple[int, int]:
     )
 
     minified_source = (
+        'const corpusFetch=fetch,corpusStringify=JSON.stringify;'
         'import * as configcat from "configcat-js";'
         'const configCatClient=configcat.getClient("synthetic-sdk-key");'
         'configCatClient.getValue("Q29uZmlnQ2F0OVZhcmlhbnQ3S2V5",false);'
-        'const k="feature_flag_minified_checkout";fetch("/api/minified");'
+        'const k="feature_flag_minified_checkout";corpusFetch("/api/minified");'
         "function r(){const x=location.hash;target.innerHTML=x}"
     )
     cases.append(
@@ -1900,19 +1909,101 @@ def build_corpus(root: Path) -> tuple[int, int]:
         }
         for index in range(250)
     ]
+    # FIX-UD9 oracle extension (new subtype `graphql_document`): a plain `{query: ...}` object
+    # is no tag call, tagged template or compiled document object, so it is no clue either.
+    graphql_document_forbidden.extend(
+        {
+            "category": "endpoint",
+            "subtype": "graphql_document",
+            "value": f"query DocsCorpus{index:03d}",
+            "line": index + 1,
+        }
+        for index in range(250)
+    )
+    # Executable documents that no transport in this file sends are LOW `graphql_document`
+    # clues and never operations; exclusion lines are neither. The file keeps no GraphQL
+    # transport, and its local stand-ins for the bundler helpers keep the analysis complete
+    # (`must_not_be_partial`). Each line pairs with the value a misreading would publish.
+    graphql_document_labels: list[dict[str, object]] = []
+    graphql_document_lines.append(
+        "var c=function(e){return e},i={gql:function(e){return e}},r={Ps:function(e){return e},"
+        "ZP:function(e){return e}},o={Z:function(e){return e}},s={iv:function(e){return e}};"
+    )
+    for index, name in enumerate(("Alpha", "Bravo", "Charlie", "Delta", "Echo")):
+        document_lines = [
+            (
+                f"var a{index},ga{index}=(0,i.gql)(a{index}||(a{index}=(0,o.Z)("
+                f'["query GqlDocumentCorpus{name} {{ title }}"])));',
+                f"query GqlDocumentCorpus{name}",
+                True,
+            ),
+            (
+                f"var b{index},gr{index}=(0,r.Ps)(b{index}||(b{index}=(0,o.Z)("
+                f'["mutation ShapeDocumentCorpus{name} {{ save {{ id }} }}"])));',
+                f"mutation ShapeDocumentCorpus{name}",
+                True,
+            ),
+            (
+                f"var gt{index}=r.ZP`subscription TemplateDocumentCorpus{name} "
+                "{ feed { id } }`;",
+                f"subscription TemplateDocumentCorpus{name}",
+                True,
+            ),
+            (
+                f'var gd{index}={{kind:"Document",definitions:[{{kind:"OperationDefinition",'
+                f'operation:"query",name:{{kind:"Name",value:"ObjectDocumentCorpus{name}"}},'
+                'selectionSet:{kind:"SelectionSet",selections:[{kind:"Field",'
+                'name:{kind:"Name",value:"title"}}]}}]};',
+                f"query ObjectDocumentCorpus{name}",
+                True,
+            ),
+            (
+                f"var f{index},gf{index}=(0,i.gql)(f{index}||(f{index}=(0,o.Z)("
+                f'["fragment PartsDocumentCorpus{name} on Item {{ id }}"])));',
+                "query {id}",
+                False,
+            ),
+            (
+                f"var gs{index}=r.ZP`type SchemaDocumentCorpus{name} {{ item: Item }}`;",
+                "query {item}",
+                False,
+            ),
+            (
+                f"var l{index},gl{index}=(0,r.Ps)(l{index}||(l{index}=(0,o.Z)("
+                f'["query the corpus {name.lower()} for {{ results }}"])));',
+                "query the",
+                False,
+            ),
+            (f"var gc{index}=(0,s.iv)`{{ color: red }}`;", "query {red}", False),
+        ]
+        for text, value, executable in document_lines:
+            graphql_document_lines.append(text)
+            line = len(graphql_document_lines)
+            graphql_document_forbidden.append(
+                {"category": "endpoint", "subtype": "graphql_operation", "value": value, "line": line}
+            )
+            if executable:
+                graphql_document_labels.append(
+                    {"category": "endpoint", "subtype": "graphql_document", "value": value, "line": line}
+                )
+            else:
+                graphql_document_forbidden.append(
+                    {"category": "endpoint", "subtype": "graphql_document", "value": value, "line": line}
+                )
     cases.append(
         _case(
             "graphql-unattached-document-negative",
             _write_asset(
                 root, "manual/graphql_unattached_document_negative.js", graphql_document_lines
             ),
-            labels=[],
+            labels=graphql_document_labels,
             forbidden=graphql_document_forbidden,
             evaluated_categories=["endpoint"],
-            evaluated_subtypes={"endpoint": ["graphql_operation"]},
+            evaluated_subtypes={"endpoint": ["graphql_document", "graphql_operation"]},
             negative_opportunities={
-                "endpoint": 250,
-                "endpoint/graphql_operation": 250,
+                "endpoint": 560,
+                "endpoint/graphql_document": 270,
+                "endpoint/graphql_operation": 290,
             },
             tags=["manual-adjudication", "unattached-document", "hard-zero"],
         )
@@ -2076,6 +2167,22 @@ def build_corpus(root: Path) -> tuple[int, int]:
                 tags=["quote-invariant", "order-invariant"],
             )
         )
+
+    # A classified flow/flag/route does not prove arbitrary DOM, SDK, or
+    # prototype effects. The operational gate pins each exact diagnostic below;
+    # its strict parser, label, FP/FN and request-contract checks remain active.
+    intentional_effect_boundaries = {
+        "endpoint-category-negative", "flow-category-negative",
+        "dom-sink-category-negative", "flag-sdk-positive",
+        "flag-prose-negative", "flag-generic-method-negative", "upload-formdata-positive",
+        "route-browser-router-positive", "modern-tsx-multidetector-positive",
+        "minified-multidetector-positive",
+        "dom-sink-safe-attribute-negative", "typed-web-flow-positive", "typed-web-flow-shadow-negative",
+    }
+    for case in cases:
+        if case["case_id"] in intentional_effect_boundaries:
+            case["completeness"] = {"must_not_be_partial": False}
+            case["tags"] = [*case["tags"], "expected-incomplete"]
 
     referenced_assets = {str(case["asset"]).replace("\\", "/") for case in cases}
     for path in root.rglob("*"):

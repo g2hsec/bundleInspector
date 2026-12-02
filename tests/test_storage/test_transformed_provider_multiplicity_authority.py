@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 
 import pytest
 
@@ -17,7 +16,6 @@ from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import JSAsset, Report
 from bundleInspector.storage.source_redaction_authority import (
     build_source_redaction_authority,
-    validate_source_redaction_authority,
 )
 
 _AWS = "AKIAABCDEFGHIJKLMNOP"
@@ -84,27 +82,16 @@ def _raw_report(
         (f"{_AWS}:{_AWS}", ["aws_access_key", "aws_access_key"]),
     ],
 )
-def test_transformed_provider_multiplicity_authority_and_sanitizer_are_private(
+def test_transformed_provider_multiplicity_originals_survive_projection(
     decoded: str,
     expected_types: list[str],
 ) -> None:
     raw, encoded = _raw_report(decoded, expected_types)
-    authority = build_source_redaction_authority(raw, _KEY)
+    assert build_source_redaction_authority(raw, _KEY) is None
     committed = sanitize_report_copy(raw)
-    committed.source_redaction_authority = authority
-
-    assert len(committed.findings) == 2
-    assert validate_source_redaction_authority(committed, _KEY)
-    authority_blob = json.dumps(
-        authority.model_dump(mode="json"),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    committed_blob = json.dumps(
-        committed.model_dump(mode="json"),
-        allow_nan=False,
-        sort_keys=True,
-    )
-    for material in (decoded, _AWS, _GITHUB, encoded):
-        assert material not in authority_blob
-        assert material not in committed_blob
+    assert committed.source_redaction_authority is None
+    assert [f.extracted_value for f in committed.findings] == [f.extracted_value for f in raw.findings]
+    assert [f.evidence.snippet for f in committed.findings] == [f.evidence.snippet for f in raw.findings]
+    assert [f.value_type for f in committed.findings] == [f.value_type for f in raw.findings]
+    assert all(f.masked_value is None for f in committed.findings)
+    assert committed is not raw

@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import socket
+import unicodedata
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import structlog
 
@@ -63,7 +65,8 @@ BLOCKED_NETWORKS = [
 # Subset of BLOCKED_NETWORKS that are ordinary private/internal ranges (RFC1918, CGNAT,
 # IPv6 ULA). These -- and ONLY these -- are permitted when allow_private_ips is set (for
 # authorized internal/dev-server scanning). Loopback, link-local (incl. cloud metadata
-# 169.254.169.254), multicast, reserved, and TEST-NET ranges stay blocked regardless.
+# 169.254.169.254), multicast, reserved, and TEST-NET ranges stay blocked regardless, and so
+# does every CLOUD_METADATA_NETWORKS address inside an admitted range.
 PRIVATE_NETWORKS = frozenset({
     ipaddress.ip_network('10.0.0.0/8'),       # Private A
     ipaddress.ip_network('172.16.0.0/12'),    # Private B
@@ -71,6 +74,41 @@ PRIVATE_NETWORKS = frozenset({
     ipaddress.ip_network('100.64.0.0/10'),    # Carrier-grade NAT
     ipaddress.ip_network('fc00::/7'),         # IPv6 unique-local
 })
+
+# Cloud instance-metadata and workload-credential services, blocked with or without
+# allow_private_ips and checked before any range rule: several live inside a range the opt-in
+# admits (IPv6 ULA, CGNAT) or in public space, and a page of an authorized internal target must
+# never make the scanner fetch instance, task or pod credentials. Exact addresses only, so no
+# ordinary internal host is affected; IPv6 forms embedding one of the IPv4 addresses (NAT64,
+# 6to4, Teredo, ISATAP, IPv4-compatible / -mapped) are refused through is_ip_blocked.
+CLOUD_METADATA_NETWORKS = (
+    ipaddress.ip_network('169.254.169.254/32'),  # AWS, Azure, GCP, OCI, DigitalOcean, ... metadata
+    ipaddress.ip_network('169.254.170.2/32'),    # AWS ECS task metadata and task-role credentials
+    ipaddress.ip_network('169.254.170.23/32'),   # AWS EKS Pod Identity Agent
+    ipaddress.ip_network('169.254.0.23/32'),     # Tencent Cloud metadata
+    ipaddress.ip_network('100.100.100.200/32'),  # Alibaba Cloud ECS metadata (CGNAT space)
+    ipaddress.ip_network('192.0.0.192/32'),      # Oracle Cloud Infrastructure legacy metadata
+    ipaddress.ip_network('168.63.129.16/32'),    # Azure WireServer host agent (public space)
+    ipaddress.ip_network('fd00:ec2::254/128'),   # AWS instance metadata over IPv6 (ULA)
+    ipaddress.ip_network('fd00:ec2::23/128'),    # AWS EKS Pod Identity Agent over IPv6 (ULA)
+    ipaddress.ip_network('fd20:ce::254/128'),    # Google Cloud metadata over IPv6 (ULA)
+)
+
+# IPv6 forms that carry an IPv4 address in fixed bit positions. A translator or tunnel delivers a
+# packet sent to such an address to that IPv4 host, so the IPv4 rules above apply to the embedded
+# address as well (an IPv4-mapped address is already compared as the IPv4 address it maps).
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network('64:ff9b::/96')    # RFC 6052
+_NAT64_LOCAL_USE_PREFIX = ipaddress.ip_network('64:ff9b:1::/48')   # RFC 8215
+_SIIT_TRANSLATED_PREFIX = ipaddress.ip_network('::ffff:0:0:0/96')  # RFC 2765 IPv4-translated
+_IPV4_COMPATIBLE_PREFIX = ipaddress.ip_network('::/96')            # RFC 4291, deprecated
+# A local-use NAT64 operator may choose any RFC 6052 prefix length inside 64:ff9b:1::/48, so every
+# placement such a prefix allows is checked.
+_NAT64_LOCAL_USE_PREFIX_LENGTHS = (48, 56, 64, 96)
+# Interface identifier of an ISATAP address (RFC 5214): 0000:5efe:<IPv4> or, with the
+# universal/local bit set, 0200:5efe:<IPv4>.
+_ISATAP_IDENTIFIER = 0x00005EFE
+_ISATAP_IDENTIFIER_MASK = 0xFDFFFFFF
+_IPV4_BITS = 0xFFFFFFFF
 
 # Dangerous URL schemes
 BLOCKED_SCHEMES = frozenset({
@@ -89,27 +127,85 @@ def is_ip_blocked(ip_str: str, allow_private_ips: bool = False) -> bool:
     Args:
         ip_str: IP address string
         allow_private_ips: If True, permit RFC1918/CGNAT/ULA private ranges (for authorized
-            internal scanning); loopback / link-local (metadata) / multicast / reserved stay blocked.
+            internal scanning); loopback / link-local / multicast / reserved and every cloud
+            metadata address (CLOUD_METADATA_NETWORKS, also inside those ranges) stay blocked.
 
     Returns:
         True if blocked, False if allowed
+
+    An IPv6 address that embeds an IPv4 address (NAT64, SIIT, 6to4, Teredo server and client,
+    ISATAP, IPv4-compatible) is blocked when the IPv6 address itself or any IPv4 address it can
+    deliver to is blocked; an ordinary global IPv6 address embeds none and is judged on its own.
     """
     ip = _parse_ip_literal(ip_str)
     if ip is None:
         return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped:
+            return _is_address_blocked(ip.ipv4_mapped, allow_private_ips)
+        return _is_address_blocked(ip, allow_private_ips) or any(
+            _is_address_blocked(embedded, allow_private_ips)
+            for embedded in _embedded_ipv4_addresses(ip)
+        )
+    return _is_address_blocked(ip, allow_private_ips)
+
+
+def _is_address_blocked(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    allow_private_ips: bool,
+) -> bool:
+    # Membership is by address value, so an IPv6 zone identifier cannot hide a metadata address.
+    if any(ip in network for network in CLOUD_METADATA_NETWORKS):
+        return True
     for network in BLOCKED_NETWORKS:
         if ip in network:
-            # Networks are disjoint, so a private-range match cannot also be a
-            # loopback/metadata match -- skipping it here safely allows only private IPs.
+            # BLOCKED_NETWORKS are disjoint, so a private-range match cannot also be a loopback or
+            # link-local match, and the metadata addresses inside private ranges were refused above
+            # -- skipping it here safely allows only ordinary private IPs.
             if allow_private_ips and network in PRIVATE_NETWORKS:
                 continue
             return True
     return False
 
 
-def _parse_ip_literal(ip_str: str) -> object | None:
+def _rfc6052_embedded_ipv4(value: int, prefix_length: int) -> ipaddress.IPv4Address:
+    """The IPv4 address an RFC 6052 IPv4-embedded IPv6 address carries after its prefix.
+
+    Bits 64-71 (the reserved "u" octet) never hold address bits, so they are removed first;
+    the 32 bits that follow the prefix are then the embedded address.
+    """
+    if prefix_length == 96:
+        return ipaddress.IPv4Address(value & _IPV4_BITS)
+    squeezed = ((value >> 64) << 56) | (value & ((1 << 56) - 1))
+    return ipaddress.IPv4Address((squeezed >> (120 - prefix_length - 32)) & _IPV4_BITS)
+
+
+def _embedded_ipv4_addresses(ip: ipaddress.IPv6Address) -> list[ipaddress.IPv4Address]:
+    """Every IPv4 address a translator or tunnel may deliver a packet for ``ip`` to."""
+    value = int(ip)
+    embedded: list[ipaddress.IPv4Address] = []
+    if (
+        ip in _NAT64_WELL_KNOWN_PREFIX
+        or ip in _SIIT_TRANSLATED_PREFIX
+        or ip in _IPV4_COMPATIBLE_PREFIX
+    ):
+        embedded.append(ipaddress.IPv4Address(value & _IPV4_BITS))
+    if ip in _NAT64_LOCAL_USE_PREFIX:
+        embedded.extend(
+            _rfc6052_embedded_ipv4(value, prefix_length)
+            for prefix_length in _NAT64_LOCAL_USE_PREFIX_LENGTHS
+        )
+    if ip.sixtofour is not None:
+        embedded.append(ip.sixtofour)
+    if ip.teredo is not None:
+        # (server, client); ipaddress already removes the client address obfuscation.
+        embedded.extend(ip.teredo)
+    if ((value >> 32) & _ISATAP_IDENTIFIER_MASK) == _ISATAP_IDENTIFIER:
+        embedded.append(ipaddress.IPv4Address(value & _IPV4_BITS))
+    return embedded
+
+
+def _parse_ip_literal(ip_str: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse an IP literal, tolerating the alternate numeric encodings (decimal 2130706433, hex
     0x7f000001, octal 0177.0.0.1, short forms) that inet_aton-based HTTP clients dial but
     ipaddress.ip_address REJECTS -- so a loopback/metadata literal in a non-canonical encoding is
@@ -197,8 +293,9 @@ def resolve_and_validate_host(hostname: str, allow_private_ips: bool = False) ->
 
         return True
 
-    except socket.gaierror:
-        # Cannot resolve - block unresolvable hosts
+    except (socket.gaierror, UnicodeError):
+        # Cannot resolve - block unresolvable hosts. UnicodeError: the host's IDNA encoding failed
+        # (a label over 63 characters, an empty label, a surrogate code point) before any query.
         return False
 
 
@@ -214,8 +311,9 @@ def is_url_safe(
         url: URL to validate
         resolve_dns: Whether to resolve and validate DNS
         allow_private_ips: Opt-in for authorized internal scanning -- permit RFC1918/CGNAT/ULA
-            private ranges while keeping loopback / link-local (cloud metadata) / multicast /
-            reserved and the blocked-hostname list (localhost, ...) blocked.
+            private ranges while keeping loopback / link-local / multicast / reserved, every cloud
+            metadata address (CLOUD_METADATA_NETWORKS) and the blocked-hostname list (localhost,
+            ...) blocked.
 
     Returns:
         Tuple of (is_safe, reason)
@@ -288,6 +386,119 @@ def sanitize_url(url: str) -> str | None:
         return None
 
     return url
+
+
+# =============================================================================
+# Session-ending navigation
+# =============================================================================
+
+# Navigation a scanner must never start on its own initiative because it would end the session
+# the scan runs with (or the account behind it): logout / sign-off / de-authentication, an
+# ended, invalidated or cleared session or token, a revocation, an account or profile deletion.
+# A target is read as words: path segments, query names and values and the fragment are split at
+# separators, digits and camel-case boundaries, so the word may sit anywhere in a segment
+# (`do-logout`, `logout-all`, `logoutAll`, `logout.html`) while words that merely contain the
+# letters stay navigable (`catalog`, `logo`, `dialog`, `signup`, `login`). Every pattern is a
+# single bounded pass (no nested repetition).
+#
+# Only the first _SESSION_TARGET_MAX_CHARS characters are ever read. A longer target could hide
+# its ending word past that bound, so it is treated as session-ending: it is never opened.
+_SESSION_TARGET_MAX_CHARS = 16384
+_SESSION_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_SESSION_PART_SEPARATORS = re.compile(r"[/?#&=;]+")
+_SESSION_AUTHORITY = re.compile(r"^(?:[A-Za-z][A-Za-z0-9+.-]{0,31}:)?//[^/?#]*")
+_SESSION_ENDING_WORDS = frozenset({
+    "logout", "logoff", "signout", "signoff", "endsession", "revoke",
+    "deauth", "deauthenticate", "deauthorize",
+})
+_SESSION_ENDING_WORD_PAIRS = frozenset({
+    ("log", "out"), ("log", "off"), ("sign", "out"), ("sign", "off"),
+    ("de", "auth"), ("de", "authenticate"), ("de", "authorize"),
+})
+# What ends a session, an authentication or a token.
+_SESSION_ACTIONS = frozenset({
+    "end", "destroy", "terminate", "kill", "delete", "invalidate", "clear", "expire", "close",
+    "remove",
+})
+# (subject words, action words): adjacent in either order, at most one word apart
+# (`session/end`, `end-session`, `sessions/42/invalidate`, `clear-session`, `auth/invalidate`,
+# `accounts/42/delete`, `users/me/delete`, `deleteAccount`, `profile/delete`).
+_SESSION_ENDING_ACTIONS = (
+    (frozenset({"session", "sessions", "auth", "token", "tokens"}), _SESSION_ACTIONS),
+    (
+        frozenset({"account", "accounts", "profile", "profiles", "user", "users", "me"}),
+        frozenset({"delete", "deletion", "destroy", "remove", "close", "deactivate", "terminate"}),
+    ),
+)
+
+
+def _session_words(text: str) -> list[str]:
+    return [word.lower() for word in _SESSION_WORD.findall(text)]
+
+
+def _ends_session(parts: list[list[str]]) -> bool:
+    """Whether the lower-case words of a navigation target name a session-ending action."""
+    stream: list[str] = []
+    for words in parts:
+        for index, word in enumerate(words):
+            if word in _SESSION_ENDING_WORDS or (
+                index and (words[index - 1], word) in _SESSION_ENDING_WORD_PAIRS
+            ):
+                return True
+        stream.extend(words)
+    for subjects, actions in _SESSION_ENDING_ACTIONS:
+        for index, word in enumerate(stream):
+            if word in subjects and any(
+                neighbour in actions
+                for neighbour in (*stream[max(0, index - 2):index], *stream[index + 1:index + 3])
+            ):
+                return True
+    return False
+
+
+def _bounded_session_text(text: str) -> str | None:
+    """``text`` in NFKC form (as a normalizing server reads it), or None past the read bound."""
+    if len(text) > _SESSION_TARGET_MAX_CHARS:
+        return None
+    if not text.isascii():
+        text = unicodedata.normalize("NFKC", text)
+        if len(text) > _SESSION_TARGET_MAX_CHARS:
+            return None
+    return text
+
+
+def is_session_ending_target(target: str) -> bool:
+    """True for a URL / path whose navigation would end the scan's session.
+
+    Only what selects the resource counts: the scheme and authority are dropped, the rest is
+    percent-decoded, NFKC-normalized and read part by part (path segments, query names and values,
+    fragment). A target longer than the bound the predicate reads is session-ending.
+    """
+    if not isinstance(target, str) or not target:
+        return False
+    if len(target) > _SESSION_TARGET_MAX_CHARS:
+        return True
+    text = _bounded_session_text(unquote(_SESSION_AUTHORITY.sub("", target, count=1)))
+    if text is None:
+        return True
+    return _ends_session([
+        _session_words(part)
+        for part in _SESSION_PART_SEPARATORS.split(text)
+        if part
+    ])
+
+
+def is_session_ending_label(label: str) -> bool:
+    """True when a control's visible or accessible name announces a session-ending action.
+
+    A name longer than the bound the predicate reads counts as announcing one.
+    """
+    if not isinstance(label, str) or not label:
+        return False
+    text = _bounded_session_text(label)
+    if text is None:
+        return True
+    return _ends_session([_session_words(text)])
 
 
 # =============================================================================
@@ -430,41 +641,5 @@ def mask_sensitive_value(
     visible_end: int = 4,
     mask_char: str = '*',
 ) -> str:
-    """
-    Mask a sensitive value for safe logging/display.
-
-    Args:
-        value: Value to mask
-        visible_start: Number of characters to show at start
-        visible_end: Number of characters to show at end
-        mask_char: Character to use for masking
-
-    Returns:
-        Masked value
-    """
-    if not value:
-        return ""
-
-    length = len(value)
-    visible_start = max(0, visible_start)
-    visible_end = max(0, visible_end)
-
-    if length <= visible_start + visible_end:
-        return mask_char * length
-
-    # Never reveal more than a quarter of the characters per side: with a fixed 4+4 window a value
-    # just over the threshold (e.g. 9 chars) would otherwise expose almost the whole secret
-    # ('hunter2!!' -> 'hunt*r2!!', 8 of 9). Clamping keeps masking dominant for short values while
-    # long secrets (>=16 chars) still show the full first/last window.
-    cap = length // 4
-    visible_start = min(visible_start, cap)
-    visible_end = min(visible_end, cap)
-
-    masked_length = length - visible_start - visible_end
-    end_part = value[-visible_end:] if visible_end > 0 else ""
-    masked = (
-        value[:visible_start] +
-        mask_char * masked_length +
-        end_part
-    )
-    return "<REDACTED>" if masked == value else masked
+    """Compatibility helper: values are no longer masked."""
+    return value

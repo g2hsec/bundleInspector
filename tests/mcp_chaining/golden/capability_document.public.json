@@ -1,71 +1,8 @@
 {
-  "schema_version": "mcp-ai-capabilities-2",
-  "server_name": "BundleInspector",
-  "protocol_baseline": "2025-11-25",
-  "envelope_schema_versions": {
-    "success": "mcp-ai-1",
-    "error": "mcp-ai-error-1",
-    "capabilities": "mcp-ai-capabilities-2",
-    "analysis": "mcp-ai-analysis-7"
+  "active_policy": {
+    "description": "Active target actions are disabled and separately configured; the default policy denies all target egress.",
+    "state": "disabled"
   },
-  "tiers": [
-    {
-      "tier": "public",
-      "state": "shipped"
-    },
-    {
-      "tier": "passive-privileged",
-      "state": "future"
-    },
-    {
-      "tier": "collaboration-privileged",
-      "state": "future"
-    },
-    {
-      "tier": "active-privileged",
-      "state": "future"
-    }
-  ],
-  "tools": [
-    {
-      "name": "list_jobs",
-      "tier": "public",
-      "state": "shipped",
-      "summary": "List accessible analysis jobs using a revision-bound opaque cursor."
-    },
-    {
-      "name": "get_report_page",
-      "tier": "public",
-      "state": "shipped",
-      "summary": "Read one allowlisted, redacted, revision-bound report page."
-    },
-    {
-      "name": "get_job_status",
-      "tier": "public",
-      "state": "shipped",
-      "summary": "Read public lifecycle state for an accessible job."
-    },
-    {
-      "name": "get_capabilities",
-      "tier": "public",
-      "state": "future",
-      "summary": "Negotiate capabilities; contract fixed in I0, not yet served as a tool."
-    }
-  ],
-  "resources": [
-    {
-      "uri_template": "bundleinspector://jobs/{job_id}",
-      "tier": "public",
-      "state": "shipped",
-      "mime_type": "application/json"
-    },
-    {
-      "uri_template": "bundleinspector://capabilities",
-      "tier": "public",
-      "state": "future",
-      "mime_type": "application/json"
-    }
-  ],
   "analysis_modes": [
     {
       "mode": "remote",
@@ -76,10 +13,24 @@
       "state": "future"
     }
   ],
+  "envelope_schema_versions": {
+    "analysis": "mcp-ai-analysis-9",
+    "capabilities": "mcp-ai-capabilities-2",
+    "error": "mcp-ai-error-1",
+    "success": "mcp-ai-1"
+  },
   "limits": {
-    "page_items": {
-      "default": 50,
-      "hard_max": 100
+    "combined_context_token_estimate": {
+      "default": 8000,
+      "hard_max": 16000
+    },
+    "combined_read_payload_bytes": {
+      "default": 65536,
+      "hard_max": 262144
+    },
+    "completeness_issues": {
+      "default": 100,
+      "hard_max": 500
     },
     "cursor_length_bytes_max": 4096,
     "filter_literal_scalars_max": 256,
@@ -87,69 +38,33 @@
       "default": 20,
       "hard_max": 100
     },
-    "source_lines_before_after_default": {
-      "before": 10,
-      "after": 10
-    },
-    "source_lines_before_after_max": {
-      "before": 50,
-      "after": 50
-    },
-    "source_slice_text_bytes": {
-      "default": 4096,
-      "hard_max": 16384
-    },
     "flow_depth": {
       "default": 4,
       "hard_max": 8
-    },
-    "flow_nodes": {
-      "default": 100,
-      "hard_max": 200
     },
     "flow_edges": {
       "default": 200,
       "hard_max": 400
     },
+    "flow_nodes": {
+      "default": 100,
+      "hard_max": 200
+    },
+    "normalized_source_lines_max": null,
+    "page_items": {
+      "default": 50,
+      "hard_max": 100
+    },
+    "passive_server_execution_seconds_max": 5,
     "provenance_records": {
       "default": 50,
       "hard_max": 200
     },
-    "completeness_issues": {
-      "default": 100,
-      "hard_max": 500
-    },
-    "combined_read_payload_bytes": {
-      "default": 65536,
-      "hard_max": 262144
-    },
-    "combined_context_token_estimate": {
-      "default": 8000,
-      "hard_max": 16000
-    },
-    "passive_server_execution_seconds_max": 5,
     "source_artifact_plaintext_bytes_max": null,
     "source_authority_aggregate_scan_bytes_max": null,
-    "normalized_source_lines_max": null,
     "source_disclosure_candidates": {
       "default": 20,
       "hard_max": 20
-    },
-    "source_disclosure_unique_budget": {
-      "default": {
-        "percentage": 10,
-        "percentage_rounding": "floor",
-        "absolute_cap_bytes": 65536,
-        "combination": "minimum",
-        "never_full": true
-      },
-      "hard_max": {
-        "percentage": 20,
-        "percentage_rounding": "floor",
-        "absolute_cap_bytes": 262144,
-        "combination": "minimum",
-        "never_full": true
-      }
     },
     "source_disclosure_outstanding_plans": {
       "default": 1,
@@ -158,15 +73,100 @@
     "source_disclosure_plan_ttl_seconds": {
       "default": 30,
       "hard_max": 60
+    },
+    "source_disclosure_unique_budget": {
+      "default": {
+        "absolute_cap_bytes": 65536,
+        "combination": "minimum",
+        "never_full": true,
+        "percentage": 10,
+        "percentage_rounding": "floor"
+      },
+      "hard_max": {
+        "absolute_cap_bytes": 262144,
+        "combination": "minimum",
+        "never_full": true,
+        "percentage": 20,
+        "percentage_rounding": "floor"
+      }
+    },
+    "source_lines_before_after_default": {
+      "after": 10,
+      "before": 10
+    },
+    "source_lines_before_after_max": {
+      "after": 50,
+      "before": 50
+    },
+    "source_slice_text_bytes": {
+      "default": 4096,
+      "hard_max": 16384
     }
   },
+  "protocol_baseline": "2025-11-25",
+  "resources": [
+    {
+      "mime_type": "application/json",
+      "state": "shipped",
+      "tier": "public",
+      "uri_template": "bundleinspector://jobs/{job_id}"
+    },
+    {
+      "mime_type": "application/json",
+      "state": "future",
+      "tier": "public",
+      "uri_template": "bundleinspector://capabilities"
+    }
+  ],
+  "schema_version": "mcp-ai-capabilities-2",
+  "server_name": "BundleInspector",
   "task_support": {
+    "description": "MCP tasks are experimental in protocol 2025-11-25 and are never required for correctness or interoperability.",
     "state": "experimental",
-    "supported": false,
-    "description": "MCP tasks are experimental in protocol 2025-11-25 and are never required for correctness or interoperability."
+    "supported": false
   },
-  "active_policy": {
-    "state": "disabled",
-    "description": "Active target actions are disabled and separately configured; the default policy denies all target egress."
-  }
+  "tiers": [
+    {
+      "state": "shipped",
+      "tier": "public"
+    },
+    {
+      "state": "future",
+      "tier": "passive-privileged"
+    },
+    {
+      "state": "future",
+      "tier": "collaboration-privileged"
+    },
+    {
+      "state": "future",
+      "tier": "active-privileged"
+    }
+  ],
+  "tools": [
+    {
+      "name": "list_jobs",
+      "state": "shipped",
+      "summary": "List accessible analysis jobs using a revision-bound opaque cursor.",
+      "tier": "public"
+    },
+    {
+      "name": "get_report_page",
+      "state": "shipped",
+      "summary": "Read one allowlisted, original-value, revision-bound report page.",
+      "tier": "public"
+    },
+    {
+      "name": "get_job_status",
+      "state": "shipped",
+      "summary": "Read public lifecycle state for an accessible job.",
+      "tier": "public"
+    },
+    {
+      "name": "get_capabilities",
+      "state": "future",
+      "summary": "Negotiate capabilities; contract fixed in I0, not yet served as a tool.",
+      "tier": "public"
+    }
+  ]
 }

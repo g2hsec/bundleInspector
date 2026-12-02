@@ -283,7 +283,7 @@ def test_http_endpoints_still_form_config_and_api_clusters() -> None:
     second = _finding(
         "second-http",
         "https://api.example/api/users",
-        "full_url",
+        "api_endpoint",
     )
 
     graph = Correlator().correlate([first, second])
@@ -332,7 +332,7 @@ def test_route_inventory_is_not_listed_as_confirmed_chain_replay_endpoint() -> N
 
 
 def test_http_endpoint_remains_confirmed_chain_replay_context() -> None:
-    endpoint = _finding("chain-http", "/api/orders", "api_path", line=4)
+    endpoint = _finding("chain-http", "/api/orders", "api_endpoint", line=4)
 
     chain = _confirmed_chain_with(endpoint)
 

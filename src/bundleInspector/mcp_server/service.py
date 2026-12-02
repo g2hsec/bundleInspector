@@ -713,12 +713,12 @@ class MCPService:
         rows = tuple(encoded_rows)
         revision_key = hmac.new(
             self._key,
-            b"bundle-inspector-public-jobs-revision-key-v4\0",
+            b"bundle-inspector-public-jobs-revision-key-v5\0",
             hashlib.sha256,
         ).digest()
         digest = hmac.new(
             revision_key,
-            b"bundle-inspector-public-jobs-snapshot-v4\0",
+            b"bundle-inspector-public-jobs-snapshot-v5\0",
             hashlib.sha256,
         )
         self._update_digest_record(digest, principal_binding.encode("utf-8"))
@@ -856,12 +856,12 @@ class MCPService:
             raise PublicResourceUnavailable()
         revision_key = hmac.new(
             self._key,
-            b"bundle-inspector-public-jobs-revision-key-v4\0",
+            b"bundle-inspector-public-jobs-revision-key-v5\0",
             hashlib.sha256,
         ).digest()
         digest = hmac.new(
             revision_key,
-            b"bundle-inspector-public-jobs-snapshot-v4\0",
+            b"bundle-inspector-public-jobs-snapshot-v5\0",
             hashlib.sha256,
         )
         principal_binding = self._public_id("principal", self.principal_id)

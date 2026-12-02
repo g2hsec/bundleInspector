@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 
 from bundleInspector.parser.ir_builder import build_ir
@@ -29,14 +31,14 @@ def _analyze(source: str) -> dict[str, RuleResult]:
     }
 
 
-def _use(native: str, target: str, url: str, suffix: str) -> tuple[str, str]:
+def _use(native: str, target: str, url: str, suffix: str, *, transport: str = "fetch") -> tuple[str, str]:
     if native == "fetch":
         return f'({target})("{url}");', url
     if native == "Request":
-        return f'fetch(new ({target})("{url}"));', url
+        return f'{transport}(new ({target})("{url}"));', url
     if native == "URL":
         return (
-            f'fetch(new ({target})("{url}", "https://api.example"));',
+            f'{transport}(new ({target})("{url}", "https://api.example"));',
             f"https://api.example{url}",
         )
     return (
@@ -55,15 +57,18 @@ def test_computed_global_native_keys_follow_current_lexical_value(
     host: str,
     native: str,
 ) -> None:
-    killed, killed_url = _use(native, native, "/api/computed-killed", "Killed")
-    stale, stale_url = _use(native, native, "/api/computed-stale", "Stale")
-    restored, restored_url = _use(
+    # Constructor calls and the unknown global setter may replace fetch. Only
+    # the saved transport is stable while this test changes constructor slots.
+    use = partial(_use, transport="SavedFetch")
+    killed, killed_url = use(native, native, "/api/computed-killed", "Killed")
+    stale, stale_url = use(native, native, "/api/computed-stale", "Stale")
+    restored, restored_url = use(
         native,
         f"{host}[key]",
         "/api/computed-restored",
         "Restored",
     )
-    later, later_url = _use(
+    later, later_url = use(
         native,
         f"{host}[laterKey]",
         "/api/computed-later-native",
@@ -71,6 +76,7 @@ def test_computed_global_native_keys_follow_current_lexical_value(
     )
     findings = _analyze(
         f"""
+        const SavedFetch = fetch;
         const SavedNative = {host}.{native};
         let key = "{native}";
         {host}[key] = customNative;
@@ -134,26 +140,28 @@ def test_computed_global_native_keys_do_not_bypass_tdz_or_unknown_join(
 def test_qualified_and_unqualified_global_native_names_share_one_slot(
     native: str,
 ) -> None:
-    first_killed, first_killed_url = _use(
+    use = partial(_use, transport="SavedFetch")
+    first_killed, first_killed_url = use(
         native, native, "/api/cross-slot-killed-qualified", "KilledQualified"
     )
-    first_restored, first_restored_url = _use(
+    first_restored, first_restored_url = use(
         native,
         f"globalThis.{native}",
         "/api/cross-slot-restored-unqualified",
         "RestoredUnqualified",
     )
-    second_killed, second_killed_url = _use(
+    second_killed, second_killed_url = use(
         native,
         f"self.{native}",
         "/api/cross-slot-killed-unqualified",
         "KilledUnqualified",
     )
-    second_restored, second_restored_url = _use(
+    second_restored, second_restored_url = use(
         native, native, "/api/cross-slot-restored-qualified", "RestoredQualified"
     )
     findings = _analyze(
         f"""
+        const SavedFetch = fetch;
         const SavedNative = {native};
         window.{native} = customNative;
         {first_killed}
@@ -184,13 +192,16 @@ def test_lexical_native_shadows_remain_independent_from_browser_global_slots() -
             window.fetch("/api/global-fetch");
         }
         function localRequest(Request) {
+            const SavedFetch = fetch;
+            const SavedRequest = globalThis.Request;
             fetch(new Request("/api/lexical-request"));
-            fetch(new globalThis.Request("/api/global-request"));
+            SavedFetch(new SavedRequest("/api/global-request"));
         }
         """
     )
 
-    assert set(findings) == {"/api/global-fetch", "/api/global-request"}
+    assert set(findings) == {"/api/global-fetch", "/api/global-request", "${dynamic}"}
+    assert findings["${dynamic}"].confidence.value == "low"
 
 
 @pytest.mark.parametrize("native", _NATIVES)
@@ -341,11 +352,12 @@ def test_delete_global_native_members_kills_shared_provenance(
     host: str,
     native: str,
 ) -> None:
-    direct_use, direct_url = _use(native, native, "/api/delete-direct", "DeleteDirect")
-    computed_use, computed_url = _use(
+    use = partial(_use, transport="SavedFetch")
+    direct_use, direct_url = use(native, native, "/api/delete-direct", "DeleteDirect")
+    computed_use, computed_url = use(
         native, native, "/api/delete-computed", "DeleteComputed"
     )
-    restored_use, restored_url = _use(
+    restored_use, restored_url = use(
         native,
         f"globalThis.{native}",
         "/api/delete-restored",
@@ -353,14 +365,15 @@ def test_delete_global_native_members_kills_shared_provenance(
     )
     findings = _analyze(
         f"""
+        const SavedFetch = fetch;
         const SavedNative = {native};
         delete {host}.{native};
-        {direct_use}
+        try {{ {direct_use} }} catch {{}}
         {host}.{native} = SavedNative;
 
         const key = "{native}";
         delete {host}[key];
-        {computed_use}
+        try {{ {computed_use} }} catch {{}}
         self.{native} = SavedNative;
         {restored_use}
         """
@@ -430,14 +443,15 @@ def test_unshadowed_object_and_reflect_mutations_share_global_native_state() -> 
             Request: {value: CustomRequest},
             URL: {get() { return SavedURL; }}
         });
-        fetch(new Request("/api/define-properties-killed-request"));
-        fetch(new URL("/api/define-properties-killed-url", "https://api.example"));
+        const GetterURL = URL;
+        SavedFetch(new Request("/api/define-properties-killed-request"));
+        SavedFetch(new GetterURL("/api/define-properties-killed-url", "https://api.example"));
         Object.defineProperties(self, {
             Request: {value: SavedRequest},
             URL: {value: SavedURL}
         });
-        fetch(new Request("/api/define-properties-restored-request"));
-        fetch(new URL("/api/define-properties-restored-url", "https://api.example"));
+        SavedFetch(new Request("/api/define-properties-restored-request"));
+        SavedFetch(new URL("/api/define-properties-restored-url", "https://api.example"));
 
         Reflect.set(window, "XMLHttpRequest", CustomXHR);
         const reflectedKilled = new XMLHttpRequest();
@@ -456,13 +470,17 @@ def test_unshadowed_object_and_reflect_mutations_share_global_native_state() -> 
         "https://api.example/api/assign-restored-url",
         "/api/assign-restored-xhr",
         "/api/define-property-restored",
+        # The getter returns SavedURL, so this formerly named "killed" call is native.
+        "https://api.example/api/define-properties-killed-url",
         "/api/define-properties-restored-request",
         "https://api.example/api/define-properties-restored-url",
         "/api/reflect-restored",
+        "${dynamic}",
     }
+    assert findings["${dynamic}"].confidence.value == "low"
 
 
-def test_unknown_or_shadowed_global_mutation_intrinsics_cannot_restore_or_kill() -> None:
+def test_unknown_or_shadowed_global_mutation_intrinsics_revoke_exposed_native_state() -> None:
     findings = _analyze(
         """
         const SavedFetch = fetch;
@@ -479,8 +497,16 @@ def test_unknown_or_shadowed_global_mutation_intrinsics_cannot_restore_or_kill()
             Object.assign(window, {fetch: customFetch});
             Reflect.set(window, "fetch", customFetch);
         }
-        fetch("/api/shadowed-intrinsics-preserve-global");
+        fetch("/api/shadowed-intrinsics-unknown-global");
+        SavedFetch("/api/shadowed-intrinsics-saved-native");
+        window.fetch = SavedFetch;
+        fetch("/api/shadowed-intrinsics-restored-global");
         """
     )
 
-    assert set(findings) == {"/api/shadowed-intrinsics-preserve-global"}
+    # Shadowed mutation helpers are opaque and receive the real global object.
+    # Saved function values survive slot replacement and can explicitly restore it.
+    assert set(findings) == {
+        "/api/shadowed-intrinsics-saved-native",
+        "/api/shadowed-intrinsics-restored-global",
+    }

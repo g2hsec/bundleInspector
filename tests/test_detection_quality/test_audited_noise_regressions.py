@@ -136,10 +136,27 @@ def test_public_corpus_baseline_matches_session_zero_snapshot() -> None:
         "schema_version",
         "profile",
         "case_count",
-        "label_count",
-        "prediction_count",
     ):
         assert baseline[field] == expected[field]
+
+    # Retain the historical session-zero snapshot. Only the separately reviewed
+    # endpoint labels extend its denominator; its secret metrics remain exact.
+    extensions = manifest["public_corpus_reviewed_extensions"]
+    assert isinstance(extensions, list)
+    cases = {
+        case["case_id"]: case
+        for line in (_PUBLIC_CORPUS_BASELINE.parent / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip() for case in [json.loads(line)]
+    }
+    additional_labels = 0
+    for extension in extensions:
+        assert extension["reason"]
+        assert all(label["category"] == "endpoint" for label in extension["labels"])
+        assert cases[extension["case_id"]]["labels"] == extension["labels"]
+        additional_labels += len(extension["labels"])
+    assert additional_labels == 22
+    for field in ("label_count", "prediction_count"):
+        assert baseline[field] == expected[field] + additional_labels
 
     metrics = baseline["metrics"]
     expected_metrics = expected["metrics"]

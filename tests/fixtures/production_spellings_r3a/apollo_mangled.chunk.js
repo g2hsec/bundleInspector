@@ -1,0 +1,3 @@
+"use strict";(self.webpackChunkstorefront=self.webpackChunkstorefront||[]).push([[412],{3301:(e,t,n)=>{var r=n(8822),o=n(4087);let i,l;const s=(0,r.Ps)(i||(i=(0,o.Z)(["\n  mutation DeleteUser($id: ID!) {\n    deleteUser(id: $id) { ok }\n  }\n"]))),c=(0,r.Ps)(l||(l=(0,o.Z)(["\n  query AdminUsers($first: Int) {\n    adminUsers(first: $first) { id email role }\n  }\n"]))),d=r.ZP`query Me { me { id email } }`,f=(0,r.Ps)`mutation ArchiveOrder($id: ID!) { archiveOrder(id: $id) { ok } }`,u=new r.fe({uri:"https://graph.storefront.example.test/graphql",cache:new r.h4}),p=r.ZP.div`
+  color: red;
+`;t.default={client:u,del:s,list:c,me:d,archive:f,Box:p}}}]);

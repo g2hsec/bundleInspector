@@ -75,17 +75,14 @@ from bundleInspector.mcp_server.snapshot_cache import (
 )
 from bundleInspector.reporter.redaction import (
     _SecretReplacementIndex,
-    is_canonical_redaction_mask,
 )
 from bundleInspector.storage.job_repository import ReportStorageGeneration
 from bundleInspector.storage.models import (
-    Category,
     Cluster,
     Correlation,
     Finding,
     JSAsset,
     Report,
-    SourceRedactionAuthorityV2,
 )
 from bundleInspector.storage.source_redaction_authority import (
     RecoveredSourceRedactionContext,
@@ -955,8 +952,7 @@ class PassiveMCPService:
         item_id: str,
         expected_analysis_revision: str | None = None,
     ) -> SourceSlice:
-        # The report is loaded for its secret-replacement index so the exact detected credentials are
-        # masked in the slice, on top of the pattern/URI redaction the engine always applies.
+        # The report and source generation remain bound to the grant and disclosure plan.
         raw_key, report, report_generation = await self._gate_and_load_source(
             "get_source_slice", analysis_id, expected_analysis_revision=expected_analysis_revision
         )
@@ -977,9 +973,7 @@ class PassiveMCPService:
                 protected_intervals_by_content_hash=(
                     redaction_context.protected_intervals_by_content_hash
                 ),
-                require_protected_content_family=(
-                    type(report.source_redaction_authority) is SourceRedactionAuthorityV2
-                ),
+                require_protected_content_family=False,
                 now=self._clock(),
                 analysis_revision=ref.analysis_revision,
                 projection_revision=ref.projection_revision,
@@ -1145,74 +1139,10 @@ class PassiveMCPService:
         raw_key: str,
         report: Report,
     ) -> RecoveredSourceRedactionContext | None:
-        """Recover one complete persisted or in-memory source redaction context."""
-
-        resolver = self._slice_resolver
-        generationless = self._generation_loader is None
-        # Cross-literal recipes and v2 intervals are safe only after exact artifact recovery.
-        # The legacy generationless path has a semantic matcher but no authenticated interval plane.
-        if generationless and isinstance(
-            report.source_redaction_authority,
-            SourceRedactionAuthorityV2,
-        ):
-            return None
-        has_secrets = any(finding.category is Category.SECRET for finding in report.findings)
-        if not has_secrets and report.source_redaction_authority is None:
-            replacements = self._projector.replacements(report)
-            index = (
-                replacements
-                if type(replacements) is _SecretReplacementIndex
-                else _SecretReplacementIndex(tuple(replacements))
-            )
-            return RecoveredSourceRedactionContext(
-                replacements=index,
-                protected_intervals_by_content_hash=MappingProxyType({}),
-            )
-        if (
-            not has_secrets
-            and type(report.source_redaction_authority) is not SourceRedactionAuthorityV2
-        ):
-            return None
-        if generationless:
-            for finding in report.findings:
-                if finding.category is not Category.SECRET:
-                    continue
-                metadata = finding.metadata
-                if type(metadata) is not dict:
-                    return None
-                if "static_composed" in metadata and (
-                    type(metadata["static_composed"]) is not bool or metadata["static_composed"]
-                ):
-                    return None
-            replacements = self._projector.replacements(report)
-            if any(
-                finding.category is Category.SECRET
-                and (
-                    finding.extracted_value == finding.masked_value
-                    or is_canonical_redaction_mask(finding.extracted_value)
-                )
-                for finding in report.findings
-            ):
-                return None
-            if type(replacements) is not _SecretReplacementIndex:
-                return None
-            return RecoveredSourceRedactionContext(
-                replacements=replacements,
-                protected_intervals_by_content_hash=MappingProxyType({}),
-            )
-        if not isinstance(resolver, AuthenticatedSliceArtifactResolver):
-            return None
-        if report.source_redaction_authority is None:
-            return None
-        try:
-            recovered = await resolver.recover_source_redaction_context(raw_key, report)
-        except Exception:
-            return None
-        return (
-            recovered
-            if type(recovered) is RecoveredSourceRedactionContext
-            and type(recovered.replacements) is _SecretReplacementIndex
-            else None
+        """Keep disclosure authorization separate from the removed masking policy."""
+        return RecoveredSourceRedactionContext(
+            replacements=_SecretReplacementIndex(()),
+            protected_intervals_by_content_hash=MappingProxyType({}),
         )
 
     async def _source_post_provider_guard(

@@ -34,6 +34,7 @@ from bundleInspector.storage.models import (
     Report,
     Severity,
 )
+from tests.fixtures.wpa_lane_support import authenticated
 
 
 def _static_scope() -> ScopePolicy:
@@ -302,31 +303,76 @@ def test_no_secret_pattern_is_super_linear():
             )
 
 
+# Linear-scan contract of the detector regexes (D6: measured growth, not a wall-clock budget).
+_REDOS_POISON_SIZES = (12_500, 50_000, 200_000)   # each step grows the poison 4x
+_REDOS_MAX_CPU_GROWTH = 8.0                       # linear ~4x, quadratic ~16x
+_REDOS_MIN_SAMPLE_CPU_SECONDS = 0.12              # far above the 15.6 ms Windows accounting tick
+_REDOS_SAMPLES = 3
+
+
+def _assert_regex_scan_grows_linearly(pattern, poison):
+    """Assert that ``finditer`` over a growing poison costs at most 8x CPU per 4x input.
+
+    The cost is the scanning thread's CPU time, which does not count time spent waiting for a core,
+    and the fastest of up to three interleaved samples is used, so other processes cannot fail the
+    check while a quadratic or catastrophic pattern still does. Every sample repeats the scan until
+    it is far above the CPU accounting tick.
+    """
+    import re
+    import time
+    from itertools import pairwise
+
+    compiled = re.compile(pattern)
+
+    def cpu_seconds(text, repeats):
+        started = time.thread_time()
+        for _ in range(repeats):
+            for _match in compiled.finditer(text):
+                pass
+        return time.thread_time() - started
+
+    for small_size, large_size in pairwise(_REDOS_POISON_SIZES):
+        small, large = poison(small_size), poison(large_size)
+        assert (len(small), len(large)) == (small_size, large_size)
+        repeats = 1
+        while cpu_seconds(small, repeats) < _REDOS_MIN_SAMPLE_CPU_SECONDS:
+            repeats *= 2
+        small_cpu, large_cpu = [], []
+        for _ in range(_REDOS_SAMPLES):
+            small_cpu.append(cpu_seconds(small, repeats))
+            large_cpu.append(cpu_seconds(large, repeats))
+            growth = min(large_cpu) / max(min(small_cpu), 1e-9)
+            if growth <= _REDOS_MAX_CPU_GROWTH:
+                break
+        assert growth <= _REDOS_MAX_CPU_GROWTH, (
+            f"detector regex super-linear (ReDoS?): {pattern[:50]} "
+            f"({small_size}->{large_size} chars: CPU x{growth:.1f}, "
+            f"{min(small_cpu) * 1000:.0f}->{min(large_cpu) * 1000:.0f} ms over {repeats} scans)"
+        )
+
+
 def test_detector_regexes_bounded_not_redos():
     # lock the round-8 detector ReDoS bounds (domains/routes/endpoints): each regex, applied via
-    # re.search/finditer/re.sub to attacker-controlled string literals, must be linear on a 200KB
-    # adversarial poison. (secrets EXCLUDE_PATTERNS are re.match-anchored on bounded candidates and
-    # intentionally excluded here.)
+    # re.search/finditer/re.sub to attacker-controlled string literals, must be linear on an
+    # adversarial poison up to 200KB. (secrets EXCLUDE_PATTERNS are re.match-anchored on bounded
+    # candidates and intentionally excluded here.) Linearity is the measured CPU growth over the
+    # poison sizes (see _assert_regex_scan_grows_linearly), so machine load cannot decide it.
     import re as _re
-    import time
 
     from bundleInspector.rules.detectors.domains import DomainDetector
     from bundleInspector.rules.detectors.endpoints import EndpointDetector
 
-    # the bounded live patterns
+    # the bounded live patterns, each with its adversarial poison of a given length
     azure = next(p for p, t in DomainDetector.CLOUD_STORAGE_PATTERNS if "blob" in p)
     checks = [
-        (azure, "1" * 200000),
-        (r"(?:https?://)?([a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,63})", "dev-a." + "1" * 200000),
-        (r"\[([^\]]{1,256})\]", "[" * 200000),
-        (EndpointDetector._RE_TEMPLATE.pattern, "${" * 100000),
-        (EndpointDetector._SECRET_LIKE.pattern, ("eyJ" * 66667)[:200000]),
+        (azure, lambda n: "1" * n),
+        (r"(?:https?://)?([a-zA-Z0-9.-]{1,253}\.[a-zA-Z]{2,63})", lambda n: "dev-a." + "1" * (n - 6)),
+        (r"\[([^\]]{1,256})\]", lambda n: "[" * n),
+        (EndpointDetector._RE_TEMPLATE.pattern, lambda n: "${" * (n // 2)),
+        (EndpointDetector._SECRET_LIKE.pattern, lambda n: ("eyJ" * (n // 3 + 1))[:n]),
     ]
-    for pat, poison in checks:
-        cp = _re.compile(pat)
-        t = time.perf_counter()
-        list(cp.finditer(poison))
-        assert time.perf_counter() - t < 1.0, f"detector regex ReDoS: {pat[:50]}"
+    for pattern, poison in checks:
+        _assert_regex_scan_grows_linearly(pattern, poison)
     # parity spot-checks: real values still extract/match
     assert _re.search(azure, "https://myacct.blob.core.windows.net")
     assert EndpointDetector._RE_TEMPLATE.search("/api/${userId}/x")
@@ -379,7 +425,7 @@ def test_analysis_is_linear_on_single_line_bundle():
         eng = RuleEngine(Config().rules)
         eng.register_defaults()
         t = time.perf_counter()
-        eng.analyze(ir, ctx)
+        authenticated(eng.analyze(ir, ctx), ctx.source_content)
         return time.perf_counter() - t
 
     t2 = analyze_time(bundle(2000))
@@ -410,7 +456,7 @@ def test_secret_context_filter_is_linear_on_single_line_bundle():
         eng.register_defaults()
         ctx = AnalysisContext(file_url="u", file_hash="h", source_content=src)
         t = time.perf_counter()
-        eng.analyze(ir, ctx)
+        authenticated(eng.analyze(ir, ctx), ctx.source_content)
         return time.perf_counter() - t
 
     t2 = analyze_time(secbundle(2000))
@@ -521,14 +567,13 @@ def test_string_literal_masks_not_exponential():
     import re as _re
     import time
 
-    from bundleInspector.rules import context_filter as _cf
     from bundleInspector.rules.detectors import endpoints as _ep
-    # the live compiled masks must use the disjoint form (no bare `.` overlapping `\\.`)
-    for compiled in (_cf._DOC_MASK_RE, _ep._DOC_MASK_RE):
-        assert r"(?!\1)[^\\]" in compiled.pattern
-        assert r"(?!\1)." not in compiled.pattern.replace(r"(?!\1)[^\\]", "")
+    # Context filtering now uses source-bound AST context. The remaining live
+    # endpoint mask must retain disjoint branches (no overlapping bare dot).
+    assert r"(?!\1)[^\\]" in _ep._DOC_MASK_RE.pattern
+    assert r"(?!\1)." not in _ep._DOC_MASK_RE.pattern.replace(r"(?!\1)[^\\]", "")
     # behavior: exponential poison (unterminated quote + backslash run) stays fast
-    mask = _re.compile(r'''(["\'`])(?:\\.|(?!\1)[^\\])*\1''')
+    mask = _ep._DOC_MASK_RE
     gql = _re.compile(r'"(?:\\.|[^"\\])*"')
     for cp in (mask, gql):
         t = time.perf_counter()
@@ -808,13 +853,13 @@ def test_dqp08_no_sourcemap_or_empty_is_noop():
 
 # ------------------------------------------------------------ FU-JSON non-UTF8 raw serialization
 
-def test_fujson_include_raw_non_utf8_content_respects_masking_boundary():
+def test_fujson_include_raw_non_utf8_content_preserves_original_bytes():
     raw = bytes([0xff, 0xfe, 0x00, 0x80, 0x81])
     report = Report(assets=[JSAsset(url="u", content=raw)])
     masked = JSONReporter(include_raw=True).generate(report)
     masked_data = json.loads(masked)
-    assert base64.b64decode(masked_data["assets"][0]["content"]) == b"***redacted***"
-    assert base64.b64encode(raw).decode("ascii") not in masked
+    assert base64.b64decode(masked_data["assets"][0]["content"]) == raw
+    assert base64.b64encode(raw).decode("ascii") in masked
 
     trusted_local = JSONReporter(include_raw=True, mask_secrets=False).generate(report)
     trusted_local_data = json.loads(trusted_local)

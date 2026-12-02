@@ -5,11 +5,8 @@ finding context / completeness DTOs (doc 09 sec. 7.2, MCP-AI-010/011/012/017). O
 both remote and local reports; mode differences are explicit availability states, never omitted fields
 (MCP-AI-003). Security invariants:
 
-* Raw ``Finding.extracted_value`` is never emitted verbatim. Route inventory is the sole structured
-  exception and passes through credential-safe scalar and query-field redaction first.
-* Every free-text scalar (title, value_type, tags, completeness code/stage) is routed through the
-  exact fail-closed public redaction — the report's secret-replacement index then ``redact_text`` — so
-  a credential can never cross the boundary (MCP-AI-040/042).
+* Available original values, including credentials and local paths, are preserved within the
+  existing field, page, and disclosure limits. Legacy redaction helpers no longer mask values.
 * Privileged opaque IDs are HMAC-derived with a ``priv-`` kind and a ``passive-privileged`` namespace,
   so a public ID and a privileged ID for the same object never collide (MCP-AI-004/030, VAL-026).
 * Every fact is bound to ``analysis_revision`` + ``projection_revision``; cursors bind principal, tier,
@@ -23,7 +20,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -44,6 +41,7 @@ from bundleInspector.core.finding_semantics import (
     project_semantic_occurrence_incomplete_details,
     replayable_http_request_contract,
 )
+from bundleInspector.core.informational_events import status_issues
 from bundleInspector.core.report_context import (
     dashboard_join_references,
 )
@@ -289,10 +287,10 @@ class _RequestFieldSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class PreparedFindingQuerySnapshot:
-    """Immutable redacted result suitable for a generation-bound caller cache.
+    """Immutable projected result suitable for a generation-bound caller cache.
 
     ``estimated_items`` counts retained finding rows. ``estimated_bytes`` is the exact
-    deterministic canonical weight of the opaque cursor context and redacted item payloads;
+    deterministic canonical weight of the opaque cursor context and projected item payloads;
     it intentionally does not claim to be interpreter-specific heap usage.
     """
 
@@ -690,7 +688,7 @@ class PrivilegedAnalysisProjector:
             {
                 "analysis_revision": analysis_revision,
                 "analysis_kind": analysis_kind.value,
-                "projection": "passive-privileged.v7",
+                "projection": "passive-privileged.v9",
                 "schema_version": ANALYSIS_SCHEMA_VERSION,
                 "redaction": "credential-safe.v1",
                 "pagination": "canonical-page-prefix-96k.v1",
@@ -792,11 +790,7 @@ class PrivilegedAnalysisProjector:
 
     @staticmethod
     def _redact(value: str, replacements: _SecretReplacements, *, max_length: int) -> str:
-        # Strip absolute paths / local-resource refs BEFORE scalar redaction: `redact_text` leaves
-        # `file://` / `webpack://` / `C:\...` untouched, and projected free text (correlation reasoning,
-        # request URLs, flow steps, titles) must never disclose a filesystem path (VAL-039/provenance
-        # no-absolute-path rule). Source slices do NOT use this path — they redact verbatim bytes via
-        # redact_source_slice_bytes — so real source is unaffected.
+        # Legacy helper name: retain the original text within the DTO's field bound.
         return redact_scalar(strip_local_paths(value), replacements, max_length=max_length)
 
     # -- finding projection --------------------------------------------------------------------
@@ -839,13 +833,7 @@ class PrivilegedAnalysisProjector:
             return None
 
         metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
-        if finding.value_type == "route_path":
-            kind = RouteInventoryKind.ROUTE_PATTERN
-        elif finding.value_type == "nextjs_page":
-            kind = RouteInventoryKind.NEXT_FILE
-        elif finding.value_type == "chunk_route":
-            kind = RouteInventoryKind.CHUNK_INFERENCE
-        elif metadata.get("kind") == "route_enum":
+        if metadata.get("kind") == "route_enum":
             kind = RouteInventoryKind.STATIC_ENUM
         elif metadata.get("kind") == "route_catalog":
             kind = RouteInventoryKind.STATIC_CATALOG
@@ -940,6 +928,9 @@ class PrivilegedAnalysisProjector:
             "value_type": (
                 self._redact(finding.value_type, replacements, max_length=_MAX_VALUE_TYPE) or None
             ),
+            "extracted_value": finding.extracted_value[:2048],
+            "value_truncated": len(finding.extracted_value) > 2048,
+            "meaning": finding.meaning.model_dump(mode="json"),
             "route_inventory": self._route_inventory_summary(
                 finding,
                 replacements,
@@ -1015,7 +1006,8 @@ class PrivilegedAnalysisProjector:
         has_request = any(
             replayable_http_request_contract(finding) is not None for finding in report.findings
         )
-        has_flow = any(self._flow_path_steps(f) for f in report.findings)
+        steps_for = self._stored_flow_steps(report)
+        has_flow = any(steps_for(f) for f in report.findings)
         has_source = any(f.evidence.file_url for f in report.findings)
 
         def feature(
@@ -1095,11 +1087,48 @@ class PrivilegedAnalysisProjector:
         return {key: value for key, value in marker.items() if key != "revision"}
 
     @staticmethod
-    def _flow_path_steps(finding: Finding) -> tuple[str, ...]:
-        raw_steps = finding.metadata.get("flow_path")
-        if not isinstance(raw_steps, list):
-            return ()
-        return tuple(step for step in raw_steps if isinstance(step, str) and bool(step.strip()))
+    def _stored_flow_steps(report: Report) -> Callable[[Finding], tuple[str, ...]]:
+        # The v9 view binds both endpoints and every step to the finding's one asset.
+        # Explicit locations must fit that contract before a line can inherit its subject.
+        versions: Counter[tuple[str, str]] | None = None
+
+        def steps(finding: Finding) -> tuple[str, ...]:
+            nonlocal versions
+            metadata = finding.metadata
+            raw = metadata.get("flow_path")
+            if not isinstance(raw, list):
+                return ()
+            if "flow_locations" in metadata:
+                anchors = metadata["flow_locations"]
+                evidence = finding.evidence
+                if (
+                    finding.value_type != "taint_flow" or metadata.get("proof_scope") != "static_dataflow"
+                    or not isinstance(anchors, dict) or metadata.get("sink_line") != evidence.line
+                    or not evidence.file_url or not evidence.file_hash
+                ):
+                    return ()
+                key = evidence.file_url, evidence.file_hash
+                for role in ("source", "sink"):
+                    anchor = anchors.get(role)
+                    if not isinstance(anchor, dict) or anchor.get("coordinate_space") != "analyzed":
+                        return ()
+                    line, column = anchor.get("line"), anchor.get("column")
+                    recorded_line = metadata.get(role + "_line")
+                    if (
+                        (anchor.get("file_url"), anchor.get("file_hash")) != key
+                        or type(line) is not int or not 1 <= line < _MAX_SAFE_INTEGER
+                        or type(recorded_line) is not int or line != recorded_line
+                        or type(column) is not int or not 0 <= column < _MAX_SAFE_INTEGER
+                        or (role == "sink" and column != evidence.column)
+                    ):
+                        return ()
+                if versions is None:
+                    versions = Counter((asset.url, asset.content_hash) for asset in report.assets)
+                if versions[key] != 1:
+                    return ()
+            return tuple(step for step in raw if isinstance(step, str) and step.strip())
+
+        return steps
 
     @staticmethod
     def _analysis_stage(stage: object) -> AnalysisStage:
@@ -1110,7 +1139,7 @@ class PrivilegedAnalysisProjector:
 
     def _stage_completeness(self, report: Report) -> tuple[StageCompleteness, ...]:
         grouped: dict[AnalysisStage, tuple[bool, int]] = {}
-        for issue in report.completeness.issues:
+        for issue in status_issues(report.completeness.issues):
             stage = self._analysis_stage(issue.stage)
             has_failure, affected = grouped.get(stage, (False, 0))
             grouped[stage] = (
@@ -1372,8 +1401,9 @@ class PrivilegedAnalysisProjector:
         matched.sort(key=lambda finding: self._sort_key(finding, query, scope))
         projected = tuple(
             canonical_json_bytes(
-                self._evidence_claim_value(
-                    self._finding_summary_payload(
+                self._evidence_claim_value({
+                    "schema_version": ANALYSIS_SCHEMA_VERSION,
+                    **self._finding_summary_payload(
                         report,
                         finding,
                         replacements,
@@ -1381,7 +1411,7 @@ class PrivilegedAnalysisProjector:
                         dashboard_ref=dashboard_refs.get(id(finding)),
                         analysis_ref=ref,
                     )
-                )
+                })
             )
             for finding in matched
         )
@@ -1443,30 +1473,58 @@ class PrivilegedAnalysisProjector:
         if offset > total:
             raise PrivilegedCursorError("cursor offset is out of range")
         candidate_count = min(limit, total - offset)
-        summaries = tuple(
-            self._finding_summary_from_prepared(encoded)
-            for encoded in prepared._findings[offset : offset + candidate_count]
-        )
+        encoded_candidates = prepared._findings[offset : offset + candidate_count]
+        prefix_bytes = [0]
+        for encoded in encoded_candidates:
+            prefix_bytes.append(prefix_bytes[-1] + len(encoded))
 
-        def build(prefix_count: int) -> FindingQueryPage:
-            page_findings = summaries[:prefix_count]
+        def page_context(prefix_count: int) -> dict[str, object]:
             next_offset = offset + prefix_count
             truncated = next_offset < total
-            return FindingQueryPage(
-                analysis_ref=ref,
-                findings=page_findings,
-                total=total,
-                returned=prefix_count,
-                truncated=truncated,
-                next_cursor=(
+            return {
+                "schema_version": ANALYSIS_SCHEMA_VERSION,
+                "analysis_ref": ref.model_dump(mode="json"),
+                "findings": [],
+                "total": total,
+                "returned": prefix_count,
+                "truncated": truncated,
+                "next_cursor": (
                     self._encode_cursor({**expected, "offset": next_offset}) if truncated else None
                 ),
+            }
+
+        def page_bytes(prefix_count: int) -> int:
+            # Prepared rows already contain the complete canonical DTO payload.
+            # Size the array from those bytes before decoding any of its rows.
+            return (
+                len(canonical_json_bytes(page_context(prefix_count)))
+                + prefix_bytes[prefix_count] + max(0, prefix_count - 1)
             )
 
-        return self._largest_final_dto_prefix(
-            candidate_count,
-            build,
+        returned = candidate_count
+        if page_bytes(returned) > PRIVILEGED_CANONICAL_DATA_TARGET_BYTES:
+            if not candidate_count:
+                raise PrivilegedProjectionError("projected page base exceeds the canonical byte budget")
+            if page_bytes(1) > PRIVILEGED_CANONICAL_DATA_TARGET_BYTES:
+                raise PrivilegedProjectionError("projected page item exceeds the canonical byte budget")
+            returned = 1
+            low, high = 2, candidate_count - 1
+            while low <= high:
+                middle = (low + high) // 2
+                if page_bytes(middle) <= PRIVILEGED_CANONICAL_DATA_TARGET_BYTES:
+                    returned, low = middle, middle + 1
+                else:
+                    high = middle - 1
+
+        payload = page_context(returned)
+        payload["findings"] = tuple(
+            self._finding_summary_from_prepared(encoded)
+            for encoded in encoded_candidates[:returned]
         )
+        page = FindingQueryPage.model_validate(payload)
+        if len(canonical_json_bytes(page.model_dump(mode="json"))) != page_bytes(returned):
+            raise PrivilegedProjectionError("prepared finding snapshot is not canonical")
+        return page
 
     @staticmethod
     def _validate_finding_query_limit(limit: object) -> None:
@@ -1547,7 +1605,7 @@ class PrivilegedAnalysisProjector:
             ),
             link(
                 FindingComponent.FLOW_PATH,
-                bool(self._flow_path_steps(finding)),
+                bool(self._stored_flow_steps(report)(finding)),
                 ReasonCode.FLOW_PATH_NOT_DETECTED,
             ),
             link(
@@ -1756,7 +1814,9 @@ class PrivilegedAnalysisProjector:
             analysis_kind=analysis_kind,
             raw_analysis_key=raw_key,
         )
-        total = len(report.completeness.issues)
+        # The confidence-threshold note informs; it is no reduced-coverage evidence (R3-06).
+        coverage_issues = status_issues(report.completeness.issues)
+        total = len(coverage_issues)
         expected = self._passive_cursor_context(
             kind="completeness",
             analysis_ref=ref,
@@ -1767,7 +1827,7 @@ class PrivilegedAnalysisProjector:
         offset = self._cursor_offset(cursor, expected=expected, total=total)
         candidate_count = min(limit, total - offset)
         issues: list[CompletenessIssueView] = []
-        for issue in report.completeness.issues[offset : offset + candidate_count]:
+        for issue in coverage_issues[offset : offset + candidate_count]:
             invalid_runtime_limit = (
                 issue.code == HEADLESS_RUNTIME_OBSERVATION_LIMIT_CODE
                 and not is_closed_runtime_observation_limit_issue(issue)
@@ -1974,7 +2034,7 @@ class PrivilegedAnalysisProjector:
             capped_passes=capped_passes,
         )
 
-    # -- provenance (credential-free, absolute-path-free) --------------------------------------
+    # -- provenance (bounded selected original fields) --------------------------------------
 
     @staticmethod
     def _flag(value: bool) -> str:
@@ -2180,7 +2240,7 @@ class PrivilegedAnalysisProjector:
             build,
         )
 
-    # -- flow path (ordered source->sink; credential-free) -------------------------------------
+    # -- flow path (ordered source->sink) -------------------------------------
 
     def flow_path(
         self,
@@ -2197,11 +2257,11 @@ class PrivilegedAnalysisProjector:
     ) -> FlowPathView | None:
         """Project a taint-flow finding's source->sink path, or ``None`` if it carries no flow.
 
-        The step descriptions and endpoint labels are re-redacted; only line coordinates (never raw
+        The step descriptions and endpoint labels retain original values; only line coordinates (never raw
         captured values) are emitted for the source/sink.
         """
         metadata = finding.metadata
-        steps_source = list(self._flow_path_steps(finding))
+        steps_source = list(self._stored_flow_steps(report)(finding))
         if not steps_source:
             return None
         if direction not in {"forward", "backward"}:
@@ -2343,7 +2403,7 @@ class PrivilegedAnalysisProjector:
             }
         )
 
-    # -- request contract (credential-free; never the resolved literal body) -------------------
+    # -- request contract (original literals with bounded projection) -------------------
 
     @staticmethod
     def _credential_slot_for_name(name: str, *, location: str) -> _CredentialSlot | None:
@@ -2352,21 +2412,7 @@ class PrivilegedAnalysisProjector:
         return cast(_CredentialSlot, slot) if slot is not None else None
 
     def _redact_request_url(self, value: object, replacements: _SecretReplacements) -> str:
-        sanitized = self._redact(str(value), replacements, max_length=2048)
-        base, separator, suffix = sanitized.partition("?")
-        if not separator:
-            return sanitized
-        query, fragment_separator, fragment = suffix.partition("#")
-        fields: list[str] = []
-        for field in query.split("&"):
-            name, equals, _raw_value = field.partition("=")
-            slot = self._credential_slot_for_name(name, location="query")
-            if equals and slot is not None:
-                fields.append(f"{name}=<CREDENTIAL:{slot}>")
-            else:
-                fields.append(field)
-        rebuilt = base + "?" + "&".join(fields)
-        return rebuilt + ("#" + fragment if fragment_separator else "")
+        return self._redact(str(value), replacements, max_length=2048)
 
     def _project_request_auth(
         self,
@@ -2536,7 +2582,7 @@ class PrivilegedAnalysisProjector:
                 credential_slot = semantic_slot or declared_slot
                 projected_value = (
                     None
-                    if credential_slot is not None or literal is None
+                    if literal is None
                     else (redact(literal) or None)
                 )
                 claim = {
@@ -2659,11 +2705,11 @@ class PrivilegedAnalysisProjector:
         limit: int = CONTRACT_PAGE_MAX_ITEMS,
         cursor: str | None = None,
     ) -> RequestContractView | None:
-        """Project a finding's ``request_contract`` metadata into a credential-free contract.
+        """Project a finding's ``request_contract`` metadata into an original-value contract.
 
         Returns ``None`` unless the finding is replayable HTTP with exact request-contract metadata
-        (the service maps that to the actionable ``CONTEXT_UNAVAILABLE``). Every name/value is
-        re-redacted defensively and the resolved literal body (``raw_preview``) is never read.
+        (the service maps that to the actionable ``CONTEXT_UNAVAILABLE``). Names and available literal values are
+        preserved, including the bounded resolved literal body (``raw_preview``).
         """
         raw = replayable_http_request_contract(finding)
         if raw is None:
@@ -2748,6 +2794,9 @@ class PrivilegedAnalysisProjector:
         candidate_count = min(limit, total - offset)
         candidates = tagged[offset : offset + candidate_count]
         body_kind = redact(raw_body.get("kind", "unknown"), max_length=40) or "unknown"
+        literal_body = raw_body.get("raw_preview")
+        raw_preview = literal_body[:2048] if isinstance(literal_body, str) else None
+        raw_preview_truncated = isinstance(literal_body, str) and len(literal_body) > 2048
         raw_content_type = raw.get("content_type")
         content_type = (
             redact(raw_content_type, max_length=100) or None
@@ -2778,11 +2827,15 @@ class PrivilegedAnalysisProjector:
                 "kind": body_kind,
                 "fields": body_fields,
                 "fields_truncated": snapshot.body_fields_truncated,
+                "raw_preview": raw_preview,
+                "raw_preview_truncated": raw_preview_truncated,
             }
             body = RequestContractBody(
                 kind=body_kind,
                 fields=body_fields,
                 fields_truncated=snapshot.body_fields_truncated,
+                raw_preview=raw_preview,
+                raw_preview_truncated=raw_preview_truncated,
                 evidence_ref=self._evidence_ref_from_analysis_ref(
                     analysis_ref,
                     component="request_body",

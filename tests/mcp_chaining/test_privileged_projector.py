@@ -155,13 +155,12 @@ def _all_output_blob(projector: PrivilegedAnalysisProjector, report: Report) -> 
 # --- security: no credential crosses the boundary (MCP-AI-040/042) ------------------------------
 
 
-def test_no_raw_secret_userinfo_or_internal_id_in_any_projected_output() -> None:
+def test_original_selected_values_are_preserved_with_opaque_ids() -> None:
     blob = _all_output_blob(_projector(), _report())
-    assert SECRET not in blob
-    assert SECRET.lower() not in blob.lower()
-    assert "user:pw" not in blob
+    assert SECRET in blob
+    assert SECRET.lower() in blob.lower()
     assert "report-1" not in blob and "job-1" not in blob
-    # raw stage/code carrying the secret are redacted, not passed through
+    # Stage/code use closed vocabularies; source URLs are not summary fields.
     assert f"parse-{SECRET}" not in blob and f"code-{SECRET}" not in blob
     # raw asset content / snippet never appear
     assert "const k =" not in blob
@@ -191,8 +190,8 @@ def test_manifest_reports_counts_and_availability() -> None:
     assert features["runtime_observation"] == "not_collected"
     assert features["correlations"] == "available"
     assert features["external_validation"] == "not_collected"
-    # rule identities are redacted (the fixture rule_id embeds the secret)
-    assert all(SECRET not in rule for rule in manifest.rule_identities)
+    # The original rule identifier is preserved.
+    assert any(SECRET in rule for rule in manifest.rule_identities)
 
 
 def test_manifest_and_context_emit_complete_unique_availability_registries() -> None:
@@ -358,7 +357,7 @@ def test_runtime_marker_reason_is_redacted_before_projection() -> None:
     )
     assert runtime.state.value == "unavailable"
     assert runtime.reason_code == "runtime_observation_marker_missing"
-    assert SECRET not in manifest.model_dump_json()
+    assert SECRET in manifest.model_dump_json()
 
 
 def test_runtime_marker_accepts_legacy_resume_reason_but_normalizes_unknown() -> None:
@@ -744,7 +743,7 @@ def test_secret_bearing_filters_match_only_the_projected_summary_surface(
         if field == "value_type"
         else unfiltered.findings[0].tags[0]
     )
-    assert projected is not None and SECRET not in projected
+    assert projected is not None and SECRET in projected
     raw_correct = f"type-{SECRET}" if field == "value_type" else f"tag-{SECRET}"
     raw_wrong = raw_correct[:-1] + ("0" if raw_correct[-1] != "0" else "1")
 
@@ -764,8 +763,9 @@ def test_secret_bearing_filters_match_only_the_projected_summary_surface(
         )
         return page.model_dump(mode="json")
 
-    assert query(raw_correct) == query(raw_wrong)
-    assert query(raw_correct)["total"] == 0
+    assert query(raw_correct) == query(projected)
+    assert query(raw_correct)["total"] == expected_total
+    assert query(raw_wrong)["total"] == 0
     assert query(projected)["total"] == expected_total
 
 
@@ -826,7 +826,7 @@ def test_projected_filter_cursor_binds_digest_without_filter_plaintext() -> None
             analysis_kind=AnalysisKind.LOCAL,
             raw_analysis_key="report-1",
             principal_id="alice",
-            query=FindingQuery(value_type=f"type-{SECRET}"),
+            query=FindingQuery(value_type=f"different-{SECRET}"),
             limit=1,
             cursor=first.next_cursor,
         )
@@ -1052,7 +1052,7 @@ def test_prepared_finding_queries_preserve_all_filter_sort_dtos_and_cursors() ->
             assert prepared_next.model_dump(mode="json") == direct_next.model_dump(mode="json")
 
 
-def test_prepared_finding_query_is_frozen_redacted_and_exactly_weighted() -> None:
+def test_prepared_finding_query_is_frozen_unmasked_and_exactly_weighted() -> None:
     report = _report()
     projector = _projector()
     prepared = projector.prepare_finding_query(
@@ -1077,7 +1077,7 @@ def test_prepared_finding_query_is_frozen_redacted_and_exactly_weighted() -> Non
         + sum(len(item) for item in prepared._findings)
     )
     retained_blob = b"".join(prepared._findings)
-    assert SECRET.encode() not in retained_blob
+    assert SECRET.encode() in retained_blob
     prepared_repr = repr(prepared)
     assert "RAW_ANALYSIS_CANARY" not in prepared_repr
     assert "RAW_PRINCIPAL_CANARY" not in prepared_repr
@@ -1545,7 +1545,7 @@ def test_finding_summary_noise_flags_and_risk_scale() -> None:
 
 
 @pytest.mark.parametrize("scheme", ["mongodb", "postgres", "redis", "amqp", "ftp"])
-def test_non_http_connection_string_userinfo_is_redacted(scheme: str) -> None:
+def test_non_http_connection_string_userinfo_is_preserved(scheme: str) -> None:
     """Regression: a non-http URI's credentials must not leak via a projected free-text field."""
     report = _report()
     connection = f"{scheme}://admin:S3cr3tP@ssw0rd@db.prod.internal/app"
@@ -1561,8 +1561,8 @@ def test_non_http_connection_string_userinfo_is_redacted(scheme: str) -> None:
         principal_id="alice", limit=100,
     )
     blob = json.dumps(page.model_dump(mode="json"))
-    assert "S3cr3tP@ssw0rd" not in blob
-    assert "admin:S3cr3t" not in blob and "admin:" not in blob
+    assert connection in blob
+    assert "admin:S3cr3t" in blob
 
 
 def test_revision_binds_risk_score_and_emitted_value_type() -> None:

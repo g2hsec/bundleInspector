@@ -56,6 +56,42 @@
       }
     }
   },
+  "public_corpus_reviewed_extensions": [
+    {
+      "case_id": "endpoint-category-negative",
+      "reason": "The overridden call returns /not-api and the opaque optional-eval path retains a dynamic request; the four forbidden decoded paths remain forbidden.",
+      "labels": [
+        {"category": "endpoint", "line": 501, "method": "GET", "subtype": "api_endpoint", "value": "/not-api"},
+        {"category": "endpoint", "line": 504, "method": "GET", "subtype": "api_endpoint", "value": "${dynamic}"}
+      ]
+    },
+    {
+      "case_id": "graphql-unattached-document-negative",
+      "reason": "FIX-UD9 (coordinator decision A, 2026-12-01): lines 251-291 append local stand-ins for the bundler helpers, 20 executable GraphQL documents with no transport in the file (compiled gql tags, renamed compiled tags, renamed templates, compiled document objects) labelled as LOW Lane-C graphql_document clues, and 20 exclusions (fragment-only, schema, look-alike and CSS-like text); every new document and exclusion line forbids graphql_operation, and the exclusions and the 250 unchanged plain {query: ...} objects forbid graphql_document. The existing case was extended because a new public case cannot meet the rounded 60/20/20 split with the 13 frozen cases.",
+      "labels": [
+        {"category": "endpoint", "line": 252, "subtype": "graphql_document", "value": "query GqlDocumentCorpusAlpha"},
+        {"category": "endpoint", "line": 253, "subtype": "graphql_document", "value": "mutation ShapeDocumentCorpusAlpha"},
+        {"category": "endpoint", "line": 254, "subtype": "graphql_document", "value": "subscription TemplateDocumentCorpusAlpha"},
+        {"category": "endpoint", "line": 255, "subtype": "graphql_document", "value": "query ObjectDocumentCorpusAlpha"},
+        {"category": "endpoint", "line": 260, "subtype": "graphql_document", "value": "query GqlDocumentCorpusBravo"},
+        {"category": "endpoint", "line": 261, "subtype": "graphql_document", "value": "mutation ShapeDocumentCorpusBravo"},
+        {"category": "endpoint", "line": 262, "subtype": "graphql_document", "value": "subscription TemplateDocumentCorpusBravo"},
+        {"category": "endpoint", "line": 263, "subtype": "graphql_document", "value": "query ObjectDocumentCorpusBravo"},
+        {"category": "endpoint", "line": 268, "subtype": "graphql_document", "value": "query GqlDocumentCorpusCharlie"},
+        {"category": "endpoint", "line": 269, "subtype": "graphql_document", "value": "mutation ShapeDocumentCorpusCharlie"},
+        {"category": "endpoint", "line": 270, "subtype": "graphql_document", "value": "subscription TemplateDocumentCorpusCharlie"},
+        {"category": "endpoint", "line": 271, "subtype": "graphql_document", "value": "query ObjectDocumentCorpusCharlie"},
+        {"category": "endpoint", "line": 276, "subtype": "graphql_document", "value": "query GqlDocumentCorpusDelta"},
+        {"category": "endpoint", "line": 277, "subtype": "graphql_document", "value": "mutation ShapeDocumentCorpusDelta"},
+        {"category": "endpoint", "line": 278, "subtype": "graphql_document", "value": "subscription TemplateDocumentCorpusDelta"},
+        {"category": "endpoint", "line": 279, "subtype": "graphql_document", "value": "query ObjectDocumentCorpusDelta"},
+        {"category": "endpoint", "line": 284, "subtype": "graphql_document", "value": "query GqlDocumentCorpusEcho"},
+        {"category": "endpoint", "line": 285, "subtype": "graphql_document", "value": "mutation ShapeDocumentCorpusEcho"},
+        {"category": "endpoint", "line": 286, "subtype": "graphql_document", "value": "subscription TemplateDocumentCorpusEcho"},
+        {"category": "endpoint", "line": 287, "subtype": "graphql_document", "value": "query ObjectDocumentCorpusEcho"}
+      ]
+    }
+  ],
   "cohorts": [
     {
       "id": "secret.css_svg_paint",

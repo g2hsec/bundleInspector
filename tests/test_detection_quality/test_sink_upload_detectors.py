@@ -30,6 +30,76 @@ def _upload_types(src: str) -> set[str]:
     return {f.value_type for f in _findings(src) if f.category.value == "upload"}
 
 
+def test_append_receiver_is_scoped_to_its_own_declaration():
+    source = """
+function render(value) { const e = jQuery('#panel'); e.append(value); }
+function fields(name) { const e = new FormData(); e.append(name, 'ok'); }
+function headers(name) { const $headers = new Headers(); $headers.append(name, 'ok'); }
+function options(name) { const e = {append(k,v) { this[k] = v; }}; e.append(name, 'ok'); }
+"""
+    assert [f.evidence.line for f in _sink_by_type(source, "dom_html_sink")] == [2]
+
+
+def test_timer_callback_factory_and_string_factory_are_distinct():
+    source = """
+const callback = function (value) { return function () { display(value); }; };
+const message = () => 'display()';
+setTimeout(callback(1), 0);
+window.setInterval(message(), 1);
+setTimeout('display()', 1);
+function mixed(flag) { if (flag) return 'display()'; return () => {}; }
+setTimeout(mixed(flag), 0);
+"""
+    assert {f.evidence.line for f in _sink_by_type(source, "code_eval_sink")} == {5, 6, 8}
+
+
+def test_jquery_chain_native_element_and_writes_to_alias():
+    source = """
+let row = $('#panel').find('.value');
+row.append(stamp);
+row = new Headers();
+row.append(stamp, 'ok');
+$('#panel').get(0).append(stamp);
+"""
+    assert [f.evidence.line for f in _sink_by_type(source, "dom_html_sink")] == [3]
+
+
+def test_timer_with_string_binding_and_replaced_factory():
+    source = """
+let factory = () => () => display();
+if (changed) factory = () => 'display()';
+const message = 'display()';
+setTimeout(factory(), 1);
+window.setInterval(message, 1);
+"""
+    assert {f.evidence.line for f in _sink_by_type(source, "code_eval_sink")} == {5, 6}
+
+
+def test_lazy_dom_cache_requires_a_single_known_kind_of_value():
+    source = """
+function render(value) {
+    var cache;
+    (cache = cache || document.createElement('div')).innerHTML = value;
+    cache.textContent = value;
+}
+function custom(cache, value) {
+    (cache = cache || document.createElement('div')).innerHTML = value;
+}
+function mixed(value) {
+    let cache;
+    if (value) cache = {};
+    (cache = cache || document.createElement('div')).innerHTML = value;
+}
+"""
+    assert [f.evidence.line for f in _sink_by_type(source, "dom_html_sink")] == [4]
+
+
+@pytest.mark.parametrize("setup", ["for (cached of values) {}", "eval(change);"])
+def test_lazy_dom_cache_with_other_sources_stays_unresolved(setup):
+    source = f"function display(stamp) {{ let cached; {setup} (cached ||= document.createElement('div')).innerHTML = stamp; }}"
+    assert not _sink_by_type(source, "dom_html_sink")
+
+
 # ---------------------------------------------------------------- DOM-XSS / code sinks (dynamic)
 
 

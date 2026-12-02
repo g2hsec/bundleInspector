@@ -25,15 +25,19 @@
 ## ✨ 핵심 기능
 
 - **두 가지 모드** — 라이브 사이트를 `scan`(크롤 → 렌더 → 다운로드 → 분석)하거나, 로컬 번들을 **네트워크 트래픽 없이** `analyze`.
-- **깊이 있는 정적 추출** — 숨겨진 REST / GraphQL / WebSocket 엔드포인트(서버사이드 `.do`/`.jsp`/`.php`/`.aspx` 경로 포함), ~100종의 시크릿, 자격증명과 별도 분류되는 클라이언트 공개 provider 설정, 내부·스테이징 도메인, 피처 플래그, 디버그 엔드포인트, 최신 **DOM-XSS/코드인젝션 sink**, 도달 가능성을 구분하는 **confirmed/probable 데이터플로우**, 근거 기반 **파일 업로드 표면**을 템플릿 리터럴·문자열 결합·분기·상수·alias·typed receiver·실용적 호출 흐름까지 따라가며 해석.
+- **깊이 있는 정적 추출** — 숨겨진 REST / GraphQL / WebSocket 엔드포인트(서버사이드 `.do`/`.jsp`/`.php`/`.aspx` 경로 포함), ~100종의 시크릿, 자격증명과 별도 분류되는 클라이언트 공개 provider 설정, 내부·스테이징 도메인, 피처 플래그, 디버그 엔드포인트, 최신 **DOM-XSS/코드인젝션 sink**, 도달 가능성을 구분하는 **confirmed/probable 데이터플로우**(상대경로로 import한 ES 모듈 사이 포함), 근거 기반 **파일 업로드 표면**을 템플릿 리터럴·문자열 결합·분기·상수·alias·typed receiver·실용적 호출 흐름까지 따라가며 해석.
+- **production 번들 대응** — webpack/JSONP chunk wrapper와 AMD factory 안의 요청, Angular·Vue·AngularJS·jQuery·ky·RTK Query·socket.io·`EventSource` client, webpack interop을 거친 axios, 컴파일된 React/Vue HTML sink, Next.js build manifest route와 webpack runtime chunk URL을 찾습니다. 모든 요청 위치는 evidence lane 하나에 들어갑니다: 증명된 요청, 파일 밖 코드에 대한 명시적 가정 아래 보고한 요청(`provenance-assumed`), method를 담은 미확인 request-site candidate, literal clue입니다. 분석의 불확실성은 호출 위치를 지우지 않고 더 약한 lane으로 옮기며, 여전히 위치를 버릴 수 있는 cap은 coverage loss로 보고합니다.
+- **번들을 따라가는 수집** — `scan`은 수집한 스크립트가 런타임에 불러오는 chunk·worker·manifest도 요청하고, `SourceMap` response header를 따르며, 소스맵을 선언하지 않은 first-party 스크립트마다 `<script>.map`을 한 번 탐색하고(`ultra-safe`/`conservative`에서는 off), headless가 켜져 있으면 번들이 선언한 client route를 같은 상태변경 guard 아래에서 엽니다.
 - **표시보다 먼저 정밀도 확보** — 문맥·역할 기반 시크릿 판정, 근거가 있는 플래그, endpoint가 소유하는 config 경로를 통해 구조적 신호와 공개 literal 노이즈를 탐지 단계에서 억제합니다. finding 하나는 관측된 **occurrence** 하나이지 취약점 수가 아니며, raw detector severity는 감사용으로 보존하고 effective severity를 트리아지에 사용합니다.
 - **공격 정찰 기능 내장** — 7가지 고도화: 클라이언트 사이드 접근제어 게이팅, **휴면/은닉 엔드포인트**, 재현 가능한 curl/fetch PoC, IDOR + HTTP 메서드-플립 힌트, SPA 라우트 맵 복원, GraphQL/WebSocket 표면, 그리고 정적 분석은 놓쳤지만 크롤 중 response가 관측된 **런타임 엔드포인트**.
-- **기본이 안전** — route/click 탐색이 활성화된 동안 유발된 상태변경 요청은 기본적으로 가로채어 blocked attempt로 기록하고 차단하며, 차단된 시도는 response-observed runtime evidence로 취급하지 않습니다. 도메인별 레이트리밋·적응형 백오프, SSRF·스코프 가드, 시크릿 마스킹도 적용합니다.
+- **기본이 안전** — route/click 탐색이 활성화된 동안 유발된 상태변경 요청은 기본적으로 가로채어 blocked attempt로 기록하고 차단하며, 차단된 시도는 response-observed runtime evidence로 취급하지 않습니다. 도메인별 레이트리밋·적응형 백오프, SSRF·스코프 가드를 적용합니다. 보고서와 MCP는 자격증명을 포함한 원본 값을 보존하므로 SARIF/JSON/HTML을 공유 시스템에 올리기 전에 검토하세요.
 - **자원 경계와 회귀 gate** — 필수 Tree-sitter JS/TS/TSX 백엔드, 선택적 Acorn,
   콘텐츠 해시 중복 제거, 재개 가능한 체크포인트, 원격 `scan` 자산 분석의 opt-in
   멀티프로세싱을 제공합니다. 기본값과 로컬 `analyze` 경로는 serial입니다. terminal 수집 손실,
   deterministic cap, 복구 불가능한 resume artifact, 상관분석 truncation은 clean zero가 아니라
-  명시적 completeness issue가 됩니다.
+  명시적 completeness issue가 되며, 추가 coverage signal이 실제 coverage loss와 analysis note를
+  구분합니다. 워커에서 분석 제한 시간에 도달한 자산은 완료한 룰의 결과를 반환하고 나머지 룰을
+  명시하며, 저장할 수 없는 체크포인트는 공개된 뒤 스캔이 계속됩니다.
 - **워크플로에 맞는 리포트** — 단일 파일·오프라인 HTML **대시보드**(기본; 전역 검색,
   first-party focus, 패싯, 드로어, 상관/의존성 그래프, 인쇄, fuzz export), 그리고 JSON과
   **SARIF**(GitHub Code Scanning). HTML은 `file://`로 바로 열리며 자동 브라우저 계약은
@@ -130,27 +134,26 @@ workflow를 추가합니다. 설정, 전체 도구 계약, wire limit, 보안 �
 
 ## 현재 검증 상태
 
-이 저장소에서 지금 실제로 테스트되는 것과 아닌 것을 솔직하게 정리합니다.
+아래 표는 현재 전체 테스트·정적 검사·gate 검증의 범위를 수치 없이 요약합니다.
 
 | 영역 | 상태 |
 |---|---|
-| **Runtime** | Python 3.10–3.13 (source). 최종 wheel / installed-stdio 실행과 외부 CI는 별도 release gate로 남습니다. |
-| **탐지** | public corpus 53 case / 2,765 label, visible frozen governance 13 case / 2,772 label이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
-| **MCP** | public three-tool 표면과 기본 비활성 privileged projection은 contract-tested입니다. 실제 Claude Desktop, 설치된 Burp MCP, 라이브 타겟은 **평가되지 않았습니다(not assessed)**. |
+| **Runtime** | Python 3.10–3.13 (source). 최신 전체 테스트 실행, Ruff·mypy 결과, wheel/sdist 빌드·배포 검사와 검증하지 않은 범위는 날짜와 방법과 함께 검증 기록에 있습니다. 현재 소스를 새 환경에 설치한 wheel로 검증하지는 않았습니다. |
+| **탐지** | public corpus 53 case / 2,815 label, visible frozen governance 13 case / 2,772 label의 기록된 baseline이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
+| **MCP** | public schema **6**, privileged **`mcp-ai-analysis-9` / `passive-privileged.v9`**. public three-tool 표면과 기본 비활성 privileged projection은 contract-tested입니다. 실제 Claude Desktop, 설치된 Burp MCP, 라이브 타겟은 **평가되지 않았습니다(not assessed)**. |
 | **성능** | deterministic p95 / RSS / semantic 회귀 gate를 재현성 baseline으로 고정합니다 — 전후 속도 개선률 주장이 **아닙니다**. |
 
 발견은 exploit 증명이 아니라 scanner **evidence**입니다. `CONFIRMED`는 타겟이 취약하다는 보장이
 아니며, route/inventory 발견은 실제 요청으로 확인되기 전까지 reachability가 `not_assessed`입니다.
 방법론·정확한 한계·corpus 수치는
-[탐지 커버리지 가이드 »](docs/USER_GUIDE.ko.md#-탐지-커버리지)와
-[Frozen Detection Governance](docs/HELDOUT_GOVERNANCE.md)에 있습니다.
+[탐지 커버리지 가이드 »](docs/USER_GUIDE.ko.md#-탐지-커버리지)에 있습니다.
 
 ## 🛡️ 안전이 먼저
 
 BundleInspector는 DoS 도구가 아니라 정찰 도구이며, 기본값이 이를 반영합니다:
 
 - **인터랙티브 클릭 기본 OFF.** 폼 제출·삭제를 유발할 수 있는 버튼/탭을 크롤러가 클릭하지 않습니다.
-- **탐색 유발 상태변경 기본 차단.** route/click 탐색이 활성화된 동안 `POST`/`PUT`/`PATCH`/`DELETE`를 가로채어 **blocked attempt**로 기록한 뒤 **전송하지 않습니다**. 명시적으로 설정한 저수준 collector callback이 승인하면 예외입니다. 차단된 시도는 dispatched 또는 response-observed runtime request가 아닙니다.
+- **탐색 유발 상태변경 기본 차단.** route/click 탐색이 활성화된 동안 method가 `GET`·`HEAD`가 아닌 모든 요청(브라우저의 CORS preflight는 통과)을 가로채어 **blocked attempt**로 기록한 뒤 **전송하지 않습니다**. 명시적으로 설정한 저수준 collector callback이 승인하면 예외입니다. 차단된 시도는 dispatched 또는 response-observed runtime request가 아닙니다. 세션을 끝내는 대상(logout, 세션·계정 삭제)은 열지 않습니다.
 - **속도 제한 + 스코프.** 도메인별 레이트리밋(기본 `1 req/s`) + `429`/`5xx` 백오프, SSRF 방어, 엄격한 스코프 패턴.
 
 초기 page-load 요청은 탐색 guard 대상이 아니며 method 기반 차단은 의미상 상태를 바꾸는 `GET`을
@@ -173,6 +176,8 @@ traffic surface가 필요하면 interactive clicking을 끄고 headless 수집�
 | `deep` | 넓게 | on + 라우트 | 높음 | SPA 위주 타겟 |
 | `fast` | 얕게 | off | 낮음 | 로컬 normalization/source-map 작업 축소 |
 
+`ultra-safe`와 `conservative`는 chunk 디렉터리 탐색과 `<script>.map` 탐색도 끕니다.
+
 ```bash
 bundleInspector scan https://target.example.com --config examples/scan-profiles/conservative.yml
 ```
@@ -183,13 +188,16 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 |---|---|
 | `scan <urls…>` | **라이브** 타겟 크롤 + 분석 |
 | `analyze <paths…>` | 로컬 파일/디렉터리/글롭 분석 — **네트워크 없음** |
+| `render` | 인증된 저장 보고서를 JSON / HTML / SARIF로 출력 |
+| `publish` | 인증된 분석 체크포인트에서 보고서 저장·출력을 복구 |
+| `bounded` | 명시적인 OS 프로세스 트리 메모리 경계 안에서 `scan` / `analyze` 실행 |
 | `convert <report>` | 리포트를 JSON ⇄ HTML 로 변환 |
 | `version` | 버전 출력 |
 
 자주 쓰는 플래그: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`,
 `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `-w/--wordlist`,
 `--locale {en,ko,auto}`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {심각도}`,
-`--allow-private-ips`, `--chains`, `--first-party-only`.
+`--fail-on-tier {P0,P1,P2}`, `--allow-private-ips`, `--chains`, `--first-party-only`.
 대시보드 locale 기본값은 `en`입니다. `scan`/`analyze` 우선순위는 명시적 CLI > `output.locale` > `en`이고, `convert`는 명시적 CLI > embedded report locale > `en`입니다. HTML을 연 뒤에도 offline selector로 언어를 바꿀 수 있습니다.
 전체 레퍼런스 → [사용설명서 CLI 섹션 »](docs/USER_GUIDE.ko.md#-cli-레퍼런스)
 
@@ -197,35 +205,45 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 
 | 카테고리 | 예시 |
 |---|---|
-| **엔드포인트** | provenance-aware `fetch`/`Request`/`axios`/XHR 호출, REST · `/graphql` · WebSocket URL, 템플릿·URL object·상수에서 해석 |
-| **시크릿** | ~100종 자격증명(AWS, GCP, GitHub, Slack, JWT, 개인키) + 엔트로피 분석 |
+| **엔드포인트** | webpack chunk wrapper 안을 포함한 provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` 호출, method를 담은 미확인 candidate로 보고하는 Angular/Vue/AngularJS/jQuery/ky/RTK Query/socket.io 요청 위치, REST · `/graphql` · WebSocket URL, 템플릿·문자열 결합·URL object·상수에서 해석; 보고된 operation이 다루지 않는 실행 가능한 GraphQL 문서(예: code-split chunk 안)는 LOW `graphql_document` 단서 |
+| **시크릿** | ~100종 자격증명(AWS, GCP, GitHub, Slack, JWT, 개인키) + 엔트로피 분석; AWS 문서 예제는 noise로 강등, AWS secret access key 분류와 key ID 짝 판정, `atob`/`Buffer` base64 literal 속 provider token |
 | **공개 설정** | OAuth client ID, publishable provider key/SID, Firebase/Auth0 host, Sentry DSN, browser monitoring ID — INFO이며 authenticator가 아님 |
-| **도메인** | 내부/스테이징 호스트, `.internal`/`.local`, 사설 IP, S3/GCS/Azure 버킷 |
-| **피처 플래그** | LaunchDarkly/Optimizely/Split 키워드, `isFeatureEnabled`, admin/debug 토글 |
+| **도메인** | 내부/스테이징 호스트, `.internal`/`.local`, `corp`·`-internal` host label, 상수 배열로 넘긴 host, 사설 IP, S3/GCS/Azure 버킷 |
+| **피처 플래그** | LaunchDarkly/Optimizely/Split 키워드와 LaunchDarkly `variation()` 읽기, `featureFlags.*` 조건, `isFeatureEnabled`, admin/debug 토글, 클라이언트 측 role 검사 |
 | **디버그** | `/debug` `/actuator` `/console`, 경계가 확인된 민감 `console.*` 데이터, `debugger`, dev 전용 분기 |
-| **Sink & flow** | typed modern DOM/React/code/navigation sink와 confirmed/probable source-to-sink 경로 |
+| **Sink & flow** | 컴파일된 React/Vue 출력을 포함한 typed modern DOM/React/Vue/code/navigation sink와 confirmed/probable source-to-sink 경로, 한 ES 모듈의 source에서 그 모듈을 import한 모듈의 sink까지 이어지는 경로 |
 | **업로드** | file/blob-backed FormData 또는 multipart, 검증된 file input, client-only extension/MIME 검증 |
-| **Route & runtime** | 복원된 client route, named chunk, response-observed runtime-only endpoint, complete runtime baseline에서만 판정하는 dormancy |
+| **Route & runtime** | 복원된 client route(Next.js build manifest key 포함), named chunk, webpack runtime chunk URL, response-observed runtime-only endpoint, complete runtime baseline에서만 판정하는 dormancy |
 
-모든 발견은 **P0 → P3**(치명적 → 정보성) 위험 등급과 영향/가능성 점수를 가집니다. report는
+모든 발견은 **P0 → P3**(치명적 → 정보성) 위험 등급과 영향/가능성 점수를 가집니다. 점수가
+과소평가하는 evidence는 고정 semantic rule이 올립니다. confirmed high-severity DOM-XSS 흐름은
+P1, 상태변경 또는 admin/internal 요청 위치·내부 host·debug endpoint는 P2입니다. `--fail-on`은
+effective severity를, `--fail-on-tier`는 effective tier를 기준으로 gate합니다. report는
 detector severity/risk를 raw evidence로 보존하며 console gate, report filter, dashboard, SARIF,
 MCP는 finding을 삭제하지 않고 noise와 제한된 low-confidence evidence를 강등하는 canonical
 effective priority를 사용합니다. 또한
 `complete`, `partial`, `failed`, `cancelled` analysis completeness와 machine-readable
 coverage-loss issue를 typed terminal/cap/resume/graph reason과 exact 또는 명시적
-lower-bound/unknown 손실 counter와 함께 보존합니다.
+lower-bound/unknown 손실 counter와 함께 보존합니다. 콘솔과 대시보드는 발견 항목을 누락했을 수
+있는 issue와 analysis note를 구분하는 coverage signal을 추가로 보여 줍니다.
 [탐지 커버리지 가이드 »](docs/USER_GUIDE.ko.md#-탐지-커버리지)를 참고하세요.
+
+모든 출력과 새 저장 보고서는 자격증명·헤더·쿼리·확인된 body를 포함한 선택된 원문 값을
+보존합니다. `mask_secrets`, `secret_visible_chars`, 커스텀 field-mask는 호환용 입력으로만
+받으며, 하나라도 지정하면 콘솔과 보고서에 경고가 추가됩니다. 과거에 덮어쓴 값은 재분석해야 복원됩니다. HTML 텍스트 이스케이프·접근 권한·출력 크기 한도는 유지합니다.
 
 ## 📚 문서
 
 - **[사용설명서](docs/USER_GUIDE.ko.md)** — 전체 CLI, 설정, 탐지, 안전 심층 설명, 성능
 - **[설정 레퍼런스](docs/CONFIG_REFERENCE.md)** — 모든 설정 필드
 - **[커스텀 룰](docs/CUSTOM_RULES.md)** — 나만의 regex / AST / semantic 룰 작성
-- **[Frozen Detection Governance](docs/HELDOUT_GOVERNANCE.md)** — release gate 절차와 통계 한계
-- **[구현 상태](docs/IMPLEMENTATION_CHECKLIST.md)** — 현재 기능, 검증, 명시적 제약
 
 ## ⚖️ 라이선스 & 고지
 
 **MIT License** 로 배포됩니다 — [LICENSE](LICENSE) 참고.
 
-> **본인이 소유했거나 명시적으로 테스트를 허가받은** 시스템만 스캔하세요. 타겟의 규칙·트래픽 제한·자동화 정책을 준수할 책임은 사용자에게 있습니다. 이 저장소의 테스트 픽스처에는 탐지·마스킹 검증을 위한 **가짜** 시크릿 문자열이 의도적으로 포함되어 있으며, 실제 자격증명이 아닙니다.
+> **본인이 소유했거나 명시적으로 테스트를 허가받은** 시스템만 스캔하세요. 타겟의 규칙·트래픽 제한·자동화 정책을 준수할 책임은 사용자에게 있습니다. 이 저장소의 테스트 픽스처에는 탐지·원본 값 보존 검증을 위한 **가짜** 시크릿 문자열이 의도적으로 포함되어 있으며, 실제 자격증명이 아닙니다.
+
+<!-- evidence-meaning-governance-snapshot -->
+현재 검증의 공개·고정 코퍼스 검사는 라벨로 정의된 범위에서 통과했습니다. 이 결과를
+외부 애플리케이션 전체의 커버리지나 보편적인 FP/FN 비율로 확대하지 않습니다.

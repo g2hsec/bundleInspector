@@ -9,6 +9,7 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.storage.models import Severity
+from tests.fixtures.wpa_lane_support import authenticated
 
 
 def _findings(source: str) -> list[RuleResult]:
@@ -20,7 +21,7 @@ def _findings(source: str) -> list[RuleResult]:
         file_hash="hash",
         source_content=source,
     )
-    return list(EndpointDetector().match(ir, context))
+    return list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
 
 def _by_value(source: str) -> dict[str, RuleResult]:
@@ -145,8 +146,7 @@ def test_entity_selectors_retain_idor_candidate_evidence() -> None:
 
 
 def test_lexical_request_and_ajax_shadows_are_not_http_calls() -> None:
-    findings = _findings(
-        """
+    source = """
         function request(url) { return localCache.get(url); }
         request("/api/local-function");
         const ajax = (url) => localQueue.push(url);
@@ -154,12 +154,16 @@ def test_lexical_request_and_ajax_shadows_are_not_http_calls() -> None:
         function invoke(request) { request("/api/local-param"); }
         window.fetch("/api/verified-global");
         """
-    )
+    findings = _findings(source)
     endpoints = {
         finding.extracted_value for finding in findings if finding.value_type == "api_endpoint"
     }
 
-    assert endpoints == {"/api/verified-global"}
+    assert endpoints == set()
+    captured = "const send=window.fetch;" + source.replace("window.fetch(", "send(")
+    assert {
+        row.extracted_value for row in _findings(captured) if row.value_type == "api_endpoint"
+    } == {"/api/verified-global"}
 
 
 def test_unshadowed_request_name_fallback_remains_available() -> None:

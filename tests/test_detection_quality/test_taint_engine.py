@@ -24,6 +24,32 @@ def _taint_flows(src: str):
     )
 
 
+@pytest.mark.parametrize("name", ["innerHTML", "outerHTML", "srcdoc"])
+def test_dom_property_writes_preserve_exact_spelling_and_ordinary_heap(name):
+    for spelling, expected in ((name, True), (name.swapcase(), False)):
+        for write in (
+            f"document.body.{spelling}=location.hash",
+            f'const k="{spelling}"; document.body[k]=location.hash',
+            f'Reflect.set(document.body,"{spelling}",location.hash)',
+            f'Object.assign(document.body,{{["{spelling}"]:location.hash}})',
+            f'const o={{{spelling}:location.hash}}; Object.assign(document.body,o)',
+        ):
+            assert bool(_taint_flows(write)) is expected, write
+
+    prefix = f'const o={{}}, alias=o, key="{name}"; alias[key]=location.hash;'
+    assert not _taint_flows(prefix)
+    flows = _taint_flows(prefix + f"document.body.innerHTML=o.{name};")
+    assert len(flows) == 1 and flows[0].metadata["confirmed"] is True
+    assert not _taint_flows(prefix + f'o.{name}="clean"; document.body.innerHTML=alias[key];')
+
+
+def test_composed_dom_property_requires_exact_constant_strings():
+    prefix = 'const first="inner"; const name=first+"HTML";'
+    assert _taint_flows(prefix + 'document.body[name]=location.hash;')[0].metadata["confirmed"]
+    assert not _taint_flows('const name="inner"+"Html"; document.body[name]=location.hash;')
+    assert not _taint_flows('let name="inner"+"HTML"; name="other"; document.body[name]=location.hash;')
+
+
 # ---------------------------------------------------------------- FALSE POSITIVES (must be 0)
 
 

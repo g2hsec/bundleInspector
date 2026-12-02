@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -35,7 +36,7 @@ _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
 _DECODED = "/api/admin-export"
 _DEAD = "/api/dead"
 _SOURCE_DIGEST = "B93D443030919465B5B0B983D017D512084DB611BFAC20EED231BEEFF5EB978E"
-_EXPECTED_SEMANTIC_DIGEST = "4F0FB30A527DFD9E82F9DDC4E29A6314D16A752D89C96DC50E59660BD13E5206"
+_EXPECTED_SEMANTIC_DIGEST = "364A4930A26BE520734862948A665A80EFC58CEDEBB3215CF46D256AB4A17D97"
 _CURRENT_SEMANTIC_DIGEST = "D1660150E0D6435A7F10F597B49793B915B2C224A590279499A4F09E13C55441"
 _NODE_TRACE_DIGEST = "A9FA42AC2462DA33F4D7FA127A85E50F955E11416942D01993095CBAA462F6BD"
 _NODE_CASE_DIGEST = "F4AA32DF4994FAD03A4115FFBE6DFCDE539A499290D8ABE081DD80A19D368C53"
@@ -933,8 +934,15 @@ _CONTRACT: dict[str, Any] = {
 def _expected_row(
     location: tuple[int, int],
     call_sites: tuple[tuple[int, int], ...],
+    source: str,
 ) -> dict[str, object]:
     line, column = location
+    lines = source.splitlines(keepends=True)
+    argument_sources = []
+    for call_line, call_column in call_sites:
+        start = sum(len(text) for text in lines[:call_line - 1]) + call_column
+        assert source[start:start + len("fetch(endpoint)")] == "fetch(endpoint)"
+        argument_sources.append([call_line, call_column, start + 6, start + 14])
     return {
         "rule_id": "endpoint-detector",
         "category": "endpoint",
@@ -955,6 +963,7 @@ def _expected_row(
             "request_contract": _CONTRACT,
             "request_contract_variants": [_CONTRACT],
             "call_sites": [list(site) for site in call_sites],
+            "url_argument_sources": argument_sources,
             "method_flip": ["POST", "PUT", "PATCH", "DELETE"],
             "methods_observed": ["GET"],
         },
@@ -996,15 +1005,26 @@ def _expected_snapshot(case: _Case) -> dict[str, object]:
     elif case.family == "path":
         count = cast(int, case.source_spec[1])
         call_sites = _path_sites(count)
-        rows = [_expected_row(location, call_sites)]
+        rows = [_expected_row(location, call_sites, case.source)]
         occurrences = [_expected_occurrence(site) for site in call_sites]
     else:
         call_sites = (location,)
-        rows = [_expected_row(location, call_sites)]
+        rows = [_expected_row(location, call_sites, case.source)]
         occurrences = [_expected_occurrence(location) for _ in range(case.expected_occurrences)]
     events = (
         [] if case.expected_event_limit is None else [_expected_event(case.expected_event_limit)]
     )
+    if case.case_id in {
+        "lt-w05-while-unknown-stable-cycle", "lt-s01-for-unknown-stable-cycle",
+        "lt-s02-do-unknown-stable-cycle", "lt-p01-loop-http-path-exact-32",
+        "lt-p02-loop-http-path-over-33",
+    }:
+        # The sealed source reads an ambient property before acquiring fetch.
+        # A getter may replace it, even when its returned branch value is exact.
+        rows, occurrences = [], []
+        events = [{**_expected_event(0), "reason": "ambient_property_read_unresolved"}]
+        if case.family == "path":
+            events.append(_expected_event(32))
     return {
         "public": copy.deepcopy(_PUBLIC),
         "rows": rows,
@@ -1838,6 +1858,125 @@ def _clean_worker_from_result(
         )
 
 
+# The clean worker used to be bounded by a 15 s launch budget; one launch takes 5-11 s on an idle
+# machine and several times longer with every core saturated, so the budget failed without any
+# regression. A launch now only has a hang guard, and _observe_worker_work() proves the worker's
+# work bounded by counting it instead of timing it.
+_WORKER_HANG_GUARD_SECONDS = 600
+# The two privacy probes run a child pytest on a probe file; their 15 s / 30 s limits were hang
+# guards that a saturated machine exceeded (pytest start-up alone). They prove privacy through the
+# child's exact output, never through its duration.
+_PROBE_HANG_GUARD_SECONDS = 600
+# Counted production calls (tests/fixtures/wpbf_counted_work.py) one observation may spend: linear in
+# its source bytes and in its loop-statement work (the instrumented worklist counter `lt_work`),
+# plus a fixed allowance for the parse/IR/detector pipeline. Measured maxima: about 1,400 calls per
+# source byte, 6,400 per unit of loop-statement work and 72,000 for the smallest case, so no
+# observation uses more than about a third of its bound.
+_WORK_PER_SOURCE_BYTE = 4_096
+_WORK_PER_LOOP_WORK_UNIT = 16_384
+_WORK_PER_OBSERVATION = 262_144
+# The authored 64-iteration counting loops (while, for, do) re-run at 16 and 32 iterations: an
+# exactly iterated loop does the same counted work per iteration however long it runs (measured
+# marginal growth 1.004x per doubling), so the marginal work of the second doubling may exceed the
+# first's by at most this factor. A per-iteration cost that grows with the iterations already run
+# (re-cloning every earlier header state) measures 1.52-1.58x and fails it.
+_LOOP_LADDER_ITERATIONS = (16, 32, 64)
+_MAX_LOOP_MARGINAL_GROWTH = 1.3
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkerWorkObservation:
+    measured: bool
+    summaries_match_worker: bool
+    forward_reverse_equal: bool
+    work_bounded: bool
+    loop_iterations_linear: bool
+
+
+def _loop_ladder_linear(
+    count_calls: Callable[[Callable[[], _Observation]], tuple[_Observation, int]],
+) -> bool:
+    """Marginal counted work per loop iteration is the same for 16 -> 32 and 32 -> 64 iterations."""
+    ladder_cases = [
+        case for case in _CASES if case.family == "monotone" and case.case_id.endswith("-64")
+    ]
+    if len(ladder_cases) != 3:
+        return False
+    first, middle, last = _LOOP_LADDER_ITERATIONS
+    for case in ladder_cases:
+        if case.source.count(f"i<{last}") != 1:
+            return False
+        steps = [
+            count_calls(functools.partial(_observe, case.source.replace(f"i<{last}", f"i<{size}")))
+            for size in _LOOP_LADDER_ITERATIONS
+        ]
+        loop_work = [observation.work for observation, _calls in steps]
+        calls = [count for _observation, count in steps]
+        if not loop_work[0] < loop_work[1] < loop_work[2]:
+            return False
+        first_marginal = (calls[1] - calls[0]) / (middle - first)
+        second_marginal = (calls[2] - calls[1]) / (last - middle)
+        if not 0 < second_marginal <= _MAX_LOOP_MARGINAL_GROWTH * first_marginal:
+            return False
+    return True
+
+
+def _observe_worker_work(worker_semantic_digest: str) -> _WorkerWorkObservation:
+    """Count the production work of the clean worker's observations in-process.
+
+    A warm-up pass first absorbs one-time initialisation (it is no case's work); then every case
+    is observed forward and reverse with its production calls counted. The summaries must
+    aggregate to the worker's semantic digest, each case must do identical work in both orders,
+    every observation must stay within its linear bound, and the counting loops must cost the
+    same per iteration however many iterations they run.
+    """
+    # Imported here, not at module level: the clean worker and the runpy probes execute this
+    # file in restricted children that must not load test-side instrumentation.
+    from tests.fixtures.wpbf_counted_work import counted_production_calls
+
+    failed = _WorkerWorkObservation(
+        measured=False,
+        summaries_match_worker=False,
+        forward_reverse_equal=False,
+        work_bounded=False,
+        loop_iterations_linear=False,
+    )
+    try:
+        _evaluate_order(_CASES)
+        passes: list[dict[str, tuple[list[object], int, int]]] = []
+        for cases in (_CASES, tuple(reversed(_CASES))):
+            measured: dict[str, tuple[list[object], int, int]] = {}
+            for case in cases:
+                observation, calls = counted_production_calls(
+                    functools.partial(_observe, case.source)
+                )
+                measured[case.case_id] = (_summary(observation), calls, observation.work)
+            passes.append(measured)
+        forward, reverse = passes
+        ordered = [forward[case.case_id][0] for case in _CASES]
+        if not all(_is_digest(summary[0]) for summary in ordered):
+            return failed
+        return _WorkerWorkObservation(
+            measured=True,
+            summaries_match_worker=hmac.compare_digest(
+                _semantic_aggregate([cast(str, summary[0]) for summary in ordered]),
+                worker_semantic_digest,
+            ),
+            forward_reverse_equal=forward == reverse,
+            work_bounded=all(
+                0
+                < forward[case.case_id][1]
+                <= _WORK_PER_SOURCE_BYTE * case.source_bytes
+                + _WORK_PER_LOOP_WORK_UNIT * forward[case.case_id][2]
+                + _WORK_PER_OBSERVATION
+                for case in _CASES
+            ),
+            loop_iterations_linear=_loop_ladder_linear(counted_production_calls),
+        )
+    except Exception:
+        return failed
+
+
 def _run_clean_worker() -> _CleanWorkerObservation:
     payload = {"orders": ["forward", "repeat", "reverse"], "version": 1}
     stdin = _canonical_bytes(payload).decode("ascii")
@@ -1852,7 +1991,7 @@ def _run_clean_worker() -> _CleanWorkerObservation:
             check=False,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=_WORKER_HANG_GUARD_SECONDS,
         )
     except subprocess.TimeoutExpired:
         return _failed_clean_worker_observation(
@@ -2544,7 +2683,7 @@ def _run_showlocals_probe() -> _ShowlocalsObservation:
                     check=False,
                     capture_output=True,
                     text=True,
-                    timeout=15,
+                    timeout=_PROBE_HANG_GUARD_SECONDS,
                     env=environment,
                 )
             except subprocess.TimeoutExpired:
@@ -3356,6 +3495,10 @@ def _lt_output_metadata_exact(raw_outputs: tuple[tuple[str, bytes], ...]) -> boo
             if name != expected_name:
                 return False
             compressed = gzip.compress(raw, compresslevel=9, mtime=0)
+            # CPython 3.12 delegates mtime=0 to zlib, whose gzip OS byte is
+            # platform-specific. The frozen transport uses the portable 255
+            # marker; the compressed payload, trailer and raw hashes stay exact.
+            compressed = compressed[:9] + b"\xff" + compressed[10:]
             encoded = base64.b64encode(compressed)
             if not (
                 len(raw) == raw_length
@@ -3996,7 +4139,7 @@ def _run_forced_gate_showlocals_probe() -> _FailureProbeObservation:
                     cwd=temporary_directory,
                     check=False,
                     capture_output=True,
-                    timeout=30,
+                    timeout=_PROBE_HANG_GUARD_SECONDS,
                     env=environment,
                 )
             except subprocess.TimeoutExpired:
@@ -4244,3 +4387,9 @@ def test_loop_header_clean_worker_is_bounded_deterministic_and_private() -> None
         _EXPECTED_SEMANTIC_DIGEST,
     }
     assert ordered.target_body_profiles_accepted
+    work = _observe_worker_work(ordered.semantic_digest)
+    assert work.measured
+    assert work.summaries_match_worker
+    assert work.forward_reverse_equal
+    assert work.work_bounded
+    assert work.loop_iterations_linear

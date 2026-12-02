@@ -1,0 +1,1 @@
+function Ze(e){var t=e.post;return(0,r.jsx)("div",{className:"post-body",dangerouslySetInnerHTML:{__html:t.bodyHtml}})}function Qe(){var e=(0,o.useLocation)(),t=new URLSearchParams(e.search).get("msg");return(0,r.jsx)("div",{dangerouslySetInnerHTML:{__html:t}})}

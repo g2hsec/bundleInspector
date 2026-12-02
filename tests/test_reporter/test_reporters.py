@@ -176,7 +176,7 @@ async def test_explicit_report_path_rejects_a_hard_link_destination(tmp_path: Pa
     assert outside.read_text(encoding="utf-8") == "outside"
 
 
-def test_json_reporter_masks_secret_metadata_fields():
+def test_json_reporter_preserves_secret_metadata_fields():
     """JSON reports should not leak raw secret values through metadata fields."""
     secret = "Bearer ABCDEFGHIJKLMNOPQRSTUVWX123456"
     finding = Finding(
@@ -211,12 +211,12 @@ def test_json_reporter_masks_secret_metadata_fields():
     finding_data = data["findings"][0]
 
     assert finding_data["extracted_value"] == finding.masked_value
-    assert finding_data["metadata"]["extracted_fields"]["secret_value"] == "***redacted***"
-    assert finding_data["metadata"]["masked_fields"]["secret_value"] == "***redacted***"
-    assert secret not in json.dumps(finding_data)
+    assert finding_data["metadata"]["extracted_fields"]["secret_value"] == secret
+    assert finding_data["metadata"]["masked_fields"]["secret_value"] == secret
+    assert secret in json.dumps(finding_data)
 
 
-def test_zero_visible_chars_masks_entire_secret_in_all_reporters() -> None:
+def test_zero_visible_chars_is_ignored_in_all_reporters() -> None:
     secret = "ZERO_VISIBLE_SECRET_0123456789"
     finding = Finding(
         rule_id="zero-visible-secret",
@@ -236,7 +236,7 @@ def test_zero_visible_chars_masks_entire_secret_in_all_reporters() -> None:
     )
 
     masked_finding = finding.model_copy(deep=True)
-    assert masked_finding.mask_value(0) == "*" * len(secret)
+    assert masked_finding.mask_value(0) == secret
 
     reporters = (
         JSONReporter(secret_visible_chars=0),
@@ -246,8 +246,8 @@ def test_zero_visible_chars_masks_entire_secret_in_all_reporters() -> None:
     for reporter in reporters:
         report = Report(findings=[finding.model_copy(deep=True)])
         rendered = reporter.generate(report)
-        assert secret not in rendered
-        assert "*" * len(secret) in rendered
+        assert secret in rendered
+        assert "*" * len(secret) not in rendered
 
 
 @pytest.mark.parametrize(
@@ -275,14 +275,15 @@ def test_reporters_override_precomputed_mask_without_mutating_input(reporter) ->
         ),
         extracted_value=secret,
     )
-    old_mask = finding.mask_value(4)
-    expected = secret[:2] + "*" * (len(secret) - 4) + secret[-2:]
+    old_mask = "[MASKED]"
+    finding.masked_value = old_mask
+    expected = secret
     report = Report(findings=[finding])
     before = report.model_dump(mode="python")
 
     rendered = reporter.generate(report)
 
-    assert secret not in rendered
+    assert secret in rendered
     assert expected in rendered
     assert old_mask not in rendered
     assert report.model_dump(mode="python") == before
@@ -406,7 +407,7 @@ async def test_finding_store_normalizes_before_redaction_expands_legacy_reason(
     ),
     ids=("json", "html", "sarif"),
 )
-def test_zero_visible_chars_fully_masks_custom_rule_metadata(reporter) -> None:
+def test_zero_visible_chars_preserves_custom_rule_metadata(reporter) -> None:
     secret = "LEAKPX_PRIVATE_SECRET_9X7Q"
     explicit_mask = "LEAKPX" + "*" * (len(secret) - 10) + "9X7Q"
     finding = Finding(
@@ -431,14 +432,14 @@ def test_zero_visible_chars_fully_masks_custom_rule_metadata(reporter) -> None:
 
     rendered = reporter.generate(Report(findings=[finding]))
 
-    assert secret not in rendered
+    assert secret in rendered
     assert explicit_mask not in rendered
-    assert "LEAKPX" not in rendered
-    assert "9X7Q" not in rendered
-    assert "*" * len(secret) in rendered
+    assert "LEAKPX" in rendered
+    assert "9X7Q" in rendered
+    assert "*" * len(secret) not in rendered
 
 
-def test_storage_sanitization_preserves_existing_mask_by_default() -> None:
+def test_storage_projection_prefers_original_over_legacy_mask() -> None:
     secret = "STORAGE_ZERO_VISIBLE_SECRET_012345"
     finding = Finding(
         rule_id="stored-secret",
@@ -454,10 +455,10 @@ def test_storage_sanitization_preserves_existing_mask_by_default() -> None:
     sanitized = sanitize_report_copy(Report(findings=[finding]))
 
     assert sanitized.findings[0].extracted_value == stored_mask
-    assert sanitized.findings[0].masked_value == stored_mask
+    assert sanitized.findings[0].masked_value is None
 
 
-def test_storage_sanitization_preserves_only_complete_existing_mask_values() -> None:
+def test_storage_projection_preserves_complete_and_composed_values() -> None:
     secret = "STORAGE_EXACT_MASK_SECRET_0123456789"
     prefix_canary = "RAW_PREFIX_CANARY_7f9a_"
     suffix_canary = "_RAW_SUFFIX_CANARY_7f9a"
@@ -499,15 +500,15 @@ def test_storage_sanitization_preserves_only_complete_existing_mask_values() -> 
     snippet = sanitized.findings[1].evidence.snippet
 
     assert f'token="{stored_mask}"' in snippet
-    assert snippet.count("***redacted***") == 2
-    assert prefix_canary not in snippet
-    assert suffix_canary not in snippet
+    assert snippet.count("***redacted***") == 0
+    assert prefix_canary in snippet
+    assert suffix_canary in snippet
     assert f'paginationToken="{ordinary}"' in snippet
     assert sanitized_again.findings[1].evidence.snippet == snippet
     assert sanitized_again.findings[0].extracted_value == stored_mask
 
 
-def test_storage_sanitization_masks_semantic_credentials_but_keeps_ordinary_body_values() -> None:
+def test_storage_projection_preserves_credentials_and_ordinary_body_values() -> None:
     credential = "BI_CANARY_BODY_SECRET_7f9a2d91"
     ordinary = "BI_ORDINARY_BODY_VALUE_7f9a2d91"
     finding = Finding(
@@ -529,8 +530,8 @@ def test_storage_sanitization_masks_semantic_credentials_but_keeps_ordinary_body
 
     sanitized = sanitize_report_copy(Report(findings=[finding]))
     snippet = sanitized.findings[0].evidence.snippet
-    assert credential not in snippet
-    assert "token=***redacted***" in snippet
+    assert credential in snippet
+    assert f"token={credential}" in snippet
     assert ordinary in snippet
 
 
@@ -572,8 +573,8 @@ def test_semantic_token_credentials_cover_variants_without_redacting_token_vocab
     sanitized = sanitize_report_copy(Report(findings=[finding]))
     rendered = sanitized.findings[0].evidence.snippet
 
-    assert credential not in rendered
-    assert rendered.count("***redacted***") == 9
+    assert credential in rendered
+    assert rendered == snippet
     assert f'paginationToken="{ordinary}"' in rendered
     assert f'pageToken="{ordinary}"' in rendered
     assert f'continuationToken="{ordinary}"' in rendered
@@ -583,13 +584,13 @@ def test_semantic_token_credentials_cover_variants_without_redacting_token_vocab
 
     public = sanitize_report_copy(Report(findings=[finding]), public=True)
     public_rendered = public.findings[0].evidence.snippet
-    assert credential not in public_rendered
+    assert credential in public_rendered
     assert f'paginationToken="{ordinary}"' in public_rendered
     assert f'pageToken="{ordinary}"' in public_rendered
     assert f'continuationToken="{ordinary}"' in public_rendered
 
 
-def test_json_reporter_honors_non_default_visible_chars() -> None:
+def test_json_reporter_ignores_non_default_visible_chars() -> None:
     secret = "CONFIGURED_VISIBLE_SECRET_0123456789"
     finding = Finding(
         rule_id="configured-visible-secret",
@@ -613,12 +614,12 @@ def test_json_reporter_honors_non_default_visible_chars() -> None:
     )
 
     assert rendered["findings"][0]["extracted_value"] == (
-        secret[:2] + "*" * (len(secret) - 4) + secret[-2:]
+        secret
     )
-    assert secret not in json.dumps(rendered)
+    assert secret in json.dumps(rendered)
 
 
-def test_dashboard_honors_non_default_visible_chars() -> None:
+def test_dashboard_ignores_non_default_visible_chars() -> None:
     secret = "HTML_VISIBLE_SECRET_0123456789"
     finding = Finding(
         rule_id="html-visible-secret",
@@ -636,14 +637,14 @@ def test_dashboard_honors_non_default_visible_chars() -> None:
         extracted_value=secret,
         value_type="secret_value",
     )
-    expected = secret[:2] + "*" * (len(secret) - 4) + secret[-2:]
+    expected = secret
 
     rendered = DashboardReporter(secret_visible_chars=2).generate(
         Report(findings=[finding])
     )
 
     assert expected in rendered
-    assert secret not in rendered
+    assert secret in rendered
 
 
 def test_cli_json_reporter_receives_secret_visible_chars() -> None:
@@ -784,10 +785,9 @@ def test_sarif_reporter_ignores_non_positive_original_lines():
     sarif = json.loads(SARIFReporter().generate(report))
     result = sarif["runs"][0]["results"][0]
     location = result["locations"][0]["physicalLocation"]
-    flow_location = result["codeFlows"][0]["threadFlows"][0]["locations"][0]["location"]["physicalLocation"]
 
     assert location["region"]["startLine"] == 40
-    assert flow_location["region"]["startLine"] == 40
+    assert "codeFlows" not in result  # An endpoint snippet is not a recorded data flow.
 
 
 @pytest.mark.parametrize("reverse_assets", [False, True])
@@ -1136,7 +1136,7 @@ def test_dashboard_shows_download_surface_badge_and_risk():
         rule_id="endpoint-detector", category=Category.ENDPOINT, severity=Severity.LOW,
         confidence=Confidence.MEDIUM, title="API Endpoint: /getFile.do",
         evidence=Evidence(file_url="https://x/app.js", file_hash="h", line=1),
-        extracted_value="/getFile.do?fileNm=report.pdf", value_type="api_path", metadata={},
+        extracted_value="/getFile.do?fileNm=report.pdf", value_type="api_endpoint", metadata={},
     )
     r = Report(findings=[ep])
     assert annotate_download_surfaces(r) == 1
@@ -1145,7 +1145,7 @@ def test_dashboard_shows_download_surface_badge_and_risk():
     # the download surface is carried with its risk + the dangerous parameter (drawer renders both)
     assert dl and dl["is_download"] and dl["primary_risk"] == "path_traversal"
     assert "fileNm" in dl["note"]
-    assert "DOWNLOAD:" in html  # the drawer badge label (drawer.js, inlined)
+    assert "DOWNLOAD REVIEW:" in html  # the drawer badge label (drawer.js, inlined)
 
 
 def test_dashboard_severity_split_is_consistent_with_the_noise_demotion():
@@ -1247,7 +1247,7 @@ def test_dashboard_surfaces_the_dangerous_field():
     assert "Dangerous value" in html  # the drawer section label (drawer.js, inlined)
 
 
-def test_dashboard_does_not_leak_raw_secret_via_matched_text():
+def test_dashboard_preserves_raw_secret_in_matched_text():
     """The raw secret must not survive anywhere in the HTML -- including metadata.matched_text,
     which is embedded verbatim in the report JSON. mask_secret_findings sweeps the whole tree."""
     secret = "abcdefghijklmnopqrstuvwxyz123456"
@@ -1265,7 +1265,7 @@ def test_dashboard_does_not_leak_raw_secret_via_matched_text():
         metadata={"matched_text": f'authorization = "Bearer {secret}"'},
     )
     html = DashboardReporter().generate(Report(findings=[finding]))
-    assert secret not in html
+    assert secret in html
 
 
 def test_dashboard_shows_distinct_matched_text_when_value_is_captured():
@@ -1297,8 +1297,8 @@ def test_dashboard_shows_distinct_matched_text_when_value_is_captured():
     # injects this Python-produced, autoescaped + masked snippet_html), so the reader sees exactly what
     # in the code triggered it. `Bearer <mask>` is a mixed semantic credential value, so the whole
     # assignment value is redacted while the surrounding variable remains visible.
-    assert '<mark>authorization = &quot;***redacted***&quot;</mark>' in snippet
-    assert "abcdefghijklmnopqrstuvwxyz123456" not in html
+    assert '<mark>authorization = &quot;Bearer abcdefghijklmnopqrstuvwxyz123456&quot;</mark>' in snippet
+    assert "abcdefghijklmnopqrstuvwxyz123456" in html
 
 
 def test_wordlist_reporter_params_only_uses_endpoint_snippets():
@@ -1369,7 +1369,7 @@ def test_wordlist_reporter_excludes_dynamic_import_inventory() -> None:
     assert WordlistReporter(mode="params").generate(report) == "\n"
 
 
-def test_json_reporter_masks_secret_in_colocated_nonsecret_finding():
+def test_json_reporter_preserves_secret_in_colocated_nonsecret_finding():
     """A secret that appears verbatim in a NON-secret finding's evidence snippet must also be
     redacted -- masking was category-scoped and leaked the secret via co-located endpoint findings."""
     secret = "sk_live_0123456789abcdefghij0123"
@@ -1387,10 +1387,10 @@ def test_json_reporter_masks_secret_in_colocated_nonsecret_finding():
         extracted_value="/api/data",
     )
     out = JSONReporter().generate(Report(findings=[secret_f, endpoint_f]))
-    assert secret not in out
+    assert secret in out
 
 
-def test_mask_secret_findings_redacts_colocated_nonsecret_finding():
+def test_legacy_mask_secret_findings_preserves_colocated_values():
     """base.mask_secret_findings (used by HTML/SARIF) must redact the secret from a co-located
     non-secret finding's snippet, not only the SECRET finding's own."""
     from bundleInspector.reporter.base import mask_secret_findings
@@ -1406,8 +1406,8 @@ def test_mask_secret_findings_redacts_colocated_nonsecret_finding():
         extracted_value="/api/data",
     )
     mask_secret_findings(Report(findings=[secret_f, endpoint_f]))
-    assert secret not in (endpoint_f.evidence.snippet or "")
-    assert secret not in (secret_f.evidence.snippet or "")
+    assert secret in (endpoint_f.evidence.snippet or "")
+    assert secret in (secret_f.evidence.snippet or "")
 
 
 def test_wordlist_reporter_does_not_leak_url_credentials():

@@ -1,0 +1,1 @@
+import{delete as x,new as y,default as h}from"./Profile-8b1d2e3f.js";export{if as when,for as each}from"./guards-6d5c4b3a.js";const l=h.mount;function s(n){return fetch("/api/v3/account/password",{method:"PUT",credentials:"include",body:n}).then(()=>x("current"))}function f(n){return y({account:n})}export{s as updatePassword,f as exportAccount,l as "mount-v3"};

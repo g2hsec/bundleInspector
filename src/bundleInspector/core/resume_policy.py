@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from bundleInspector.config import Config
+from bundleInspector.core.informational_events import status_issues
 from bundleInspector.storage.models import CompletenessStatus, PipelineCheckpoint, Report
 
 RESUME_SIGNATURE_KEY = "_resume_signature"
@@ -107,22 +108,34 @@ def _analysis_engine_fingerprint() -> str:
         return "unreadable-engine"
 
 
+def _performance_resume_settings(config: Config) -> dict[str, Any]:
+    settings = config.performance.model_dump(mode="json")
+    if config.performance.worker_memory_limit_mib is None:
+        # No backend is created without a cap. An unused delegated path must
+        # neither invalidate resume nor add a new key to the default policy.
+        settings.pop("worker_cgroup_parent", None)
+    return settings
+
+
 def build_remote_resume_signature(config: Config) -> str:
     """Build a resume signature for remote scans."""
     config_dict = config.to_dict()
+    resume_config: dict[str, object] = {
+        "scope": config_dict.get("scope", {}),
+        "auth": config_dict.get("auth", {}),
+        "crawler": config_dict.get("crawler", {}),
+        "parser": config_dict.get("parser", {}),
+        "rules": config_dict.get("rules", {}),
+    }
     payload = {
         "schema": RESUME_SIGNATURE_SCHEMA,
         "mode": "remote_scan",
-        "config": {
-            "scope": config_dict.get("scope", {}),
-            "auth": config_dict.get("auth", {}),
-            "crawler": config_dict.get("crawler", {}),
-            "parser": config_dict.get("parser", {}),
-            "rules": config_dict.get("rules", {}),
-        },
+        "config": resume_config,
         "analysis_engine_fingerprint": _analysis_engine_fingerprint(),
         "custom_rules_fingerprint": _custom_rules_fingerprint(config),
     }
+    if config.performance.execution != "legacy":
+        resume_config["performance"] = _performance_resume_settings(config)
     return _hash_resume_payload(payload)
 
 
@@ -207,20 +220,23 @@ def build_local_resume_signature(
         input_payload["inventory"] = _local_input_inventory(
             input_paths, recursive=recursive, include_json=include_json
         )
+    resume_config: dict[str, object] = {
+        "crawler": {
+            "max_file_size": config_dict.get("crawler", {}).get("max_file_size"),
+        },
+        "parser": config_dict.get("parser", {}),
+        "rules": config_dict.get("rules", {}),
+    }
     payload = {
         "schema": RESUME_SIGNATURE_SCHEMA,
         "mode": "local_analysis",
-        "config": {
-            "crawler": {
-                "max_file_size": config_dict.get("crawler", {}).get("max_file_size"),
-            },
-            "parser": config_dict.get("parser", {}),
-            "rules": config_dict.get("rules", {}),
-        },
+        "config": resume_config,
         "input": input_payload,
         "analysis_engine_fingerprint": _analysis_engine_fingerprint(),
         "custom_rules_fingerprint": _custom_rules_fingerprint(config),
     }
+    if config.performance.execution != "legacy":
+        resume_config["performance"] = _performance_resume_settings(config)
     return _hash_resume_payload(payload)
 
 
@@ -258,11 +274,12 @@ def report_matches_resume_signature(
     if report.config.get(RESUME_SIGNATURE_KEY) != expected_signature:
         return False
     completeness = getattr(report, "completeness", None)
+    # The confidence-threshold note records a filter the signature already pins (`rules`).
     return (
         completeness is None
         or (
             completeness.status == CompletenessStatus.COMPLETE
-            and not completeness.issues
+            and not status_issues(completeness.issues)
         )
     )
 

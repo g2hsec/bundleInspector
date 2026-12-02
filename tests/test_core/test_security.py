@@ -273,12 +273,12 @@ class TestSensitiveValueMasking:
         result = mask_sensitive_value(FAKE_MASK_VALUE_LONG)
         assert result.startswith("sk_l")
         assert result.endswith("cdef")
-        assert "*" in result
+        assert result == FAKE_MASK_VALUE_LONG
 
     def test_mask_short_value(self):
         """Test masking a short value."""
         result = mask_sensitive_value("secret")
-        assert result == "******"
+        assert result == "secret"
 
     def test_mask_empty_value(self):
         """Test masking an empty value."""
@@ -295,14 +295,14 @@ class TestSensitiveValueMasking:
         assert result.startswith("sk")
         assert result.endswith("90")
 
-    def test_negative_visible_windows_fail_closed(self):
-        """Direct callers cannot expose data by passing negative visible windows."""
+    def test_negative_legacy_visible_windows_preserve_original(self):
+        """Legacy visible-window arguments do not alter the original value."""
         value = "NEGATIVE_WINDOW_SECRET"
 
-        assert mask_sensitive_value(value, visible_start=-1, visible_end=-1) == "*" * len(value)
+        assert mask_sensitive_value(value, visible_start=-1, visible_end=-1) == value
 
-    def test_mask_shaped_secret_never_returns_the_original_value(self):
-        """A first-time secret that resembles our mask cannot self-authorize as sanitized."""
+    def test_mask_shaped_secret_remains_the_original_value(self):
+        """Mask-shaped literal values are preserved without interpretation."""
         value = "ABCD********WXYZ"
         finding = Finding(
             rule_id="mask-shaped-secret",
@@ -314,10 +314,10 @@ class TestSensitiveValueMasking:
             extracted_value=value,
         )
 
-        assert mask_sensitive_value(value) == "<REDACTED>"
-        assert finding.mask_value() == "<REDACTED>"
+        assert mask_sensitive_value(value) == value
+        assert finding.mask_value() == value
         assert finding.extracted_value == value
-        assert finding.masked_value != finding.extracted_value
+        assert finding.masked_value == finding.extracted_value
 
 
 def test_is_path_safe_blocks_dotdot_traversal_with_symlinks_allowed():
@@ -341,14 +341,11 @@ def test_is_ip_blocked_catches_numeric_ip_encodings():
     assert is_ip_blocked("api.example.com") is False      # a real hostname is not an IP literal
 
 
-def test_mask_sensitive_value_does_not_overexpose_short_secrets():
-    """A short secret must not reveal most of its characters (the fixed 4+4 window showed 8 of 9)."""
-    masked = mask_sensitive_value("hunter2!!")            # len 9
-    assert masked.count("*") >= 5                          # majority masked
-    assert "hunter" not in masked                          # the meaningful prefix is not revealed
-    # long secrets keep the informative first/last window
-    long_masked = mask_sensitive_value("sk_live_1234567890abcdef")  # len 24
-    assert long_masked.startswith("sk_l") and long_masked.endswith("cdef")
+def test_legacy_masking_keeps_short_and_long_values():
+    """The compatibility helper preserves short and long literals in full."""
+    assert mask_sensitive_value("hunter2!!") == "hunter2!!"
+    value = "sk_live_1234567890abcdef"
+    assert mask_sensitive_value(value) == value
 
 
 def test_finding_mask_value_matches_canonical_security_helper() -> None:

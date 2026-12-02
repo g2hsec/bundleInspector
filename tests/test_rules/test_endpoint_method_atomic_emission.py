@@ -8,6 +8,7 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 
 def _findings(source: str) -> list[RuleResult]:
@@ -19,7 +20,7 @@ def _findings(source: str) -> list[RuleResult]:
         file_hash="wp04a-source-revision",
         source_content=source,
     )
-    return list(EndpointDetector().match(ir, context))
+    return list(authenticated(EndpointDetector().match(ir, context), context.source_content))
 
 
 def _endpoint(source: str, value: str) -> RuleResult:
@@ -90,7 +91,7 @@ def test_complete_known_method_positive_recall_is_preserved(
     [
         (
             'fetch("/api/users/" + userId);',
-            "/api/users/${userId}",
+            "/api/users/${...}",
             "/api/users/",
         ),
         (
@@ -100,7 +101,7 @@ def test_complete_known_method_positive_recall_is_preserved(
         ),
         (
             'fetch(new Request("/api/teams/" + teamId));',
-            "/api/teams/${teamId}",
+            "/api/teams/${...}",
             "/api/teams/",
         ),
     ],
@@ -117,6 +118,12 @@ def test_enclosing_endpoint_emits_atomically_without_descendant_prefix(
         finding.extracted_value for finding in findings if finding.value_type == "api_endpoint"
     ] == [expected]
     assert forbidden_prefix not in {finding.extracted_value for finding in findings}
+    concrete = 'const userId="42",orderId="42",teamId="42";' + source
+    controlled = _findings(concrete)
+    assert [row.extracted_value for row in controlled if row.value_type == "api_endpoint"] == [
+        forbidden_prefix + "42",
+    ]
+    assert forbidden_prefix not in {row.extracted_value for row in controlled}
 
 
 def test_standalone_and_non_http_literals_remain_in_legacy_inventory() -> None:
@@ -128,5 +135,5 @@ def test_standalone_and_non_http_literals_remain_in_legacy_inventory() -> None:
 
     assert "/api/standalone" in values
     assert "/api/log-only" in values
-    assert "/api/atomic/${itemId}" in values
+    assert "/api/atomic/${...}" in values
     assert "/api/atomic/" not in values

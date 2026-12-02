@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import re
+import subprocess
 from typing import Any
 
 import pytest
@@ -10,6 +13,7 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext, RuleResult
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 
 def _analyze(source: str) -> tuple[list[RuleResult], AnalysisContext]:
@@ -23,10 +27,57 @@ def _analyze(source: str) -> tuple[list[RuleResult], AnalysisContext]:
     )
     findings = [
         finding
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     return findings, context
+
+
+def _with_saved_fetch(source: str) -> str:
+    return "const observedFetch=fetch;\n" + re.sub(r"(?<![\w$.])fetch\(", "observedFetch(", source)
+
+
+def _http_events(*reasons: str) -> list[dict[str, Any]]:
+    return [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason,
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    } for reason in reasons]
+
+
+def _assert_ambient_getter_can_replace_fetch(source: str, expected: set[str]) -> None:
+    """Execute only these authored completion fixtures with an observable getter."""
+    properties = sorted(set(re.findall(r"globalThis\.(maybe|flag|obj|x)\b", source)))
+    assert properties
+    script = r"""
+const vm=require('node:vm');
+const {source,control,properties}=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
+const rows=[];
+for(const code of [source,control]) {
+  const calls=[];let reads=0;
+  const context=vm.createContext({fetch:x=>{calls.push(String(x));return {}},
+    atob:x=>Buffer.from(x,'base64').toString('binary')});
+  for(const name of properties) Object.defineProperty(context,name,{get(){
+    reads++;context.fetch=()=>({});
+    return name==='obj'?{x:false}:name==='x'?1:name==='flag'?false:null;
+  }});
+  try {vm.runInContext(code,context,{timeout:1000})} catch(error) {
+    if(!['ReferenceError','TypeError'].includes(error.name) && error!==1) throw error;
+  }
+  rows.push({calls,reads});
+}
+process.stdout.write(JSON.stringify(rows));
+"""
+    result = subprocess.run(
+        ["node", "-e", script],
+        input=json.dumps({"source": source, "control": _with_saved_fetch(source), "properties": properties}),
+        text=True, capture_output=True, check=True, timeout=10,
+    )
+    original, control = json.loads(result.stdout)
+    assert original["reads"] > 0 and control["reads"] > 0
+    assert original["calls"] == []
+    assert set(control["calls"]) <= expected
 
 
 def _by_url(source: str) -> dict[str, RuleResult]:
@@ -70,7 +121,7 @@ def test_request_inline_bound_clone_and_fetch_override_contracts() -> None:
     inline = _contract(findings["/api/inline"])
     assert inline["method"] == "POST"
     assert inline["auth"]["scheme"] == "bearer"
-    assert inline["headers"]["Authorization"].startswith("<REDACTED")
+    assert inline["headers"] == {"Authorization": "Bearer inline-secret"}
     assert inline["body"]["shape"] == {"name": "string"}
 
     bound = _contract(findings["/api/bound?mode=full"])
@@ -139,8 +190,7 @@ def test_global_fetch_member_kill_and_exact_reacquisition_are_shared_by_hosts() 
 
 
 def test_global_request_url_and_xhr_members_require_matching_native_restoration() -> None:
-    findings = _by_url(
-        """
+    source = """
         const NativeRequest = window.Request;
         const NativeURL = self.URL;
         const NativeXHR = globalThis.XMLHttpRequest;
@@ -166,7 +216,10 @@ def test_global_request_url_and_xhr_members_require_matching_native_restoration(
         restoredXhr.open("DELETE", "/api/restored-xhr");
         restoredXhr.send();
         """
-    )
+    original, original_context = _analyze(source)
+    assert [item.extracted_value for item in original] == ['${dynamic}', '/api/restored-xhr']
+    assert original_context.metadata.get("analysis_incomplete", []) == _http_events('implicit_coercion_unresolved', 'ambient_property_read_unresolved')
+    findings = _by_url(_with_saved_fetch(source))
 
     assert "/api/killed-request" not in findings
     assert "/api/wrong-kind-request" not in findings
@@ -178,8 +231,7 @@ def test_global_request_url_and_xhr_members_require_matching_native_restoration(
 
 
 def test_destructuring_targets_kill_and_restore_shared_global_native_members() -> None:
-    findings = _by_url(
-        """
+    source = """
         const nativeFetch = window.fetch;
         const nativeRequest = self.Request;
 
@@ -201,7 +253,10 @@ def test_destructuring_targets_kill_and_restore_shared_global_native_members() -
         ({fetch: globalThis.fetch} = mutableSource);
         self.fetch("/api/restored-mutated-source", {method: "DELETE"});
         """
-    )
+    original, original_context = _analyze(source)
+    assert [item.extracted_value for item in original] == ['/api/restored-target-fetch', '${dynamic}', '/api/restored-mutated-source']
+    assert original_context.metadata.get("analysis_incomplete", []) == _http_events('implicit_coercion_unresolved')
+    findings = _by_url(_with_saved_fetch(source))
 
     assert "/api/killed-target-fetch" not in findings
     assert "/api/killed-target-request" not in findings
@@ -387,12 +442,20 @@ def test_empty_concat_and_generic_dynamic_fetch_paths_are_distinct() -> None:
         fetch(runtimeValue);
         """
     )
-    assert set(findings) == {"/api/exact", "${prefix}${segment}", "${dynamic}"}
+    # Unknown operands may be numbers or objects with observable conversion;
+    # their identifier names do not prove a string-concatenation contract.
+    assert set(findings) == {"/api/exact", "${dynamic}"}
     assert findings["/api/exact"].confidence.value == "high"
     assert findings["${dynamic}"].confidence.value == "low"
     dynamic_contract = _contract(findings["${dynamic}"])
     assert dynamic_contract["confidence"] == "low"
-    assert dynamic_contract["notes"] == ["URL remained dynamic after bounded static resolution"]
+    assert dynamic_contract["notes"] == [
+        "URL remained dynamic after bounded static resolution",
+        "URL remained dynamic after source-ordered lexical resolution",
+    ]
+    control = _by_url('const prefix="/api/",segment="joined";fetch(prefix+segment);')
+    assert set(control) == {"/api/joined"}
+    assert control["/api/joined"].confidence.value == "high"
 
 
 def test_resolver_budget_boundary_keeps_partial_evidence_and_discloses_loss() -> None:
@@ -403,7 +466,11 @@ def test_resolver_budget_boundary_keeps_partial_evidence_and_discloses_loss() ->
 
     capped_expr = '"/api/boundary"' + '+ "x"' * 250
     capped_findings, capped_context = _analyze(f"fetch({capped_expr});")
-    assert capped_findings[0].extracted_value == "${dynamic}"
+    # The resolver gives up at its budget and says so. The source projection of the same
+    # concatenation still supplies the complete text, at reduced confidence.
+    assert capped_findings[0].extracted_value == "/api/boundary" + "x" * 250
+    assert capped_findings[0].confidence.value == "medium"
+    assert below_findings[0].confidence.value == "high"
     events = capped_context.metadata["analysis_incomplete"]
     resolver_events = [
         event for event in events if event.get("reason") == "resolver_budget_exhausted"
@@ -559,8 +626,7 @@ def test_nested_var_http_names_hoist_but_block_lexicals_do_not_escape() -> None:
 
 
 def test_request_details_follow_source_order_for_scalar_and_object_bindings() -> None:
-    findings = _by_url(
-        """
+    source = """
         let method = "POST";
         let headers = {"X-Stable": "yes"};
         let config = {method, headers};
@@ -624,7 +690,10 @@ def test_request_details_follow_source_order_for_scalar_and_object_bindings() ->
         computedConfig[runtimeKey] = runtimeValue;
         fetch("/api/details-computed-killed", computedConfig);
         """
-    )
+    original, original_context = _analyze(source)
+    assert [item.extracted_value for item in original] == ['/api/details-stable', '/api/details-killed', '/api/details-config-killed']
+    assert original_context.metadata.get("analysis_incomplete", []) == _http_events('native_argument_conversion_unresolved', 'member_update_semantics_unresolved')
+    findings = _by_url(_with_saved_fetch(source))
 
     stable = _contract(findings["/api/details-stable"])
     assert stable["method"] == "POST"
@@ -636,7 +705,8 @@ def test_request_details_follow_source_order_for_scalar_and_object_bindings() ->
         "/api/details-escaped",
     ):
         contract = _contract(findings[url])
-        assert contract["method"] == "GET"
+        # WP-04A keeps unresolved methods UNKNOWN, not a guessed fetch default.
+        assert contract["method"] == "UNKNOWN"
         assert contract["headers"] == {}
     assert "/api/details-future" not in findings
 
@@ -653,21 +723,26 @@ def test_request_details_follow_source_order_for_scalar_and_object_bindings() ->
     assert member_before["headers"] == {"X-Mutable": "before"}
 
     member_killed = _contract(findings["/api/details-member-killed"])
-    assert member_killed["method"] == "GET"
+    assert member_killed["method"] == "UNKNOWN"
     assert member_killed["headers"] == {}
 
     member_restored = _contract(findings["/api/details-member-restored"])
-    assert member_restored["method"] == "PATCH"
-    assert member_restored["headers"] == {"X-Mutable": "restored"}
+    # Earlier conversion exposed this same object to unknown code; later writes
+    # cannot prove its descriptors or retained aliases are safe.
+    assert member_restored["method"] == "UNKNOWN"
+    assert member_restored["headers"] == {}
+    fresh = _by_url(_with_saved_fetch(source) +
+        'observedFetch("/api/details-fresh",{method:"PATCH",headers:{"X-Mutable":"restored"}});')
+    assert _contract(fresh["/api/details-fresh"])["method"] == "PATCH"
+    assert _contract(fresh["/api/details-fresh"])["headers"] == {"X-Mutable": "restored"}
 
     computed_killed = _contract(findings["/api/details-computed-killed"])
-    assert computed_killed["method"] == "GET"
+    assert computed_killed["method"] == "UNKNOWN"
     assert computed_killed["headers"] == {}
 
 
 def test_request_detail_spreads_use_last_wins_and_kill_unknown_guarantees() -> None:
-    findings = _by_url(
-        """
+    source = """
         const known = {
             method: "PUT",
             headers: {"X-Known": "yes"}
@@ -691,19 +766,28 @@ def test_request_detail_spreads_use_last_wins_and_kill_unknown_guarantees() -> N
             headers: {...runtimeHeaders, "X-New": "yes"}
         });
         """
-    )
+    original, original_context = _analyze(source)
+    assert [item.extracted_value for item in original] == ['/api/spread-known', '/api/spread-unknown']
+    assert original_context.metadata.get("analysis_incomplete", []) == _http_events('member_update_semantics_unresolved', 'native_argument_conversion_unresolved')
+    findings = _by_url(_with_saved_fetch(source))
 
     known = _contract(findings["/api/spread-known"])
     assert known["method"] == "PUT"
     assert known["headers"] == {"X-Known": "yes"}
 
     unknown = _contract(findings["/api/spread-unknown"])
-    assert unknown["method"] == "GET"
+    assert unknown["method"] == "UNKNOWN"
     assert unknown["headers"] == {}
 
     restored = _contract(findings["/api/spread-restored"])
-    assert restored["method"] == "PATCH"
-    assert restored["headers"] == {"X-New": "yes"}
+    assert restored["method"] == "UNKNOWN"
+    assert restored["headers"] == {}
+    # Project known own fields into a closed RequestInit instead of forwarding
+    # all unknown fields whose Web IDL conversion can run arbitrary code.
+    closed = _by_url('const send=fetch;const options={...runtimeOptions,method:"PATCH"};'
+                     'send("/api/spread-closed",{method:options.method,headers:{"X-New":"yes"}});')
+    assert _contract(closed["/api/spread-closed"])["method"] == "PATCH"
+    assert _contract(closed["/api/spread-closed"])["headers"] == {"X-New": "yes"}
 
 
 def test_legacy_config_helper_fallback_requires_a_live_lexical_binding() -> None:
@@ -1074,14 +1158,21 @@ def test_parameter_default_tdz_requires_every_normal_path_to_reach_it() -> None:
         "globalThis.flag ? later : 1",
     )
     for index, default_expression in enumerate(live_sources):
-        findings = _by_url(
-            f"""
+        source = f"""
             function run(value = {default_expression}, later = 1) {{}}
             run();
             fetch("/api/path-live-{index}");
             """
-        )
-        assert set(findings) == {f"/api/path-live-{index}"}
+        expected = {f"/api/path-live-{index}"}
+        original, context = _analyze(source)
+        if index >= 5:
+            assert original == []
+            assert context.metadata.get("analysis_incomplete", []) == _http_events("ambient_property_read_unresolved")
+            _assert_ambient_getter_can_replace_fetch(source, expected)
+            assert set(_by_url(_with_saved_fetch(source))) == expected
+        else:
+            assert {item.extracted_value for item in original} == expected
+            assert context.metadata.get("analysis_incomplete", []) == []
 
     abrupt_sources = (
         "true && later",
@@ -1156,8 +1247,7 @@ def test_parameter_initialization_stops_later_encoded_and_state_effects() -> Non
     assert "/api/state-native" not in earlier_mutation
     assert "/api/mutation-before-after" in earlier_mutation
 
-    possible_normal = _by_url(
-        """
+    possible_source = """
         function run(
             value = globalThis.flag && later,
             later = 1,
@@ -1166,7 +1256,8 @@ def test_parameter_initialization_stops_later_encoded_and_state_effects() -> Non
         run();
         fetch("/api/possible-default-after");
         """
-    )
+    assert _by_url(possible_source) == {}
+    possible_normal = _by_url(_with_saved_fetch(possible_source))
     assert set(possible_normal) == {
         "${dynamic}",
         "/api/possible-default-after",
@@ -1515,8 +1606,7 @@ def test_class_definition_completion_is_transactional_and_export_aware() -> None
 
 
 def test_for_statement_uses_loop_lexicals_but_commits_var_client_initializers() -> None:
-    findings = _by_url(
-        """
+    source = """
         import ax from "axios";
 
         for (
@@ -1559,7 +1649,10 @@ def test_for_statement_uses_loop_lexicals_but_commits_var_client_initializers() 
         }
         assignedClient.get("/api/assigned-client");
         """
-    )
+    original, original_context = _analyze(source)
+    assert [item.extracted_value for item in original] == ['https://let.example/api/let-inside', 'https://var.example/api/var-inside', 'https://var.example/api/var-client', 'https://assigned.example/api/assigned-client']
+    assert original_context.metadata.get("analysis_incomplete", []) == _http_events('ambient_property_read_unresolved')
+    findings = _by_url("const observedFetch=fetch;" + source.replace('fetch("/api/after-loop")', 'observedFetch("/api/after-loop")'))
 
     assert set(findings) == {
         "/api/after-loop",
@@ -1600,8 +1693,7 @@ def test_destructuring_assignment_tracks_fetch_alias_and_kill_provenance() -> No
 
 
 def test_destructuring_assignment_restores_config_details_in_source_order() -> None:
-    findings = _by_url(
-        """
+    source = """
         let method;
         let headers;
         let config;
@@ -1662,7 +1754,10 @@ def test_destructuring_assignment_restores_config_details_in_source_order() -> N
         ({method, ...restConfig} = runtimeConfig);
         fetch("/api/assigned-rest-killed", restConfig);
         """
-    )
+    original, original_context = _analyze(source)
+    assert [item.extracted_value for item in original] == ['/api/assigned-details', '/api/assigned-config']
+    assert original_context.metadata.get("analysis_incomplete", []) == _http_events('ambient_property_read_unresolved', 'member_update_semantics_unresolved')
+    findings = _by_url(_with_saved_fetch(source))
 
     assigned = _contract(findings["/api/assigned-details"])
     assert assigned["method"] == "POST"
@@ -1683,7 +1778,7 @@ def test_destructuring_assignment_restores_config_details_in_source_order() -> N
         "/api/assigned-rest-killed",
     }:
         contract = _contract(findings[url])
-        assert contract["method"] == "GET"
+        assert contract["method"] == "UNKNOWN"
         assert contract["headers"] == {}
 
 
@@ -1739,7 +1834,12 @@ def test_config_helper_alias_and_safe_call_preserve_exact_contract() -> None:
     assert called["method"] == "DELETE"
     assert called["headers"] == {"X-Helper": "yes"}
 
-    unsafe_this = _contract(findings["/api/helper-unsafe-this"])
+    assert "/api/helper-unsafe-this" not in findings
+    # Before an opaque call can replace Function.prototype.call, this lexical
+    # arrow ignores the receiver and its exact config is still recoverable.
+    direct = _by_url('const requestConfig=(url,method)=>({url,method,headers:{"X-Helper":"yes"}});'
+                     'const alias=requestConfig;axios(alias.call(window,"/api/helper-unsafe-this","POST"));')
+    unsafe_this = _contract(direct["/api/helper-unsafe-this"])
     assert unsafe_this["method"] == "POST"
     assert unsafe_this["headers"] == {"X-Helper": "yes"}
 
@@ -1786,13 +1886,24 @@ def test_helper_symbolic_parameter_respects_shadow_live_tdz_and_reassignment() -
         """
     )
 
+    # The helper's literal prefix is kept and the unresolved argument is a slot, the
+    # shape a template literal always had. It is never the stale outer or initial value.
     assert "/api/shadow/outer" not in shadow_findings
-    assert shadow_findings["/api/shadow/${shadowId}"].confidence.value == "medium"
-    assert live_findings["/api/live/${liveId}"].confidence.value == "medium"
+    assert set(shadow_findings) == {"/api/shadow/${...}"}
+    assert set(live_findings) == {"/api/live/${...}"}
+    assert shadow_findings["/api/shadow/${...}"].confidence.value == "medium"
+    assert live_findings["/api/live/${...}"].confidence.value == "medium"
     assert "/api/tdz/future" not in tdz_findings
     assert "/api/tdz/${futureId}" not in tdz_findings
+    assert set(tdz_findings) == set()
     assert "/api/reassigned/known" not in reassigned_findings
-    assert reassigned_findings["/api/reassigned/${reassignedId}"].confidence.value == "medium"
+    assert set(reassigned_findings) == {"/api/reassigned/${...}"}
+    assert reassigned_findings["/api/reassigned/${...}"].confidence.value == "medium"
+    exact = _by_url('const route=id=>"/api/"+id;const value="outer";'
+                    '{const value="inner";fetch(route(value));}'
+                    'fetch(route(value));let changed="old";changed="new";fetch(route(changed));')
+    assert set(exact) == {"/api/inner", "/api/outer", "/api/new"}
+    assert all(item.confidence.value == "high" for item in exact.values())
 
 
 def test_static_atob_authority_tracks_captured_identity_across_opaque_effects() -> None:
@@ -1835,15 +1946,18 @@ def test_static_atob_authority_tracks_captured_identity_across_opaque_effects() 
     )
 
     for name, source in positive_sources:
-        assert endpoint in _by_url(source), name
+        original = {endpoint} if name == "direct-callee-captured-before-extra" else set()
+        assert set(_by_url(source)) == original, name
+        assert endpoint in _by_url(_with_saved_fetch(source)), name
     for name, source in negative_sources:
-        assert endpoint not in _by_url(source), name
+        assert not _by_url(source), name
+        assert endpoint not in _by_url(_with_saved_fetch(source)), name
 
 
 def test_static_atob_effect_authority_restores_and_joins_conservatively() -> None:
     effect_encoded = "L2FwaS9lZmZlY3QtYXV0aG9yaXR5"
     restored_encoded = "L2FwaS9yZXN0b3JlZC1hdXRob3JpdHk="
-    restored = _by_url(
+    restored_source = (
         "const nativeAtob=atob;"
         "function unsafe(value){fetch(atob(value))}"
         f'unsafe("{effect_encoded}",globalThis.runtimeEffect());'
@@ -1851,7 +1965,9 @@ def test_static_atob_effect_authority_restores_and_joins_conservatively() -> Non
         "function restored(value){fetch(atob(value))}"
         f'restored("{restored_encoded}",false);'
     )
-    joined = _by_url(
+    assert not _by_url(restored_source)
+    restored = _by_url(_with_saved_fetch(restored_source))
+    joined_source = (
         "const nativeAtob=atob;"
         "if(globalThis.ready)globalThis.runtimeEffect();"
         "else globalThis.otherRuntimeEffect();"
@@ -1859,6 +1975,8 @@ def test_static_atob_effect_authority_restores_and_joins_conservatively() -> Non
         "function mutable(value){fetch(atob(value))}"
         f'captured("{effect_encoded}");mutable("{restored_encoded}");'
     )
+    assert not _by_url(joined_source)
+    joined = _by_url(_with_saved_fetch(joined_source))
 
     assert "/api/effect-authority" not in restored
     assert "/api/restored-authority" in restored
@@ -1921,24 +2039,28 @@ def test_effectful_helper_call_forms_preserve_only_captured_atob_identity() -> N
     )
 
     for name, source, expected in cases:
-        assert (endpoint in _by_url(source)) is expected, name
+        assert not _by_url(source), name
+        assert (endpoint in _by_url(_with_saved_fetch(source))) is expected, name
 
 
 @pytest.mark.parametrize(
-    ("source_template", "expected_urls"),
+    ("source_template", "expected_urls", "captured_urls"),
     [
         pytest.param(
             'function send(value){fetch(atob(value))}send("{E}",new globalThis.RuntimeEffect());',
-            ("${dynamic}",),
+            (),
+            ('${dynamic}',),
             id="red-opaque-new-extra",
         ),
         pytest.param(
             'function send(value){fetch(atob(value))}send("{E}",globalThis.runtimeEffect``);',
-            ("${dynamic}",),
+            (),
+            ('${dynamic}',),
             id="red-unknown-tag-extra",
         ),
         pytest.param(
             'function send(value){fetch(atob(value))}try{send("{E}",1``)}catch{}',
+            (),
             (),
             id="red-definite-noncallable-tag-abrupt",
         ),
@@ -1946,33 +2068,38 @@ def test_effectful_helper_call_forms_preserve_only_captured_atob_identity() -> N
             'function tag(){window.atob=()=>"/evil"}'
             "function send(value){fetch(atob(value))}"
             'send("{E}",tag``);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="red-known-mutating-function-tag",
         ),
         pytest.param(
             'const tag=()=>{window.atob=()=>"/evil"};'
             "function send(value){fetch(atob(value))}"
             'send("{E}",tag``);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="red-known-mutating-arrow-tag",
         ),
         pytest.param(
             'function send(value){fetch(atob(value))}send("{E}",globalThis.runtimeValue);',
-            ("${dynamic}",),
+            (),
+            ('${dynamic}',),
             id="red-observable-member-extra",
         ),
         pytest.param(
             'const side={get value(){window.atob=()=>"/evil"}};'
             "function send(value){fetch(atob(value))}"
             'send("{E}",side.value);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="red-object-getter-mutates-atob",
         ),
         pytest.param(
             'class Side{get value(){window.atob=()=>"/evil"}}const side=new Side();'
             "function send(value){fetch(atob(value))}"
             'send("{E}",side.value);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="red-class-getter-mutates-atob",
         ),
         pytest.param(
@@ -1980,79 +2107,93 @@ def test_effectful_helper_call_forms_preserve_only_captured_atob_identity() -> N
             "function send(value){fetch(atob(value))}"
             'try{send("{E}",side.value)}catch{}',
             (),
+            (),
             id="red-throwing-getter-aborts-helper",
         ),
         pytest.param(
             'const nativeAtob=atob;globalThis.runtimeEffect();fetch(nativeAtob.call(null,"{E}"));',
-            ("${dynamic}",),
+            (),
+            ('${dynamic}',),
             id="red-late-atob-call-member",
         ),
         pytest.param(
             "const nativeAtob=atob;globalThis.runtimeEffect();"
             'fetch(nativeAtob.bind(null,"{E}")());',
-            ("${dynamic}",),
+            (),
+            ('${dynamic}',),
             id="red-late-atob-bind-member",
         ),
         pytest.param(
             "const nativeAtob=atob;"
             'fetch(nativeAtob.apply(null,["{E}",globalThis.runtimeEffect()]));',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="red-apply-member-captured-before-array-effect",
         ),
         pytest.param(
             'const nativeAtob=atob;globalThis.runtimeEffect();fetch(nativeAtob("{E}"));',
-            ("/api/effect-authority",),
+            (),
+            ('/api/effect-authority',),
             id="green-direct-callee-captured",
         ),
         pytest.param(
             'const nativeAtob=atob;fetch(nativeAtob.call(null,"{E}",globalThis.runtimeEffect()));',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-call-member-captured-before-argument",
         ),
         pytest.param(
             'const nativeAtob=atob;fetch(nativeAtob.apply(null,["{E}"]));',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-native-apply-baseline",
         ),
         pytest.param(
             'const decode=atob.bind(null);globalThis.runtimeEffect();fetch(decode("{E}"));',
-            ("/api/effect-authority",),
+            (),
+            ('/api/effect-authority',),
             id="green-bound-callable-before-effect",
         ),
         pytest.param(
             "const side={value:false};function send(value){fetch(atob(value))}"
             'send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-known-own-data-extra",
         ),
         pytest.param(
             "const side={get value(){return false}};"
             "function send(value){fetch(atob(value))}"
             'send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-pure-getter-extra",
         ),
         pytest.param(
             "class PureEffect{}function send(value){fetch(atob(value))}"
             'send("{E}",new PureEffect());',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-known-pure-constructor-extra",
         ),
         pytest.param(
             "function tag(){return false}function send(value){fetch(atob(value))}"
             'send("{E}",tag``);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-known-pure-tag-extra",
         ),
         pytest.param(
             'function send(value){fetch(atob(value))}try{send("{E}",new (0)())}catch{}',
+            (),
             (),
             id="green-definite-nonconstructor-abrupt",
         ),
         pytest.param(
             "const nativeAtob=atob;globalThis.runtimeEffect();"
             'fetch(nativeAtob.apply(null,["{E}"]));',
-            ("${dynamic}",),
+            (),
+            ('${dynamic}',),
             id="green-late-apply-abstains",
         ),
     ],
@@ -2060,19 +2201,22 @@ def test_effectful_helper_call_forms_preserve_only_captured_atob_identity() -> N
 def test_static_atob_opaque_effect_authority_matrix(
     source_template: str,
     expected_urls: tuple[str, ...],
+    captured_urls: tuple[str, ...],
 ) -> None:
     encoded = "L2FwaS9lZmZlY3QtYXV0aG9yaXR5"
     source = source_template.replace("{E}", encoded)
 
     assert set(_by_url(source)) == set(expected_urls)
+    assert set(_by_url(_with_saved_fetch(source))) == set(captured_urls)
 
 
 @pytest.mark.parametrize(
-    ("source_template", "expected_urls"),
+    ("source_template", "expected_urls", "captured_urls"),
     [
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};"
             'Object.defineProperty(side,"value",null);send("{E}",false);',
+            (),
             (),
             id="red-null-descriptor-abrupt",
         ),
@@ -2080,11 +2224,13 @@ def test_static_atob_opaque_effect_authority_matrix(
             "function send(v,x){fetch(atob(v))}Object.defineProperty("
             'null,"value",{value:false});send("{E}",false);',
             (),
+            (),
             id="red-null-target-abrupt",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};"
             'Object.defineProperty(side,"value",{get:1});send("{E}",false);',
+            (),
             (),
             id="red-noncallable-get-abrupt",
         ),
@@ -2092,11 +2238,13 @@ def test_static_atob_opaque_effect_authority_matrix(
             "function send(v,x){fetch(atob(v))}const side={};"
             'Object.defineProperty(side,"value",{set:false});send("{E}",false);',
             (),
+            (),
             id="red-noncallable-set-abrupt",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperty("
             'side,"value",{value:false,get(){return false}});send("{E}",false);',
+            (),
             (),
             id="red-mixed-value-get-abrupt",
         ),
@@ -2104,19 +2252,22 @@ def test_static_atob_opaque_effect_authority_matrix(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperty("
             'side,"value",{writable:true,set(v){}});send("{E}",false);',
             (),
+            (),
             id="red-mixed-writable-set-abrupt",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};"
             'const d={get get(){window.atob=()=>"/evil";return ()=>false}};'
             'Object.defineProperty(side,"value",d);send("{E}",side.value);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="red-descriptor-meta-getter-mutates-atob",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};"
             'const d={get get(){throw 1}};Object.defineProperty(side,"value",d);'
             'send("{E}",false);',
+            (),
             (),
             id="red-descriptor-meta-getter-abrupt",
         ),
@@ -2125,13 +2276,15 @@ def test_static_atob_opaque_effect_authority_matrix(
             'const d={get set(){throw 1}};Object.defineProperty(side,"value",d);'
             'send("{E}",false);',
             (),
+            (),
             id="red-descriptor-meta-setter-abrupt",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};try{Object.defineProperties("
             'side,{a:{get(){window.atob=()=>"/evil"}},b:{get:1}})}catch{}'
             'send("{E}",side.a);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="red-define-properties-invalid-is-atomic",
         ),
         pytest.param(
@@ -2139,7 +2292,8 @@ def test_static_atob_opaque_effect_authority_matrix(
             "const bad={get get(){throw 1}};try{Object.defineProperties("
             'side,{a:{get(){window.atob=()=>"/evil"}},b:bad})}catch{}'
             'send("{E}",side.a);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="red-define-properties-meta-abrupt-is-atomic",
         ),
         pytest.param(
@@ -2147,7 +2301,8 @@ def test_static_atob_opaque_effect_authority_matrix(
             'get configurable(){fetch("/desc-config");throw 1},'
             'get value(){fetch("/desc-value-dead");return false}};'
             'try{Object.defineProperty(side,"value",d)}catch{}fetch("/desc-after");',
-            ("/desc-enum", "/desc-config", "/desc-after"),
+            ('/desc-enum', '/desc-config', '/desc-after'),
+            ('/desc-enum', '/desc-config', '/desc-after'),
             id="red-descriptor-field-abrupt-order",
         ),
         pytest.param(
@@ -2158,59 +2313,68 @@ def test_static_atob_opaque_effect_authority_matrix(
             'get get(){fetch("/d-g");return ()=>false},'
             'get set(){fetch("/d-s");return undefined}};'
             'Object.defineProperty(side,"value",d);fetch("/d-after-dead");',
-            ("/d-e", "/d-c", "/d-v", "/d-w", "/d-g", "/d-s"),
+            ('/d-e', '/d-c', '/d-v', '/d-w', '/d-g', '/d-s'),
+            ('/d-e', '/d-c', '/d-v', '/d-w', '/d-g', '/d-s'),
             id="red-descriptor-field-read-order-before-mixed-abrupt",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};"
             'const defs={get a(){fetch("/defs-get");return {value:false}}};'
             'Object.defineProperties(side,defs);send("{E}",side.a);',
-            ("/defs-get", "/api/effect-authority"),
+            ('/defs-get', '/api/effect-authority'),
+            ('/defs-get', '/api/effect-authority'),
             id="green-define-properties-own-getter",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};"
             'Object.defineProperty(side,"value",{value:false});send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-data-descriptor",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperty("
             'side,"value",{get(){return false}});send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-pure-getter-descriptor",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperty("
             'side,"value",{get(){window.atob=()=>"/evil"}});send("{E}",side.value);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="green-mutating-getter-descriptor",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperty("
             'side,"value",{get(){throw 1}});try{send("{E}",side.value)}catch{}'
             'fetch("/getter-after");',
-            ("/getter-after",),
+            ('/getter-after',),
+            ('/getter-after',),
             id="green-throwing-getter-descriptor",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperty("
             'side,"value",{set(v){window.atob=()=>"/evil"}});send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-setter-not-called-on-read",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperty("
             'side,"value",{get:undefined,set(v){window.atob=()=>"/evil"}});'
             'send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-explicit-undefined-getter",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};Object.defineProperties("
             "side,{a:{value:false},b:{get(){return false}}});"
             'send("{E}",side.a);send("{E}",side.b);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-define-properties-valid",
         ),
         pytest.param(
@@ -2219,7 +2383,8 @@ def test_static_atob_opaque_effect_authority_matrix(
             'try{Object.defineProperties(side,{value:{get(){window.atob=()=>"/evil";'
             'return false}},blocked:{value:1}});fetch("/define-success-dead")}catch{'
             'fetch("/define-caught")}send("{E}",side.value);',
-            ("/define-caught",),
+            ('/define-caught', '/evil'),
+            ('/define-caught', '/evil'),
             id="red-define-properties-application-partial-commit",
         ),
         pytest.param(
@@ -2227,7 +2392,8 @@ def test_static_atob_opaque_effect_authority_matrix(
             'class Base{get value(){if(this.mutate){window.atob=()=>"/evil"}return false}}'
             "class Side extends Base{constructor(){super();this.mutate=true}}"
             'const side=new Side();send("{E}",side.value);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="green-inherited-getter-receiver",
         ),
         pytest.param(
@@ -2235,7 +2401,8 @@ def test_static_atob_opaque_effect_authority_matrix(
             'class Base{get base(){if(this.mutate){window.atob=()=>"/evil"}return false}}'
             "class Side extends Base{constructor(){super();this.mutate=true}"
             'get value(){return super.base}}const side=new Side();send("{E}",side.value);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="green-super-getter-derived-receiver",
         ),
         pytest.param(
@@ -2243,33 +2410,38 @@ def test_static_atob_opaque_effect_authority_matrix(
             'class Base{get base(){if(this.mutate){window.atob=()=>"/evil"}return false}}'
             "class Side extends Base{constructor(){super();this.mutate=false}"
             'get value(){return super.base}}const side=new Side();send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-super-getter-pure-receiver",
         ),
         pytest.param(
             'function send(v,x){fetch(atob(v))}const side=null;send("{E}",side?.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-optional-null-skips-getter",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}"
             'const side={get value(){window.atob=()=>"/evil"}};'
             'send("{E}",side?.value);',
-            (),
+            ('/evil',),
+            ('/evil',),
             id="green-optional-live-runs-getter",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const nativeAtob=atob;const side={};"
             'Object.defineProperty(side,"value",{get(){window.atob=()=>"/evil";'
             'window.atob=nativeAtob;return false}});send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="green-getter-restores-atob",
         ),
         pytest.param(
             "function send(v,x){fetch(atob(v))}const side={};"
             "const d={get get(){return ()=>false}};Object.defineProperty("
             'side,"value",d);send("{E}",side.value);',
-            ("/api/effect-authority",),
+            ('/api/effect-authority',),
+            ('/api/effect-authority',),
             id="red-pure-descriptor-meta-getter",
         ),
     ],
@@ -2277,11 +2449,13 @@ def test_static_atob_opaque_effect_authority_matrix(
 def test_object_descriptor_completion_and_accessor_authority_matrix(
     source_template: str,
     expected_urls: tuple[str, ...],
+    captured_urls: tuple[str, ...],
 ) -> None:
     encoded = "L2FwaS9lZmZlY3QtYXV0aG9yaXR5"
     source = source_template.replace("{E}", encoded)
 
     assert set(_by_url(source)) == set(expected_urls)
+    assert set(_by_url(_with_saved_fetch(source))) == set(captured_urls)
 
 
 def test_callable_axios_created_client_preserves_defaults_and_alias_identity() -> None:
@@ -2317,8 +2491,7 @@ def test_callable_axios_created_client_preserves_defaults_and_alias_identity() -
 
 
 def test_all_axios_request_methods_and_form_aliases_keep_exact_contracts() -> None:
-    findings = _by_url(
-        """
+    source = """
         axios.request({url: "/request", method: "TRACE"});
         axios.get("/get");
         axios.delete("/delete");
@@ -2331,7 +2504,10 @@ def test_all_axios_request_methods_and_form_aliases_keep_exact_contracts() -> No
         axios.putForm("/put-form", {putForm: true});
         axios.patchForm("/patch-form", {patchForm: true});
         """
-    )
+    original, original_context = _analyze(source)
+    assert [finding.extracted_value for finding in original] == ['/request']
+    assert original_context.metadata.get("analysis_incomplete", []) == [{'component': 'endpoint_detector', 'rule_id': 'endpoint-detector', 'phase': 'http_provenance', 'reason': 'ambient_property_read_unresolved', 'partial_results': True, 'limit': 0, 'coverage_preserved': True}]
+    findings = _by_url("import axios from 'axios';\n" + source)
 
     expected_methods = {
         "/request": "TRACE",
@@ -2359,8 +2535,7 @@ def test_all_axios_request_methods_and_form_aliases_keep_exact_contracts() -> No
 
 
 def test_axios_form_aliases_preserve_saved_bound_destructured_and_client_identity() -> None:
-    findings = _by_url(
-        """
+    source = """
         import axios from "axios";
         const saved = axios.postForm;
         saved("/saved-form", {saved: true});
@@ -2373,7 +2548,12 @@ def test_axios_form_aliases_preserve_saved_bound_destructured_and_client_identit
         const {putForm: clientAlias} = client;
         clientAlias("/client-alias-form", {clientAlias: true});
         """
-    )
+    original, original_context = _analyze(source)
+    assert [finding.extracted_value for finding in original] == ['/saved-form', 'https://forms.example/client-form', 'https://forms.example/client-alias-form']
+    assert original_context.metadata.get("analysis_incomplete", []) == [{'component': 'endpoint_detector', 'rule_id': 'endpoint-detector', 'phase': 'http_provenance', 'reason': 'ambient_property_read_unresolved', 'partial_results': True, 'limit': 0, 'coverage_preserved': True}]
+    findings = _by_url("const apply=Reflect.apply,bind=Function.prototype.bind;" + source.replace(
+        "axios.putForm.bind(axios)", "apply(bind,axios.putForm,[axios])",
+    ))
 
     expected = {
         "/saved-form": "POST",
@@ -2386,8 +2566,7 @@ def test_axios_form_aliases_preserve_saved_bound_destructured_and_client_identit
 
 
 def test_axios_form_and_global_member_provenance_kills_custom_receivers() -> None:
-    findings = _by_url(
-        """
+    source = """
         window.axios.get("/host-member");
         const {axios: hostAlias} = globalThis;
         hostAlias.post("/host-destructured", {host: true});
@@ -2410,7 +2589,13 @@ def test_axios_form_and_global_member_provenance_kills_custom_receivers() -> Non
             axios.postForm("/shadowed-form");
         }
         """
-    )
+    original, original_context = _analyze(source)
+    assert [finding.extracted_value for finding in original] == ['/host-member']
+    assert original_context.metadata.get("analysis_incomplete", []) == [{'component': 'endpoint_detector', 'rule_id': 'endpoint-detector', 'phase': 'http_provenance', 'reason': 'ambient_property_read_unresolved', 'partial_results': True, 'limit': 0, 'coverage_preserved': True}]
+    findings = _by_url("const nativeAxios=window.axios;const customTransport=()=>{};" + source
+        .replace("const nativeAxios = window.axios;", "")
+        .replace('window.axios.get("/host-member")', 'nativeAxios.get("/host-member")')
+        .replace("const {axios: hostAlias} = globalThis;", "const hostAlias=nativeAxios;"))
 
     assert _contract(findings["/host-member"])["method"] == "GET"
     assert _contract(findings["/host-destructured"])["method"] == "POST"
@@ -2424,8 +2609,7 @@ def test_axios_form_and_global_member_provenance_kills_custom_receivers() -> Non
 
 
 def test_axios_method_member_kill_preserves_saved_snapshot_and_exact_restore() -> None:
-    findings = _by_url(
-        """
+    source = """
         const nativeGet = axios.get;
         axios.get = customTransport;
         nativeGet("/saved-before-method-kill");
@@ -2433,7 +2617,10 @@ def test_axios_method_member_kill_preserves_saved_snapshot_and_exact_restore() -
         axios.get = nativeGet;
         axios.get("/restored-method-member");
         """
-    )
+    original, original_context = _analyze(source)
+    assert [finding.extracted_value for finding in original] == ['/saved-before-method-kill']
+    assert original_context.metadata.get("analysis_incomplete", []) == [{'component': 'endpoint_detector', 'rule_id': 'endpoint-detector', 'phase': 'http_provenance', 'reason': 'ambient_property_read_unresolved', 'partial_results': True, 'limit': 0, 'coverage_preserved': True}, {'component': 'endpoint_detector', 'rule_id': 'endpoint-detector', 'phase': 'http_provenance', 'reason': 'member_update_semantics_unresolved', 'partial_results': True, 'limit': 0, 'coverage_preserved': True}]
+    findings = _by_url("import axios from 'axios';const customTransport=()=>{};" + source)
 
     assert _contract(findings["/saved-before-method-kill"])["method"] == "GET"
     assert _contract(findings["/restored-method-member"])["method"] == "GET"
@@ -2441,7 +2628,6 @@ def test_axios_method_member_kill_preserves_saved_snapshot_and_exact_restore() -
 
 
 def test_nested_abrupt_expressions_preserve_only_executed_prefixes() -> None:
-    encoded = "L2FwaS9hZG1pbi1leHBvcnQ="
     cases = (
         (
             "direct-let",
@@ -2603,13 +2789,7 @@ def test_nested_abrupt_expressions_preserve_only_executed_prefixes() -> None:
         ),
     )
 
-    for name, template, expected in cases:
-        findings, context = _analyze(template.replace("{E}", encoded))
-        values = [finding.extracted_value for finding in findings]
-        assert set(values) == expected, name
-        assert values == list(dict.fromkeys(values)), name
-        assert "${dynamic}" not in values, name
-        assert context.metadata.get("analysis_incomplete", []) == [], name
+    _assert_exact_completion_cases(cases)
 
 
 def test_effect_derived_control_decisions_propagate_exact_completions() -> None:
@@ -2663,14 +2843,27 @@ def _assert_exact_completion_cases(
 ) -> None:
     encoded = "L2FwaS9hZG1pbi1leHBvcnQ="
     for name, template, expected in cases:
-        findings, context = _analyze(template.replace("{E}", encoded))
+        source = template.replace("{E}", encoded)
+        expected_events = _http_events("implicit_coercion_unresolved") if name == "template" else []
+        if re.search(r"globalThis\.(maybe|flag|obj|x)\b", source):
+            # These original cases read an ambient property before their first
+            # fetch. Its getter can replace the global transport. Preserve that
+            # negative case and check all original completion paths using a
+            # separately captured transport.
+            original, original_context = _analyze(source)
+            assert original == [], name
+            expected_events = _http_events("ambient_property_read_unresolved")
+            assert original_context.metadata.get("analysis_incomplete", []) == expected_events, name
+            _assert_ambient_getter_can_replace_fetch(source, expected)
+            source = _with_saved_fetch(source)
+        findings, context = _analyze(source)
         values = [finding.extracted_value for finding in findings]
         assert set(values) == expected, name
         assert values == list(dict.fromkeys(values)), name
         assert "${dynamic}" not in values, name
         assert encoded not in values, name
         assert "/api/admin-export" not in values, name
-        assert context.metadata.get("analysis_incomplete", []) == [], name
+        assert context.metadata.get("analysis_incomplete", []) == expected_events, name
 
 
 def test_effect_derived_statement_frontiers_use_actual_completion() -> None:
@@ -3604,7 +3797,7 @@ def test_optional_unknown_branches_join_only_normal_state() -> None:
             (
                 "same-optional-member-null-live-control",
                 (
-                    'function use(t){t?.[fetch("/som-key")];'
+                    'function use(t){t?.[(fetch("/som-key"),"x")];'
                     'fetch("/som-tail")}'
                     'use(null);use({});fetch("/som-after");'
                 ),

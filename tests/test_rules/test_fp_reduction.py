@@ -111,23 +111,24 @@ def test_url_secret_with_path_token_is_not_filtered_as_non_secret():
     assert cf._url_carries_credential("user@example.com") is False
 
 
-# ---- (b) doc-context downgrade (never dropped) ----
+# ---- (b) executable identifiers do not prove documentation context ----
 
 
-def test_domain_doc_context_downgrades_not_dropped():
+def test_sample_identifier_does_not_downgrade_domain_evidence():
     findings = _analyze('const sample = "dev.internal.corp";\nconst h = "prod.internal.corp";')
     doms = {f.extracted_value: f for f in _by(findings, Category.DOMAIN)}
-    assert "dev.internal.corp" in doms and doms["dev.internal.corp"].confidence == Confidence.LOW
-    assert "doc-context" in doms["dev.internal.corp"].tags
+    assert "dev.internal.corp" in doms and doms["dev.internal.corp"].confidence == Confidence.HIGH
+    assert "doc-context" not in doms["dev.internal.corp"].tags
     assert doms["prod.internal.corp"].confidence == Confidence.HIGH  # control unchanged
 
 
-def test_doc_context_ignores_string_contents():
-    cf = ContextFilter()
-    # 'example' only inside the string literal -> not a doc line
-    assert cf._line_has_doc_context('const u = "https://api.example.com/x";', 1) is False
-    # 'example' as an identifier/comment -> doc line
-    assert cf._line_has_doc_context('const example = "prod.internal.corp"; // sample', 1) is True
+def test_documentation_neighbor_does_not_change_minified_occurrence_meaning():
+    for separator in ("", "\n"):
+        source = 'const example="docs";' + separator + 'connect("prod.internal.corp");'
+        row = next(f for f in _analyze(source) if f.extracted_value == "prod.internal.corp")
+        assert row.confidence == Confidence.HIGH
+        assert "doc-context" not in row.tags
+        assert row.metadata.get("downgrade_reason") != "documentation_context"
 
 
 # ---- (c) secret scheme/hostname/i18n exclusion + entropy context gate ----

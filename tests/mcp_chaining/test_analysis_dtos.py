@@ -144,6 +144,10 @@ def _finding() -> FindingSummary:
         confidence="high",
         title="Endpoint",
         value_type="url",
+        meaning={
+            "kind": "string_clue", "basis": "text", "execution": "not_applicable",
+            "security_impact": "not_assessed",
+        },
         tags=("api",),
         tags_total=1,
         tags_truncated=False,
@@ -407,7 +411,7 @@ def test_evidence_dtos_build_and_are_immutable() -> None:
 
 
 def test_effective_triage_contract_uses_new_analysis_major() -> None:
-    assert ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-7"
+    assert ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-9"
     assert _manifest().schema_version == ANALYSIS_SCHEMA_VERSION
     assert _finding().schema_version == ANALYSIS_SCHEMA_VERSION
 

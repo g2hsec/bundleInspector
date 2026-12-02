@@ -73,7 +73,7 @@
     },
     "ContractField": {
       "additionalProperties": false,
-      "description": "One header/query field with an optional non-secret literal or typed credential slot.",
+      "description": "One header/query field with its available literal and semantic credential role.",
       "properties": {
         "credential_slot": {
           "anyOf": [
@@ -293,7 +293,7 @@
     },
     "RequestContractBody": {
       "additionalProperties": false,
-      "description": "The request body shape: kind + field names/types, never the resolved literal body.",
+      "description": "The request body shape and any available bounded original literal.",
       "properties": {
         "evidence_ref": {
           "$ref": "#/$defs/EvidenceRef"
@@ -315,6 +315,24 @@
         "kind": {
           "title": "Kind",
           "type": "string"
+        },
+        "raw_preview": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw Preview"
+        },
+        "raw_preview_truncated": {
+          "default": false,
+          "title": "Raw Preview Truncated",
+          "type": "boolean"
         }
       },
       "required": [
@@ -327,7 +345,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A credential-free reconstructed request contract for one endpoint finding (doc 09 sec. 9.2).",
+  "description": "A bounded reconstructed request contract retaining available original values.",
   "properties": {
     "analysis_ref": {
       "$ref": "#/$defs/AnalysisRef"
@@ -451,8 +469,8 @@
       "type": "integer"
     },
     "schema_version": {
-      "const": "mcp-ai-analysis-7",
-      "default": "mcp-ai-analysis-7",
+      "const": "mcp-ai-analysis-9",
+      "default": "mcp-ai-analysis-9",
       "title": "Schema Version",
       "type": "string"
     },

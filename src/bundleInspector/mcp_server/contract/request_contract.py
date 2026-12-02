@@ -1,10 +1,8 @@
 """Request-contract DTOs (doc 09 sec. 9.2 ``get_request_contract``; sub-increment 2f-3).
 
-A credential-free view of a detected HTTP endpoint's request shape: method, URL template (with ``${...}``
-symbolic placeholders preserved), header/param NAMES and non-secret literal values, auth scheme/location
-(never the credential value), and the body/GraphQL field shape (field names + value types, never the
-resolved literal body ``raw_preview``). Live/bearer values are excluded; total header+param names are
-bounded (doc 09: "parameter/header/cookie names bounded to 200 total").
+A bounded view of a detected HTTP endpoint's request shape and available original literals.
+URL placeholders are preserved, credential roles remain explicit, and a resolved body is exposed
+as ``raw_preview`` with a truncation indicator. Header and parameter names remain bounded.
 """
 
 from __future__ import annotations
@@ -103,19 +101,13 @@ def request_auth_is_consistent(
 
 
 class ContractField(ContractModel):
-    """One header/query field with an optional non-secret literal or typed credential slot."""
+    """One header/query field with its available literal and semantic credential role."""
 
     name: str
     evidence_ref: EvidenceRef
     value: str | None = None
     required: bool | None = None
     credential_slot: _CredentialSlot | None = None
-
-    @model_validator(mode="after")
-    def _credential_has_no_literal(self) -> ContractField:
-        if self.credential_slot is not None and self.value is not None:
-            raise ValueError("credential fields cannot carry literal values")
-        return self
 
 
 class ContractBodyField(ContractModel):
@@ -146,12 +138,14 @@ class RequestContractAuth(ContractModel):
 
 
 class RequestContractBody(ContractModel):
-    """The request body shape: kind + field names/types, never the resolved literal body."""
+    """The request body shape and any available bounded original literal."""
 
     kind: str
     evidence_ref: EvidenceRef
     fields: tuple[ContractBodyField, ...] = Field(default=(), max_length=CONTRACT_PAGE_MAX_ITEMS)
     fields_truncated: StrictBool = False
+    raw_preview: str | None = Field(default=None, max_length=2048)
+    raw_preview_truncated: StrictBool = False
 
     @model_validator(mode="after")
     def _consistent_field_evidence(self) -> RequestContractBody:
@@ -164,9 +158,9 @@ class RequestContractBody(ContractModel):
 
 
 class RequestContractView(ContractModel):
-    """A credential-free reconstructed request contract for one endpoint finding (doc 09 sec. 9.2)."""
+    """A bounded reconstructed request contract retaining available original values."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     evidence_ref: EvidenceRef
     finding_ref: str = Field(strict=True, min_length=1, max_length=160)

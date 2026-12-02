@@ -1,0 +1,1 @@
+var logo="/static/media/logo.5d5d9eef.svg";var mime="application/json";var t={"auth.login.title":"Sign in","nav.admin.users":"Users"};var versioned=/^\/api\/v[0-9]+\//;var crumb="Settings / Security";var stamp="2026/11/29";var css="/assets/index-4f1b2c3d.css";document.title=crumb;window.__ui={logo:logo,mime:mime,t:t,versioned:versioned,stamp:stamp,css:css};

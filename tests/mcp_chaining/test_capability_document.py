@@ -94,7 +94,7 @@ def test_protocol_baseline_and_schema_versions_are_declared() -> None:
     document = build_capability_document()
     assert document.protocol_baseline == "2025-11-25"
     assert document.schema_version == CAPABILITIES_SCHEMA_VERSION
-    assert ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-7"
+    assert ANALYSIS_SCHEMA_VERSION == "mcp-ai-analysis-9"
     assert document.envelope_schema_versions == {
         "success": "mcp-ai-1",
         "error": "mcp-ai-error-1",

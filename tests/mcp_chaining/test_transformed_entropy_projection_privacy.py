@@ -46,7 +46,7 @@ def _transformed_finding() -> Finding:
     return transformed[0]
 
 
-def test_transformed_entropy_mcp_projections_are_filterable_and_non_disclosing() -> None:
+def test_transformed_entropy_mcp_values_remain_filterable_and_original() -> None:
     finding = _transformed_finding()
     decoded_digest = hashlib.sha256(_DECODED.encode("latin-1")).hexdigest()
     report = Report(
@@ -85,7 +85,7 @@ def test_transformed_entropy_mcp_projections_are_filterable_and_non_disclosing()
         context.model_dump_json(),
     ):
         assert _DECODED not in blob
-        assert _ENCODED not in blob
+        assert finding.extracted_value in blob
         assert decoded_digest not in blob
         assert "decoded_value_sha256" not in blob
         assert "decoded_value_length" not in blob

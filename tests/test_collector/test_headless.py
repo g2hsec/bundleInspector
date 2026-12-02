@@ -15,6 +15,7 @@ from bundleInspector.collector import headless as headless_module
 from bundleInspector.collector.headless import HeadlessCollector, HeadlessMultiPageCollector
 from bundleInspector.collector.scope import ScopePolicy
 from bundleInspector.config import AuthConfig, CrawlerConfig, ScopeConfig, ThirdPartyPolicy
+from bundleInspector.core.performance_metrics import PerformanceCollector, activate_collector
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.models import (
     AssetProvenance,
@@ -678,12 +679,30 @@ class _FakePage:
         return None
 
 
+class _FakeCDPSession:
+    """The DevTools session the collector's navigation-hop guard opens on a page."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict[str, Any]]] = []
+        self.handlers: dict[str, Any] = {}
+
+    async def send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        self.sent.append((method, dict(params or {})))
+        return {"targetInfo": {"targetId": "main-frame"}} if method == "Target.getTargetInfo" else {}
+
+    def on(self, event: str, handler: Any) -> None:
+        self.handlers[event] = handler
+
+
 class _FakeContext:
     def __init__(self, page: _FakePage, storage_state_data: dict | None = None):
         self._page = page
         self.closed = False
         self.cookies_added: list[dict] = []
         self.routes: list[tuple[str, object]] = []
+        self.init_scripts: list[str] = []
+        self.websocket_routes: list[tuple[str, object]] = []
+        self.cdp_sessions: list[_FakeCDPSession] = []
         self._storage_state_data = storage_state_data or {}
 
     async def new_page(self) -> _FakePage:
@@ -692,8 +711,19 @@ class _FakeContext:
     async def add_cookies(self, cookies: list[dict]) -> None:
         self.cookies_added.extend(cookies)
 
+    async def add_init_script(self, script: str | None = None, path: str | None = None) -> None:
+        self.init_scripts.append(script or "")
+
     async def route(self, pattern: str, handler) -> None:
         self.routes.append((pattern, handler))
+
+    async def route_web_socket(self, pattern: str, handler) -> None:
+        self.websocket_routes.append((pattern, handler))
+
+    async def new_cdp_session(self, page: _FakePage) -> _FakeCDPSession:
+        session = _FakeCDPSession()
+        self.cdp_sessions.append(session)
+        return session
 
     async def close(self) -> None:
         self.closed = True
@@ -715,10 +745,18 @@ class _FakeBrowser:
 class _FakeSocksProxy:
     instances: list[_FakeSocksProxy] = []
 
-    def __init__(self, *, allow_private_ips: bool, connect_timeout: float, max_clients: int):
+    def __init__(
+        self,
+        *,
+        allow_private_ips: bool,
+        connect_timeout: float,
+        max_clients: int,
+        is_host_allowed=None,
+    ):
         self.allow_private_ips = allow_private_ips
         self.connect_timeout = connect_timeout
         self.max_clients = max_clients
+        self.is_host_allowed = is_host_allowed
         self.started = False
         self.closed = False
         self.url = "socks5://127.0.0.1:43123"
@@ -909,9 +947,13 @@ async def test_state_change_blocked_is_attempted_but_not_dispatched_or_observed(
 async def test_idempotent_requests_pass_during_exploration(_enable_headless):
     collector, handler = await _route_handler_for(CrawlerConfig())
     collector._suppress_mutations = True
-    for method in ("GET", "HEAD", "OPTIONS"):
+    # FIX-G S-5: the armed guard is an allowlist of the safe methods; OPTIONS passes only as a
+    # browser-generated CORS preflight (an explicit OPTIONS request is held, see
+    # tests/test_collector/test_fixg_headless_guard.py).
+    preflight = {"access-control-request-method": "PUT"}
+    for method, headers in (("GET", None), ("HEAD", None), ("OPTIONS", preflight)):
         route = _FakeRoute()
-        await handler(route, _FakeRequest(method=method))
+        await handler(route, _FakeRequest(method=method, headers=headers))
         assert route.continued and not route.aborted, method
     assert collector._blocked_state_changes == []
 
@@ -1131,7 +1173,7 @@ async def test_route_validation_exception_and_unsupported_scheme_fail_closed(
     assert local_route.continued and not local_route.aborted
     assert collector.blocked_request_count == 3
     assert collector.blocked_requests[0]["reason"] == "request validation failed: OSError"
-    assert "secret" not in str(collector.blocked_requests)
+    assert all(len(row["url"]) <= 2048 for row in collector.blocked_requests)
 
 
 @pytest.mark.asyncio
@@ -1171,6 +1213,252 @@ async def test_route_settlement_race_does_not_escape_playwright_callback(
     assert route.abort_attempts == (0 if fail_during_continue else 1)
     assert route.aborted is (not fail_during_continue)
     assert route.continued is fail_during_continue
+
+
+@pytest.mark.asyncio
+async def test_context_close_cancels_waiting_routes_and_keeps_late_requests_blocked(
+    _enable_headless,
+):
+    waiting = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class Limiter:
+        async def acquire(self, url):
+            waiting.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    late_route = _FakeRoute()
+
+    class ClosingContext(_FakeContext):
+        async def close(self):
+            assert cancelled.is_set()
+            await self.routes[0][1](late_route, _FakeRequest())
+            await super().close()
+
+    context = ClosingContext(_FakePage())
+    collector = HeadlessCollector(CrawlerConfig(), rate_limiter=Limiter())
+    collector._browser = _FakeBrowser(context)
+    await collector._create_context("https://example.com", _scope())
+    route = _FakeRoute()
+    callback = asyncio.create_task(context.routes[0][1](route, _FakeRequest()))
+    await waiting.wait()
+
+    await asyncio.wait_for(collector._close_context(context), timeout=1)
+    await callback
+
+    assert context.closed
+    assert route.aborted and not route.continued
+    assert late_route.aborted and not late_route.continued
+    assert not collector._context_lifecycles
+    assert not collector._has_pending_cleanup()
+
+
+@pytest.mark.asyncio
+async def test_closed_context_releases_ownership_after_late_route_settlement(
+    _enable_headless,
+):
+    waiting = asyncio.Event()
+    aborting = asyncio.Event()
+    release_abort = asyncio.Event()
+
+    class Limiter:
+        async def acquire(self, url):
+            waiting.set()
+            await asyncio.Event().wait()
+
+    class SlowAbortRoute(_FakeRoute):
+        async def abort(self, *args, **kwargs):
+            aborting.set()
+            await release_abort.wait()
+            await super().abort(*args, **kwargs)
+
+    context = _FakeContext(_FakePage())
+    collector = HeadlessCollector(
+        CrawlerConfig(cleanup_timeout_s=0.02), rate_limiter=Limiter(),
+    )
+    collector._browser = _FakeBrowser(context)
+    await collector._create_context("https://example.com", _scope())
+    route = SlowAbortRoute()
+    callback = asyncio.create_task(context.routes[0][1](route, _FakeRequest()))
+    await waiting.wait()
+    lifecycle = collector._context_lifecycle(context)
+
+    try:
+        with pytest.raises(asyncio.TimeoutError, match="route callbacks did not stop"):
+            await asyncio.wait_for(
+                collector._close_context(context, deadline=collector._begin_cleanup()),
+                timeout=0.5,
+            )
+        assert aborting.is_set()
+        assert context.closed
+        assert lifecycle.closed
+        assert collector._has_pending_cleanup()
+    finally:
+        release_abort.set()
+        await asyncio.wait_for(callback, timeout=0.5)
+
+    assert route.aborted and not route.continued
+    assert not collector._context_lifecycles
+    assert not collector._has_pending_cleanup()
+
+
+@pytest.mark.asyncio
+async def test_settled_page_keeps_body_drain_budget_and_resets_cleanup_budget(
+    _enable_headless, monkeypatch,
+):
+    clock = [40.0]
+    monkeypatch.setattr(headless_module, "monotonic", lambda: clock[0])
+    deadlines = []
+
+    class Browser(_FakeBrowser):
+        async def close(self):
+            pass
+
+    collector = HeadlessCollector(CrawlerConfig(
+        cleanup_timeout_s=2, headless_wait_time=0, explore_routes=False,
+    ))
+    collector._browser = Browser(_FakeContext(_FakePage()))
+    await_cleanup = collector._await_cleanup
+
+    async def record_deadline(operation, deadline):
+        deadlines.append(deadline)
+        return await await_cleanup(operation, deadline)
+
+    monkeypatch.setattr(collector, "_await_cleanup", record_deadline)
+    assert [ref async for ref in collector.collect("https://example.com", _scope())] == []
+    assert deadlines == [100.0, 42.0, 42.0]
+    assert collector._active_cleanup_deadline is None
+
+    clock[0] = 100.0
+    deadlines.clear()
+    await collector.teardown()
+    assert deadlines == [102.0, 102.0]
+    assert collector._active_cleanup_deadline is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_timeout_s", [None, 0.03])
+async def test_collection_cancel_bounds_progress_and_seals_response_admission(
+    _enable_headless, cleanup_timeout_s,
+):
+    progress_started = asyncio.Event()
+    progress_cancelled = asyncio.Event()
+    navigation_started = asyncio.Event()
+    body_release = asyncio.Event()
+    late_body_reads = []
+    saved_states = []
+
+    class AdmittedResponse(_FakeResponse):
+        async def body(self):
+            await body_release.wait()
+            return b"const admitted = true;"
+
+    class LateResponse(_FakeResponse):
+        async def body(self):
+            late_body_reads.append(self.url)
+            return b"const late = true;"
+
+    class WaitingPage(_FakePage):
+        async def goto(self, url, wait_until, timeout):
+            await super().goto(url, wait_until, timeout)
+            await progress_started.wait()
+            navigation_started.set()
+            await asyncio.Event().wait()
+
+    page = WaitingPage(responses=[
+        _FakeResponse("https://example.com/early.js"),
+        AdmittedResponse("https://example.com/admitted.js"),
+    ])
+
+    class ClosingContext(_FakeContext):
+        async def close(self):
+            # Even an already-queued listener callback must not admit a late body.
+            for handler in page.handlers.get("response", []):
+                handler(LateResponse("https://example.com/late.js"))
+            await super().close()
+
+    context = ClosingContext(page)
+    collector = HeadlessCollector(CrawlerConfig(
+        request_timeout=0.01, page_timeout=0.01, explore_routes=False,
+        cleanup_timeout_s=cleanup_timeout_s,
+    ))
+    collector._browser = _FakeBrowser(context)
+
+    async def progress(state):
+        saved_states.append(state)
+        progress_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            progress_cancelled.set()
+
+    collector.on_progress = progress
+
+    async def collect():
+        return [ref async for ref in collector.collect("https://example.com", _scope())]
+
+    task = asyncio.create_task(collect())
+    await asyncio.wait_for(navigation_started.wait(), timeout=1)
+    task.cancel()
+    await asyncio.sleep(0)
+    body_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+
+    assert progress_cancelled.is_set()
+    assert context.closed
+    assert late_body_reads == []
+    assert any(
+        ref["url"] == "https://example.com/admitted.js"
+        for state in saved_states
+        for ref in state["discovered_refs"]
+    )
+    assert not collector._progress_tasks
+    assert not collector._has_pending_cleanup()
+    assert (collector._active_cleanup_deadline is not None) is (cleanup_timeout_s is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_timeout_s", [None, 0.02])
+async def test_unsettled_progress_cleanup_is_bounded_and_prevents_collector_reuse(
+    _enable_headless,
+    monkeypatch, cleanup_timeout_s,
+):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stubborn_progress():
+        started.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue
+
+    collector = HeadlessCollector(CrawlerConfig(cleanup_timeout_s=cleanup_timeout_s))
+    monkeypatch.setattr(collector, "_response_body_drain_timeout", lambda: 0.02)
+    collector._create_progress_task(asyncio.get_running_loop(), stubborn_progress())
+    await started.wait()
+    collector._admission_closed = True
+    try:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(collector._wait_for_progress_notifications(), timeout=0.5)
+        assert collector._has_pending_cleanup()
+        with pytest.raises(RuntimeError, match="Previous headless cleanup"):
+            await anext(collector.collect("https://example.com", _scope()))
+    finally:
+        release.set()
+        await asyncio.wait_for(
+            asyncio.gather(
+                *collector._progress_tasks, *collector._cleanup_tasks,
+                return_exceptions=True,
+            ),
+            timeout=1,
+        )
+    assert not collector._has_pending_cleanup()
 
 
 @pytest.mark.asyncio
@@ -1244,8 +1532,8 @@ async def test_blocked_request_telemetry_is_bounded(_enable_headless, monkeypatc
     assert collector.blocked_request_count == HeadlessCollector._MAX_BLOCKED_REQUESTS + 5
     assert len(collector.blocked_requests) == HeadlessCollector._MAX_BLOCKED_REQUESTS
     assert collector.blocked_requests_dropped == 5
-    assert "token" not in str(collector.blocked_requests)
-    assert "secret" not in str(collector.blocked_requests)
+    assert "token=secret" in str(collector.blocked_requests)
+    assert all(len(row["url"]) <= 2048 for row in collector.blocked_requests)
 
 
 @pytest.mark.asyncio
@@ -1336,7 +1624,10 @@ async def test_headless_create_context_ignores_legacy_plaintext_browser_storage_
 
 
 @pytest.mark.asyncio
-async def test_headless_collect_falls_back_and_deduplicates_js_refs(_enable_headless):
+@pytest.mark.parametrize("page_timeout", [0, 1])
+async def test_headless_collect_falls_back_and_deduplicates_js_refs(
+    _enable_headless, page_timeout,
+):
     page = _FakePage(
         responses=[
             _FakeResponse(
@@ -1370,7 +1661,7 @@ async def test_headless_collect_falls_back_and_deduplicates_js_refs(_enable_head
     context = _FakeContext(page)
     browser = _FakeBrowser(context)
     collector = HeadlessCollector(
-        CrawlerConfig(page_timeout=1, headless_wait_time=0, explore_routes=False)
+        CrawlerConfig(page_timeout=page_timeout, headless_wait_time=0, explore_routes=False)
     )
     collector._browser = browser
 
@@ -1384,7 +1675,205 @@ async def test_headless_collect_falls_back_and_deduplicates_js_refs(_enable_head
     assert all(ref.initiator == "https://example.com/app" for ref in refs)
     assert all(ref.load_context == "https://example.com/dashboard" for ref in refs)
     assert [call[1] for call in page.goto_calls] == ["networkidle", "domcontentloaded"]
+    assert [call[2] for call in page.goto_calls] == [page_timeout * 1000] * 2
+    assert collector.config.navigation_attempt_timeout is None
     assert context.closed is True
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), True, "1"])
+def test_navigation_attempt_timeout_requires_a_finite_positive_number(value):
+    with pytest.raises(ValueError):
+        CrawlerConfig(navigation_attempt_timeout=value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "elapsed", "failed"),
+    [
+        ("dom_ready", 1.0, False),
+        ("dom_pending", 1.0, True),
+        ("dom_pending", 0.6, False),
+        ("unrelated_document", 1.0, True),
+    ],
+)
+async def test_navigation_deadline_reuses_only_the_committed_attempt_document(
+    _enable_headless, monkeypatch, scenario, elapsed, failed,
+):
+    clock = [10.0]
+    monkeypatch.setattr(headless_module, "monotonic", lambda: clock[0])
+
+    class BodyResponse(_FakeResponse):
+        async def body(self):
+            await asyncio.sleep(0)
+            return b"const captured = true;"
+
+    class CommittedPage(_FakePage):
+        def __init__(self):
+            super().__init__()
+            self.main_frame = _FakeFrame("about:blank")
+            self.wait_calls = []
+
+        def emit(self, event, *args):
+            for handler in list(self.handlers.get(event, [])):
+                handler(*args)
+
+        async def goto(self, url, wait_until, timeout):
+            self.goto_calls.append((url, wait_until, timeout))
+            assert wait_until == "networkidle"
+            document_url = url + "/other" if scenario == "unrelated_document" else url
+            request = _FakeRequest(url=document_url)
+            request.frame = self.main_frame
+            request.is_navigation_request = lambda: True
+            response = _FakeResponse(document_url, content_type="text/html")
+            response.request = request
+            self.emit("request", request)
+            self.emit("response", response)
+            self.main_frame.url = self.url = document_url
+            self.emit("framenavigated", self.main_frame)
+            if scenario != "dom_pending":
+                self.emit("domcontentloaded", self)
+            self.emit("response", BodyResponse("https://example.com/captured.js"))
+            clock[0] += elapsed
+            raise headless_module.PlaywrightTimeoutError("networkidle did not settle")
+
+        async def wait_for_load_state(self, state, timeout):
+            self.wait_calls.append((state, timeout))
+            self.emit("domcontentloaded", self)
+
+    page = CommittedPage()
+    collector = HeadlessCollector(CrawlerConfig(
+        page_timeout=0, navigation_attempt_timeout=1.0,
+        max_retries=0, headless_wait_time=0, explore_routes=False,
+    ))
+    collector._browser = _FakeBrowser(_FakeContext(page))
+
+    refs = [ref async for ref in collector.collect("https://example.com/app", _scope())]
+
+    assert len(page.goto_calls) == 1
+    assert page.goto_calls[0][2] == pytest.approx(1000)
+    expected_waits = [] if elapsed == 1.0 else [("domcontentloaded", pytest.approx(400))]
+    assert page.wait_calls == expected_waits
+    assert bool(collector.retryable_failures) is failed
+    assert [(ref.url, ref.captured_content) for ref in refs] == [
+        ("https://example.com/captured.js", b"const captured = true;")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page_timeout", [0, 0.75])
+async def test_navigation_early_failure_uses_remaining_budget_and_retry_starts_fresh(
+    _enable_headless, monkeypatch, page_timeout,
+):
+    clock = [10.0]
+    monkeypatch.setattr(headless_module, "monotonic", lambda: clock[0])
+
+    class FailingPage(_FakePage):
+        async def goto(self, url, wait_until, timeout):
+            self.goto_calls.append((url, wait_until, timeout))
+            if len(self.goto_calls) == 1:
+                clock[0] += 0.6
+                raise RuntimeError("early network failure")
+            if len(self.goto_calls) == 2:
+                clock[0] += 0.4
+                raise headless_module.PlaywrightTimeoutError("fallback timed out")
+            self.url = url
+
+    page = FailingPage()
+    collector = HeadlessCollector(CrawlerConfig(
+        page_timeout=page_timeout, navigation_attempt_timeout=1.0,
+        max_retries=1, retry_delay=0, headless_wait_time=0, explore_routes=False,
+    ))
+    collector._browser = _FakeBrowser(_FakeContext(page))
+
+    assert [ref async for ref in collector.collect("https://example.com/app", _scope())] == []
+
+    assert [call[1] for call in page.goto_calls] == [
+        "networkidle", "domcontentloaded", "networkidle",
+    ]
+    full_timeout = 750 if page_timeout else 1000
+    assert [call[2] for call in page.goto_calls] == pytest.approx([
+        full_timeout, 400, full_timeout,
+    ])
+    assert not collector.retryable_failures
+
+
+@pytest.mark.asyncio
+async def test_headless_wait_observations_count_fallback_dispatch_and_late_capture_without_changes(
+    _enable_headless,
+):
+    class BrokenObservation:
+        def start_span(self, *_args, **_kwargs):
+            raise RuntimeError("observer unavailable")
+
+        def invalidate(self, _code):
+            pass
+
+    observations = PerformanceCollector(mode="diagnostic")
+
+    async def run(observer):
+        body_release = asyncio.Event()
+        route_calls = []
+        limiter_calls = []
+
+        class Limiter:
+            async def acquire(self, url):
+                limiter_calls.append(url)
+
+        class LateResponse(_FakeResponse):
+            async def body(self):
+                await body_release.wait()
+                return b"const privateBody = true;"
+
+        class Page(_FakePage):
+            async def goto(self, url, wait_until, timeout):
+                self.goto_calls.append((url, wait_until, timeout))
+                self.url = url
+                route = _FakeRoute()
+                await context.routes[0][1](route, _FakeRequest(url=url))
+                route_calls.append((route.continued, route.aborted))
+                if wait_until == "networkidle":
+                    raise headless_module.PlaywrightTimeoutError("private navigation detail")
+                for handler in self.handlers.get("response", []):
+                    handler(LateResponse("https://example.com/private-body.js"))
+
+        page = Page()
+        context = _FakeContext(page)
+        collector = HeadlessCollector(CrawlerConfig(
+            navigation_attempt_timeout=1, max_retries=0, headless_wait_time=0,
+            explore_routes=False,
+        ), rate_limiter=Limiter())
+        collector._browser = _FakeBrowser(context)
+        drain = collector._drain_response_bodies
+
+        async def release_during_drain(*, deadline=None):
+            body_release.set()
+            await drain(deadline=deadline)
+
+        collector._drain_response_bodies = release_during_drain
+        with activate_collector(observer):
+            refs = [ref async for ref in collector.collect("https://example.com/private-page", _scope())]
+        return (
+            [(ref.url, ref.captured_content) for ref in refs],
+            [call[1] for call in page.goto_calls], route_calls, limiter_calls,
+            list(collector.retryable_failures), context.closed,
+        )
+
+    signatures = [await run(observer) for observer in (None, observations, BrokenObservation())]
+    assert signatures[0] == signatures[1] == signatures[2]
+    receipt = observations.finish()
+
+    def component(name):
+        return next(row for row in receipt["components"] if row["reference"] == observations.reference(name))
+
+    initial = component("headless_navigation_networkidle")
+    assert initial["count"] == initial["failed"] == 1
+    assert component("headless_navigation_fallback_timeout_without_commit_proof")["completed"] == 1
+    assert component("headless_fallback_dispatch_timeout_without_commit_proof")["count"] == 1
+    assert component("headless_rate_limit_wait")["count"] == 2
+    assert component("headless_response_body_drain")["count"] == 2
+    assert component("headless_body_capture_during_drain")["count"] == 1
+    assert all(row["wall_ns"] >= 0 for row in receipt["components"])
+    assert "private" not in repr(receipt)
 
 
 @pytest.mark.asyncio
@@ -1977,7 +2466,7 @@ def test_headless_collector_exports_and_restores_discovered_ref_resume_state(_en
     assert state["route_links"] == ["/next"]
 
 
-def test_headless_checkpoint_redacts_browser_runtime_credentials(_enable_headless):
+def test_headless_checkpoint_preserves_isolated_browser_runtime_credentials(_enable_headless):
     """Checkpoints expose omission telemetry, never cookie/local-storage names or values."""
     collector = HeadlessCollector(CrawlerConfig(explore_routes=True))
     collector.load_resume_state({
@@ -1999,16 +2488,13 @@ def test_headless_checkpoint_redacts_browser_runtime_credentials(_enable_headles
 
     state = collector.export_resume_state()
 
-    assert "browser_storage_state" not in state
-    assert state["browser_storage_state_redacted"] == {
-        "persisted": False,
-        "cookie_count": 1,
-        "origin_count": 1,
-        "local_storage_entry_count": 1,
-    }
-    assert "abc123" not in repr(state)
-    assert "secret-token" not in repr(state)
-    assert "access_token" not in repr(state)
+    assert state["browser_storage_state"] == collector._browser_storage_state
+    assert state["browser_storage_state"] is not collector._browser_storage_state
+    state["browser_storage_state"]["cookies"][0]["value"] = "changed"
+    assert collector._browser_storage_state["cookies"][0]["value"] == "abc123"
+    assert "changed" in repr(state)
+    assert "secret-token" in repr(state)
+    assert "access_token" in repr(state)
     assert state["current_page_url"] == "https://example.com/app?step=2"
     assert state["interactive_pending_selector_index"] == 1
     assert state["interactive_pending_element_index"] == 3

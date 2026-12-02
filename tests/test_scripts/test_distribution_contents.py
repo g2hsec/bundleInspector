@@ -494,6 +494,72 @@ def test_sdist_rejects_hidden_pax_extension_member(
         verifier.verify_sdist(sdist, policy, "demo-1.0")
 
 
+def _long_path_sdist(tmp_path: Path) -> tuple[Path, verifier.ArchivePolicy, str]:
+    # The actual pinned Hatchling build uses this canonical path extension.
+    relative = "docs/handoffs/advanced-report-accuracy/" + ("long-reviewed-name-" * 4) + "HANDOFF.md"
+    path = tmp_path / "demo-1.0.tar.gz"
+    _write_sdist(path, [("demo-1.0/" + relative, b"reviewed\n", tarfile.REGTYPE)])
+    return path, verifier.ArchivePolicy(path.name, (relative,)), "demo-1.0/" + relative
+
+
+def test_sdist_accepts_canonical_reviewed_long_path_pax(tmp_path: Path) -> None:
+    path, policy, _name = _long_path_sdist(tmp_path)
+
+    verifier.verify_sdist(path, policy, "demo-1.0")
+
+
+@pytest.mark.parametrize("mutation", [
+    "extra_key", "global", "duplicate_path", "second_extension", "padding",
+    "raw_name", "noncanonical_record", "short_path", "unreviewed_path", "link",
+])
+def test_sdist_long_path_pax_rejects_hidden_or_noncanonical_metadata(
+    tmp_path: Path, mutation: str,
+) -> None:
+    path, policy, name = _long_path_sdist(tmp_path)
+    raw = gzip.decompress(path.read_bytes())
+    header = tarfile.TarInfo.frombuf(raw[:512], "utf-8", "strict")
+    payload = raw[512:512 + header.size]
+    regular_offset = 512 + ((header.size + 511) // 512) * 512
+    regular = tarfile.TarInfo.frombuf(raw[regular_offset:regular_offset + 512], "utf-8", "strict")
+    tail = raw[regular_offset + 512:]
+    if mutation == "extra_key":
+        extension = tarfile.TarInfo.create_pax_global_header({"path": name, "comment": "hidden"})
+        changed_header = tarfile.TarInfo.frombuf(extension[:512], "utf-8", "strict")
+        changed_header.type = tarfile.XHDTYPE
+        raw = changed_header.tobuf(tarfile.USTAR_FORMAT) + extension[512:] + raw[regular_offset:]
+    elif mutation == "global":
+        header.type = tarfile.XGLTYPE
+        raw = header.tobuf(tarfile.USTAR_FORMAT) + raw[512:]
+    elif mutation in {"duplicate_path", "noncanonical_record"}:
+        payload = payload * 2 if mutation == "duplicate_path" else b"0" + str(len(payload) + 1).encode() + payload[payload.index(b" "):]
+        header.size = len(payload)
+        raw = header.tobuf(tarfile.USTAR_FORMAT) + payload + b"\0" * (-len(payload) % 512) + raw[regular_offset:]
+    elif mutation == "second_extension":
+        raw = raw[:regular_offset] + raw
+    elif mutation == "padding":
+        raw = raw[:512 + header.size] + b"X" + raw[513 + header.size:]
+    elif mutation == "raw_name":
+        regular.name = "hidden-other-name"
+        raw = raw[:regular_offset] + regular.tobuf(tarfile.USTAR_FORMAT) + tail
+    elif mutation == "short_path":
+        member = _tar_member("demo-1.0/short.md", b"reviewed\n")
+        member.pax_headers = {"path": member.name}
+        with tarfile.open(path, "w:gz", format=tarfile.PAX_FORMAT) as archive:
+            archive.addfile(member, io.BytesIO(b"reviewed\n"))
+        raw = gzip.decompress(path.read_bytes())
+        policy = verifier.ArchivePolicy(path.name, ("short.md",))
+    elif mutation == "unreviewed_path":
+        policy = verifier.ArchivePolicy(path.name, ("different.md",))
+    elif mutation == "link":
+        regular.type = tarfile.SYMTYPE
+        regular.linkname = "target"
+        raw = raw[:regular_offset] + regular.tobuf(tarfile.USTAR_FORMAT) + tail
+    path.write_bytes(gzip.compress(raw))
+
+    with pytest.raises(verifier.DistributionVerificationError):
+        verifier.verify_sdist(path, policy, "demo-1.0")
+
+
 def test_sdist_rejects_trailing_global_pax_header(
     valid_artifacts: tuple[Path, Path, Path],
 ) -> None:
@@ -583,3 +649,141 @@ def test_generator_rejects_environment_files_and_unreviewed_binary_types(
         with pytest.raises(verifier.DistributionVerificationError):
             updater.build_manifest(tmp_path)
         attack.unlink()
+
+
+def test_native_host_source_is_in_sdist_without_admitting_unreviewed_native_payloads(tmp_path, monkeypatch):
+    native = tmp_path / "native" / "windows_host"
+    native.mkdir(parents=True)
+    (native / "launcher.c").write_text("/* reviewed native source */", encoding="utf-8")
+    (native / "README.md").write_text("Provisioned separately.", encoding="utf-8")
+    monkeypatch.setattr(updater, "ROOT_FILES", ())
+    monkeypatch.setattr(updater, "TREE_ROOTS", ("native",))
+    monkeypatch.setattr(updater, "REQUIRED_POLICY_PATHS", ())
+    monkeypatch.setattr(updater, "BASELINE_PATHS", ())
+    manifest, missing = updater.build_manifest(tmp_path)
+    assert missing == ()
+    assert "native/windows_host/launcher.c" in manifest["sdist"]["files"]
+    assert not any(name.startswith("native/") for name in manifest["wheel"]["files"])
+    for path in ("native/windows_host/launcher.exe", "native/other.c", "src/unreviewed.c"):
+        with pytest.raises(verifier.DistributionVerificationError, match="unreviewed file type"):
+            verifier._validate_payload_path(path, "fixture")
+
+
+def test_runtime_cache_generator_prunes_without_entering_and_preserves_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kept = {
+        "docs/performance/run-01/runs/receipt.json",
+        "docs/performance/run-01/checks.xml",
+        "docs/performance/run-01/stdout.log",
+        "docs/performance/run-01/stderr.log",
+        "docs/performance/run-01/cache-like/receipt.json",
+        "docs/performance/run-01/cached/receipt.json",
+        "docs/performance/wp00-c1-c7-contract-01/inputs-cap-513/source.map",
+        "docs/cache/guide.md",
+    }
+    for relative in kept:
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"synthetic evidence")
+    cache_roots = [
+        tmp_path / "docs/performance/cache",
+        tmp_path / "docs/performance/run-01/cache",
+        tmp_path / "docs/performance/run-02/nested/cache",
+    ]
+    for cache in cache_roots:
+        cache.mkdir(parents=True)
+        (cache / "unreviewed.bin").write_bytes(b"synthetic excluded payload")
+    scandir = updater.os.scandir
+
+    def guarded_scan(path: str | Path):
+        candidate = Path(path)
+        assert not any(candidate == cache or cache in candidate.parents for cache in cache_roots)
+        return scandir(path)
+
+    monkeypatch.setattr(updater.os, "scandir", guarded_scan)
+    monkeypatch.setattr(updater, "ROOT_FILES", ())
+    monkeypatch.setattr(updater, "TREE_ROOTS", ("docs",))
+    monkeypatch.setattr(updater, "REQUIRED_POLICY_PATHS", ())
+    monkeypatch.setattr(updater, "BASELINE_PATHS", ())
+    manifest, missing = updater.build_manifest(tmp_path)
+    assert missing == ()
+    assert set(manifest["sdist"]["files"]) == {*kept, "PKG-INFO", "packaging/distribution-manifest.json"}
+
+
+def test_runtime_cache_manifest_and_archive_reject_forged_file_and_directory_allowlists(
+    tmp_path: Path,
+) -> None:
+    forbidden = (
+        "docs/performance/cache",
+        "docs/performance/run-01/nested/cache",
+        "Docs/Performance/run-01/Cache",
+        "docs/performance/run-01/ｃａｃｈｅ",
+    )
+    manifest_path = tmp_path / "manifest.json"
+    archive_path = tmp_path / "demo-1.0.tar.gz"
+    for directory in forbidden:
+        for is_directory in (False, True):
+            relative = directory if is_directory else directory + "/receipt.json"
+            kind = "directories" if is_directory else "files"
+            raw_policy = _policy()
+            raw_policy["sdist"][kind] = sorted([*raw_policy["sdist"][kind], relative])
+            _write_manifest(manifest_path, raw_policy)
+            with pytest.raises(verifier.DistributionVerificationError, match="runtime cache"):
+                verifier.load_manifest(manifest_path)
+
+            member_type = tarfile.DIRTYPE if is_directory else tarfile.REGTYPE
+            # USTAR carries the Unicode alias directly, so PAX-header rejection
+            # cannot mask the runtime-cache path policy being exercised here.
+            with tarfile.open(archive_path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
+                member = _tar_member("demo-1.0/" + relative, b"", member_type)
+                archive.addfile(member, io.BytesIO(b"") if not is_directory else None)
+            forged_policy = verifier.ArchivePolicy(
+                filename=archive_path.name,
+                files=() if is_directory else (relative,),
+                directories=(relative,) if is_directory else (),
+            )
+            with pytest.raises(verifier.DistributionVerificationError, match="runtime cache"):
+                verifier.verify_sdist(archive_path, forged_policy, "demo-1.0")
+
+
+def test_runtime_cache_generator_rejects_portable_alias_instead_of_silently_pruning(
+    tmp_path: Path,
+) -> None:
+    for index, component in enumerate(("Cache", "ｃａｃｈｅ")):
+        root = tmp_path / str(index)
+        alias = root / "docs" / "performance" / "run-01" / component
+        alias.mkdir(parents=True)
+        with pytest.raises(verifier.DistributionVerificationError, match="runtime cache"):
+            updater._collect_tree(root / "docs", root, set())
+
+
+def test_runtime_cache_evidence_allowances_are_narrow_and_do_not_enable_other_artifacts(
+    tmp_path: Path,
+) -> None:
+    allowed = (
+        "docs/performance/run-01/checks.xml",
+        "docs/performance/run-01/stdout.log",
+        "docs/performance/run-01/stderr.log",
+        "docs/performance/wp00-c1-c7-contract-01/inputs-cap-513/source.map",
+    )
+    manifest_path = tmp_path / "manifest.json"
+    raw_policy = _policy()
+    raw_policy["sdist"]["files"] = sorted([*raw_policy["sdist"]["files"], *allowed])
+    _write_manifest(manifest_path, raw_policy)
+    assert set(allowed) <= set(verifier.load_manifest(manifest_path).sdist.files)
+    for relative in (
+        "docs/other/checks.xml",
+        "docs/other/stdout.log",
+        "docs/performance/run-01/debug.log",
+        "docs/performance/run-01/source.map",
+        "docs/performance/wp00-c1-c7-contract-01/inputs-cap-513/other.map",
+        "Docs/Performance/run-01/checks.xml",
+        "docs/performance/run-01/STDOUT.LOG",
+    ):
+        raw_policy = _policy()
+        raw_policy["sdist"]["files"] = sorted([*raw_policy["sdist"]["files"], relative])
+        _write_manifest(manifest_path, raw_policy)
+        with pytest.raises(verifier.DistributionVerificationError, match="unreviewed file type"):
+            verifier.load_manifest(manifest_path)

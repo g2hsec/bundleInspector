@@ -22,7 +22,7 @@ Design guarantees:
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from bundleInspector.core.finding_semantics import (
@@ -273,11 +273,29 @@ def annotate_dormant_endpoints(
     baseline can annotate positive observations but never proves that an unobserved endpoint is
     dormant.
     """
+    if not findings:
+        return 0
+    annotate = prepare_dormant_endpoint_annotator(
+        observed, config, primary_hosts,
+        baseline_complete=baseline_complete, inconclusive=inconclusive,
+    )
+    return sum(annotate(finding) for finding in findings) if annotate is not None else 0
+
+
+def prepare_dormant_endpoint_annotator(
+    observed: Iterable[Any] | None,
+    config: Any | None = None,
+    primary_hosts: Iterable[str] | None = None,
+    *,
+    baseline_complete: bool = True,
+    inconclusive: Iterable[Any] | None = None,
+) -> Callable[[Finding], int] | None:
+    """Build one observation baseline for independent finding transformations."""
     enabled = (
         getattr(config, "dormant_endpoint_detection_enabled", True) if config is not None else True
     )
-    if not enabled or not findings:
-        return 0
+    if not enabled:
+        return None
     index = build_observed_index(observed, primary_hosts=primary_hosts)
     inconclusive_index = build_observed_index(
         inconclusive,
@@ -289,27 +307,26 @@ def annotate_dormant_endpoints(
         and not index["host_paths"]
         and not (baseline_complete and (primary_origins or primary_legacy_hosts))
     ):
-        return 0  # no crawl baseline -> cannot distinguish hidden from un-crawled
+        return None  # no crawl baseline -> cannot distinguish hidden from un-crawled
 
-    tagged = 0
-    for finding in findings:
+    def annotate(finding: Finding) -> int:
         if not is_replayable_http_finding(finding):
-            continue
+            return 0
         if "dormant_endpoint" in finding.tags:
-            continue
+            return 0
         md = finding.metadata or {}
         # Only replayable HTTP endpoints; skip graphql/ws/route surfaces (own enhancements).
         if md.get("transport") in ("graphql", "websocket") or md.get("operation_type"):
-            continue
+            return 0
         value = finding.extracted_value or ""
         if not value or value.startswith(("ws://", "wss://")):
-            continue
+            return 0
 
         host, path = _split(value)
         if host == "<invalid-origin>":
-            continue
+            return 0
         if path in ("", "/"):
-            continue
+            return 0
         # DQ-H01: match on the declared HTTP verb when known, so a runtime GET does not clear a
         # declared DELETE on the same path.
         method = str(md.get("method") or "").upper()
@@ -322,7 +339,7 @@ def annotate_dormant_endpoints(
                 len(primary_origins) + len(primary_legacy_hosts) > 1
             ):
                 # Ambiguous source provenance across multiple seed origins cannot prove absence.
-                continue
+                return 0
         exercised, in_scope = _is_exercised(
             host,
             path,
@@ -331,13 +348,13 @@ def annotate_dormant_endpoints(
             relative_origin=relative_origin,
         )
         if not in_scope:
-            continue
+            return 0
         if exercised:
             # Preserve the static finding and annotate the comparison result instead of creating a
             # duplicate runtime finding. The dashboard can then distinguish "both" from scans where
             # no runtime baseline existed at all. This key remains internal to Finding.metadata.
             finding.metadata["observed_at_runtime"] = True
-            continue
+            return 0
         inconclusive_match, inconclusive_in_scope = _is_exercised(
             host,
             path,
@@ -347,9 +364,9 @@ def annotate_dormant_endpoints(
         )
         if inconclusive_in_scope and inconclusive_match:
             finding.metadata["runtime_observation_inconclusive"] = True
-            continue
+            return 0
         if not baseline_complete:
-            continue
+            return 0
 
         finding.tags.append("dormant_endpoint")
         if "hidden-candidate" not in finding.tags:
@@ -357,7 +374,6 @@ def annotate_dormant_endpoints(
         finding.metadata["dormant"] = True
         finding.metadata["observed_at_runtime"] = False
         finding.metadata["dormancy_reason"] = "declared_in_js_never_called"
-        tagged += 1
 
         # Sensitive hidden endpoints are the high-value bypass targets -> raise to at least
         # MEDIUM (never lower an already-higher severity, e.g. an enh1-gated HIGH).
@@ -365,5 +381,6 @@ def annotate_dormant_endpoints(
             finding.metadata["dormant_sensitive"] = True
             if _SEVERITY_RANK.get(finding.severity, 0) < _SEVERITY_RANK[Severity.MEDIUM]:
                 finding.severity = Severity.MEDIUM
+        return 1
 
-    return tagged
+    return annotate

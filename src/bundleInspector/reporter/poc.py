@@ -1,9 +1,8 @@
 """
 Render a replayable PoC (curl + fetch) from an endpoint's `request_contract` metadata (enh3).
 
-Sensitive header/param values are already redacted at extraction time, so PoC output never
-carries live credentials -- it emits placeholders (<REDACTED_*>, FUZZ, <string>) for the tester
-to fill in.
+Preserve extracted literals, including credential values. Placeholders describe only values
+that the analysis could not resolve. Rendering does not execute the generated commands.
 """
 
 from __future__ import annotations
@@ -45,14 +44,17 @@ def build_curl(contract: dict) -> str:
         parts += ["-H", _shell_q(f"{name}: {value}")]
     body = contract.get("body") or {}
     kind = body.get("kind")
-    if kind == "json":
+    raw_preview = body.get("raw_preview")
+    if isinstance(raw_preview, str):
+        if kind == "json" and not any(k.lower() == "content-type" for k in headers):
+            parts += ["-H", _shell_q("Content-Type: application/json")]
+        parts += ["--data", _shell_q(raw_preview)]
+    elif kind == "json":
         if not any(k.lower() == "content-type" for k in headers):
             parts += ["-H", _shell_q("Content-Type: application/json")]
         parts += ["--data", _shell_q(_skeleton(body.get("shape") or {}))]
     elif kind == "urlencoded":
         pairs = "&".join(f"{k}=<{t}>" for k, t in (body.get("shape") or {}).items() if k != "__truncated__")
-        # Never emit the resolved literal body (raw_preview) -- it can carry a hardcoded credential
-        # the secret detector did not flag. Use placeholders the tester fills in (module guarantee).
         parts += ["--data", _shell_q(pairs or "<body>")]
     elif kind == "form":
         for key in (body.get("shape") or {}):
@@ -74,10 +76,12 @@ def build_fetch(contract: dict) -> str:
         fields.append(f'method: "{method}"')
     if headers:
         fields.append("headers: " + json.dumps(headers))
-    if body.get("kind") == "json":
+    raw_preview = body.get("raw_preview")
+    if isinstance(raw_preview, str):
+        fields.append("body: " + json.dumps(raw_preview))
+    elif body.get("kind") == "json":
         fields.append(f"body: JSON.stringify({_skeleton(body.get('shape') or {})})")
     elif body.get("kind") == "urlencoded":
-        # Placeholders only -- never the resolved literal body (see build_curl note).
         pairs = "&".join(
             f"{k}=<{t}>" for k, t in (body.get("shape") or {}).items() if k != "__truncated__"
         )
@@ -85,8 +89,8 @@ def build_fetch(contract: dict) -> str:
     elif body.get("kind") in ("raw", "form"):
         fields.append('body: "<body>"')
     if fields:
-        return f'fetch("{url}", {{ {", ".join(fields)} }})'
-    return f'fetch("{url}")'
+        return f'fetch({json.dumps(url)}, {{ {", ".join(fields)} }})'
+    return f'fetch({json.dumps(url)})'
 
 
 def build_poc(contract: dict[str, Any]) -> dict[str, str]:

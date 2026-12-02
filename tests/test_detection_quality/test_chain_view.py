@@ -62,7 +62,7 @@ def _report():
     up = _f(
         Category.UPLOAD, "client_side_file_validation", 166, sev=Severity.MEDIUM, val="allowedExt"
     )
-    ep = _f(Category.ENDPOINT, "api_path", 929, val="/frgdRestockNotification.do")
+    ep = _f(Category.ENDPOINT, "api_endpoint", 929, val="/frgdRestockNotification.do")
     sink2 = _f(
         Category.SINK,
         "dom_attr_sink",
@@ -115,8 +115,8 @@ def test_confirmed_supersedes_candidate_at_same_sink():
 
 def test_render_is_plain_text_with_headers():
     text = render_chains(build_chains(_report()))
-    assert "ATTACK CHAINS" in text
-    assert "CONFIRMED" in text and "DOM/stored-XSS" in text
+    assert "SOURCE-TO-SINK CHAINS" in text
+    assert "STATIC FLOW" in text and "Runtime execution and exploitability are unverified" in text
     assert "source" in text and "sink" in text and "flow" in text
     assert "CANDIDATE" in text
     assert "●" in text and "○" in text  # confirmed / candidate legend markers
@@ -183,7 +183,7 @@ def test_render_labels_code_injection_for_an_eval_sink():
         },
     )
     txt = render_chains(build_chains(Report(findings=[tf], correlations=[])))
-    assert "code-injection dataflow" in txt
+    assert "STATIC FLOW  eval()" in txt
     assert "DOM/stored-XSS dataflow" not in txt
 
 
@@ -203,7 +203,7 @@ def test_render_labels_open_redirect_for_a_navigation_sink():
         },
     )
     txt = render_chains(build_chains(Report(findings=[tf], correlations=[])))
-    assert "open-redirect dataflow" in txt
+    assert "STATIC FLOW  location.href=" in txt
     assert "DOM/stored-XSS dataflow" not in txt
 
 
@@ -250,7 +250,7 @@ def test_confirmed_chain_never_borrows_same_url_cross_hash_siblings() -> None:
     )
     endpoint = _f(
         Category.ENDPOINT,
-        "api_path",
+        "api_endpoint",
         20,
         file_hash="body-b",
         val="/cross-body-endpoint",
@@ -298,7 +298,7 @@ def test_confirmed_chain_keeps_same_hash_siblings() -> None:
     )
     endpoint = _f(
         Category.ENDPOINT,
-        "api_path",
+        "api_endpoint",
         20,
         file_hash="body-a",
         val="/same-body-endpoint",

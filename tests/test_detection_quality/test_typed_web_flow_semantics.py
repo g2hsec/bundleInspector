@@ -300,10 +300,8 @@ def test_xhr_event_callback_is_typed_but_not_overclaimed_as_confirmed() -> None:
             "function jsx(){return null}"
             'jsx("div",{dangerouslySetInnerHTML:{__html:location.hash}})'
         ),
-        (
-            'import {jsx} from "./custom";'
-            'jsx("div",{dangerouslySetInnerHTML:{__html:location.hash}})'
-        ),
+        # (`import {jsx} from "./custom"` is a shape-tier React factory since WP-Z Z-9:
+        # tests/test_rules/test_wpz_react_esm_and_timer_sinks.py)
         (
             'import {useMemo as jsx} from "react";'
             'jsx("div",{dangerouslySetInnerHTML:{__html:location.hash}})'
@@ -452,10 +450,7 @@ def test_standalone_sink_projection_matches_typed_receiver_boundaries() -> None:
         'const Object={assign(){}};Object.assign(el,{innerHTML:payload})',
         'Reflect.set(config,"innerHTML",payload)',
         "Object.assign(config,{innerHTML:payload})",
-        (
-            'import {jsx} from "./custom";'
-            'jsx("div",{dangerouslySetInnerHTML:{__html:payload}})'
-        ),
+        # (`import {jsx} from "./custom"` is a shape-tier React factory since WP-Z Z-9)
         (
             'import {useMemo as jsx} from "react";'
             'jsx("div",{dangerouslySetInnerHTML:{__html:payload}})'

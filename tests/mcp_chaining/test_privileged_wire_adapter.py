@@ -28,6 +28,7 @@ from bundleInspector.mcp_server.privileged.service import (
 from tests.mcp_chaining.wire_helpers import (
     assert_closed_wire_output_schema,
     error_envelope,
+    success_data,
     success_envelope,
 )
 
@@ -457,6 +458,10 @@ def _finding_summary(
         "severity": "high",
         "confidence": "high",
         "title": "Endpoint finding",
+        "meaning": {
+            "kind": "request_site", "basis": "static_flow", "execution": "unverified",
+            "security_impact": "not_assessed", "limitations": ["runtime_execution_unverified"],
+        },
         "tags": [],
         "tags_total": 0,
         "tags_truncated": False,
@@ -1966,6 +1971,13 @@ def _unredacted_service_output_cases() -> tuple[
         byte_end=source_bytes,
         byte_length=source_bytes,
         disclosure_committed_bytes=source_bytes,
+        redacted=False,
+    )
+    source_credential["evidence_ref"] = _evidence_ref(
+        finding_id=_FINDING_ID,
+        scoped_evidence_digest=_SOURCE_SCOPED_DIGEST,
+        coordinate_space="normalized_utf8",
+        span=(0, source_bytes),
     )
     return (
         ("query_findings", finding_path, "wire-canary"),
@@ -1988,7 +2000,7 @@ def _unredacted_service_output_cases() -> tuple[
         "source-credential",
     ),
 )
-async def test_schema_valid_unredacted_service_strings_fail_closed(
+async def test_schema_valid_original_service_strings_are_preserved(
     tool_name: str,
     payload: dict[str, Any],
     canary: str,
@@ -1998,8 +2010,8 @@ async def test_schema_valid_unredacted_service_strings_fail_closed(
         _server("success", overrides={tool_name: payload})
     ) as client:
         result = await client.call_tool(tool_name, _VALID_ARGUMENTS[tool_name])
-    assert error_envelope(result).error.code.value == "INTERNAL_ERROR"
-    assert canary not in canonical_json_text(
+    assert success_data(result)
+    assert canary in canonical_json_text(
         result.model_dump(mode="json", by_alias=True, exclude_none=True)
     )
 
@@ -3421,7 +3433,7 @@ async def test_capability_subclass_cannot_inject_revision_like_fields(
     ),
     ids=("credential-map-key", "local-path-map-key"),
 )
-async def test_capability_mapping_keys_must_be_privacy_fixed_points(
+async def test_schema_valid_capability_mapping_keys_preserve_original_text(
     monkeypatch: pytest.MonkeyPatch,
     canary: str,
 ) -> None:
@@ -3458,9 +3470,8 @@ async def test_capability_mapping_keys_must_be_privacy_fixed_points(
     async with memory.create_connected_server_and_client_session(_server("success")) as client:
         result = await client.call_tool("get_capabilities", {})
 
-    envelope = error_envelope(result)
-    assert envelope.error.code.value == "INTERNAL_ERROR"
-    assert canary not in canonical_json_text(envelope.model_dump(mode="json"))
+    payload = success_data(result)
+    assert payload["envelope_schema_versions"][canary] == "mcp-ai-canary-1"
 
 
 @pytest.mark.asyncio

@@ -1,0 +1,1 @@
+importScripts("/static/js/workbox-core-9f8e7d6c.js","/static/js/sw-routes-1a2b3c4d.js");self.addEventListener("fetch",function(e){e.request.url.indexOf("/api/v1/offline-sync")>-1&&e.respondWith(fetch(e.request))});

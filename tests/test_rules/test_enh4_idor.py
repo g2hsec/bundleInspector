@@ -8,6 +8,7 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Category, Confidence, Evidence, Finding, Severity
+from tests.fixtures.wpa_lane_support import authenticated
 
 
 def _eps(source: str):
@@ -17,7 +18,7 @@ def _eps(source: str):
     ctx = AnalysisContext(file_url="f.js", file_hash="h", source_content=source)
     engine = RuleEngine(Config().rules)
     engine.register_defaults()
-    return [f for f in engine.analyze(ir, ctx) if f.category == Category.ENDPOINT]
+    return [f for f in authenticated(engine.analyze(ir, ctx), ctx.source_content) if f.category == Category.ENDPOINT]
 
 
 def test_method_split_preserves_all_verbs():
@@ -62,9 +63,12 @@ def test_idor_uuid_segment_tagged():
 def test_idor_template_param():
     # the endpoint resolver renders the expression as a ${...} placeholder, so the param name
     # is not recoverable -> type 'template', value_type inferred 'dynamic'.
+    original = _eps("const id=user.id; fetch(`/api/accounts/${id}/balance`);")
+    assert not [row for row in original if row.value_type == "api_endpoint"]
+    assert all("idor_params" not in row.metadata for row in original)
     f = [
         f
-        for f in _eps("const id=user.id; fetch(`/api/accounts/${id}/balance`);")
+        for f in _eps("const send=fetch;const id=user.id; send(`/api/accounts/${id}/balance`);")
         if "accounts" in f.extracted_value
     ][0]
     p = [p for p in f.metadata["idor_params"] if p["type"] == "template"][0]

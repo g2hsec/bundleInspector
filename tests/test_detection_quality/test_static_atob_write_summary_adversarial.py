@@ -9,6 +9,10 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.test_detection_quality.atob_summary_support import (
+    opaque_callback_source,
+    source_owned_atob_facts,
+)
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -26,8 +30,8 @@ def _snapshot(source: str) -> tuple[tuple[int, int], list[tuple[str, str]]]:
         file_hash="fixture-hash",
         source_content=source,
     )
-    atob_candidates = public_static_analysis(ir, context).atob_candidates
-    public_ownership = (
+    atob_candidates = source_owned_atob_facts(public_static_analysis(ir, context))
+    source_ownership = (
         len(atob_candidates),
         sum(candidate.decoded_value == _DECODED for candidate in atob_candidates),
     )
@@ -36,18 +40,11 @@ def _snapshot(source: str) -> tuple[tuple[int, int], list[tuple[str, str]]]:
         for finding in EndpointDetector().match(ir, context)
         if finding.value_type == "api_endpoint"
     ]
-    return public_ownership, endpoints
+    return source_ownership, endpoints
 
 
 def _opaque_callback(body: str) -> str:
-    return (
-        "let intrinsic=atob;"
-        "const decode=value=>intrinsic(value);"
-        f"function mutate(){{{body}}}"
-        "globalThis.run(mutate);"
-        "window.atob=value=>value;"
-        f'fetch(decode("{_ENCODED}"));'
-    )
+    return opaque_callback_source(body)
 
 
 @pytest.mark.parametrize(
@@ -172,9 +169,9 @@ def _opaque_callback(body: str) -> str:
     ],
 )
 def test_adversarial_summary_preserves_unmodified_capture(source: str) -> None:
-    public_ownership, endpoints = _snapshot(source)
+    source_ownership, endpoints = _snapshot(source)
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DECODED, "high")]
 
 
@@ -380,9 +377,9 @@ def test_adversarial_summary_preserves_unmodified_capture(source: str) -> None:
     ],
 )
 def test_adversarial_summary_retains_possible_or_reachable_write(source: str) -> None:
-    public_ownership, endpoints = _snapshot(source)
+    source_ownership, endpoints = _snapshot(source)
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [(_DYNAMIC, "low")]
 
 
@@ -488,7 +485,7 @@ def test_adversarial_summary_matched_controls(
     source: str,
     expected_endpoint: tuple[str, str],
 ) -> None:
-    public_ownership, endpoints = _snapshot(source)
+    source_ownership, endpoints = _snapshot(source)
 
-    assert public_ownership == (1, 1)
+    assert source_ownership == (1, 1)
     assert endpoints == [expected_endpoint]

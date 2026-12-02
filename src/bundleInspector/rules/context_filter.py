@@ -12,6 +12,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from bundleInspector.core.dedup import (
+    CONTENT_ALIAS_COUNT_METADATA_KEY,
+    CONTENT_ALIAS_URLS_METADATA_KEY,
+    MAX_CONTENT_ALIAS_SAMPLE,
+    MAX_SOURCE_ALIAS_URLS,
+    SOURCE_ALIAS_URLS_METADATA_KEY,
+    STRONGEST_CONTENT_LOCATION_METADATA_KEY,
+)
 from bundleInspector.core.url_utils import safe_urlsplit as urlsplit
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.semantic_evidence import (
@@ -19,6 +27,7 @@ from bundleInspector.rules.semantic_evidence import (
     TrustedRouteFindingAuthority,
     semantic_context_filter_decisions,
 )
+from bundleInspector.rules.source_context import credential_source_context
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -59,6 +68,142 @@ _GENERIC_SECRET_VALUE_TYPES = frozenset(
     }
 )
 
+# Provider formats that identify themselves by a distinctive literal prefix or complete structural
+# grammar (AKIA/ASIA..., ghp_/github_pat_, sk_live_, xox?-, AIza, SG., key-, sk-proj-, sk-ant-, npm_,
+# glpat-, scheme://user:pass@host, PEM headers, ...). The variable/key-NAME heuristic must not demote
+# them (SEC-02): ``accessKeyId``/``id``/``path``/``default...`` describe the slot, not the value. Only
+# documentation/test-context names (example, demo, mock, docs, ...) still demote them. Weakly structured
+# patterns (hex/digit shapes, context-captured values) are deliberately absent.
+_SELF_IDENTIFYING_PROVIDER_TYPES = frozenset(
+    {
+        "airtable_pat",
+        "anthropic_api_key",
+        "aws_access_key",
+        "aws_temp_access_key",
+        "azure_connection_string",
+        "bitbucket_app_password",
+        "cloudflare_api_token",
+        "database_url",
+        "digitalocean_oauth",
+        "digitalocean_pat",
+        "digitalocean_refresh",
+        "discord_webhook",
+        "figma_pat",
+        "github_fine_grained_pat",
+        "github_oauth",
+        "github_pat",
+        "github_refresh_token",
+        "github_server_token",
+        "github_user_token",
+        "gitlab_pat",
+        "gitlab_pipeline_token",
+        "gitlab_runner_token",
+        "google_api_key",
+        "google_oauth_token",
+        "huggingface_token",
+        "linear_api_key",
+        "mailgun_api_key",
+        "mongodb_connection_string",
+        "mysql_connection_string",
+        "newrelic_user_key",
+        "notion_token",
+        "npm_access_token",
+        "openai_api_key",
+        "openai_project_key",
+        "paypal_access_token",
+        "paypal_client_secret",
+        "pgp_private_key",
+        "planetscale_password",
+        "planetscale_token",
+        "postgres_connection_string",
+        "private_key",
+        "pypi_api_token",
+        "redis_connection_string",
+        "replicate_api_key",
+        "sendgrid_api_key",
+        "sentry_auth_token",
+        "shopify_access_token",
+        "shopify_custom_app_token",
+        "shopify_private_app_token",
+        "shopify_shared_secret",
+        "slack_token",
+        "slack_webhook",
+        "square_access_token",
+        "square_oauth_secret",
+        "square_sandbox_token",
+        "stripe_restricted_key",
+        "stripe_secret_key",
+        "stripe_test_key",
+        "stripe_webhook_secret",
+        "supabase_service_key",
+        "vercel_token",
+    }
+)
+# A self-identifying prefix around placeholder/example text is not a credential exposure.
+_PROVIDER_PLACEHOLDER_MARKERS = (
+    "example",
+    "placeholder",
+    "xxxx",
+    "****",
+    "your_",
+    "your-",
+    "<",
+    "${",
+    "{{",
+    "changeme",
+    "redacted",
+    "dummy",
+)
+# Connection URLs (``scheme://user:password@host/db``) carry their credential only in the password
+# component; host, port and database names are not credential text (``db.example.com``,
+# ``example_db``), so the placeholder decision looks at the password alone (R1-13). There, template
+# and mask syntax marks a placeholder anywhere, a placeholder word only when the password is made of
+# placeholder/field words (``example``, ``dummy_password``; not ``Dummy-Xk29...``), and a default
+# password such as ``changeme`` is a working credential, not a placeholder.
+_CONNECTION_URL_PROVIDER_TYPES = frozenset(
+    {
+        "database_url",
+        "mongodb_connection_string",
+        "mysql_connection_string",
+        "postgres_connection_string",
+        "redis_connection_string",
+    }
+)
+_PASSWORD_PLACEHOLDER_SYNTAX_MARKERS = ("xxxx", "****", "<", "${", "{{")
+_PASSWORD_PLACEHOLDER_PREFIXES = ("your_", "your-")
+_PASSWORD_PLACEHOLDER_WORDS = ("placeholder", "redacted", "example", "dummy")
+# Longest first so ``password`` is removed before its prefix ``pass``.
+_PASSWORD_FIELD_WORDS = ("password", "passwd", "secret", "pass", "pwd")
+_MAX_CONNECTION_URL_USERINFO = 1024
+# Tag / metadata of the test-or-mock location demotion (R3-04): every such demotion is auditable.
+_TEST_CONTEXT_TAG = "test-context"
+_TEST_CONTEXT_REASON_KEY = "test_context_reason"
+_SEVERITY_ONE_STEP_DOWN = {
+    Severity.CRITICAL: Severity.HIGH,
+    Severity.HIGH: Severity.MEDIUM,
+    Severity.MEDIUM: Severity.LOW,
+}
+
+
+def _location_path(location: str) -> str:
+    """The path of an analysed location; scheme, host, query and fragment are never test context.
+
+    A remote asset (``https://app.test.acme-corp.com/static/js/main.js``) is judged on its URL
+    path only (R3-04). A Windows drive path is a filesystem path as a whole (``urlsplit`` would read
+    ``C:`` as a scheme, and ``#`` / ``?`` are legal file-name characters); a relative path, a UNC
+    path and a malformed URL are paths as well.
+    """
+    if len(location) >= 2 and location[1] == ":" and location[0].isalpha():
+        return location
+    return urlsplit(location).path
+
+
+# Static-transform metadata value -> required transform tag (occurrence-key multiplicity).
+_TRANSFORM_TAGS = {
+    "atob": "static-transform-atob",
+    "buffer_base64": "static-transform-base64",
+}
+
 
 @dataclass
 class ContextSignal:
@@ -70,9 +215,6 @@ class ContextSignal:
     reason: str
 
 
-# String-literal mask for the doc-context heuristic (compiled once). Disjoint alternatives
-# (`(?!\1)[^\\]` vs `\\.`) keep it linear -- an overlapping bare `.` is exponential on a backslash run.
-_DOC_MASK_RE = re.compile(r"""(["\'`])(?:\\.|(?!\1)[^\\])*\1""")
 # Compiled once: the example/sample/demo line marker used by _check_line_context.
 _EXAMPLE_LINE_RE = re.compile(r"@example\b|\b(example|sample|demo)\s*:", re.IGNORECASE)
 _CONSOLE_CALL_RE = re.compile(r"console\.\w+\s*\(")
@@ -173,6 +315,25 @@ class ContextFilter:
         "template",
         "layout",
     }
+    # The subset of NON_SECRET_VAR_NAMES that denotes documentation/test context rather than the
+    # slot's data type. Only these still demote a self-identifying provider credential (SEC-02).
+    DOCUMENTATION_CONTEXT_VAR_NAMES = frozenset(
+        {
+            "placeholder",
+            "example",
+            "sample",
+            "demo",
+            "test",
+            "mock",
+            "doc",
+            "docs",
+            "readme",
+            "documentation",
+            "guide",
+            "tutorial",
+            "snippet",
+        }
+    )
 
     # File path patterns indicating test/mock context
     TEST_FILE_PATTERNS = [
@@ -224,21 +385,6 @@ class ContextFilter:
 
     # Endpoint value types whose resolved path makes a bare `api_path` fragment redundant.
     ENDPOINT_VALUE_TYPES = ("api_endpoint", "full_url", "websocket_url")
-
-    # Line-context hints that mark a finding as documentation/example (downgrade, never drop).
-    DOC_CONTEXT_HINTS = {
-        "example",
-        "sample",
-        "demo",
-        "readme",
-        "docs",
-        "documentation",
-        "guide",
-        "guides",
-        "tutorial",
-        "snippet",
-        "reference",
-    }
 
     @staticmethod
     def _normalize_endpoint_path(value: str) -> str:
@@ -295,7 +441,7 @@ class ContextFilter:
 
     def _ensure_line_cache(self, source_content: str) -> tuple[list[str], list[int]]:
         """Split source into lines + line-start offsets ONCE per source, and hold per-line result
-        caches. All the per-finding context helpers (_check_line_context / _line_has_doc_context /
+        caches. All the per-finding context helpers (_check_line_context /
         _is_line_in_block_comment) reused to split("\n") the whole source AND recompute their line
         result for EVERY finding -> O(findings x line_len), quadratic on a single-line minified
         bundle. Caching by source-object identity collapses that to O(n). Returns (lines, offsets)."""
@@ -310,34 +456,7 @@ class ContextFilter:
             self._lc_lines = lines
             self._lc_offsets = offsets
             self._lc_signal: dict[int, ContextSignal | None] = {}
-            self._lc_doc: dict[int, bool] = {}
         return self._lc_lines, self._lc_offsets
-
-    def _line_has_doc_context(self, source_content: str, line: int) -> bool:
-        """True when the finding's own source line reads like docs/example (string contents masked)."""
-        if not source_content or line <= 0:
-            return False
-        lines, _ = self._ensure_line_cache(source_content)
-        idx = line - 1
-        if idx >= len(lines):
-            return False
-        cached = self._lc_doc.get(idx)
-        if cached is not None:
-            return cached
-        # Mask string-literal contents so e.g. "api.example.com" inside a string cannot trigger.
-        masked = _DOC_MASK_RE.sub('""', lines[idx]).lower()
-        result = any(hint in masked for hint in self.DOC_CONTEXT_HINTS)
-        self._lc_doc[idx] = result
-        return result
-
-    def _apply_doc_downgrade(self, finding: Finding, source_content: str) -> None:
-        """Downgrade a DOMAIN/DEBUG finding to LOW + tag when it sits on a documentation line."""
-        if self._line_has_doc_context(source_content, finding.evidence.line):
-            if finding.confidence != Confidence.LOW:
-                finding.confidence = Confidence.LOW
-            if "doc-context" not in finding.tags:
-                finding.tags.append("doc-context")
-            finding.metadata["downgrade_reason"] = "documentation_context"
 
     def _is_known_provider_secret(self, finding: Finding) -> bool:
         """A finding that matched a NAMED provider pattern (aws_access_key, github_pat,
@@ -356,6 +475,63 @@ class ContextFilter:
         vt = (finding.metadata or {}).get("matched_pattern_type") or finding.value_type or ""
         return vt not in _GENERIC_SECRET_VALUE_TYPES
 
+    @staticmethod
+    def _is_self_identifying_provider_value(finding: Finding) -> bool:
+        """A non-placeholder, non-documentation value of a self-identifying provider format."""
+        tags = finding.tags or []
+        metadata = finding.metadata or {}
+        if (
+            "entropy" in tags
+            or "documentation_example" in tags
+            or metadata.get("documentation_example") is True
+        ):
+            return False
+        value_type = metadata.get("matched_pattern_type") or finding.value_type or ""
+        if value_type not in _SELF_IDENTIFYING_PROVIDER_TYPES:
+            return False
+        value = (finding.extracted_value or "").casefold()
+        if len(value) < 12:
+            return False
+        password = (
+            ContextFilter._connection_url_password(value)
+            if value_type in _CONNECTION_URL_PROVIDER_TYPES
+            else None
+        )
+        if password is not None:
+            if ContextFilter._is_placeholder_password(password):
+                return False
+        elif any(marker in value for marker in _PROVIDER_PLACEHOLDER_MARKERS):
+            return False
+        # A padding tail (``AKIA0000000000000000``, ``...XXXXXXXXXXXX``) marks a placeholder.
+        return len(set(value[-12:])) > 2
+
+    @staticmethod
+    def _connection_url_password(value: str) -> str | None:
+        """Password component of ``scheme://user:password@host...`` (first ``@``, as matched)."""
+        scheme_end = value.find("://")
+        if scheme_end < 0:
+            return None
+        authority_start = scheme_end + 3
+        at = value.find("@", authority_start, authority_start + _MAX_CONNECTION_URL_USERINFO + 1)
+        if at < 0:
+            return None
+        _user, colon, password = value[authority_start:at].partition(":")
+        return password if colon and password else None
+
+    @staticmethod
+    def _is_placeholder_password(password: str) -> bool:
+        """Template/mask syntax, a ``your_...`` prompt, or placeholder/field words only."""
+        if any(marker in password for marker in _PASSWORD_PLACEHOLDER_SYNTAX_MARKERS):
+            return True
+        if password.startswith(_PASSWORD_PLACEHOLDER_PREFIXES):
+            return True
+        if not any(word in password for word in _PASSWORD_PLACEHOLDER_WORDS):
+            return False
+        remainder = password
+        for word in (*_PASSWORD_PLACEHOLDER_WORDS, *_PASSWORD_FIELD_WORDS):
+            remainder = remainder.replace(word, " ")
+        return not any(character.isalpha() for character in remainder)
+
     def _suppress_but_keep(self, finding: Finding, signals: list[ContextSignal]) -> None:
         """Demote (never drop) a context-suppressed known-provider secret: LOW confidence + a tag +
         an auditable reason, preserving the occurrence for triage (DQ-C01)."""
@@ -365,7 +541,54 @@ class ContextFilter:
         reasons = [s.reason for s in signals if s.is_false_positive and s.reason]
         finding.metadata["suppression_reason"] = "; ".join(reasons) or "context false-positive"
 
+    # Line caches of the file being filtered (`_ensure_line_cache`). They hold the file's whole
+    # source and its lines, so they are forgotten when `filter_findings` begins and ends (R4 S-1).
+    _PER_FILE_STATE: tuple[str, ...] = ("_lc_src", "_lc_lines", "_lc_offsets", "_lc_signal")
+
+    def _forget_previous_file(self) -> None:
+        """Remove the per-file line caches; the containers themselves are never mutated."""
+        state = object.__getattribute__(self, "__dict__")
+        for name in ContextFilter._PER_FILE_STATE:
+            if name in state:
+                object.__delattr__(self, name)
+
     def filter_findings(
+        self,
+        findings: list[Finding],
+        ir: IntermediateRepresentation | None = None,
+        source_content: str = "",
+        file_url: str = "",
+        analysis_metadata: dict[str, Any] | None = None,
+        analysis_file_hash: str | None = None,
+        trusted_endpoint_finding_authorities: Mapping[
+            int, TrustedEndpointFindingAuthority
+        ]
+        | None = None,
+        trusted_route_finding_authorities: Mapping[int, TrustedRouteFindingAuthority] | None = None,
+        analysis_context: AnalysisContext | None = None,
+    ) -> list[Finding]:
+        """Filter one file's findings (see ``_filter_file_findings``).
+
+        Nothing reads the line caches after the call, so the file's source is not kept alive
+        while the next file is analysed (R4 S-1).
+        """
+        ContextFilter._forget_previous_file(self)
+        try:
+            return self._filter_file_findings(
+                findings,
+                ir=ir,
+                source_content=source_content,
+                file_url=file_url,
+                analysis_metadata=analysis_metadata,
+                analysis_file_hash=analysis_file_hash,
+                trusted_endpoint_finding_authorities=trusted_endpoint_finding_authorities,
+                trusted_route_finding_authorities=trusted_route_finding_authorities,
+                analysis_context=analysis_context,
+            )
+        finally:
+            ContextFilter._forget_previous_file(self)
+
+    def _filter_file_findings(
         self,
         findings: list[Finding],
         ir: IntermediateRepresentation | None = None,
@@ -400,8 +623,10 @@ class ContextFilter:
         filtered = []
         seen_values: dict[tuple[object, ...], Finding] = {}
 
-        # Check if this is a test/mock file
-        is_test_file = self._is_test_file(file_url)
+        # Check if this is a test/mock file (every location of byte-identical content, S-4; the
+        # location's path only, R3-04)
+        test_context_reason = self._test_context_reason(file_url, analysis_metadata)
+        is_test_file = test_context_reason is not None
 
         # FP-reduction pre-pass: resolved endpoint paths, used to drop redundant api_path fragments.
         endpoint_paths = self._endpoint_paths(findings, file_url=file_url)
@@ -419,6 +644,11 @@ class ContextFilter:
             semantic_filter_decisions.route_component_config_finding_ids
         )
         semantic_decisions = semantic_filter_decisions.secret_occurrence_decisions
+        source_contexts = (
+            credential_source_context(findings, ir, analysis_context)
+            if ir is not None and analysis_context is not None
+            else {}
+        )
 
         for finding in findings:
             category = finding.category
@@ -437,9 +667,9 @@ class ContextFilter:
                 filtered.append(finding)
                 continue
 
-            # DOMAIN / DEBUG: downgrade (never drop) findings on documentation/example lines.
+            # A word elsewhere on a minified line is not occurrence-level evidence
+            # that this executable literal belongs to documentation or an example.
             if category in (Category.DOMAIN, Category.DEBUG):
-                self._apply_doc_downgrade(finding, source_content)
                 filtered.append(finding)
                 continue
 
@@ -448,16 +678,33 @@ class ContextFilter:
                 filtered.append(finding)
                 continue
 
-            if finding.id in semantic_decisions.suppressed_finding_ids:
+            source_context = source_contexts.get(finding.id)
+            if source_context:
+                finding.metadata["source_context"] = list(source_context)
+                if "entropy-no-context" in finding.tags:
+                    finding.tags = [tag for tag in finding.tags if tag != "entropy-no-context"]
+                    finding.tags.append("entropy-context-unverified")
+                    finding.metadata["downgrade_reason"] = "credential_context_validity_unverified"
+            if finding.id in semantic_decisions.suppressed_finding_ids and not source_context:
                 continue
-            semantic_secret_protected = finding.id in semantic_decisions.protected_finding_ids
+            semantic_secret_protected = bool(source_context) or finding.id in semantic_decisions.protected_finding_ids
 
-            signals = self._analyze_context(finding, ir, source_content, is_test_file)
+            # A format-validated provider secret keeps its confidence in a test/mock location: the
+            # path heuristic lowers its severity instead (``_mark_test_context``), so no configured
+            # confidence threshold can drop it (INV-02, R3-04).
+            known_provider = self._is_known_provider_secret(finding)
+            signals = self._analyze_context(
+                finding, ir, source_content, is_test_file and not known_provider,
+            )
+            if test_context_reason is not None:
+                self._mark_test_context(
+                    finding, test_context_reason, demote_severity=known_provider,
+                )
 
             # Check for strong FP signals
             is_fp = any(s.is_false_positive for s in signals)
             if is_fp:
-                if self._is_known_provider_secret(finding):
+                if known_provider:
                     # DQ-C01: a KNOWN-provider credential (matched a NAMED provider pattern, not the
                     # generic Shannon-entropy path) must NEVER be hard-dropped on variable-name /
                     # comment / example-line context -- that silently deletes a real, exposed
@@ -495,6 +742,7 @@ class ContextFilter:
             seen_values[value_key] = finding
             filtered.append(finding)
 
+        self._annotate_source_locations(filtered, file_url, self._source_aliases(analysis_metadata))
         return filtered
 
     @staticmethod
@@ -508,11 +756,9 @@ class ContextFilter:
         )
         metadata = finding.metadata or {}
         tags = set(finding.tags)
-        if (
-            metadata.get("static_transform") != "atob"
-            or "encoded-source" not in tags
-            or "static-transform-atob" not in tags
-        ):
+        transform = metadata.get("static_transform")
+        transform_tag = _TRANSFORM_TAGS.get(transform) if isinstance(transform, str) else None
+        if transform_tag is None or "encoded-source" not in tags or transform_tag not in tags:
             return base
         start = metadata.get("transformed_match_start")
         end = metadata.get("transformed_match_end")
@@ -594,6 +840,13 @@ class ContextFilter:
 
         snippet = finding.evidence.snippet
         value_lower = finding.extracted_value.lower()
+        # SEC-02: a self-identifying provider value is not re-typed by its slot name
+        # (``accessKeyId``/``id``/``defaultToken``); documentation/test-context names still apply.
+        non_secret_names: frozenset[str] | set[str] = (
+            self.DOCUMENTATION_CONTEXT_VAR_NAMES
+            if self._is_self_identifying_provider_value(finding)
+            else self.NON_SECRET_VAR_NAMES
+        )
 
         # Look for assignment patterns: varName = "value" (anchor at closing quote)
         assign_pattern = re.compile(
@@ -605,7 +858,7 @@ class ContextFilter:
             var_name = match.group(1)
             # Check against non-secret variable names
             var_parts = {p.lower() for p in re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", var_name) if p}
-            for ns_name in self.NON_SECRET_VAR_NAMES:
+            for ns_name in non_secret_names:
                 if ns_name in var_parts:
                     return ContextSignal(
                         name="non_secret_variable",
@@ -623,7 +876,7 @@ class ContextFilter:
         if match:
             key_name = match.group(1)
             key_parts = {p.lower() for p in re.split(r"[_\-]|(?<=[a-z])(?=[A-Z])", key_name) if p}
-            for ns_name in self.NON_SECRET_VAR_NAMES:
+            for ns_name in non_secret_names:
                 if ns_name in key_parts:
                     return ContextSignal(
                         name="non_secret_key",
@@ -788,9 +1041,131 @@ class ContextFilter:
         elif total_adjustment > 0.3:
             finding.confidence = Confidence.HIGH
 
-    def _is_test_file(self, file_url: str) -> bool:
-        """Check if file is a test/mock file."""
+    def _test_path_marker(self, location: str) -> str | None:
+        """The test/mock marker (``/fixtures/``, ``.test.``) in the location's path, if any.
+
+        Only the path is examined (``_location_path``): a staging host (``app.test.example.com``)
+        or a query string never makes an asset test code (R3-04).
+        """
+        path = _location_path(location)
         for pattern in self._compiled_test_patterns:
-            if pattern.search(file_url):
-                return True
-        return False
+            match = pattern.search(path)
+            if match is not None:
+                return match.group(0)
+        return None
+
+    def _is_test_file(self, file_url: str) -> bool:
+        """Check if file is a test/mock file (judged on its path, see ``_test_path_marker``)."""
+        return self._test_path_marker(file_url) is not None
+
+    def _is_test_context(
+        self,
+        file_url: str,
+        analysis_metadata: Mapping[str, Any] | None,
+    ) -> bool:
+        """Test/mock context judged on the strongest location of the analysed content (S-4).
+
+        Byte-identical files are analysed once under one representative location; the others are
+        recorded as aliases (``SOURCE_ALIAS_URLS_METADATA_KEY``). Content that also exists at a
+        non-test location is production content, so it is test context only when the
+        representative and every alias are test/mock paths. Independent of which location was
+        collected first.
+        """
+        return self._test_context_reason(file_url, analysis_metadata) is not None
+
+    def _test_context_reason(
+        self,
+        file_url: str,
+        analysis_metadata: Mapping[str, Any] | None,
+    ) -> str | None:
+        """Auditable reason when the analysed content is test/mock code (S-4, R3-04), else None."""
+        location = self._strongest_source_location(file_url, self._source_aliases(analysis_metadata))
+        marker = self._test_path_marker(location)
+        if marker is None:
+            return None
+        return f"Finding is in a test/mock file (path marker {marker!r})"
+
+    @staticmethod
+    def _mark_test_context(finding: Finding, reason: str, *, demote_severity: bool) -> None:
+        """Tag a secret of test/mock code with its reason; demote a provider secret's severity.
+
+        A format-validated provider secret keeps its confidence (so ``rules.min_confidence`` can
+        never drop it because of a path heuristic) and loses one severity step instead, recorded in
+        ``pre_demotion_severity`` (INV-02: demote, never drop). Other secrets keep the confidence
+        demotion of the ``test_file`` signal; both carry the tag and reason. Idempotent.
+        """
+        if _TEST_CONTEXT_TAG in finding.tags:
+            return
+        metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
+        finding.tags.append(_TEST_CONTEXT_TAG)
+        metadata[_TEST_CONTEXT_REASON_KEY] = reason
+        if demote_severity:
+            lowered = _SEVERITY_ONE_STEP_DOWN.get(finding.severity)
+            if lowered is not None:
+                metadata.setdefault("pre_demotion_severity", finding.severity.value)
+                finding.severity = lowered
+        finding.metadata = metadata
+
+    @staticmethod
+    def _source_aliases(analysis_metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
+        """Validated alias locations recorded by the producer: bounded, distinct and sorted."""
+        aliases = (
+            analysis_metadata.get(SOURCE_ALIAS_URLS_METADATA_KEY)
+            if isinstance(analysis_metadata, Mapping)
+            else None
+        )
+        if not isinstance(aliases, (list, tuple)):
+            return ()
+        return tuple(
+            sorted(
+                {
+                    alias
+                    for alias in aliases[:MAX_SOURCE_ALIAS_URLS]
+                    if isinstance(alias, str) and alias
+                }
+            )
+        )
+
+    def _strongest_source_location(self, file_url: str, aliases: tuple[str, ...]) -> str:
+        """The analysed location unless it is a test/mock path and a non-test alias exists.
+
+        ``aliases`` is sorted (``_source_aliases``), so the choice is the first non-test alias in
+        that order: deterministic and independent of which copy was collected first.
+        """
+        if not self._is_test_file(file_url):
+            return file_url
+        return next((alias for alias in aliases if not self._is_test_file(alias)), file_url)
+
+    def _annotate_source_locations(
+        self,
+        findings: list[Finding],
+        file_url: str,
+        aliases: tuple[str, ...],
+    ) -> None:
+        """Surface every location of byte-identical content on each finding (S-4 presentation).
+
+        The finding keeps the analysed location as its evidence (line/column/hash/snippet are exact
+        for every copy). Additive metadata names the strongest location a reader should triage
+        (``strongest_content_location``), the alias count and a bounded sorted alias sample; the
+        description says where the content also lives when the strongest location is not the
+        evidence location. Idempotent.
+        """
+        if not aliases:
+            return
+        source_location = self._strongest_source_location(file_url, aliases)
+        sample = list(aliases[:MAX_CONTENT_ALIAS_SAMPLE])
+        for finding in findings:
+            metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
+            metadata[STRONGEST_CONTENT_LOCATION_METADATA_KEY] = source_location
+            metadata[CONTENT_ALIAS_URLS_METADATA_KEY] = list(sample)
+            metadata[CONTENT_ALIAS_COUNT_METADATA_KEY] = len(aliases)
+            finding.metadata = metadata
+            if source_location != file_url:
+                note = (
+                    f"Identical content is also at {source_location} (analysed once as "
+                    f"{file_url}; {len(aliases)} other location(s))."
+                )
+                base = (finding.description or "").rstrip()
+                if note not in base:
+                    separator = "" if not base or base.endswith((".", "!", "?")) else "."
+                    finding.description = f"{base}{separator} {note}".lstrip()

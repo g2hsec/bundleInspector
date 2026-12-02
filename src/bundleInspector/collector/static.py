@@ -27,11 +27,16 @@ from bundleInspector.core.safe_http import (
     ResponseTooLarge,
     UnsafeRequestTarget,
     build_pinned_transport,
+    can_form_request,
     get_with_safe_redirects,
     normalized_origin,
     origin_bound_auth_headers,
+    response_html_text,
 )
+from bundleInspector.core.security import is_session_ending_target
+from bundleInspector.core.text_decode import loads_json_text
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
+from bundleInspector.core.web_encoding import is_web_encoding_name, web_encoding_name
 from bundleInspector.parser.lexical_context import (
     LexicalGoal,
     is_line_terminator,
@@ -56,6 +61,16 @@ ReferenceBodySink = Callable[
     [bytes, str, ReferenceBodyKind],
     Awaitable[JSReferenceBodyRef],
 ]
+
+
+def _session_ending_redirect(url: str) -> str | None:
+    """Refuse a page redirect hop whose load would end the scan's session.
+
+    A crawl request carries the configured cookies and auth headers, so a redirect to a logout,
+    revocation or account-deletion target is never followed, exactly as such a link is never
+    crawled (`_extract_page_links`).
+    """
+    return "redirect target would end the session" if is_session_ending_target(url) else None
 
 
 def _reference_content_identity(ref: JSReference) -> str:
@@ -149,6 +164,56 @@ _HTML_LEADING_MARKER = re.compile(
 )
 
 
+# Next.js publishes its page -> chunk table at `<assetPrefix>/_next/static/<buildId>/
+# _buildManifest.js`. The build id is per deployment, so the path cannot be probed blindly;
+# it is read from the document instead (`__NEXT_DATA__`, or a sibling `_ssgManifest.js` tag).
+_NEXT_ASSET_MARKER = "/_next/static/"
+_NEXT_BUILD_ID_RE = re.compile(r"[A-Za-z0-9._~-]{1,128}")
+_NEXT_SSG_MANIFEST_RE = re.compile(r"/_next/static/([A-Za-z0-9._~-]{1,128})/_ssgManifest\.js$")
+
+
+def _next_build_manifest_url(soup: BeautifulSoup, document_url: str) -> str | None:
+    """Return the Next.js build-manifest URL a document's own markup implies, if any."""
+    resolution_base = _document_resolution_base(soup, document_url)
+    asset_root = ""
+    build_id = ""
+    for tag in soup.find_all(["script", "link"]):
+        reference = _tag_attr_text(tag.get("src") or tag.get("href"))
+        if "_next/static/" not in reference:
+            continue
+        resolved = normalize_url(reference, resolution_base)
+        marker = resolved.find(_NEXT_ASSET_MARKER)
+        if marker < 0:
+            continue
+        if not asset_root:
+            asset_root = resolved[: marker + len("/_next/")]
+        sibling = _NEXT_SSG_MANIFEST_RE.search(urlsplit(resolved).path)
+        if sibling is not None and not build_id:
+            build_id = sibling.group(1)
+    data_tag = soup.find("script", id="__NEXT_DATA__")
+    if data_tag is not None:
+        try:
+            # Page props are arbitrary data: one number with more digits than Python converts
+            # must not hide the buildId (`loads_json_text` reads it as JSON.parse does).
+            payload = loads_json_text(data_tag.get_text())
+        except (ValueError, RecursionError):
+            payload = None
+        if isinstance(payload, dict):
+            declared = payload.get("buildId")
+            if isinstance(declared, str) and declared:
+                build_id = declared
+            prefix = payload.get("assetPrefix")
+            if not asset_root and isinstance(prefix, str) and prefix.strip():
+                asset_root = normalize_url(prefix.strip().rstrip("/") + "/_next/", resolution_base)
+    if build_id in {".", ".."} or not _NEXT_BUILD_ID_RE.fullmatch(build_id):
+        return None
+    if not asset_root:
+        asset_root = normalize_url("/_next/", document_url)
+    if not asset_root:
+        return None
+    return normalize_url(f"static/{build_id}/_buildManifest.js", asset_root) or None
+
+
 def _is_inline_js_type(script_type: Any) -> bool:
     """True if a <script> tag's `type` marks it as executable JS (or is absent/empty)."""
     return str(script_type or "").strip().lower() in INLINE_JS_SCRIPT_TYPES
@@ -171,7 +236,7 @@ def _response_looks_like_html(response: Any) -> bool:
         return True
     if content_type not in _GENERIC_HTML_SNIFF_TYPES:
         return False
-    text = str(getattr(response, "text", "") or "")[:_HTML_SNIFF_LIMIT]
+    text = response_html_text(response)[0][:_HTML_SNIFF_LIMIT]
     return bool(_HTML_LEADING_MARKER.match(text.lstrip("\ufeff\x00 \t\r\n\f")))
 
 
@@ -182,13 +247,19 @@ def _response_document_url(response: Any, requested_url: str) -> str:
 
 
 def _document_resolution_base(soup: BeautifulSoup, document_url: str) -> str:
-    """Apply the first valid HTML base URL, as required by document base semantics."""
+    """Apply the first valid HTML base URL, as required by document base semantics.
+
+    A base a browser's URL parser rejects (a port outside 0-65535 or not numeric, a host such as
+    `999.999.999.999` or an `xn--` label that is not valid IDNA) is not valid: a browser keeps
+    resolving against the document URL, so a page cannot steer the scanner's relative script
+    URLs to addresses no request can reach.
+    """
     for tag in soup.find_all("base", href=True):
         href = tag.get("href")
         if not isinstance(href, str) or not href.strip():
             continue
         resolved = normalize_url(href, document_url)
-        if resolved:
+        if resolved and can_form_request(resolved):
             return resolved
     return document_url
 
@@ -423,6 +494,10 @@ def _serialize_reference(ref: JSReference) -> dict[str, Any]:
         payload["method"] = ref.method.value
     if ref.headers:
         payload["headers"] = dict(ref.headers)
+    if ref.script_encoding is not None:
+        payload["script_encoding"] = ref.script_encoding
+    if ref.module_script:
+        payload["module_script"] = True
     if ref.inline_content is not None:
         # DQ-I01: an inline-script ref has no fetchable URL; without round-tripping the body,
         # a resumed inline ref would try to download its synthetic URL and be lost.
@@ -478,16 +553,40 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
         if isinstance(provenance_payload, list)
         else []
     )
+    script_encoding = payload.get("script_encoding")
     return JSReference(
         url=url.strip(),
         initiator=payload.get("initiator", "") if isinstance(payload.get("initiator"), str) else "",
         load_context=payload.get("load_context", "") if isinstance(payload.get("load_context"), str) else "",
         method=method,
         headers=dict(headers) if isinstance(headers, dict) else {},
+        script_encoding=(
+            script_encoding
+            if is_web_encoding_name(script_encoding) and script_encoding != "UTF-8"
+            else None
+        ),
+        module_script=payload.get("module_script") is True,
         inline_content=inline_content if isinstance(inline_content, str) else None,
         body_ref=body_ref,
         provenance=provenance,
     )
+
+
+def _is_module_script_type(value: Any) -> bool:
+    """Whether a ``<script type>`` value makes the element a module script (HTML: ASCII case-insensitive)."""
+    return _tag_attr_text(value).strip("\t\n\f\r ").lower() == "module"
+
+
+def _element_script_encoding(charset: Any, document_encoding: str | None) -> str | None:
+    """The encoding a classic script element supplies (its ``charset``, else its document's).
+
+    None when that is UTF-8 or unknown (the default decoding), so a UTF-8 page leaves every
+    reference unchanged.
+    """
+    encoding = web_encoding_name(_tag_attr_text(charset)) if charset is not None else None
+    if encoding is None:
+        encoding = document_encoding if is_web_encoding_name(document_encoding) else None
+    return None if encoding in (None, "UTF-8") else encoding
 
 
 class StaticCollector(BaseCollector):
@@ -597,6 +696,7 @@ class StaticCollector(BaseCollector):
                     headers_for_url=self._request_headers,
                     before_request=self.rate_limiter.acquire if self.rate_limiter else None,
                     max_response_bytes=self.config.max_file_size,
+                    redirect_refusal=_session_ending_redirect,
                 )
             except (UnsafeRequestTarget, ResponseTooLarge, httpx.TooManyRedirects):
                 raise
@@ -704,7 +804,7 @@ class StaticCollector(BaseCollector):
         if not _response_looks_like_html(response):
             return
 
-        html = response.text
+        html, document_encoding = response_html_text(response)
         soup = BeautifulSoup(html, "lxml")
         document_url = _response_document_url(response, url)
 
@@ -712,7 +812,9 @@ class StaticCollector(BaseCollector):
         seen_refs: set[str] = set()
 
         # Collect from script tags (includes inline script dynamic imports)
-        async for ref in self._collect_script_tags(soup, document_url, scope):
+        async for ref in self._collect_script_tags(
+            soup, document_url, scope, document_encoding=document_encoding,
+        ):
             ref_key = _reference_resume_identity(ref)
             if ref_key in seen_refs:
                 continue
@@ -720,7 +822,16 @@ class StaticCollector(BaseCollector):
             yield ref
 
         # Collect from preload links
-        async for ref in self._collect_preload_links(soup, document_url, scope):
+        async for ref in self._collect_preload_links(
+            soup, document_url, scope, document_encoding=document_encoding,
+        ):
+            ref_key = _reference_resume_identity(ref)
+            if ref_key in seen_refs:
+                continue
+            seen_refs.add(ref_key)
+            yield ref
+
+        for ref in self._collect_framework_manifests(soup, document_url, scope):
             ref_key = _reference_resume_identity(ref)
             if ref_key in seen_refs:
                 continue
@@ -732,8 +843,14 @@ class StaticCollector(BaseCollector):
         soup: BeautifulSoup,
         base_url: str,
         scope: ScopePolicy,
+        *,
+        document_encoding: str | None = None,
     ) -> AsyncIterator[JSReference]:
-        """Extract JS from script tags."""
+        """Extract JS from script tags.
+
+        ``document_encoding`` is the encoding the document was decoded with: a classic script
+        without a ``charset`` attribute inherits it (FIX-RX3, WHATWG script decoding).
+        """
         document_url = base_url
         resolution_base = _document_resolution_base(soup, document_url)
         for i, script in enumerate(soup.find_all("script")):
@@ -745,11 +862,20 @@ class StaticCollector(BaseCollector):
                 full_url = normalize_url(src, resolution_base)
 
                 if full_url and scope.is_allowed(full_url):
+                    module_script = _is_module_script_type(script.get("type"))
                     yield JSReference(
                         url=full_url,
                         initiator=document_url,
                         load_context=document_url,
                         method=LoadMethod.SCRIPT_TAG,
+                        script_encoding=(
+                            None
+                            if module_script
+                            else _element_script_encoding(
+                                script.get("charset"), document_encoding,
+                            )
+                        ),
+                        module_script=module_script,
                     )
             else:
                 # Inline script - extract any dynamic import URLs
@@ -800,8 +926,14 @@ class StaticCollector(BaseCollector):
         soup: BeautifulSoup,
         base_url: str,
         scope: ScopePolicy,
+        *,
+        document_encoding: str | None = None,
     ) -> AsyncIterator[JSReference]:
-        """Extract JS from preload/modulepreload links."""
+        """Extract JS from preload/modulepreload links.
+
+        A classic-script preload decodes with the document's encoding (``document_encoding``);
+        a modulepreload is a module script (UTF-8).
+        """
         document_url = base_url
         resolution_base = _document_resolution_base(soup, document_url)
         for link in soup.find_all("link"):
@@ -833,6 +965,7 @@ class StaticCollector(BaseCollector):
                         initiator=document_url,
                         load_context=document_url,
                         method=LoadMethod.PRELOAD,
+                        script_encoding=_element_script_encoding(None, document_encoding),
                     )
 
             # Check for modulepreload (inherently JS modules)
@@ -844,6 +977,26 @@ class StaticCollector(BaseCollector):
                         load_context=document_url,
                         method=LoadMethod.MODULE_PRELOAD,
                     )
+
+    def _collect_framework_manifests(
+        self,
+        soup: BeautifulSoup,
+        base_url: str,
+        scope: ScopePolicy,
+    ) -> Iterator[JSReference]:
+        """Yield build manifests whose URL is implied by the document itself.
+
+        Only a URL derived from the page's own markup is produced - never a guessed path - and
+        it is downloaded and parsed like any other script reference.
+        """
+        manifest_url = _next_build_manifest_url(soup, base_url)
+        if manifest_url and scope.is_allowed(manifest_url):
+            yield JSReference(
+                url=manifest_url,
+                initiator=base_url,
+                load_context=base_url,
+                method=LoadMethod.MANIFEST,
+            )
 
     async def _extract_dynamic_imports(
         self,
@@ -903,6 +1056,7 @@ class MultiPageStaticCollector(BaseCollector):
         self._inflight_page: tuple[str, int] | None = None
         self._inflight_html: str | None = None
         self._inflight_document_url: str | None = None
+        self._inflight_document_encoding: str | None = None
         self._inflight_refs: list[JSReference] = []
         self._inflight_ref_index: int = 0
         self._inflight_refs_complete: bool = False
@@ -939,6 +1093,7 @@ class MultiPageStaticCollector(BaseCollector):
             self._inflight_page = None
             self._inflight_html = None
             self._inflight_document_url = None
+            self._inflight_document_encoding = None
             self._inflight_refs = []
             self._inflight_ref_index = 0
             self._inflight_refs_complete = False
@@ -988,6 +1143,7 @@ class MultiPageStaticCollector(BaseCollector):
             self._inflight_page = None
             self._inflight_html = None
             self._inflight_document_url = None
+            self._inflight_document_encoding = None
             self._inflight_refs = []
             self._inflight_ref_index = 0
             self._inflight_refs_complete = False
@@ -1061,6 +1217,7 @@ class MultiPageStaticCollector(BaseCollector):
         self._inflight_page = None
         self._inflight_html = None
         self._inflight_document_url = None
+        self._inflight_document_encoding = None
         self._inflight_refs = []
         self._inflight_ref_index = 0
         self._inflight_refs_complete = False
@@ -1096,6 +1253,9 @@ class MultiPageStaticCollector(BaseCollector):
                 document_url = inflight.get("document_url")
                 if isinstance(document_url, str):
                     self._inflight_document_url = normalize_url(document_url) or None
+                document_encoding = inflight.get("document_encoding")
+                if is_web_encoding_name(document_encoding):
+                    self._inflight_document_encoding = str(document_encoding)
                 try:
                     raw_ref_index = max(
                         0,
@@ -1200,6 +1360,8 @@ class MultiPageStaticCollector(BaseCollector):
                 inflight_state["html_snapshot"] = self._inflight_html
             if self._inflight_document_url:
                 inflight_state["document_url"] = self._inflight_document_url
+            if self._inflight_document_encoding not in (None, "UTF-8"):
+                inflight_state["document_encoding"] = self._inflight_document_encoding
             if self._inflight_refs or self._inflight_ref_index or self._inflight_refs_complete:
                 inflight_state["discovered_refs"] = [
                     _serialize_reference(ref)
@@ -1364,20 +1526,32 @@ class MultiPageStaticCollector(BaseCollector):
                     return
 
                 self._inflight_document_url = _response_document_url(response, url)
-                self._inflight_html = response.text
-                soup = BeautifulSoup(response.text, "lxml")
+                self._inflight_html, self._inflight_document_encoding = response_html_text(
+                    response,
+                )
+                soup = BeautifulSoup(self._inflight_html, "lxml")
 
         document_url = self._inflight_document_url or normalized or url
         if soup is not None and not self._inflight_refs_complete:
             discovered_refs: list[JSReference] = []
             seen_page_refs: set[str] = set()
-            async for ref in self._collector._collect_script_tags(soup, document_url, scope):
+            async for ref in self._collector._collect_script_tags(
+                soup, document_url, scope, document_encoding=self._inflight_document_encoding,
+            ):
                 ref_key = _reference_resume_identity(ref)
                 if ref_key in seen_page_refs:
                     continue
                 seen_page_refs.add(ref_key)
                 discovered_refs.append(ref)
-            async for ref in self._collector._collect_preload_links(soup, document_url, scope):
+            async for ref in self._collector._collect_preload_links(
+                soup, document_url, scope, document_encoding=self._inflight_document_encoding,
+            ):
+                ref_key = _reference_resume_identity(ref)
+                if ref_key in seen_page_refs:
+                    continue
+                seen_page_refs.add(ref_key)
+                discovered_refs.append(ref)
+            for ref in self._collector._collect_framework_manifests(soup, document_url, scope):
                 ref_key = _reference_resume_identity(ref)
                 if ref_key in seen_page_refs:
                     continue
@@ -1443,7 +1617,11 @@ class MultiPageStaticCollector(BaseCollector):
         base_url: str,
         scope: ScopePolicy,
     ) -> list[str]:
-        """Extract page links from already-parsed HTML."""
+        """Extract page links from already-parsed HTML.
+
+        A page whose load would end the scan's session (logout, revocation, account deletion)
+        is never crawled: the crawl sends the configured cookies and auth headers.
+        """
         links = []
         resolution_base = _document_resolution_base(soup, base_url)
 
@@ -1451,7 +1629,7 @@ class MultiPageStaticCollector(BaseCollector):
             href = _tag_attr_text(a.get("href"))
             full_url = normalize_url(href, resolution_base)
 
-            if scope.is_allowed(full_url):
+            if scope.is_allowed(full_url) and not is_session_ending_target(full_url):
                 # Only HTML pages
                 parsed_link = urlparse(full_url)
                 resource_exts = (".js", ".css", ".png", ".jpg", ".gif", ".svg", ".pdf", ".woff", ".woff2", ".ttf", ".ico")

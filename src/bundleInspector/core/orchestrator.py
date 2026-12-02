@@ -7,16 +7,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
+import re
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cache
+from heapq import heappush, heapreplace
 from inspect import isawaitable
 from itertools import islice
 from time import perf_counter
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -24,17 +27,35 @@ import structlog
 from cryptography.exceptions import InvalidTag
 
 from bundleInspector.classifier.risk_model import RiskClassifier
+from bundleInspector.classifier.scoring import ScoreCalculator
 from bundleInspector.collector.headless import HeadlessCollector, HeadlessMultiPageCollector
 from bundleInspector.collector.manifest import ManifestCollector
-from bundleInspector.collector.scope import ScopePolicy
+from bundleInspector.collector.scope import ScopePolicy, normalize_url
 from bundleInspector.collector.static import MultiPageStaticCollector, StaticCollector
 from bundleInspector.config import Config
-from bundleInspector.core.asset_analysis import analyze_asset_task_with_telemetry, init_worker
+from bundleInspector.core.admission_dimensions import (
+    AdmissionDimensions,
+    remote_analysis_dimensions,
+    snapshot_parse_dimensions,
+)
+from bundleInspector.core.asset_analysis import (
+    analyze_asset_task_with_telemetry,
+    analyze_virtual_source_task,
+    init_worker,
+)
 from bundleInspector.core.asset_analyzer import (
     AssetAnalyzer,
     _asset_enrichment_event,
     _ir_incomplete_event,
     _virtual_event_summary,
+    virtual_source_work_bytes,
+)
+from bundleInspector.core.asset_executor import (
+    SlotOutcome,
+    WorkerCleanupError,
+    WorkerFailure,
+    configured_worker_count,
+    run_configured_asset_slots,
 )
 from bundleInspector.core.checkpoint_schedule import (
     AdaptiveResumeCanaryPlanResultV1,
@@ -54,14 +75,61 @@ from bundleInspector.core.completeness_limits import (
     MAX_HEADLESS_RUNTIME_REQUEST_OBSERVATIONS,
     MAX_HEADLESS_RUNTIME_WEBSOCKET_OBSERVATIONS,
 )
+from bundleInspector.core.completeness_semantics import (
+    CHECKPOINT_PERSISTENCE_FAILED_CODE,
+    COVERAGE_PRESERVED_KEY,
+    merge_coverage_preserved,
+)
 from bundleInspector.core.correlation_quality import (
     correlation_quality_marker,
     ensure_correlation_quality_marker,
     mark_correlation_quality,
 )
-from bundleInspector.core.dedup import DedupCache
+from bundleInspector.core.dedup import (
+    SOURCE_ALIAS_URLS_METADATA_KEY,
+    DedupCache,
+    source_alias_urls,
+)
+from bundleInspector.core.informational_events import status_issues
+from bundleInspector.core.isolated_normalization import run_isolated_normalization
+from bundleInspector.core.local_asset_execution import asset_aggregate_issue_details
+from bundleInspector.core.performance_cli import record_local_checkpoint
+from bundleInspector.core.performance_remote import (
+    bind_remote_identity,
+    observe_remote_publication,
+    observe_remote_run,
+    remote_analysis,
+    remote_asset,
+    remote_checkpoint,
+    remote_collection_complete,
+    remote_publication_result,
+    remote_terminal,
+)
 from bundleInspector.core.progress import PipelineStage, ProgressTracker, StageProgress
 from bundleInspector.core.rate_limiter import AdaptiveRateLimiter
+from bundleInspector.core.remote_asset_lifetime import (
+    RemoteAnalysisRequest,
+    RemoteAssetBodies,
+    RemoteInputFailure,
+    RemoteVirtualSourceRequest,
+    SourceMapSnapshotReference,
+    analyze_remote_referenced_asset,
+    analyze_remote_virtual_source,
+    initialize_remote_analysis_worker,
+)
+from bundleInspector.core.remote_asset_parse import (
+    RemoteParseSummary,
+    restore_remote_parse_results,
+    run_remote_parse_stage,
+)
+from bundleInspector.core.remote_sourcemap_preparation import (
+    SOURCEMAP_PROBE_LEDGER_STATE_KEY,
+    UndeclaredSourceMapPolicy,
+    apply_remote_sourcemap_preparation,
+    prepare_remote_sourcemaps,
+    supports_remote_sourcemap_worker,
+    validate_restored_sourcemaps,
+)
 from bundleInspector.core.report_finalizer import (
     BUILTIN_COLLECTOR_TERMINAL_CODES,
     canonical_collector_terminal_code,
@@ -71,6 +139,7 @@ from bundleInspector.core.report_finalizer import (
     mark_report_presentation_only,
     normalize_collector_terminal_issues,
 )
+from bundleInspector.core.resource_admission import settled_io
 from bundleInspector.core.resume_policy import (
     build_remote_resume_signature,
     build_stage_state_with_resume_signature,
@@ -96,27 +165,60 @@ from bundleInspector.core.runtime_observation import (
 )
 from bundleInspector.core.safe_http import (
     build_pinned_transport,
+    can_form_request,
     normalized_origin,
     origin_bound_auth_headers,
 )
 from bundleInspector.core.security import is_url_safe, ssrf_block_hint
 from bundleInspector.core.semantic_sarg import SargMaterialization
-from bundleInspector.core.text_decode import decode_js_bytes
+from bundleInspector.core.terminal_analysis import capture_terminal_analysis
+from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
+from bundleInspector.core.web_encoding import script_encoding as resolve_script_encoding
+from bundleInspector.correlator.cluster import ClusterBuilder
+from bundleInspector.correlator.cross_module_taint import (
+    CROSS_MODULE_COMPONENT,
+    SUMMARY_STATE_KEY,
+    CrossModuleSummaries,
+    analyzed_files,
+    new_cross_module_flows,
+)
 from bundleInspector.correlator.graph import CorrelationGraph, Correlator
 from bundleInspector.normalizer.beautify import Beautifier, NormalizationResult
 from bundleInspector.normalizer.line_mapping import LineMapper
-from bundleInspector.normalizer.sourcemap import SourceMapInfo, SourceMapResolver
+from bundleInspector.normalizer.sourcemap import (
+    SourceMapInfo,
+    SourceMapResolver,
+    sourcemap_header_reference,
+)
+from bundleInspector.parser.bundle_runtime import (
+    EMPTY_FACTS,
+    KIND_NEXT_PAGE_CHUNK,
+    MAX_CHUNK_FILENAMES,
+    MAX_CHUNK_IDS,
+    MAX_REFERENCES,
+    BundleRuntimeFacts,
+    ResolvedRuntimeUrl,
+    analyze_parsed_bundle,
+    chunk_filename_demand,
+    resolve_runtime_urls,
+)
 from bundleInspector.parser.ir_builder import IRBuilder
 from bundleInspector.parser.js_parser import JSParser, ParseResult
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
+from bundleInspector.storage.analysis_finding_journal import JournalFindings
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.atomic import (
     AtomicCommitError,
     AtomicReadLimitError,
     UnsafePathError,
 )
-from bundleInspector.storage.finding_store import FindingStore
+from bundleInspector.storage.finding_store import (
+    CheckpointSizeLimitError,
+    FindingStore,
+    supports_analysis_finding_journal,
+    supports_journal_report_storage,
+)
 from bundleInspector.storage.job_repository import JobAccessError, JobRepository
 from bundleInspector.storage.models import (
     AnalysisCompleteness,
@@ -131,12 +233,69 @@ from bundleInspector.storage.models import (
     LoadMethod,
     PipelineCheckpoint,
     Report,
+    TerminalAnalysisPublicationSnapshotV1,
+    TerminalAnalysisPublicationSnapshotV2,
 )
+from bundleInspector.storage.persisted_body_fallback import PersistedBodyFallback
+from bundleInspector.storage.source_reference import SourceReference, SourceUnavailable
+from bundleInspector.storage.sourcemap_reference import SourceMapUnavailable
+from bundleInspector.storage.worker_transport import WorkerResourceError
+
+if TYPE_CHECKING:
+    from bundleInspector.reporter.journal_command import JournalCommandReport
+    from bundleInspector.storage.report_source_reader import ReportSourceReader
+
+
+class _ReportStoreOptions(TypedDict, total=False):
+    findings: JournalFindings
+    source_reader: ReportSourceReader
+
+
+class _ReportSourceOptions(TypedDict, total=False):
+    source_reader: ReportSourceReader
+
 
 logger = structlog.get_logger()
 
 _T = TypeVar("_T")
 _ReferenceBodyKind = Literal["captured_bytes", "inline_utf8"]
+
+
+def _native_method_pins(owner_type: type) -> tuple[tuple[str, object], ...]:
+    return tuple(
+        (name, getattr(getattr(owner_type, name), "__func__", getattr(owner_type, name)))
+        for name, value in vars(owner_type).items()
+        if callable(value) or isinstance(value, (staticmethod, classmethod))
+    )
+
+
+_JOURNAL_COLLABORATOR_PINS = (
+    (Correlator, _native_method_pins(Correlator)),
+    (RiskClassifier, _native_method_pins(RiskClassifier)),
+    (ClusterBuilder, _native_method_pins(ClusterBuilder)),
+    (ScoreCalculator, _native_method_pins(ScoreCalculator)),
+)
+
+
+def _supports_journal_collaborators(correlator: object, classifier: object | None = None) -> bool:
+    """Keep injected collaborators on the existing native-list contract."""
+    collaborators = [
+        (correlator, _JOURNAL_COLLABORATOR_PINS[0]),
+        (getattr(correlator, "_cluster_builder", None), _JOURNAL_COLLABORATOR_PINS[2]),
+    ]
+    if classifier is not None:
+        collaborators.extend((
+            (classifier, _JOURNAL_COLLABORATOR_PINS[1]),
+            (getattr(classifier, "_calculator", None), _JOURNAL_COLLABORATOR_PINS[3]),
+        ))
+    for owner, (owner_type, methods) in collaborators:
+        if type(owner) is not owner_type:
+            return False
+        for name, expected in methods:
+            method = getattr(owner, name, None)
+            if getattr(method, "__func__", method) is not expected:
+                return False
+    return True
 
 
 class _ReferenceBodyUnavailable(Exception):
@@ -196,6 +355,206 @@ class _DecodedRuntimeEvidence:
         }
 
 
+@dataclass(frozen=True)
+class _FrontierAssetFacts:
+    """What one parsed asset statically says about scripts it can load.
+
+    Process-local and never checkpointed: a resumed run derives it again from the restored
+    parse results, so no stage-state key depends on it.
+    """
+
+    imports: tuple[str, ...]
+    runtime: BundleRuntimeFacts
+    error: str | None = None
+
+
+# A chunk URL whose base the bundle does not state (no public path, a page-relative one) is
+# an inference. At most this many URLs of such a set are requested until one of them has
+# actually been collected as a script; only then is the rest of the set followed.
+_FRONTIER_INFERRED_BASE_PROBES = 3
+# Resolution bases of one asset: its own URL and every other URL it was served at. Each base is a
+# resolution of the asset's imports and runtime of its own, so the work of one asset is its bases
+# times what one base costs (an import specifier, a runtime reference or a chunk-filename
+# evaluation - at most MAX_CHUNK_FILENAMES of those - is one unit). Bases are dropped (and the cut
+# reported) only when resolving all of them would exceed the work budget, which is what this many
+# bases of a runtime at the chunk-filename bound cost; at least this many are always resolved. An
+# asset with little to resolve is resolved against every URL it was served at, and one with nothing
+# to resolve (a body that imports nothing) needs no base at all.
+_FRONTIER_MAX_RESOLUTION_BASES = 8
+_FRONTIER_RESOLUTION_WORK_BUDGET = _FRONTIER_MAX_RESOLUTION_BASES * MAX_CHUNK_FILENAMES
+# A collected response confirms an inferred chunk base only when it is a script: not an HTML
+# document (a single-page application's history fallback answers every path with its page),
+# not empty, and not one body served for several URLs. The sniff reads the start of the body,
+# after a byte-order mark, whitespace and leading HTML comments, and tolerates the spaces the
+# beautifier puts into markup (`< html lang = "en" >`). Real JavaScript never starts like this.
+_FRONTIER_SNIFF_BYTES = 4096
+_FRONTIER_HTML_DOCUMENT = re.compile(
+    rb"(?:<!--(?:[^-]|-(?!->)){0,2048}-->\s{0,256}){0,8}<\s{0,64}(?:!\s{0,64}doctype\s+html|html|head|body)\b",
+    re.IGNORECASE,
+)
+_FRONTIER_LEADING_NOISE = b"\xef\xbb\xbf \t\r\n\f\v"
+
+
+class _FrontierLargestFirst:
+    """A URL ordered in reverse, so heapq's min-heap keeps the largest selected URL on top."""
+
+    __slots__ = ("url",)
+
+    def __init__(self, url: str) -> None:
+        self.url = url
+
+    def __lt__(self, other: _FrontierLargestFirst) -> bool:
+        return self.url > other.url
+
+
+class _FrontierSelection:
+    """The ``limit`` smallest new candidate URLs of one round, with every path naming them.
+
+    Memory is O(limit): a candidate beyond the limit is only counted (exactly, by URL), never
+    turned into a reference. Selecting by URL order keeps the deterministic contract of the
+    global JavaScript cap (``max_js_files``): the same URLs survive as when every candidate is
+    materialised and sorted.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self.limit = max(0, limit)
+        self.discovered: set[str] = set()
+        self._heap: list[_FrontierLargestFirst] = []
+        self._paths: dict[str, set[tuple[str, str, str, str]]] = {}
+
+    def offer(self, url: str, initiator: str, load_context: str, method: LoadMethod) -> None:
+        self.discovered.add(url)
+        key = (url, initiator, load_context, method.value)
+        paths = self._paths.get(url)
+        if paths is not None:
+            paths.add(key)
+            return
+        if self.limit == 0:
+            return
+        if len(self._heap) < self.limit:
+            heappush(self._heap, _FrontierLargestFirst(url))
+        elif url < self._heap[0].url:
+            del self._paths[heapreplace(self._heap, _FrontierLargestFirst(url)).url]
+        else:
+            return
+        self._paths[url] = {key}
+
+    def references(self) -> list[JSReference]:
+        """Selected candidates as references in URL order, each with all of its paths."""
+        ordered: list[JSReference] = []
+        for url in sorted(self._paths):
+            provenance = [
+                AssetProvenance(
+                    url=path_url,
+                    initiator=initiator,
+                    load_context=load_context,
+                    method=LoadMethod(method),
+                )
+                for path_url, initiator, load_context, method in sorted(self._paths[url])
+            ]
+            primary = provenance[0]
+            ordered.append(JSReference(
+                url=url,
+                initiator=primary.initiator,
+                load_context=primary.load_context,
+                method=primary.method,
+                provenance=provenance,
+            ))
+        return ordered
+
+
+class _FrontierGroup:
+    """In-scope chunk URLs of one runtime that share one unstated (inferred) base.
+
+    ``members`` maps a URL to its identity, kind and position in a complete resolution (the
+    probes are the first unrequested members in that order).
+    """
+
+    __slots__ = ("members", "identities", "confirmed")
+
+    def __init__(self) -> None:
+        self.members: dict[str, tuple[str, str, tuple[int | str, ...]]] = {}
+        self.identities: set[str] = set()
+        self.confirmed = False
+
+
+class _FrontierResolution:
+    """One asset's runtime resolved against one base, kept while the fixed point runs.
+
+    Chunk ids that are pooled later are resolved incrementally: only the new ids, within the
+    asset's ``MAX_CHUNK_FILENAMES`` budget. Rejected URLs (out of scope, unparseable) are never
+    stored, so they are never evaluated again. ``placed`` remembers where each URL of the
+    complete resolution belongs; a stated URL leaves ``stated`` once it is known.
+    """
+
+    __slots__ = (
+        "runtime", "documents", "chunk_ids", "resolved_ids", "spent", "placed", "stated",
+        "groups", "dirty",
+    )
+
+    def __init__(self, runtime: BundleRuntimeFacts, documents: tuple[str, ...]) -> None:
+        self.runtime = runtime
+        self.documents = documents
+        # The pooled-id tuple last resolved: the pools hand out the same object until they grow.
+        self.chunk_ids: tuple[str, ...] = ()
+        self.resolved_ids: set[str] = set()
+        self.spent = 0
+        self.placed: dict[str, tuple[tuple[int | str, ...], str]] = {}
+        self.stated: dict[str, tuple[str, str]] = {}
+        self.groups: dict[str, _FrontierGroup] = {}
+        self.dirty = True
+
+
+class _FrontierImports:
+    """In-scope import targets of one asset against one base, resolved once."""
+
+    __slots__ = ("sources", "targets", "dirty")
+
+    def __init__(self, sources: tuple[str, ...], targets: tuple[str, ...]) -> None:
+        self.sources = sources
+        self.targets = targets
+        self.dirty = True
+
+
+class _FrontierState:
+    """What one dependency-frontier fixed point memoizes; released when it ends.
+
+    ``pools`` holds the chunk ids announced per chunk-loading global (insertion order, bounded)
+    and ``merged_ids`` each asset's own ids plus its pools, rebuilt only when a pool it reads
+    grew. ``script_bodies`` caches, per content hash, whether a collected response may confirm
+    an inferred base; ``single_identities`` are the identities already offered for confirmation.
+    ``base_work`` keeps each asset's per-base resolution work for the inputs it was computed from.
+    """
+
+    __slots__ = (
+        "pools", "pooled_hashes", "merged_ids", "resolutions", "imports", "script_bodies",
+        "single_identities", "base_work",
+    )
+
+    def __init__(self) -> None:
+        self.pools: dict[str, dict[str, None]] = {}
+        self.pooled_hashes: set[str] = set()
+        self.merged_ids: dict[
+            str, tuple[BundleRuntimeFacts, tuple[int, ...], tuple[str, ...]]
+        ] = {}
+        self.resolutions: dict[tuple[str, str], _FrontierResolution] = {}
+        self.imports: dict[tuple[str, str], _FrontierImports] = {}
+        self.script_bodies: dict[str, bool] = {}
+        self.single_identities: set[str] = set()
+        self.base_work: dict[
+            str, tuple[BundleRuntimeFacts, tuple[str, ...], tuple[str, ...], int]
+        ] = {}
+
+
+_PERSISTED_RESPONSE_HEADERS = frozenset({
+    "content-type",
+    "content-length",
+    "cache-control",
+    "etag",
+    "last-modified",
+})
+
+
 @dataclass
 class _CrawlCheckpointSchedule:
     """One geometric checkpoint schedule shared by every crawl event in a stage."""
@@ -230,7 +589,8 @@ _AssetAnalysisResult = tuple[
     tuple[SargMaterialization, ...],
 ]
 
-_ParseWorkerPayload = tuple[int, bytes, Any, Config]
+# (index, body, language hint, config, declared WHATWG encoding of the body - FIX-RX3)
+_ParseWorkerPayload = tuple[int, bytes, Any, Config, str | None]
 _ParseWorkerResult = tuple[int, ParseResult]
 _PARSE_WORKER: JSParser | None = None
 
@@ -247,14 +607,14 @@ def _init_parse_worker(config: Config) -> None:
 def _parse_asset_task(payload: _ParseWorkerPayload) -> _ParseWorkerResult:
     """Parse one asset entirely inside a killable worker process."""
     global _PARSE_WORKER
-    index, content, language_hint, config = payload
+    index, content, language_hint, config, encoding = payload
     if _PARSE_WORKER is None:
         _init_parse_worker(config)
     assert _PARSE_WORKER is not None
     return (
         index,
         _PARSE_WORKER.parse(
-            decode_js_bytes(content),
+            decode_js_bytes(content, encoding=encoding),
             language_hint=language_hint,
         ),
     )
@@ -276,16 +636,36 @@ def _terminate_process_pool(pool: ProcessPoolExecutor) -> None:
 
 
 def _parallel_workers() -> int:
-    """Worker count from BUNDLEINSPECTOR_PARALLEL (unset/1 = serial; 'auto' = cpu count)."""
-    raw = os.environ.get("BUNDLEINSPECTOR_PARALLEL", "").strip().lower()
-    if not raw or raw in ("0", "1"):
-        return 1
-    if raw == "auto":
-        return max(1, os.cpu_count() or 1)
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return 1
+    """Worker count from the shared legacy execution policy."""
+    from bundleInspector.core.execution_policy import legacy_worker_count
+
+    return legacy_worker_count()
+
+
+# While a submitted item has not reported its start, the parent re-reads the start channel this
+# often (only during worker start-up, which `startup_timeout` bounds).
+_START_REPORT_POLL_S = 0.25
+
+
+def _receive_start_reports(
+    channel: Any,
+    started_items: Mapping[int, int],
+    windows: Sequence[float],
+    stops: list[float],
+    submitted_ns: int,
+    unreported: set[int],
+) -> None:
+    """Set each reported item's stop instant to its start + window (S-3).
+
+    The parent is the channel's only reader, so a non-empty channel holds a whole report and
+    reading it never blocks. Reports of other batches (unknown tokens) are ignored.
+    """
+    while channel is not None and not channel.empty():
+        token, start_ns = channel.get()
+        index = started_items.get(token)
+        if index is not None and index in unreported:
+            unreported.discard(index)
+            stops[index] = max(submitted_ns, start_ns) + int(windows[index] * 1_000_000_000)
 
 
 async def _run_bounded_process_batches(
@@ -296,21 +676,63 @@ async def _run_bounded_process_batches(
     timeout: float,
     initializer: Callable[..., None],
     initargs: tuple[Any, ...],
+    timeout_for: Callable[[Any], float] | None = None,
+    startup_timeout: float | None = None,
+    on_batch: Callable[[list[Any], list[Any | BaseException]], Awaitable[None]] | None = None,
 ) -> list[Any | BaseException]:
     """Run killable worker batches without timing work queued behind another asset.
 
     At most ``workers`` payloads are submitted at once.  A timeout therefore measures a
     payload that has an available worker slot, rather than time spent in an unbounded executor
     queue.  A timed-out batch is terminated before later payloads continue in a fresh pool.
+
+    Each payload's window is ``timeout_for(payload)`` (default ``timeout``) and starts when its
+    worker begins it (S-3): a fresh pool spawns, imports and initializes its workers after the
+    first submissions, which is not the item's work. The worker reports its start instant on the
+    pool's start channel and runs its task under a work deadline that ends where the parent's
+    window for it ends (core.analysis_deadline), so analysis can return what completed before the
+    pool is stopped. An item whose start has not been reported is given ``startup_timeout``
+    (``performance.worker_start_timeout_s``) on top of its window from submission; without it,
+    such an item is timed from its submission.
+
+    ``on_batch(batch, results)`` receives each batch's payloads and results as soon as the batch
+    ends, in payload order.
     """
     if not payloads:
         return []
+
+    import math
+    import multiprocessing
+    import time
+    from contextlib import nullcontext
+    from functools import partial
+    from itertools import count
+
+    from bundleInspector.core.analysis_deadline import (
+        initialize_with_start_channel,
+        run_started_work,
+    )
+    from bundleInspector.core.performance_worker import create_worker_observer
+
+    observer = create_worker_observer()
+
+    def observed_boundary(boundary: str) -> AbstractContextManager[None]:
+        return observer.span(boundary) if observer is not None else nullcontext()
 
     loop = asyncio.get_running_loop()
     batch_size = max(1, min(workers, len(payloads)))
     payload_iter = iter(payloads)
     results: list[Any | BaseException] = []
     pool: ProcessPoolExecutor | None = None
+    # The start channel of the current pool (the pool's processes use the same default context).
+    start_channel: Any = None
+    tokens = count()
+
+    def close_start_channel() -> None:
+        nonlocal start_channel
+        channel, start_channel = start_channel, None
+        if channel is not None:
+            channel.close()
 
     try:
         while True:
@@ -318,51 +740,165 @@ async def _run_bounded_process_batches(
             if not batch:
                 break
             if pool is None:
-                pool = ProcessPoolExecutor(
-                    max_workers=batch_size,
-                    initializer=initializer,
-                    initargs=initargs,
+                pool_initializer, pool_initargs = (
+                    observer.pool_options(initializer, initargs)
+                    if observer is not None
+                    else (initializer, initargs)
                 )
+                start_channel = multiprocessing.get_context().SimpleQueue()
+                with observed_boundary("pool_setup"):
+                    pool = ProcessPoolExecutor(
+                        max_workers=batch_size,
+                        initializer=initialize_with_start_channel,
+                        initargs=(start_channel, pool_initializer, pool_initargs),
+                    )
 
+            futures = []
+            references = []
+            windows = [timeout if timeout_for is None else timeout_for(payload) for payload in batch]
+            started_ns = time.monotonic_ns()
+            # Each item's stop instant: its window from its reported start; until that report,
+            # its window plus the start-up bound from submission.
+            startup_ns = (
+                int(startup_timeout * 1_000_000_000)
+                if startup_timeout is not None and math.isfinite(startup_timeout) and startup_timeout > 0
+                else 0
+            )
+            stops: list[float] = [
+                started_ns + int(window * 1_000_000_000) + (startup_ns if window > 0 else 0)
+                if math.isfinite(window) else math.inf
+                for window in windows
+            ]
+            started_items: dict[int, int] = {}
+            unreported: set[int] = set()
             try:
-                futures = [loop.run_in_executor(pool, task, payload) for payload in batch]
+                for index, (payload, window) in enumerate(zip(batch, windows, strict=True)):
+                    submitted_task, submitted_payload, reference = (
+                        observer.prepare(task, payload)
+                        if observer is not None
+                        else (task, payload, None)
+                    )
+                    references.append(reference)
+                    # A positive, finite window is also the child's work deadline; any other
+                    # value (the parent then only waits) submits the task unchanged.
+                    deadline_task: Callable[[Any], Any] = submitted_task
+                    if math.isfinite(window) and window > 0:
+                        token = next(tokens)
+                        started_items[token] = index
+                        unreported.add(index)
+                        deadline_task = partial(run_started_work, submitted_task, token, window)
+                    with observed_boundary("submit"):
+                        futures.append(loop.run_in_executor(pool, deadline_task, submitted_payload))
             except BaseException as exc:
+                if observer is not None:
+                    for reference in references:
+                        observer.missing(reference)
                 doomed_pool, pool = pool, None
-                await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                with observed_boundary("shutdown"):
+                    await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                close_start_channel()
                 results.extend(exc for _ in batch)
+                if on_batch is not None:
+                    await on_batch(batch, results[-len(batch):])
                 continue
 
             try:
-                done, pending = await asyncio.wait(futures, timeout=timeout)
+                with observed_boundary("wait"):
+                    done, pending = await asyncio.wait(futures, timeout=max(windows))
+                    # Each window counted from submission has passed. An item whose worker began
+                    # it later keeps its whole window from that start; one still starting is
+                    # waited for (bounded by the start-up allowance), re-reading its report.
+                    while pending:
+                        _receive_start_reports(
+                            start_channel, started_items, windows, stops, started_ns, unreported,
+                        )
+                        open_items = [
+                            index for index, future in enumerate(futures) if future in pending
+                        ]
+                        wait_ns = max(stops[index] for index in open_items) - time.monotonic_ns()
+                        if wait_ns <= 0:
+                            break
+                        wait_s = None if math.isinf(wait_ns) else wait_ns / 1_000_000_000
+                        if any(index in unreported for index in open_items):
+                            wait_s = (
+                                _START_REPORT_POLL_S if wait_s is None
+                                else min(wait_s, _START_REPORT_POLL_S)
+                            )
+                        done, pending = await asyncio.wait(pending, timeout=wait_s)
+                _receive_start_reports(
+                    start_channel, started_items, windows, stops, started_ns, unreported,
+                )
             except BaseException:
+                if observer is not None:
+                    for reference in references:
+                        observer.missing(reference)
                 doomed_pool, pool = pool, None
-                await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                with observed_boundary("shutdown"):
+                    await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                close_start_channel()
                 raise
 
-            for future in futures:
+            for future, reference, window in zip(futures, references, windows, strict=True):
                 if future in pending:
                     future.cancel()
+                    if observer is not None:
+                        observer.missing(reference)
                     results.append(
-                        TimeoutError(f"asset work exceeded {timeout:.3f}s")
+                        TimeoutError(f"asset work exceeded {window:.3f}s")
                     )
                     continue
                 try:
-                    results.append(future.result())
+                    with observed_boundary("receive"):
+                        value = future.result()
+                        if observer is not None:
+                            value = observer.result(value, reference)
+                    results.append(value)
                 except BaseException as exc:
+                    if observer is not None:
+                        observer.missing(reference)
                     results.append(exc)
 
             if pending:
                 doomed_pool, pool = pool, None
-                await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                with observed_boundary("shutdown"):
+                    await asyncio.to_thread(_terminate_process_pool, doomed_pool)
+                close_start_channel()
+            if on_batch is not None:
+                await on_batch(batch, results[-len(batch):])
     finally:
         if pool is not None:
-            await asyncio.to_thread(
-                pool.shutdown,
-                wait=True,
-                cancel_futures=True,
-            )
+            with observed_boundary("shutdown"):
+                await asyncio.to_thread(
+                    pool.shutdown,
+                    wait=True,
+                    cancel_futures=True,
+                )
+        close_start_channel()
 
     return results
+
+
+def _asset_work_timeout(
+    config: Config, content: object, sourcemap: object = None, virtual_bytes: int | None = None,
+) -> float:
+    """Window of one asset's parse/analysis work: base + size allowance (bounded).
+
+    Analysis also covers the original sources of the asset's parsed map that the same work item
+    analyzes as virtual sources (R4-04): ``virtual_bytes`` when given (the sources left to it by
+    their own work items, `core.virtual_source_work`), else all of them; parsing passes no map.
+    """
+    from bundleInspector.core.analysis_deadline import effective_work_timeout
+
+    size = len(content) if isinstance(content, (bytes, bytearray, str)) else None
+    if virtual_bytes is None:
+        virtual_bytes = virtual_source_work_bytes(sourcemap)
+    if virtual_bytes:
+        size = (size or 0) + virtual_bytes
+    return effective_work_timeout(
+        config.parser.analysis_worker_timeout,
+        config.parser.analysis_worker_timeout_per_mib,
+        size,
+    )
 
 
 async def run_adaptive_resume_canary(
@@ -518,6 +1054,10 @@ _STAGE_ORDER = [
 ]
 _MAX_SOURCEMAP_PROVENANCE_BASES = 64
 _MAX_SUPPLEMENTAL_SOURCE_BYTES = 20 * 1024 * 1024
+_CHECKPOINT_PERSISTENCE_FAILED_MESSAGE = (
+    "A pipeline checkpoint could not be stored; a resume repeats the work done since the last "
+    "stored checkpoint"
+)
 _RUNTIME_CHECKPOINT_KEY = "runtime_observation"
 _RUNTIME_CHECKPOINT_VERSION = RUNTIME_EVIDENCE_VERSION
 _CRAWL_IN_PROGRESS_CHECKPOINT_KEYS = (
@@ -532,7 +1072,15 @@ _CRAWL_TRANSIENT_CHECKPOINT_KEYS = (
 _DOWNLOAD_REF_KEYS_VERSION = 1
 _DOWNLOAD_REF_KEYS_STATE_KEY = "download_complete_ref_keys"
 _DOWNLOAD_REF_KEYS_VERSION_STATE_KEY = "download_complete_ref_keys_version"
+# Every checkpoint this version writes is job-scoped: `asset_hashes` names every asset of the job,
+# the normalize / parse completion keys cover every asset that completed those stages and the stage
+# is one every listed asset reached - also inside a dependency-frontier round. A checkpoint without
+# the marker predates that and is reconciled on load (`_reconcile_unscoped_checkpoint`).
+_JOB_SCOPED_CHECKPOINT_KEY = "job_scoped_checkpoint"
+_JOB_SCOPED_CHECKPOINT_VERSION = 1
+_CUMULATIVE_COMPLETION_KEYS = ("normalize_complete_hashes", "parse_complete_hashes")
 _CAP_LOSS_LEDGER_CHECKPOINT_KEY = "_cap_loss_ledger"
+_CAP_ISSUES_CHECKPOINT_KEY = "_collector_cap_issues"
 _CAP_LOSS_LEDGER_VERSION = 1
 _CAP_LOSS_FINGERPRINT_DOMAIN = b"bundleInspector:permanent-cap-loss-unit:v1\0"
 _CAP_CODE_FINGERPRINT_DOMAIN = b"bundleInspector:collector-cap-code:v1\0"
@@ -588,6 +1136,43 @@ _RETRY_BARRIER_BY_ISSUE_STAGE = {
 }
 
 
+def _checkpoint_hash_set(value: object) -> set[str]:
+    """The content hashes a checkpoint list holds (anything that is not a non-empty string is ignored)."""
+    if not isinstance(value, list | tuple | set | frozenset):
+        return set()
+    return {item for item in value if isinstance(item, str) and item}
+
+
+@cache
+def _checkpoint_json_timezone_type() -> type:
+    """Pin the native JSON datetime offset type across supported Pydantic v2 releases."""
+    from pydantic_core import SchemaValidator
+
+    # Early pydantic-core versions do not export their timezone class. Derive
+    # its exact type from a fixed native parse, never from checkpoint input.
+    stamp = SchemaValidator({"type": "datetime"}).validate_json('"2000-01-01T00:00:00+01:00"')
+    return type(stamp.tzinfo)
+
+
+def _checkpoint_journal_records(findings: Iterable[Finding]) -> Iterable[Finding]:
+    """Translate only JSON-decoded native timestamp offsets for the journal."""
+    json_timezone_type = _checkpoint_json_timezone_type()
+    for finding in findings:
+        if (
+            type(finding) is Finding
+            and type(stamp := finding.created_at) is datetime
+            and json_timezone_type is not timezone
+            and type(stamp.tzinfo) is json_timezone_type
+            and (offset := stamp.utcoffset()) is not None
+        ):
+            # replace preserves local time, microseconds and fold. Custom
+            # tzinfo implementations still reach the closed codec unchanged.
+            finding = finding.model_copy(update={
+                "created_at": stamp.replace(tzinfo=timezone(offset)),
+            })
+        yield finding
+
+
 class Orchestrator:
     """
     Pipeline orchestrator.
@@ -621,6 +1206,9 @@ class Orchestrator:
         self._analyzer = AssetAnalyzer(
             self.parser, self.ir_builder, self.rule_engine, self.dedup
         )
+        # Cross-module DOM flows (TNT-08): the summary each analyzed asset returns with its
+        # findings, kept across a resume in the checkpoint and linked before correlation.
+        self._cross_module_summaries = CrossModuleSummaries()
 
         # Initialize rate limiter
         self.rate_limiter = AdaptiveRateLimiter(
@@ -640,11 +1228,27 @@ class Orchestrator:
         # State
         self._seed_urls: list[str] = []
         self._assets: list[JSAsset] = []
-        self._findings: list[Finding] = []
+        self._findings: list[Finding] | JournalFindings = []
         self._parse_results: dict[str, Any] = {}  # content_hash -> parse result
+        self._parse_summaries: dict[str, RemoteParseSummary] = {}
+        # Legacy-execution dependency evidence per content hash, bound to the parse result it
+        # was derived from (a re-parse replaces the entry).
+        self._frontier_facts: dict[str, tuple[ParseResult, _FrontierAssetFacts]] = {}
+        # Content hashes whose runtime evidence was cut by a bound / whose resolution bases were
+        # capped: each is reported once per run.
+        self._frontier_truncated_hashes: set[str] = set()
+        self._frontier_base_capped_hashes: set[str] = set()
+        self._frontier_state = _FrontierState()
+        # True while a dependency-frontier round downloads, normalizes and parses its new scripts:
+        # the checkpoints those stages write then keep the whole job's scope.
+        self._frontier_round_open = False
+        self._asset_bodies = RemoteAssetBodies(config.performance.execution == "isolated")
         self._download_client: httpx.AsyncClient | None = None
         self._line_mappers: dict[str, LineMapper] = {}
-        self._sourcemaps: dict[str, SourceMapInfo] = {}
+        self._sourcemaps: dict[str, SourceMapInfo | SourceMapSnapshotReference] = {}
+        # The `<script>.map` probe budget of the whole job: shared by every normalize call (the
+        # collected scripts and each dependency-frontier round) and continued by a resumed run.
+        self._sourcemap_probe_budget: UndeclaredSourceMapPolicy | None = None
         self._normalize_heartbeat_seconds: float = 5.0
         self._resume_signature = build_remote_resume_signature(config)
         # enh2: xhr/fetch URLs the app actually called at runtime -- baseline for
@@ -675,6 +1279,13 @@ class Orchestrator:
         # failed phase instead of skipping the seed wholesale.
         self._incomplete_crawl_phases: dict[str, set[str]] = {}
         self._checkpoint_snapshot: PipelineCheckpoint | None = None
+        # Legacy execution: the authenticated artifact reference each in-memory parsed source map is
+        # checkpointed as (stored once per map object); see `_checkpoint_sourcemaps`.
+        self._checkpoint_sourcemap_references: dict[
+            str, tuple[SourceMapInfo, SourceMapSnapshotReference]
+        ] = {}
+        # Checkpoints of this run that could not be stored (`_record_checkpoint_persistence_failure`).
+        self._checkpoint_persistence_failures = 0
         # Each value is the latest stage that is safe to claim complete while a retryable failure
         # remains. An empty string means crawl itself is incomplete; "crawl" means download is.
         self._retry_barriers: set[str] = set()
@@ -724,7 +1335,13 @@ class Orchestrator:
             logger.warning("legacy_job_owner_missing", job_id=self.job_id)
         try:
             self._artifact_store = ArtifactStore(job_root / "artifacts")
-            self._finding_store = FindingStore(job_root)
+            self._finding_store = FindingStore(
+                job_root, stream_reports=self.config.performance.execution == "isolated",
+                **({
+                    "report_package_max_bytes": self.config.performance.report_package_quota_mib * 1024 * 1024,
+                } if self.config.performance.execution == "isolated"
+                   and self.config.performance.report_package_enabled else {}),
+            )
             self._storage_owned = owned
         except (AtomicCommitError, UnsafePathError, ValueError):
             raise
@@ -737,7 +1354,10 @@ class Orchestrator:
             self._artifact_store = None
             self._finding_store = None
 
-    async def run(self, seed_urls: list[str]) -> Report:
+    @observe_remote_run
+    async def run(
+        self, seed_urls: list[str], *, retain_asset_bodies: bool = True,
+    ) -> Report | JournalCommandReport:
         """
         Run the full analysis pipeline.
 
@@ -747,8 +1367,11 @@ class Orchestrator:
         Returns:
             Report with all findings
         """
+        if type(retain_asset_bodies) is not bool:
+            raise ValueError("retain_asset_bodies must be boolean")
         self.progress.started_at = datetime.now(timezone.utc)
         self._seed_urls = list(seed_urls)
+        bind_remote_identity(self.config, seed_urls)
 
         # Initialize scope from seed URLs
         for url in seed_urls:
@@ -777,6 +1400,7 @@ class Orchestrator:
                     self._parse_crawl_phase_states((checkpoint.stage_state or {}).get("crawl_seed_phase_states", {}))
                     if checkpoint else {}
                 )
+                remote_terminal("collection", "started")
                 js_refs = await self._stage_crawl(
                     seed_urls,
                     partial_crawl_refs,
@@ -808,6 +1432,7 @@ class Orchestrator:
                 await self._restore_assets(
                     checkpoint.asset_hashes,
                     durable_normalized_hashes,
+                    checkpoint.sourcemaps,
                 )
                 if checkpoint
                 else []
@@ -876,6 +1501,7 @@ class Orchestrator:
                     if checkpoint and not missing_download_work
                     else set()
                 )
+                remote_terminal("collection", "started")
                 assets = await self._stage_download(
                     js_refs,
                     [
@@ -906,7 +1532,7 @@ class Orchestrator:
             )
             if normalize_checkpoint_valid:
                 assert checkpoint is not None
-                self._restore_checkpoint_mappings(checkpoint)
+                await self._restore_checkpoint_mappings(checkpoint)
             else:
                 partial_normalized_hashes = durable_normalized_hashes.difference(
                     self._resume_missing_asset_hashes,
@@ -916,7 +1542,7 @@ class Orchestrator:
                     asset.content_hash for asset in assets
                 )
                 if checkpoint and partial_normalized_hashes:
-                    self._restore_checkpoint_mappings(checkpoint)
+                    await self._restore_checkpoint_mappings(checkpoint)
                 await self._stage_normalize(
                     assets,
                     partial_normalized_hashes,
@@ -970,13 +1596,16 @@ class Orchestrator:
                 }
                 for content_hash in unavailable_source_hashes:
                     self._parse_results.pop(content_hash, None)
+                    self._parse_summaries.pop(content_hash, None)
                 self._resume_missing_ast_hashes.update(
                     unavailable_source_hashes
                 )
                 if self._resume_missing_ast_hashes:
                     await self._stage_parse(
                         assets,
-                        set(self._parse_results),
+                        set(self._parse_summaries)
+                        if self.config.performance.execution == "isolated"
+                        else set(self._parse_results),
                     )
                     parse_reexecuted = True
             else:
@@ -1021,6 +1650,7 @@ class Orchestrator:
             # Parsed static/dynamic imports can reveal modules absent from the page/manifest crawl.
             # Expand download -> normalize -> parse to a deterministic fixed point before analysis.
             js_refs, assets = await self._expand_dependency_frontier(js_refs, assets)
+            remote_collection_complete(self, assets)
 
             # Stage 5: Analyze
             invalid_resumed_analysis = bool(
@@ -1029,20 +1659,52 @@ class Orchestrator:
                 or self._resume_missing_asset_hashes
                 or self._resume_missing_ast_hashes
             )
+            grouped_resume_hashes = None
+            grouped_source_checkpoint = None
+            if (
+                checkpoint is not None and self.config.performance.execution == "isolated"
+                and supports_analysis_finding_journal(self._finding_store)
+            ):
+                from bundleInspector.core.remote_finding_groups import (
+                    analysis_input_bindings,
+                    raw_group_checkpoint,
+                    reusable_group_hashes,
+                )
+
+                grouped_source_checkpoint = raw_group_checkpoint(checkpoint)
+                if grouped_source_checkpoint is not None:
+                    grouped_resume_hashes = reusable_group_hashes(
+                        checkpoint, assets,
+                        analysis_input_bindings(assets, self._line_mappers, self._sourcemaps),
+                    )
+                    if grouped_resume_hashes is not None:
+                        grouped_resume_hashes.difference_update(
+                            self._resume_missing_asset_hashes, self._resume_missing_normalized_hashes,
+                        )
+                        grouped_resume_hashes.intersection_update(
+                            asset.content_hash for asset in assets if self._asset_parse_source_available(asset)
+                        )
+                    if grouped_resume_hashes != set(checkpoint.stage_state.get("analyze_complete_hashes", [])):
+                        invalid_resumed_analysis = True
             if (
                 checkpoint
                 and self._stage_at_least(checkpoint.stage, PipelineStage.ANALYZE)
                 and not invalid_resumed_analysis
             ):
-                findings = checkpoint.findings
+                findings = await self._checkpoint_findings(checkpoint)
                 self._findings = findings
             else:
                 partial_findings = (
-                    list(checkpoint.findings)
+                    await self._checkpoint_findings(grouped_source_checkpoint)
+                    if grouped_resume_hashes is not None and grouped_source_checkpoint is not None
+                    else
+                    await self._checkpoint_findings(checkpoint)
                     if checkpoint and not invalid_resumed_analysis
                     else []
                 )
-                if (
+                if grouped_resume_hashes is not None:
+                    analyzed_hashes = grouped_resume_hashes
+                elif (
                     checkpoint
                     and not invalid_resumed_analysis
                     and self._stage_at_least(
@@ -1055,14 +1717,36 @@ class Orchestrator:
                     analyzed_hashes = set(
                         (checkpoint.stage_state or {}).get("analyze_complete_hashes", [])
                     ) if checkpoint and not invalid_resumed_analysis else set()
-                analyzed_hashes.difference_update(self._resume_missing_ast_hashes)
+                if grouped_resume_hashes is None:
+                    analyzed_hashes.difference_update(self._resume_missing_ast_hashes)
                 if self._resume_rebuilt_ast_hashes:
-                    partial_findings = [
+                    from bundleInspector.core.remote_finding_groups import GROUPS_KEY
+
+                    retained_findings = (
                         finding
                         for finding in partial_findings
                         if finding.evidence.file_hash not in self._resume_rebuilt_ast_hashes
-                    ]
-                findings = await self._stage_analyze(assets, partial_findings, analyzed_hashes)
+                    )
+                    if (
+                        type(partial_findings) is JournalFindings
+                        and checkpoint is not None and GROUPS_KEY in checkpoint.stage_state
+                    ):
+                        # Explicit origin groups are filtered inside analysis. A
+                        # virtual source's evidence hash is not its owner hash.
+                        pass
+                    elif type(partial_findings) is JournalFindings:
+                        assert self._finding_store is not None
+                        journal = await self._finding_store.create_analysis_finding_journal(self.job_id)
+                        retained = JournalFindings(journal)
+                        await settled_io(retained.extend, retained_findings)
+                        partial_findings = retained
+                    else:
+                        partial_findings = list(retained_findings)
+                findings = await self._stage_analyze(
+                    assets,
+                    partial_findings if grouped_resume_hashes is not None or not invalid_resumed_analysis else None,
+                    analyzed_hashes,
+                )
                 completed_analysis_hashes = set(
                     self._analyze_stage_state.get("analyze_complete_hashes", [])
                 )
@@ -1073,22 +1757,57 @@ class Orchestrator:
                     self._resolve_restored_retryable_stage(PipelineStage.ANALYZE.value)
 
             # Stage 6: Correlate
+            journal_postprocessing = (
+                type(findings) is JournalFindings and self._journal_postprocessing_supported()
+            )
+            if type(findings) is JournalFindings and not journal_postprocessing:
+                findings = await settled_io(list, findings)
+                self._findings = findings
             graph = await self._stage_correlate(findings)
+            if journal_postprocessing:
+                findings = self._findings
 
             # Stage 7: Classify
             await self._stage_classify(findings, graph)
+            if journal_postprocessing:
+                findings = self._findings
 
             # Stage 8: Report
             report = await self._stage_report(
-                seed_urls, assets, findings, graph
+                seed_urls, assets, findings, graph,
+                **({"retain_asset_bodies": False} if not retain_asset_bodies else {}),
             )
 
             self.progress.complete()
             return report
 
-        except Exception as e:
+        except BaseException as e:
+            if self.progress.current_stage in (PipelineStage.CRAWL, PipelineStage.DOWNLOAD):
+                remote_terminal(
+                    "collection",
+                    "cancelled" if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt)) else "failed",
+                )
+            self.progress.finish_observations(
+                "cancelled" if isinstance(e, (asyncio.CancelledError, KeyboardInterrupt)) else "failed",
+            )
+            if not isinstance(e, Exception):
+                raise
             logger.error("pipeline_error", error=str(e))
             raise
+
+    async def _checkpoint_findings(
+        self, checkpoint: PipelineCheckpoint,
+    ) -> list[Finding] | JournalFindings:
+        if checkpoint.schema_version in (3, 4):
+            if self._finding_store is None:
+                raise WorkerFailure("checkpoint_finding_store_unavailable")
+            return await self._finding_store.get_checkpoint_findings(checkpoint)
+        if supports_analysis_finding_journal(self._finding_store):
+            journal = await self._finding_store.create_analysis_finding_journal(self.job_id)
+            findings = JournalFindings(journal)
+            await settled_io(findings.extend, _checkpoint_journal_records(checkpoint.findings))
+            return findings
+        return checkpoint.findings
 
     async def _load_checkpoint(self, seed_urls: list[str]) -> PipelineCheckpoint | None:
         """Load a pipeline checkpoint for the current job when resuming."""
@@ -1096,7 +1815,10 @@ class Orchestrator:
             return None
 
         try:
-            checkpoint = await self._finding_store.get_checkpoint()
+            if supports_analysis_finding_journal(self._finding_store):
+                checkpoint = await self._finding_store.get_checkpoint(referenced_findings=True)
+            else:
+                checkpoint = await self._finding_store.get_checkpoint()
         except (AtomicCommitError, UnsafePathError):
             raise
         except Exception as e:
@@ -1122,9 +1844,10 @@ class Orchestrator:
             )
             self._restore_runtime_checkpoint_state(checkpoint.stage_state)
             self._restore_cap_loss_ledger(checkpoint.stage_state)
+            self._cross_module_summaries.restore(checkpoint.stage_state.get(SUMMARY_STATE_KEY))
             frontier_by_phase: dict[str | None, bool] = {}
             restored_issues = normalize_collector_terminal_issues(
-                checkpoint.completeness.issues
+                self._checkpoint_completeness_issues(checkpoint)
             )
             for issue in restored_issues:
                 restored_details = dict(issue.details)
@@ -1207,30 +1930,155 @@ class Orchestrator:
 
             effective_stage = self._effective_checkpoint_stage(checkpoint.stage)
             if active_retryable_stages or effective_stage != checkpoint.stage:
+                raw_groups = None
+                if (
+                    self.config.performance.execution == "isolated"
+                    and supports_analysis_finding_journal(self._finding_store)
+                ):
+                    from bundleInspector.core.remote_finding_groups import raw_group_checkpoint
+
+                    # Finalization may have replaced the public finding pages.
+                    # The native reader authenticates these original pages
+                    # before run reuses any group.
+                    raw_groups = raw_group_checkpoint(checkpoint)
                 resumed_state = dict(checkpoint.stage_state)
                 resumed_findings = list(checkpoint.findings)
+                resumed_blocks = list(checkpoint.finding_blocks)
                 if PipelineStage.NORMALIZE.value in active_retryable_stages:
                     resumed_state["normalize_complete_hashes"] = []
                     resumed_state["analyze_complete_hashes"] = []
                     resumed_findings = []
+                    resumed_blocks = []
                 if PipelineStage.PARSE.value in active_retryable_stages:
                     resumed_state["parse_complete_hashes"] = []
                     resumed_state["analyze_complete_hashes"] = []
                     resumed_findings = []
+                    resumed_blocks = []
                 if PipelineStage.ANALYZE.value in active_retryable_stages:
                     resumed_state["analyze_complete_hashes"] = []
                     resumed_findings = []
+                    resumed_blocks = []
+                if active_retryable_stages.intersection({
+                    PipelineStage.NORMALIZE.value, PipelineStage.PARSE.value, PipelineStage.ANALYZE.value,
+                }):
+                    from bundleInspector.core.remote_finding_groups import GROUPS_KEY
+
+                    if raw_groups is None:
+                        resumed_state.pop(GROUPS_KEY, None)
+                if raw_groups is not None:
+                    resumed_state["analyze_complete_hashes"] = list(
+                        checkpoint.stage_state.get("analyze_complete_hashes", [])
+                    )
+                    resumed_findings = []
+                    resumed_blocks = list(raw_groups.finding_blocks)
                 checkpoint = checkpoint.model_copy(
                     update={
+                        "schema_version": 3 if raw_groups is not None or checkpoint.schema_version == 4 else checkpoint.schema_version,
                         "stage": effective_stage,
                         "stage_state": resumed_state,
                         "findings": resumed_findings,
+                        "finding_blocks": resumed_blocks,
+                        "terminal_analysis_snapshot": None,
                     },
                     deep=True,
                 )
+            if (
+                checkpoint.findings
+                and supports_analysis_finding_journal(self._finding_store)
+            ):
+                journal = await self._finding_store.create_analysis_finding_journal(self.job_id)
+                restored_findings = JournalFindings(journal)
+                await settled_io(restored_findings.extend, _checkpoint_journal_records(checkpoint.findings))
+                checkpoint = checkpoint.model_copy(update={
+                    "schema_version": 3, "findings": [],
+                    "finding_blocks": list(restored_findings.blocks),
+                    # This load selected the analysis pipeline. Keep the old
+                    # terminal checkpoint durable until its replacement commits.
+                    "terminal_analysis_snapshot": None,
+                })
+            checkpoint = self._reconcile_unscoped_checkpoint(checkpoint)
             self._checkpoint_snapshot = checkpoint
+            generation = checkpoint.stage_state.get("remote_checkpoint_generation")
+            if type(generation) is int and 0 <= generation < 2**63:
+                record_local_checkpoint(generation)
             return checkpoint
         return None
+
+    def _reconcile_unscoped_checkpoint(self, checkpoint: PipelineCheckpoint) -> PipelineCheckpoint:
+        """Make a checkpoint written before checkpoints were job-scoped safe to resume.
+
+        The earlier dependency frontier checkpointed each round's download / normalize / parse
+        stages with only the round's scripts and kept claiming the job's highest stage. Such a
+        checkpoint may omit assets the job already had - resuming it would silently drop them and
+        every finding of theirs - name assets a stage never processed, or leave references of the
+        round undownloaded while claiming the download complete. Its own records show which: the
+        stage is lowered to the first one it cannot vouch for, so the ordinary resume path re-runs
+        exactly that work, and when it names assets it does not list, every reference that no
+        restored asset covers is collected again. A job-scoped checkpoint is returned unchanged.
+        """
+        state = checkpoint.stage_state
+        if state.get(_JOB_SCOPED_CHECKPOINT_KEY) == _JOB_SCOPED_CHECKPOINT_VERSION:
+            return checkpoint
+        listed = set(checkpoint.asset_hashes)
+        normalized = _checkpoint_hash_set(state.get("normalize_complete_hashes"))
+        parsed = _checkpoint_hash_set(state.get("parse_complete_hashes"))
+        unlisted = (
+            normalized | parsed | set(checkpoint.line_mappers) | set(checkpoint.sourcemaps)
+        ) - listed
+        ref_keys, legacy_urls = self._split_download_completion_tokens(
+            self._download_completion_tokens_from_state(state)
+        )
+        undownloaded = sum(
+            1
+            for ref in checkpoint.js_refs
+            if self._download_ref_identity(ref) not in ref_keys and ref.url not in legacy_urls
+        )
+        stage = checkpoint.stage
+        resume_stage = stage
+
+        def lower_to(target: PipelineStage) -> None:
+            nonlocal resume_stage
+            if self._stage_index(resume_stage) > self._stage_index(target.value):
+                resume_stage = target.value
+
+        if unlisted or (undownloaded and self._stage_at_least(stage, PipelineStage.DOWNLOAD)):
+            lower_to(PipelineStage.CRAWL)
+        if (
+            self._stage_at_least(stage, PipelineStage.NORMALIZE)
+            and "normalize_complete_hashes" in state
+            and not listed <= normalized
+        ):
+            lower_to(PipelineStage.DOWNLOAD)
+        if (
+            self._stage_at_least(stage, PipelineStage.PARSE)
+            and "parse_complete_hashes" in state
+            and not listed <= parsed
+        ):
+            lower_to(PipelineStage.NORMALIZE)
+        if resume_stage == stage and not unlisted:
+            return checkpoint
+        repaired_state = dict(state)
+        if unlisted:
+            # Assets are missing from the list, so their references' completion marks are no
+            # proof any more: a reference no restored asset covers is downloaded again.
+            for key in (
+                _DOWNLOAD_REF_KEYS_VERSION_STATE_KEY,
+                _DOWNLOAD_REF_KEYS_STATE_KEY,
+                "download_complete_urls",
+            ):
+                repaired_state.pop(key, None)
+        logger.warning(
+            "checkpoint_scope_reconciled",
+            job_id=self.job_id,
+            stage=stage,
+            resume_stage=resume_stage,
+            unlisted_assets=len(unlisted),
+            undownloaded_references=undownloaded,
+        )
+        return checkpoint.model_copy(
+            update={"stage": resume_stage, "stage_state": repaired_state},
+            deep=True,
+        )
 
     async def _store_checkpoint(
         self,
@@ -1238,8 +2086,11 @@ class Orchestrator:
         seed_urls: list[str],
         js_refs: list[JSReference] | None = None,
         assets: list[JSAsset] | None = None,
-        findings: list[Finding] | None = None,
+        findings: Sequence[Finding] | None = None,
         stage_state: dict[str, Any] | None = None,
+        terminal_analysis_snapshot: (
+            TerminalAnalysisPublicationSnapshotV1 | TerminalAnalysisPublicationSnapshotV2 | None
+        ) = None,
     ) -> None:
         """Atomically merge and persist checkpoint state from concurrent callbacks."""
         if not self._finding_store:
@@ -1252,6 +2103,7 @@ class Orchestrator:
                 assets=assets,
                 findings=findings,
                 stage_state=stage_state,
+                terminal_analysis_snapshot=terminal_analysis_snapshot,
             )
 
     async def _store_checkpoint_unlocked(
@@ -1260,8 +2112,11 @@ class Orchestrator:
         seed_urls: list[str],
         js_refs: list[JSReference] | None = None,
         assets: list[JSAsset] | None = None,
-        findings: list[Finding] | None = None,
+        findings: Sequence[Finding] | None = None,
         stage_state: dict[str, Any] | None = None,
+        terminal_analysis_snapshot: (
+            TerminalAnalysisPublicationSnapshotV1 | TerminalAnalysisPublicationSnapshotV2 | None
+        ) = None,
     ) -> None:
         """Persist a stage checkpoint for later resume."""
         if not self._finding_store:
@@ -1270,7 +2125,13 @@ class Orchestrator:
         requested_stage = stage.value if isinstance(stage, PipelineStage) else str(stage)
         stage_value = self._effective_checkpoint_stage(requested_stage)
         previous = self._checkpoint_snapshot
-        if previous:
+        # Inside a dependency-frontier round the download / normalize / parse stages run again for
+        # the round's new scripts only, and they checkpoint while they run. Such a checkpoint must
+        # still describe the whole job: every earlier asset stays listed, the normalize / parse
+        # completion keys accumulate, and the stage is the one the round's scripts reached - every
+        # earlier asset is past it - instead of the job's highest stage so far.
+        frontier_round = self._frontier_round_open and previous is not None
+        if previous and not frontier_round:
             previous_stage = self._effective_checkpoint_stage(previous.stage)
             if self._stage_index(previous_stage) > self._stage_index(stage_value):
                 stage_value = previous_stage
@@ -1286,7 +2147,27 @@ class Orchestrator:
                     if key not in stage_state:
                         merged_state.pop(key, None)
             merged_state.update(stage_state)
+            if frontier_round:
+                assert previous is not None
+                for key in _CUMULATIVE_COMPLETION_KEYS:
+                    if key in stage_state:
+                        merged_state[key] = sorted(
+                            _checkpoint_hash_set(previous.stage_state.get(key))
+                            | _checkpoint_hash_set(stage_state[key])
+                        )
+        merged_state[_JOB_SCOPED_CHECKPOINT_KEY] = _JOB_SCOPED_CHECKPOINT_VERSION
+        previous_generation = previous.stage_state.get("remote_checkpoint_generation") if previous else 0
+        generation = (
+            previous_generation + 1
+            if type(previous_generation) is int and 0 <= previous_generation < 2**63 - 1
+            else None
+        )
+        merged_state["remote_checkpoint_generation"] = generation
         merged_state[_RUNTIME_CHECKPOINT_KEY] = self._build_runtime_checkpoint_state()
+        if len(self._cross_module_summaries):
+            merged_state[SUMMARY_STATE_KEY] = self._cross_module_summaries.to_state()
+        else:
+            merged_state.pop(SUMMARY_STATE_KEY, None)
         if (
             self._permanent_cap_loss_ledger
             or self._permanent_cap_loss_floor
@@ -1298,18 +2179,43 @@ class Orchestrator:
         else:
             merged_state.pop(_CAP_LOSS_LEDGER_CHECKPOINT_KEY, None)
 
+        # Terminal report inputs use public cap names and may combine several
+        # private loss groups. Retain their original bounded identities only in
+        # the encrypted checkpoint, so replay can replace/deduplicate each group.
+        merged_state.pop(_CAP_ISSUES_CHECKPOINT_KEY, None)
+        if terminal_analysis_snapshot is not None:
+            cap_issues = [
+                issue for issue in self._completeness_issues
+                if self._collector_cap_fan_in_metrics(issue) is not None
+            ]
+            if cap_issues and len(cap_issues) <= _MAX_CAP_LOSS_LEDGER_ENTRIES:
+                merged_state[_CAP_ISSUES_CHECKPOINT_KEY] = {
+                    "version": 1,
+                    "issues": [issue.model_dump(mode="json") for issue in cap_issues],
+                }
+
         checkpoint_refs = await self._seal_reference_bodies(
             list(js_refs) if js_refs is not None
             else list(previous.js_refs) if previous else []
         )
+        finding_blocks = (
+            list(findings.blocks) if type(findings) is JournalFindings
+            else list(previous.finding_blocks) if findings is None and previous else []
+        )
+        terminal_referenced = type(terminal_analysis_snapshot) is TerminalAnalysisPublicationSnapshotV2
+        if type(terminal_analysis_snapshot) is TerminalAnalysisPublicationSnapshotV2:
+            finding_blocks = list(terminal_analysis_snapshot.finding_blocks)
+        elif type(terminal_analysis_snapshot) is TerminalAnalysisPublicationSnapshotV1:
+            finding_blocks = []
+            findings = list(terminal_analysis_snapshot.findings)
         checkpoint = PipelineCheckpoint(
-            schema_version=2,
+            schema_version=4 if terminal_referenced else 3 if finding_blocks else 2,
             job_id=self.job_id,
             seed_urls=seed_urls,
             stage=stage_value,
             js_refs=checkpoint_refs,
             asset_hashes=(
-                [asset.content_hash for asset in assets if asset.content_hash]
+                self._checkpoint_asset_hashes(assets, previous if frontier_round else None)
                 if assets is not None
                 else list(previous.asset_hashes) if previous else []
             ),
@@ -1317,21 +2223,157 @@ class Orchestrator:
                 content_hash: mapper.to_dict()
                 for content_hash, mapper in self._line_mappers.items()
             },
-            sourcemaps={
-                content_hash: sourcemap.to_dict()
-                for content_hash, sourcemap in self._sourcemaps.items()
-            },
-            findings=(list(findings) if findings is not None
+            sourcemaps=await self._checkpoint_sourcemaps(assets),
+            finding_blocks=finding_blocks,
+            findings=([] if terminal_referenced or finding_blocks else list(findings) if findings is not None
                       else list(previous.findings) if previous else []),
             stage_state=build_stage_state_with_resume_signature(
                 merged_state,
                 self._resume_signature,
             ),
-            completeness=self._build_completeness(),
+            completeness=(
+                terminal_analysis_snapshot.completeness.model_copy(deep=True)
+                if terminal_analysis_snapshot is not None else self._build_completeness()
+            ),
+            terminal_analysis_snapshot=terminal_analysis_snapshot,
         )
 
-        await self._finding_store.store_checkpoint(checkpoint)
+        try:
+            with remote_checkpoint(generation):
+                await self._finding_store.store_checkpoint(checkpoint)
+        except (AtomicCommitError, UnsafePathError):
+            # The store's own integrity contract (as for the report): never continue past it.
+            raise
+        except Exception as error:
+            # A checkpoint that cannot be stored (for example one over the checkpoint envelope
+            # limit) costs resumability, never the scan (R4-01): the stored checkpoint stays the
+            # resume point, the scan continues, and its report discloses the loss. The unstored
+            # checkpoint still becomes the in-memory snapshot below: every later checkpoint merges
+            # its refs, assets, findings and stage state from it, exactly as after a stored one, so
+            # the next checkpoint that can be stored is complete and consistent. Its generation is
+            # the durable one: durable generations advance only with a stored checkpoint.
+            self._record_checkpoint_persistence_failure(stage_value, error)
+            checkpoint = checkpoint.model_copy(update={"stage_state": {
+                **checkpoint.stage_state, "remote_checkpoint_generation": previous_generation,
+            }})
         self._checkpoint_snapshot = checkpoint
+
+    def _journal_postprocessing_supported(self) -> bool:
+        """Whether correlation and classification run on journal rows (native collaborators)."""
+        return _supports_journal_collaborators(self.correlator, self.classifier) and all(
+            getattr(getattr(self, name), "__func__", None) is expected
+            for name, expected in _JOURNAL_STAGE_PINS
+        )
+
+    def _journal_later_copies(self) -> int:
+        """The full copies of the analysis findings the stages after analysis always write into the
+        analysis journal: correlation and classification (journal postprocessing) and finalization
+        (journal finalization). Conditional copies (dormant-endpoint annotation, the report-budget
+        fit, presentation-only re-finalization, the strict terminal copy) are not counted."""
+        from bundleInspector.core import report_finalizer as finalization
+        from bundleInspector.core.journal_report import supports_journal_report_finalization
+
+        if not self._journal_postprocessing_supported():
+            return 0
+        return 2 + int(
+            finalize_report is finalization.finalize_report and supports_journal_report_finalization()
+        )
+
+    def _record_checkpoint_persistence_failure(self, stage: str, error: Exception) -> None:
+        from bundleInspector.storage.analysis_finding_journal import AnalysisFindingLimitError
+        from bundleInspector.storage.report_record_spool import SpoolLimitError
+
+        self._checkpoint_persistence_failures += 1
+        # Over the checkpoint envelope limit, or a terminal record over the record limit or a quota.
+        size_limit = isinstance(error, (CheckpointSizeLimitError, SpoolLimitError, AnalysisFindingLimitError))
+        logger.warning(
+            "checkpoint_store_error",
+            job_id=self.job_id,
+            stage=stage,
+            error_type=type(error).__name__,
+        )
+        # The identity of the failure (its type, never its message); a merged issue keeps the first.
+        details: dict[str, Any] = {
+            "reason": "size_limit" if size_limit else "store_error",
+            "error_type": type(error).__name__,
+        }
+        if isinstance(error, CheckpointSizeLimitError):
+            details["envelope_bytes"] = error.envelope_bytes
+            details["max_bytes"] = error.max_bytes
+        self._add_completeness_issue(
+            code=CHECKPOINT_PERSISTENCE_FAILED_CODE,
+            # A crawl-progress checkpoint has no completed stage yet ("").
+            stage=stage or PipelineStage.CRAWL.value,
+            message=_CHECKPOINT_PERSISTENCE_FAILED_MESSAGE,
+            affected_count=1,
+            details=details,
+        )
+
+    async def _checkpoint_sourcemaps(
+        self, assets: Sequence[JSAsset] | None,
+    ) -> dict[str, dict[str, Any]]:
+        """The checkpoint form of the parsed source maps (R4-01).
+
+        Isolated execution already checkpoints each parsed map as a `SourceMapSnapshotReference`
+        (sha256 digest and size of an encrypted, authenticated artifact). Legacy execution keeps
+        parsed maps in memory and used to embed each one - its raw text and every original source,
+        so each map about twice - in every checkpoint. It now checkpoints the same reference: the
+        artifact is written once per map object and verified on resume. A map that cannot be
+        stored as an artifact (or whose asset is unknown) stays inline, as before.
+        """
+        if self._asset_bodies.enabled or self._artifact_store is None:
+            return {content_hash: sourcemap.to_dict() for content_hash, sourcemap in self._sourcemaps.items()}
+        by_hash: dict[str, JSAsset] = {}
+        for asset in (*self._assets, *(assets or ())):
+            if asset.content_hash:
+                by_hash.setdefault(asset.content_hash, asset)
+        result: dict[str, dict[str, Any]] = {}
+        for content_hash, sourcemap in self._sourcemaps.items():
+            owner = by_hash.get(content_hash)
+            reference = (
+                await self._legacy_sourcemap_reference(owner, sourcemap)
+                if type(sourcemap) is SourceMapInfo and owner is not None else None
+            )
+            result[content_hash] = reference.to_dict() if reference is not None else sourcemap.to_dict()
+        for content_hash in self._checkpoint_sourcemap_references.keys() - self._sourcemaps.keys():
+            del self._checkpoint_sourcemap_references[content_hash]
+        return result
+
+    async def _legacy_sourcemap_reference(
+        self, asset: JSAsset, sourcemap: SourceMapInfo,
+    ) -> SourceMapSnapshotReference | None:
+        cached = self._checkpoint_sourcemap_references.get(asset.content_hash)
+        if cached is not None and cached[0] is sourcemap and cached[1].asset_id == asset.id:
+            return cached[1]
+        assert self._artifact_store is not None
+        try:
+            reference = await SourceMapSnapshotReference.store(self._artifact_store, asset, sourcemap)
+        except (AtomicCommitError, UnsafePathError, MemoryError):
+            raise
+        except Exception as error:
+            logger.warning(
+                "checkpoint_sourcemap_reference_error",
+                job_id=self.job_id,
+                error_type=type(error).__name__,
+            )
+            return None
+        self._checkpoint_sourcemap_references[asset.content_hash] = (sourcemap, reference)
+        return reference
+
+    @staticmethod
+    def _checkpoint_asset_hashes(
+        assets: Sequence[JSAsset],
+        job_checkpoint: PipelineCheckpoint | None,
+    ) -> list[str]:
+        """The asset list of a checkpoint; ``job_checkpoint`` keeps every asset it already names.
+
+        Inside a dependency-frontier round the normalize / parse stages name only the round's
+        scripts, so their checkpoints keep the job's assets (previous order first, no duplicates).
+        """
+        hashes = [asset.content_hash for asset in assets if asset.content_hash]
+        if job_checkpoint is None:
+            return hashes
+        return list(dict.fromkeys([*job_checkpoint.asset_hashes, *hashes]))
 
     @staticmethod
     def _stage_index(stage: str) -> int:
@@ -1525,6 +2567,14 @@ class Orchestrator:
         accumulate: bool,
         bounded_collector_fan_in: bool = False,
     ) -> None:
+        # CMP-01, exactly as the local CLI merge (`cli._add_issue`): a merged issue preserves
+        # coverage only when every merged occurrence did, so remote, isolated and local paths
+        # classify the same occurrences identically. Applies to every merge branch below.
+        if (
+            existing.details.get(COVERAGE_PRESERVED_KEY) is True
+            and not merge_coverage_preserved(existing.details, issue.details)
+        ):
+            existing.details[COVERAGE_PRESERVED_KEY] = False
         if bounded_collector_fan_in:
             existing_statuses = cls._collector_terminal_fan_in_statuses(existing)
             candidate_statuses = cls._collector_terminal_fan_in_statuses(issue)
@@ -3364,10 +4414,68 @@ class Orchestrator:
                     return True
         return False
 
+    def _checkpoint_completeness_issues(
+        self, checkpoint: PipelineCheckpoint,
+    ) -> list[CompletenessIssue]:
+        """Recover private cap identities only when their public totals agree."""
+        from bundleInspector.core.report_finalizer import normalize_report_completeness_issues
+
+        original = checkpoint.completeness.issues
+        payload = checkpoint.stage_state.get(_CAP_ISSUES_CHECKPOINT_KEY)
+        if (
+            type(payload) is not dict or set(payload) != {"version", "issues"}
+            or type(payload.get("version")) is not int or payload["version"] != 1
+            or type(payload.get("issues")) is not list
+            or not 0 < len(payload["issues"]) <= _MAX_CAP_LOSS_LEDGER_ENTRIES
+        ):
+            return original
+        private: list[CompletenessIssue] = []
+        identities: set[tuple] = set()
+        for raw in payload["issues"]:
+            if type(raw) is not dict or set(raw) != set(CompletenessIssue.model_fields):
+                return original
+            try:
+                issue = CompletenessIssue.model_validate(raw, strict=True)
+            except ValueError:
+                return original
+            identity = self._completeness_issue_key(issue)
+            if (
+                identity in identities or not self._valid_canonical_cap_code(issue.code)
+                or self._collector_cap_fan_in_metrics(issue) is None
+            ):
+                return original
+            identities.add(identity)
+            private.append(issue)
+        remaining = normalize_report_completeness_issues(original)
+        for projected in normalize_report_completeness_issues(private):
+            try:
+                remaining.remove(projected)
+            except ValueError:
+                # A stale or malformed auxiliary record cannot remove any
+                # observed loss or lower the authenticated checkpoint totals.
+                return original
+        return [*private, *remaining]
+
+    def _fold_journal_degradation(self) -> bool:
+        """Add the issues for findings the analysis journal stored by R2-01b's rule (record limit)
+        since the last fold; return whether there were any."""
+        from bundleInspector.core.report_budget import journal_degradation_issues
+        from bundleInspector.storage.analysis_finding_journal import AnalysisFindingDegradation
+
+        drain = getattr(self._finding_store, "drain_analysis_finding_degradation", None)
+        degradation = drain() if callable(drain) else None
+        if type(degradation) is not AnalysisFindingDegradation:
+            return False
+        for issue in journal_degradation_issues(degradation):
+            self._add_completeness_issue(**issue)
+        return True
+
     def _build_completeness(self) -> AnalysisCompleteness:
+        self._fold_journal_degradation()
         issues = list(self._completeness_issues)
         return AnalysisCompleteness(
-            status=(CompletenessStatus.PARTIAL if issues else CompletenessStatus.COMPLETE),
+            # The confidence-threshold note informs; it makes no analysis partial (R3-06).
+            status=(CompletenessStatus.PARTIAL if status_issues(issues) else CompletenessStatus.COMPLETE),
             issues=issues,
         )
 
@@ -3405,23 +4513,79 @@ class Orchestrator:
                 details=event,
             )
 
-    def _restore_checkpoint_mappings(self, checkpoint: PipelineCheckpoint) -> None:
+    async def _restore_checkpoint_mappings(self, checkpoint: PipelineCheckpoint) -> None:
         """Restore line mappers and source maps from a checkpoint."""
         self._line_mappers = {
             content_hash: LineMapper.from_dict(data)
             for content_hash, data in checkpoint.line_mappers.items()
         }
         self._sourcemaps = {
-            content_hash: SourceMapInfo.from_dict(data)
+            content_hash: (
+                SourceMapSnapshotReference.from_dict(data)
+                if "bundleinspector_snapshot" in data else SourceMapInfo.from_dict(data)
+            )
             for content_hash, data in checkpoint.sourcemaps.items()
         }
+        if self._artifact_store is not None:
+            for asset in self._assets:
+                parsed = self._sourcemaps.get(asset.content_hash)
+                if self._asset_bodies.enabled and isinstance(parsed, SourceMapInfo):
+                    try:
+                        reference = await SourceMapSnapshotReference.store(
+                            self._artifact_store, asset, parsed,
+                        )
+                    except (AtomicCommitError, UnsafePathError, MemoryError):
+                        raise
+                    except Exception:
+                        # Old full-map checkpoints remain usable if offloading fails.
+                        continue
+                    self._sourcemaps[asset.content_hash] = reference
+                    checkpoint.sourcemaps[asset.content_hash] = reference.to_dict()
+                elif not self._asset_bodies.enabled and type(parsed) is SourceMapSnapshotReference:
+                    try:
+                        loaded = await parsed.load(self._artifact_store, asset)
+                        self._sourcemaps[asset.content_hash] = loaded
+                        # The artifact already holds this map: later checkpoints reuse it.
+                        self._checkpoint_sourcemap_references[asset.content_hash] = (loaded, parsed)
+                    except SourceMapUnavailable:
+                        # `_restore_assets` verified this artifact and replays normalization when
+                        # it is unusable; one that became unusable since is reported, as isolated
+                        # execution reports an unavailable map, instead of being analyzed silently
+                        # without its map.
+                        self._sourcemaps.pop(asset.content_hash, None)
+                        if asset.content_hash not in self._resume_missing_normalized_hashes:
+                            self._add_completeness_issue(
+                                code="asset_sourcemap_unavailable",
+                                stage=PipelineStage.NORMALIZE.value,
+                                message="A stored source map is unavailable", retryable=True,
+                                affected_count=1,
+                            )
+            if not self._asset_bodies.enabled:
+                # Legacy analysis takes parsed maps only. A reference whose asset was not restored
+                # cannot be loaded (it is bound to that asset); if the asset is collected again,
+                # its normalization rebuilds the map.
+                for content_hash in [
+                    content_hash for content_hash, parsed in self._sourcemaps.items()
+                    if type(parsed) is SourceMapSnapshotReference
+                ]:
+                    del self._sourcemaps[content_hash]
+            if (
+                self._asset_bodies.enabled
+                and supports_remote_sourcemap_worker(self._artifact_store, SourceMapResolver())
+            ):
+                await validate_restored_sourcemaps(self)
 
     async def _restore_assets(
         self,
         asset_hashes: list[str],
         normalized_hashes: set[str] | None = None,
+        sourcemaps: Mapping[str, Any] | None = None,
     ) -> list[JSAsset]:
-        """Restore only assets whose durable metadata and required source still exist."""
+        """Restore only assets whose durable metadata and required source still exist.
+
+        `sourcemaps` is the checkpoint's parsed-map table: in legacy execution an asset whose map
+        it references by an artifact that is no longer intact is marked for normalization replay.
+        """
         assets: list[JSAsset] = []
         if not self._artifact_store:
             return assets
@@ -3457,9 +4621,17 @@ class Orchestrator:
                         self._resume_missing_normalized_hashes.add(
                             content_hash
                         )
+                        asset.normalized_hash = None
                     else:
                         content = normalized_content
+                elif not normalized_is_durable:
+                    # Failed normalization may have persisted newer metadata
+                    # without its completion marker. The bytes being replayed
+                    # are raw, so neither the normalized digest nor its size
+                    # can authorize a worker input or an offloaded reference.
+                    asset.normalized_hash = None
                 asset.content = content
+                asset.size = len(content)
             if asset.sourcemap_hash:
                 sourcemap_content = await self._artifact_store.get_sourcemap(
                     content_hash,
@@ -3467,10 +4639,45 @@ class Orchestrator:
                 )
                 if sourcemap_content is not None:
                     asset.sourcemap_content = sourcemap_content
+                elif self._asset_bodies.enabled:
+                    self._resume_missing_normalized_hashes.add(content_hash)
+                    self._retry_barriers.add(PipelineStage.DOWNLOAD.value)
+                    self._add_completeness_issue(
+                        code="asset_sourcemap_unavailable", stage=PipelineStage.NORMALIZE.value,
+                        message="A stored source map is unavailable", retryable=True,
+                        affected_count=1,
+                    )
+            if (
+                not self._asset_bodies.enabled and sourcemaps is not None
+                and not await self._legacy_sourcemap_snapshot_usable(asset, sourcemaps.get(content_hash))
+            ):
+                # The checkpoint references this asset's parsed map by artifact; without a usable
+                # artifact its normalization is replayed (it rebuilds the map), nothing is lost.
+                self._resume_missing_normalized_hashes.add(content_hash)
             assets.append(asset)
+            if (
+                self._asset_bodies.enabled and self._asset_parse_source_available(asset)
+                and len(asset.content) == asset.size
+            ):
+                await self._asset_bodies.release(asset, self._artifact_store, self._sourcemaps)
 
         self._assets = assets
         return assets
+
+    async def _legacy_sourcemap_snapshot_usable(self, asset: JSAsset, data: object) -> bool:
+        """Whether the checkpointed source-map artifact of a legacy asset (if any) is intact."""
+        if not isinstance(data, dict) or "bundleinspector_snapshot" not in data:
+            return True
+        if self._artifact_store is None:
+            return False
+        try:
+            reference = SourceMapSnapshotReference.from_dict(data)
+            await reference.verify_content(self._artifact_store, asset)
+        except (AtomicCommitError, UnsafePathError, MemoryError):
+            raise
+        except Exception:
+            return False
+        return True
 
     async def _restore_parse_results(
         self,
@@ -3478,6 +4685,9 @@ class Orchestrator:
         allowed_hashes: set[str] | None = None,
     ) -> None:
         """Restore cached ASTs and remember every legacy claim that needs source reconstruction."""
+        if self.config.performance.execution == "isolated":
+            await restore_remote_parse_results(self, assets, allowed_hashes)
+            return
         if not self._artifact_store:
             return
 
@@ -3577,7 +4787,7 @@ class Orchestrator:
         refs = await self._seal_reference_bodies(checkpoint.js_refs)
         return checkpoint.model_copy(
             update={
-                "schema_version": 2,
+                "schema_version": checkpoint.schema_version if checkpoint.schema_version in (3, 4) else 2,
                 "js_refs": refs,
             },
             deep=True,
@@ -3709,7 +4919,7 @@ class Orchestrator:
         return AnalysisCompleteness(
             status=(
                 CompletenessStatus.PARTIAL
-                if issues
+                if status_issues(issues)
                 else CompletenessStatus.COMPLETE
             ),
             issues=issues,
@@ -3799,6 +5009,7 @@ class Orchestrator:
 
         return checkpoint.model_copy(
             update={
+                "schema_version": 2 if checkpoint.schema_version == 4 else checkpoint.schema_version,
                 "stage": "",
                 "js_refs": [
                     ref
@@ -3810,10 +5021,12 @@ class Orchestrator:
                 "line_mappers": {},
                 "sourcemaps": {},
                 "findings": [],
+                "finding_blocks": [],
                 "stage_state": state,
                 "completeness": self._checkpoint_completeness_after_body_failure(
                     checkpoint
                 ),
+                "terminal_analysis_snapshot": None,
             },
             deep=True,
         )
@@ -4072,6 +5285,7 @@ class Orchestrator:
 
         return checkpoint.model_copy(
             update={
+                "schema_version": 2 if checkpoint.schema_version == 4 else checkpoint.schema_version,
                 "stage": "",
                 "js_refs": [
                     ref
@@ -4082,7 +5296,9 @@ class Orchestrator:
                 "line_mappers": {},
                 "sourcemaps": {},
                 "findings": [],
+                "finding_blocks": [],
                 "stage_state": state,
+                "terminal_analysis_snapshot": None,
             },
             deep=True,
         )
@@ -4874,7 +6090,42 @@ class Orchestrator:
                     set(completed),
                 )
 
-        await _run_phase(
+        async def _run_contained_phase(
+            phase_name: str,
+            collector_factory: Callable[[], Any],
+        ) -> None:
+            """Run one HTTP collector phase; an exception it raises ends only that phase.
+
+            The references it collected before raising are kept (``_run_phase`` already published
+            them). An OS-level failure may pass on a later run: the phase stays incomplete for
+            ``--resume`` (retryable). Any other exception is a fault of this input that a retry would
+            repeat: terminal, so a resumed scan does not retry it forever.
+            """
+            try:
+                await _run_phase(phase_name, collector_factory)
+            except Exception as error:
+                if phase_callback_failure is not None:
+                    if error is phase_callback_failure:
+                        raise
+                    raise phase_callback_failure from error
+                transient = isinstance(error, OSError)
+                if transient:
+                    self._incomplete_crawl_phases.setdefault(url, set()).add(phase_name)
+                logger.warning(
+                    "crawl_phase_error",
+                    phase=phase_name,
+                    error_type=type(error).__name__,
+                )
+                self._add_completeness_issue(
+                    code=f"{phase_name}_crawl_failed",
+                    stage=PipelineStage.CRAWL.value,
+                    message=f"Crawl phase {phase_name!r} did not complete",
+                    retryable=transient,
+                    affected_count=1,
+                    details={"phase": phase_name, "error_type": type(error).__name__},
+                )
+
+        await _run_contained_phase(
             "static",
             lambda: static_cls(
                 self.config.crawler,
@@ -4941,7 +6192,7 @@ class Orchestrator:
                 else:
                     await _force_ref_checkpoint("headless")
 
-        await _run_phase(
+        await _run_contained_phase(
             "manifest",
             lambda: ManifestCollector(
                 self.config.crawler,
@@ -5232,7 +6483,8 @@ class Orchestrator:
             restored_count = len(js_refs) - len(refs_to_download)
             if restored_count:
                 self.progress.update(restored_count)
-            schedule = DurableCheckpointSchedule(
+            schedule = DurableCheckpointSchedule.for_performance(
+                self.config.performance,
                 observed_count=restored_count,
                 durable_count=restored_count,
             )
@@ -5501,25 +6753,24 @@ class Orchestrator:
             content = ref.captured_content or b""
         if len(content) > self.config.crawler.max_file_size:
             raise ValueError("captured JavaScript body exceeds max_file_size")
-        safe_headers = {
-            name.lower(): value
-            for name, value in ref.headers.items()
-            if name.lower() in {"content-type", "content-length", "cache-control", "etag", "last-modified"}
-        }
-        content = await asyncio.to_thread(
-            self._sanitize_html_document_for_analysis,
+        safe_headers = self._persisted_response_headers(ref.headers)
+        body, rewritten = await asyncio.to_thread(
+            self._sanitized_received_body,
             content,
             safe_headers.get("content-type", ""),
         )
         asset = JSAsset(
             url=ref.url,
-            content=content,
-            size=len(content),
+            content=body,
+            size=len(body),
             initiator=ref.initiator,
             load_context=ref.load_context,
             load_method=ref.method,
             is_first_party=self.scope.is_first_party(ref.url),
             headers=safe_headers,
+            script_encoding=self._received_script_encoding(
+                ref, safe_headers, rewritten=rewritten,
+            ),
             status_code=ref.captured_status_code,
             etag=safe_headers.get("etag"),
             last_modified=safe_headers.get("last-modified"),
@@ -5527,6 +6778,51 @@ class Orchestrator:
         )
         asset.compute_hash()
         return asset
+
+    def _sanitized_received_body(self, content: bytes, content_type: str) -> tuple[bytes, bool]:
+        """``_sanitize_html_document_for_analysis`` and whether it rewrote the body (as UTF-8)."""
+        sanitized = self._sanitize_html_document_for_analysis(content, content_type)
+        return sanitized, sanitized is not content
+
+    @staticmethod
+    def _received_script_encoding(
+        ref: JSReference,
+        headers: Mapping[str, str],
+        *,
+        rewritten: bool,
+    ) -> str | None:
+        """The WHATWG encoding of a received script body without a BOM (FIX-RX3).
+
+        The HTTP charset, else - for a classic script - the referring element's charset or its
+        document's encoding (``JSReference.script_encoding``); module scripts (``type=module``,
+        ``import()``, modulepreload) are UTF-8. A body the HTML sanitizer rewrote is UTF-8 text.
+        """
+        if rewritten:
+            return None
+        return resolve_script_encoding(
+            headers.get("content-type"),
+            element_encoding=ref.script_encoding,
+            module=ref.module_script
+            or ref.method in (LoadMethod.DYNAMIC_IMPORT, LoadMethod.MODULE_PRELOAD),
+        )
+
+    @staticmethod
+    def _persisted_response_headers(headers: Mapping[str, str]) -> dict[str, str]:
+        """Keep the analysis-relevant, non-credential response headers of a script.
+
+        ``SourceMap`` / ``X-SourceMap`` link a script to its map without a comment in the body;
+        the link is kept (validated, under one canonical name) so source-map resolution can
+        honor it - also after a resume, when only this metadata is restored.
+        """
+        persisted = {
+            name.lower(): value
+            for name, value in headers.items()
+            if name.lower() in _PERSISTED_RESPONSE_HEADERS
+        }
+        reference = sourcemap_header_reference(headers)
+        if reference is not None:
+            persisted["sourcemap"] = reference
+        return persisted
 
     @staticmethod
     def _provenance_from_ref(ref: JSReference) -> AssetProvenance:
@@ -5798,6 +7094,18 @@ class Orchestrator:
         except Exception:
             return content
 
+    @staticmethod
+    @asynccontextmanager
+    async def _entered_stream(context: Any, response: Any) -> AsyncIterator[Any]:
+        """Exit an already entered response stream the way ``async with`` would have."""
+        try:
+            yield response
+        except BaseException as error:
+            if not await context.__aexit__(type(error), error, error.__traceback__):
+                raise
+        else:
+            await context.__aexit__(None, None, None)
+
     async def _download_js(self, ref: JSReference) -> JSAsset | None:
         """Download a JS file with per-hop SSRF validation and origin-bound credentials."""
         try:
@@ -5830,6 +7138,12 @@ class Orchestrator:
                         hint=ssrf_block_hint(reason),
                     )
                     return None
+                if not can_form_request(current_url):
+                    # No HTTP request can carry this URL (an `xn--` label the `idna` package
+                    # rejects, a port beyond 65535, ...): it can never be fetched, so it is a
+                    # permanent policy skip, not a transient failure `--resume` retries forever.
+                    logger.warning("download_url_unformable", url=current_url[:100])
+                    return None
 
                 if redirect_count:
                     await self.rate_limiter.acquire(current_url)
@@ -5839,7 +7153,17 @@ class Orchestrator:
                     if request_headers
                     else client.stream("GET", current_url)
                 )
-                async with stream_context as response:
+                try:
+                    response = await stream_context.__aenter__()
+                except (httpx.InvalidURL, UnicodeError):
+                    if not can_form_request(current_url, request_headers):
+                        raise
+                    # The request was formable, so httpx raised building the follow-up request
+                    # of a redirect response (it does so even with redirects disabled): the
+                    # target's Location names a host it cannot decode. Never fetchable either.
+                    logger.warning("download_redirect_unformable", url=current_url[:100])
+                    return None
+                async with self._entered_stream(stream_context, response):
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get("location")
                         if not self.config.crawler.follow_redirects or not location:
@@ -5893,18 +7217,7 @@ class Orchestrator:
                     content = b"".join(chunks)
                     response_status = response.status_code
                     # Persist only analysis-relevant, non-credential response headers.
-                    safe_header_names = {
-                        "content-type",
-                        "content-length",
-                        "cache-control",
-                        "etag",
-                        "last-modified",
-                    }
-                    response_headers = {
-                        name.lower(): value
-                        for name, value in response.headers.items()
-                        if name.lower() in safe_header_names
-                    }
+                    response_headers = self._persisted_response_headers(response.headers)
                     break
 
             # DQ-I05: if a JS-reference URL actually returned an HTML document (auth wall / login /
@@ -5915,8 +7228,8 @@ class Orchestrator:
             # mislabeled text/html). The size LIMIT above applies to the full downloaded bytes.
             # Run off the event loop (like the SSRF check / beautify): BeautifulSoup parsing of a
             # large HTML body + the secret-guard regex scan must not block the whole crawl.
-            content = await asyncio.to_thread(
-                self._sanitize_html_document_for_analysis,
+            content, rewritten = await asyncio.to_thread(
+                self._sanitized_received_body,
                 content, response_headers.get("content-type", ""),
             )
 
@@ -5929,6 +7242,9 @@ class Orchestrator:
                 load_method=ref.method,
                 is_first_party=self.scope.is_first_party(current_url),
                 headers=response_headers,
+                script_encoding=self._received_script_encoding(
+                    ref, response_headers, rewritten=rewritten,
+                ),
                 status_code=response_status,
                 etag=response_headers.get("etag"),
                 last_modified=response_headers.get("last-modified"),
@@ -5965,6 +7281,27 @@ class Orchestrator:
             self.config.auth.cookies,
         )
 
+    def _sourcemap_probe_policy(self) -> UndeclaredSourceMapPolicy:
+        """The job's source-map probe budget, created by the run's first normalize call.
+
+        A resumed run continues the ledger of its checkpoint (`_load_checkpoint` installed it as
+        the snapshot every later checkpoint merges into), so the per-directory budget holds for
+        the whole job rather than per normalize call or per process.
+        """
+        policy = self._sourcemap_probe_budget
+        if policy is None:
+            policy = UndeclaredSourceMapPolicy(self.config)
+            snapshot = self._checkpoint_snapshot
+            state = (
+                snapshot.stage_state.get(SOURCEMAP_PROBE_LEDGER_STATE_KEY)
+                if snapshot is not None else None
+            )
+            if state is not None and not policy.restore(state):
+                # A ledger this version cannot read is not continued; the budget starts afresh.
+                logger.warning("sourcemap_probe_ledger_invalid")
+            self._sourcemap_probe_budget = policy
+        return policy
+
     async def _stage_normalize(
         self,
         assets: list[JSAsset],
@@ -5982,13 +7319,33 @@ class Orchestrator:
         restored_count = sum(
             1 for asset in assets if asset.content_hash in processed
         )
-        schedule = DurableCheckpointSchedule(
+        schedule = DurableCheckpointSchedule.for_performance(
+            self.config.performance,
             observed_count=restored_count,
             durable_count=restored_count,
         )
         checkpoint_enabled = self._finding_store is not None
         pending_attempts = len(assets) - restored_count
         completed_attempts = 0
+
+        # Header / conventional-sibling discovery for scripts without a directive spends the
+        # job's probe budget. A script normalized (again) now replaces what an earlier
+        # normalization of it recorded there.
+        undeclared_maps = self._sourcemap_probe_policy()
+        for asset in assets:
+            if asset.content_hash not in processed:
+                undeclared_maps.forget(asset)
+
+        def normalize_stage_state() -> dict[str, Any]:
+            state: dict[str, Any] = {"normalize_complete_hashes": sorted(processed)}
+            # Only durably normalized scripts carry their probe outcomes into the checkpoint; any
+            # other script is normalized again on resume and records its outcome anew.
+            ledger = undeclared_maps.checkpoint_state(
+                asset for asset in assets if asset.content_hash not in processed
+            )
+            if ledger is not None:
+                state[SOURCEMAP_PROBE_LEDGER_STATE_KEY] = ledger
+            return state
 
         sourcemap_resolver = SourceMapResolver(
             timeout=self.config.crawler.request_timeout,
@@ -5998,11 +7355,134 @@ class Orchestrator:
             is_allowed=self.scope.is_allowed,
             max_retries=self.config.crawler.max_retries,
             retry_delay=self.config.crawler.retry_delay,
+            follow_redirects=self.config.crawler.follow_redirects,
+            max_redirects=self.config.crawler.max_redirects,
         )
         await sourcemap_resolver.setup()
+        # A resolver double that only implements the directive contract simply does not take
+        # part in header / conventional-sibling discovery.
+        resolve_map_reference = getattr(sourcemap_resolver, "resolve_reference", None)
+        probe_map = getattr(sourcemap_resolver, "probe", None)
+        unavailable_sources = False
+        isolated = self.config.performance.execution == "isolated"
+        prepared: dict[str, tuple[SourceReference, LineMapper]] = {}
+        preparation_failed: set[str] = set()
+        prepared_maps: dict[str, asyncio.Future[SlotOutcome]] = {}
+        map_preparation_task: asyncio.Task[dict[str, SlotOutcome]] | None = None
 
         try:
             total_assets = len(assets)
+            if isolated:
+                pending = [asset for asset in assets if asset.content_hash not in processed]
+
+                async def receive_normalized(outcome: SlotOutcome) -> bool:
+                    asset = pending[outcome.index]
+                    code = None
+                    if outcome.error is not None:
+                        code = (
+                            outcome.error.code
+                            if isinstance(outcome.error, WorkerResourceError)
+                            else "normalization_worker_timeout"
+                            if isinstance(outcome.error, TimeoutError)
+                            else "normalization_worker_failed"
+                        )
+                    elif outcome.value.failure_code is not None:
+                        code = outcome.value.failure_code
+                    else:
+                        result = outcome.value
+                        # Stage only authenticated bytes. Canonical asset metadata
+                        # stays raw until its ordered map/persistence step starts,
+                        # so a checkpoint or cancellation cannot publish a half-
+                        # normalized asset or lose the raw coordinate mapping.
+                        staged_asset = asset.model_copy(update={
+                            "content": result.content,
+                            "size": len(result.content),
+                            "normalized_hash": result.normalized_hash,
+                        })
+                        reference = SourceReference.from_asset(staged_asset)
+                        try:
+                            if self._artifact_store is None:
+                                raise SourceUnavailable()
+                            stored_hash, _ = await self._artifact_store.store_js(
+                                result.content, asset.url,
+                            )
+                            if stored_hash != reference.source_hash:
+                                raise SourceUnavailable()
+                        except (AtomicCommitError, UnsafePathError, MemoryError):
+                            raise
+                        except Exception:
+                            code = "normalization_persistence_failed"
+                        else:
+                            prepared[asset.id] = (reference, result.line_mapper)
+                    if code is not None:
+                        preparation_failed.add(asset.id)
+                        self._retry_barriers.add(
+                            PipelineStage.CRAWL.value if code == "asset_source_unavailable"
+                            else PipelineStage.DOWNLOAD.value
+                        )
+                        self._add_completeness_issue(
+                            code=code, stage=PipelineStage.NORMALIZE.value,
+                            message="A JavaScript asset did not complete isolated normalization",
+                            retryable=True, affected_count=1,
+                        )
+                    # A staged JS artifact alone is not a normalize-stage ACK.
+                    return False
+
+                await self._await_with_stage_heartbeat(
+                    run_isolated_normalization(
+                        pending, config=self.config,
+                        artifact_path=self._artifact_store.base_path
+                        if self._artifact_store else None,
+                        source_references=self._asset_bodies.sources,
+                        mode="remote", on_result=receive_normalized,
+                    ),
+                    stage=PipelineStage.NORMALIZE,
+                    detail="isolated normalization",
+                    heartbeat_event="normalize_heartbeat",
+                    log_fields={"operation": "isolated_normalize"},
+                )
+                if (
+                    self.config.parser.resolve_sourcemaps and self._artifact_store is not None
+                    and supports_remote_sourcemap_worker(self._artifact_store, sourcemap_resolver)
+                ):
+                    map_assets = [
+                        asset.model_copy(update={
+                            "content": b"", "sourcemap_content": None,
+                            "size": prepared[asset.id][0].size,
+                            "normalized_hash": prepared[asset.id][0].normalized_hash,
+                        })
+                        for asset in pending if asset.id in prepared
+                    ]
+
+                    async def acquire_map(
+                        operation: Awaitable[tuple[str, str] | None], asset: JSAsset, base: str,
+                    ) -> tuple[str, str] | None:
+                        return await self._await_with_stage_heartbeat(
+                            operation, stage=PipelineStage.NORMALIZE,
+                            detail="sourcemap check", heartbeat_event="normalize_heartbeat",
+                            log_fields={"url": base[:160], "operation": "sourcemap_check"},
+                        )
+
+                    prepared_maps = {
+                        asset.id: asyncio.get_running_loop().create_future() for asset in map_assets
+                    }
+
+                    def receive_map(asset_id: str, outcome: SlotOutcome) -> None:
+                        prepared_maps[asset_id].set_result(outcome)
+
+                    map_preparation_task = asyncio.create_task(self._await_with_stage_heartbeat(
+                        prepare_remote_sourcemaps(
+                            map_assets, config=self.config, store=self._artifact_store,
+                            sources={key: value[0] for key, value in prepared.items()},
+                            resolver=sourcemap_resolver, base_cap=_MAX_SOURCEMAP_PROVENANCE_BASES,
+                            supplemental_limit=_MAX_SUPPLEMENTAL_SOURCE_BYTES, acquire=acquire_map,
+                            on_result=receive_map, undeclared=undeclared_maps,
+                        ),
+                        stage=PipelineStage.NORMALIZE, detail="isolated source-map preparation",
+                        heartbeat_event="normalize_heartbeat",
+                        log_fields={"operation": "isolated_sourcemap"},
+                    ))
+
             for index, asset in enumerate(assets, 1):
                 if asset.content_hash in processed:
                     self.progress.set_detail(
@@ -6010,12 +7490,72 @@ class Orchestrator:
                     )
                     self.progress.update(1)
                     continue
+                if asset.id in preparation_failed:
+                    unavailable_sources = True
+                    completed_attempts += 1
+                    self.progress.update(1)
+                    continue
+                prepared_map = None
+                map_future = prepared_maps.get(asset.id)
+                if map_future is not None:
+                    assert map_preparation_task is not None
+                    await asyncio.wait(
+                        (map_future, map_preparation_task), return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if map_preparation_task.done():
+                        await map_preparation_task
+                    if not map_future.done():
+                        raise WorkerFailure("sourcemap_result_missing")
+                    prepared_map = map_future.result()
+                    del prepared_maps[asset.id]
+                    if prepared_map.error is None and prepared_map.value.status == "fallback":
+                        # The fallback reuses this resolver's mutable diagnostic
+                        # state; settle background acquisition before entering it.
+                        await map_preparation_task
+                try:
+                    if isolated:
+                        if self._artifact_store is None:
+                            raise SourceUnavailable()
+                        reference, mapper = prepared.pop(asset.id)
+                        staged_asset = asset.model_copy(update={
+                            "content": b"", "size": reference.size,
+                            "normalized_hash": reference.normalized_hash,
+                        })
+                        normalized_content = await reference.load(self._artifact_store, staged_asset)
+                        asset.content = normalized_content
+                        asset.size = reference.size
+                        asset.normalized_hash = reference.normalized_hash
+                        self._asset_bodies.sources.pop(asset.id, None)
+                        self._line_mappers[asset.content_hash] = mapper
+                    elif self._artifact_store is not None:
+                        await self._asset_bodies.materialize_source(asset, self._artifact_store)
+                except SourceUnavailable:
+                    unavailable_sources = True
+                    self._retry_barriers.add(PipelineStage.CRAWL.value)
+                    self._add_completeness_issue(
+                        code="asset_source_unavailable", stage=PipelineStage.NORMALIZE.value,
+                        message="A stored JavaScript source is unavailable", retryable=True,
+                        affected_count=1,
+                    )
+                    completed_attempts += 1
+                    self.progress.update(1)
+                    continue
                 retryable_normalization_failure = False
+                map_preparation_applied = (
+                    prepared_map is not None
+                    and (prepared_map.error is not None or prepared_map.value.status != "fallback")
+                )
                 # Beautify
                 original_hash = asset.content_hash or self.dedup.compute_hash(asset.content)
-                content = decode_js_bytes(asset.content)
-                skip_reason = self._beautify_skip_reason(asset.content)
-                if skip_reason:
+                content = (
+                    ""
+                    if map_preparation_applied
+                    else decode_js_bytes(asset.content, encoding=asset_text_encoding(asset))
+                )
+                skip_reason = self._beautify_skip_reason(asset.content) if not isolated else ""
+                if isolated:
+                    result = None
+                elif skip_reason:
                     skip_detail = self._format_normalize_detail(
                         index,
                         total_assets,
@@ -6050,7 +7590,7 @@ class Orchestrator:
                         },
                     )
 
-                if result.success:
+                if result is not None and result.success:
                     # Store beautified content for use in parse/analyze stages
                     normalized_content = result.content.encode("utf-8")
                     asset.content = normalized_content
@@ -6061,10 +7601,20 @@ class Orchestrator:
                         normalized_content
                     )
 
-                self._line_mappers[original_hash] = result.line_mapper
+                if result is not None:
+                    self._line_mappers[original_hash] = result.line_mapper
 
                 # Resolve sourcemap
-                if self.config.parser.resolve_sourcemaps:
+                if map_preparation_applied:
+                    assert prepared_map is not None
+                    applied_retryable_failure = apply_remote_sourcemap_preparation(
+                        self, asset, prepared_map,
+                        base_cap=_MAX_SOURCEMAP_PROVENANCE_BASES,
+                        supplemental_limit=_MAX_SUPPLEMENTAL_SOURCE_BYTES,
+                    )
+                    assert applied_retryable_failure is not None
+                    retryable_normalization_failure = applied_retryable_failure
+                if self.config.parser.resolve_sourcemaps and not map_preparation_applied:
                     sourcemap_detail = self._format_normalize_detail(
                         index,
                         total_assets,
@@ -6107,6 +7657,43 @@ class Orchestrator:
                             resolved_maps.append(candidate_map)
                         elif sourcemap_resolver.last_diagnostic.status == "failed":
                             resolution_failures.append(sourcemap_resolver.last_diagnostic)
+                    if resolved_maps:
+                        undeclared_maps.note_declared(asset)
+                    elif not resolution_failures:
+                        # No directive in the source: the response header may still declare the
+                        # map; failing that, ask once for the conventional `<script>.map`.
+                        undeclared_plan = undeclared_maps.plan(asset)
+                        undeclared_map: SourceMapInfo | None = None
+                        if undeclared_plan is not None and undeclared_plan[0] == "header":
+                            if callable(resolve_map_reference):
+                                undeclared_map = await self._await_with_stage_heartbeat(
+                                    resolve_map_reference(undeclared_plan[1], asset.url),
+                                    stage=PipelineStage.NORMALIZE,
+                                    detail=sourcemap_detail,
+                                    heartbeat_event="normalize_heartbeat",
+                                    log_fields={
+                                        "url": asset.url[:160],
+                                        "operation": "sourcemap_header",
+                                    },
+                                )
+                                if undeclared_map is not None:
+                                    undeclared_maps.note_declared(asset)
+                                elif sourcemap_resolver.last_diagnostic.status == "failed":
+                                    resolution_failures.append(sourcemap_resolver.last_diagnostic)
+                        elif undeclared_plan is not None and callable(probe_map):
+                            undeclared_map = await self._await_with_stage_heartbeat(
+                                probe_map(asset.url),
+                                stage=PipelineStage.NORMALIZE,
+                                detail=sourcemap_detail,
+                                heartbeat_event="normalize_heartbeat",
+                                log_fields={
+                                    "url": asset.url[:160],
+                                    "operation": "sourcemap_probe",
+                                },
+                            )
+                            undeclared_maps.record_probe(asset, undeclared_map is not None)
+                        if undeclared_map is not None:
+                            resolved_maps.append(undeclared_map)
                     sourcemap = min(
                         resolved_maps,
                         key=lambda item: (
@@ -6294,22 +7881,33 @@ class Orchestrator:
                         ),
                         self._seed_urls,
                         assets=assets,
-                        stage_state={
-                            "normalize_complete_hashes": sorted(
-                                processed
-                            ),
-                        },
+                        stage_state=normalize_stage_state(),
                     )
                     schedule.acknowledge()
                 self.progress.update(1)
+            if map_preparation_task is not None:
+                await map_preparation_task
 
         finally:
+            cleanup_failure = None
+            if map_preparation_task is not None:
+                if not map_preparation_task.done():
+                    map_preparation_task.cancel()
+                drain = asyncio.gather(map_preparation_task, return_exceptions=True)
+                while not drain.done():
+                    try:
+                        await asyncio.shield(drain)
+                    except asyncio.CancelledError:
+                        pass
+                failure = drain.result()[0]
+                if isinstance(failure, WorkerCleanupError):
+                    cleanup_failure = failure
             await sourcemap_resolver.teardown()
+            if cleanup_failure is not None:
+                raise cleanup_failure
 
-        self._normalize_stage_state = {
-            "normalize_complete_hashes": sorted(processed),
-        }
-        if checkpoint_enabled and pending_attempts == 0:
+        self._normalize_stage_state = normalize_stage_state()
+        if checkpoint_enabled and (pending_attempts == 0 or unavailable_sources):
             if asset_hashes.issubset(processed):
                 self._retry_barriers.discard(
                     PipelineStage.DOWNLOAD.value
@@ -6381,7 +7979,7 @@ class Orchestrator:
 
     async def _await_with_stage_heartbeat(
         self,
-        awaitable: Coroutine[Any, Any, _T],
+        awaitable: Awaitable[_T],
         *,
         stage: PipelineStage,
         detail: str,
@@ -6389,7 +7987,7 @@ class Orchestrator:
         log_fields: dict[str, Any] | None = None,
     ) -> _T:
         """Await work while periodically refreshing progress detail for long-running operations."""
-        task = asyncio.create_task(awaitable)
+        task = asyncio.ensure_future(awaitable)
         heartbeat_seconds = max(self._normalize_heartbeat_seconds, 0.1)
         started = perf_counter()
 
@@ -6398,6 +7996,10 @@ class Orchestrator:
                 try:
                     return await asyncio.wait_for(asyncio.shield(task), timeout=heartbeat_seconds)
                 except asyncio.TimeoutError:
+                    if task.done():
+                        # The awaited operation may itself report a deadline.
+                        # Do not turn that terminal failure into endless heartbeats.
+                        return task.result()
                     elapsed = perf_counter() - started
                     heartbeat_detail = f"{detail} ({elapsed:.0f}s elapsed)"
                     self.progress.set_detail(heartbeat_detail)
@@ -6419,6 +8021,9 @@ class Orchestrator:
         processed_hashes: set[str] | None = None,
     ) -> None:
         """Parse JS to AST."""
+        if self.config.performance.execution == "isolated":
+            await run_remote_parse_stage(self, assets, processed_hashes)
+            return
         self.progress.start_stage(PipelineStage.PARSE, len(assets))
         processed = set(processed_hashes or [])
         asset_hashes = {
@@ -6435,7 +8040,8 @@ class Orchestrator:
         }
         processed.intersection_update(restored_hashes)
         restored_count = len(restored_hashes)
-        schedule = DurableCheckpointSchedule(
+        schedule = DurableCheckpointSchedule.for_performance(
+            self.config.performance,
             observed_count=restored_count,
             durable_count=restored_count,
         )
@@ -6449,6 +8055,7 @@ class Orchestrator:
                 asset.content,
                 asset.language_hint,
                 self.config,
+                asset_text_encoding(asset),
             )
             for index, asset in enumerate(assets)
             if asset.content_hash not in restored_hashes
@@ -6465,11 +8072,11 @@ class Orchestrator:
                 (
                     index,
                     self.parser.parse(
-                        decode_js_bytes(content),
+                        decode_js_bytes(content, encoding=encoding),
                         language_hint=language_hint,
                     ),
                 )
-                for index, content, language_hint, _config in parse_payloads
+                for index, content, language_hint, _config, encoding in parse_payloads
             ]
         else:
             parse_outcomes = await _run_bounded_process_batches(
@@ -6479,6 +8086,8 @@ class Orchestrator:
                 timeout=self.config.parser.analysis_worker_timeout,
                 initializer=_init_parse_worker,
                 initargs=(self.config,),
+                timeout_for=lambda payload: _asset_work_timeout(self.config, payload[1]),
+                startup_timeout=self.config.performance.worker_start_timeout_s,
             )
         outcome_by_index = {
             payload[0]: outcome
@@ -6600,108 +8209,637 @@ class Orchestrator:
         success_count = sum(1 for a in assets if a.parse_success)
         logger.info("parse_complete", success=success_count, total=len(assets))
 
-    @staticmethod
-    def _asset_parse_source_available(asset: JSAsset) -> bool:
+    def _asset_parse_source_available(self, asset: JSAsset) -> bool:
         """Require the exact normalized source view claimed by resumed asset metadata."""
+        reference = self._asset_bodies.sources.get(asset.id)
+        if reference is not None:
+            return (
+                asset.content == b""
+                and (asset.id, asset.content_hash, asset.normalized_hash, asset.size)
+                == (reference.asset_id, reference.content_hash, reference.normalized_hash,
+                    reference.size)
+            )
         expected_hash = asset.normalized_hash or asset.content_hash
         if not expected_hash:
             return True
         return hashlib.sha256(asset.content).hexdigest() == expected_hash
+
+    def _frontier_asset_facts(self, asset: JSAsset) -> _FrontierAssetFacts | None:
+        """Dependency evidence of one parsed asset, or ``None`` when it has no usable parse.
+
+        Isolated execution already computed the evidence in its parse worker. The legacy path
+        builds it here once per parse result: the fixed-point loop revisits every asset on each
+        round, and neither the IR nor the runtime walk depends on what was discovered since.
+        """
+        if self.config.performance.execution == "isolated":
+            summary = self._parse_summaries.get(asset.content_hash)
+            if summary is None or not summary.success or not summary.has_ast:
+                return None
+            return _FrontierAssetFacts(
+                imports=tuple(summary.imports),
+                runtime=summary.runtime_facts or EMPTY_FACTS,
+                error=summary.frontier_error,
+            )
+        parse_result = self._parse_results.get(asset.content_hash)
+        if not parse_result or not parse_result.ast:
+            return None
+        cached = self._frontier_facts.get(asset.content_hash)
+        if cached is not None and cached[0] is parse_result:
+            return cached[1]
+        imports: tuple[str, ...] = ()
+        runtime = EMPTY_FACTS
+        error: str | None = None
+        try:
+            ir = self.ir_builder.build(parse_result.ast, asset.url, asset.content_hash)
+            imports = tuple(declaration.source for declaration in ir.imports)
+        except Exception as exc:
+            error = type(exc).__name__
+        try:
+            # The lexical fallback needs the source only for a structure-less (regex) AST.
+            source = (
+                decode_js_bytes(asset.content, encoding=asset_text_encoding(asset))
+                if parse_result.ast.get("regex_fallback") and asset.content
+                else None
+            )
+            runtime = analyze_parsed_bundle(parse_result.ast, source)
+        except Exception as exc:
+            if error is None:
+                error = type(exc).__name__
+        facts = _FrontierAssetFacts(imports=imports, runtime=runtime, error=error)
+        self._frontier_facts[asset.content_hash] = (parse_result, facts)
+        return facts
+
+    def _frontier_discard_runtime_facts(self, content_hash: str, error: str) -> None:
+        """Stop using runtime facts that could not be resolved; later rounds keep the imports."""
+        summary = self._parse_summaries.get(content_hash)
+        if summary is not None:
+            summary.runtime_facts = EMPTY_FACTS
+        cached = self._frontier_facts.get(content_hash)
+        if cached is not None:
+            parse_result, facts = cached
+            self._frontier_facts[content_hash] = (
+                parse_result,
+                _FrontierAssetFacts(imports=facts.imports, runtime=EMPTY_FACTS, error=facts.error),
+            )
+        state = self._frontier_state
+        for key in [key for key in state.resolutions if key[0] == content_hash]:
+            del state.resolutions[key]
+        # The pools are rebuilt from the evidence that remains, without the dropped ids.
+        state.pools.clear()
+        state.pooled_hashes.clear()
+        state.merged_ids.clear()
+        logger.warning("dependency_frontier_runtime_unresolvable", error=error)
+
+    def _frontier_chunk_ids(
+        self,
+        evidence: Sequence[tuple[JSAsset, _FrontierAssetFacts]],
+    ) -> dict[str, tuple[str, ...]]:
+        """Chunk ids each asset may pass to a runtime that accepts ids it does not list itself.
+
+        A webpack chunk asks for other chunks with ``X.e(<id>)``, and all files of one build
+        share one chunk-loading global (``self.webpackChunk<name>``). Ids are therefore pooled
+        per global and never across unrelated runtimes; a file without such a global keeps only
+        its own calls. The pools live for the whole fixed point: an asset is pooled once, and an
+        asset's ids are merged again only when a pool it reads from has grown.
+        """
+        state = self._frontier_state
+        for asset, facts in evidence:
+            if asset.content_hash in state.pooled_hashes:
+                continue
+            state.pooled_hashes.add(asset.content_hash)
+            for name in facts.runtime.chunk_globals:
+                bucket = state.pools.setdefault(name, {})
+                for chunk_id in facts.runtime.ensure_chunk_ids:
+                    if len(bucket) >= MAX_CHUNK_IDS:
+                        break
+                    bucket.setdefault(chunk_id, None)
+        ids: dict[str, tuple[str, ...]] = {}
+        for asset, facts in evidence:
+            runtime = facts.runtime
+            if not any(rule.accepts_unknown_ids for rule in runtime.chunk_rules):
+                continue
+            # Pools only grow (until a discard rebuilds them), so their sizes version them.
+            sizes = tuple(len(state.pools.get(name, ())) for name in runtime.chunk_globals)
+            cached = state.merged_ids.get(asset.content_hash)
+            if cached is None or cached[0] is not runtime or cached[1] != sizes:
+                merged: dict[str, None] = dict.fromkeys(runtime.ensure_chunk_ids)
+                for name in runtime.chunk_globals:
+                    for chunk_id in state.pools.get(name, ()):
+                        if len(merged) >= MAX_CHUNK_IDS:
+                            break
+                        merged.setdefault(chunk_id, None)
+                cached = (runtime, sizes, tuple(merged))
+                state.merged_ids[asset.content_hash] = cached
+            ids[asset.content_hash] = cached[2]
+        return ids
+
+    def _frontier_resolution_bases(
+        self,
+        asset: JSAsset,
+        facts: _FrontierAssetFacts,
+        chunk_ids: tuple[str, ...],
+    ) -> list[str]:
+        """The URLs one asset's references are resolved against: its own and every other URL
+        it was served at, in URL order.
+
+        They are bounded by resolution work, not by count: the first bases are kept while the
+        asset's per-base work (``_frontier_base_work``) times their number stays within
+        ``_FRONTIER_RESOLUTION_WORK_BUDGET`` - never fewer than
+        ``_FRONTIER_MAX_RESOLUTION_BASES`` - and only a cut that drops a base with something to
+        resolve is reported (once per run). Chunk ids pooled in later rounds add work, so a later
+        round may keep fewer bases; a base it no longer keeps is not resolved again.
+        """
+        bases = sorted({asset.url, *(entry.url for entry in asset.provenance if entry.url)})
+        cached = self._frontier_state.base_work.get(asset.content_hash)
+        if (
+            cached is not None
+            and cached[0] is facts.runtime
+            and cached[2] is chunk_ids
+            and cached[1] == facts.imports
+        ):
+            work = cached[3]
+        else:
+            # The demand count walks the rules' ids; an unchanged asset is not counted again.
+            work = self._frontier_base_work(facts, chunk_ids)
+            self._frontier_state.base_work[asset.content_hash] = (
+                facts.runtime, facts.imports, chunk_ids, work,
+            )
+        if work == 0:
+            return bases
+        kept = max(_FRONTIER_MAX_RESOLUTION_BASES, _FRONTIER_RESOLUTION_WORK_BUDGET // work)
+        if len(bases) <= kept:
+            return bases
+        if asset.content_hash not in self._frontier_base_capped_hashes:
+            self._frontier_base_capped_hashes.add(asset.content_hash)
+            self._add_completeness_issue(
+                code="dependency_frontier_truncated",
+                stage=PipelineStage.PARSE.value,
+                message=(
+                    "An asset was served at more URLs than its script references are "
+                    "resolved against"
+                ),
+                affected_count=len(bases) - kept,
+                details={"limit": kept, "truncated": True},
+            )
+        return bases[:kept]
+
+    @staticmethod
+    def _frontier_base_work(facts: _FrontierAssetFacts, chunk_ids: tuple[str, ...]) -> int:
+        """What resolving one asset against one base costs: one unit per import specifier,
+        runtime reference and chunk-filename evaluation (the latter bounded per base)."""
+        work = len(facts.imports)
+        runtime = facts.runtime
+        if not runtime.is_empty:
+            work += len(runtime.references) + min(
+                MAX_CHUNK_FILENAMES, chunk_filename_demand(runtime, chunk_ids),
+            )
+        return work
+
+    def _frontier_import_targets(
+        self,
+        asset: JSAsset,
+        facts: _FrontierAssetFacts,
+        base_url: str,
+    ) -> _FrontierImports:
+        """In-scope targets of the asset's static/dynamic imports against one base, memoized.
+
+        A specifier that is not a URL a browser could request (an unparseable authority such as
+        ``http://[::1``) names no script and is skipped instead of aborting the scan.
+        """
+        key = (asset.content_hash, base_url)
+        entry = self._frontier_state.imports.get(key)
+        if entry is not None and entry.sources == facts.imports:
+            return entry
+        targets: dict[str, None] = {}
+        for import_source in facts.imports:
+            source = import_source.strip()
+            if not source or source.startswith(("data:", "blob:", "node:")):
+                continue
+            if not source.startswith((".", "/", "http://", "https://")):
+                continue
+            try:
+                resolved = urljoin(base_url, source)
+            except ValueError:
+                continue
+            if self.scope.is_allowed(resolved):
+                targets.setdefault(resolved, None)
+        entry = _FrontierImports(sources=facts.imports, targets=tuple(targets))
+        self._frontier_state.imports[key] = entry
+        return entry
+
+    def _frontier_resolution(
+        self,
+        asset: JSAsset,
+        runtime: BundleRuntimeFacts,
+        base_url: str,
+        documents: tuple[str, ...],
+        chunk_ids: tuple[str, ...],
+    ) -> _FrontierResolution:
+        """The memoized resolution of ``runtime`` against ``base_url``, brought up to date.
+
+        A new base, another runtime or other documents resolve the runtime completely; chunk ids
+        pooled since then are resolved on their own. Either way at most ``MAX_CHUNK_FILENAMES``
+        chunk filenames are evaluated for the asset; a cut is reported once per run.
+        """
+        state = self._frontier_state
+        key = (asset.content_hash, base_url)
+        entry = state.resolutions.get(key)
+        if entry is None or entry.runtime is not runtime or entry.documents != documents:
+            fresh = _FrontierResolution(runtime=runtime, documents=documents)
+            limit = MAX_CHUNK_FILENAMES
+            demand = chunk_filename_demand(runtime, chunk_ids)
+            self._frontier_place(fresh, resolve_runtime_urls(
+                runtime,
+                script_url=base_url,
+                document_urls=documents,
+                extra_chunk_ids=chunk_ids,
+            ))
+            # Kept only once the resolution succeeded; a failing one is retried or dropped.
+            state.resolutions[key] = entry = fresh
+            resolved_ids = chunk_ids
+        elif chunk_ids is entry.chunk_ids:
+            return entry
+        else:
+            resolved_ids = tuple(
+                chunk_id for chunk_id in chunk_ids if chunk_id not in entry.resolved_ids
+            )
+            if not resolved_ids:
+                entry.chunk_ids = chunk_ids
+                return entry
+            limit = max(0, MAX_CHUNK_FILENAMES - entry.spent)
+            demand = chunk_filename_demand(runtime, resolved_ids, extra_ids_only=True)
+            if demand and limit:
+                self._frontier_place(entry, resolve_runtime_urls(
+                    runtime,
+                    script_url=base_url,
+                    document_urls=documents,
+                    extra_chunk_ids=resolved_ids,
+                    chunk_filename_limit=limit,
+                    extra_ids_only=True,
+                ))
+                entry.dirty = True
+        entry.chunk_ids = chunk_ids
+        entry.resolved_ids.update(resolved_ids)
+        entry.spent += min(demand, limit)
+        if demand > limit and asset.content_hash not in self._frontier_truncated_hashes:
+            self._frontier_truncated_hashes.add(asset.content_hash)
+            self._add_completeness_issue(
+                code="dependency_frontier_truncated",
+                stage=PipelineStage.PARSE.value,
+                message=(
+                    "A bundle runtime named more script references than static "
+                    "evaluation retains"
+                ),
+                affected_count=1,
+                details={"limit": MAX_CHUNK_FILENAMES, "truncated": True},
+            )
+        return entry
+
+    def _frontier_place(
+        self,
+        entry: _FrontierResolution,
+        results: Iterable[ResolvedRuntimeUrl],
+    ) -> None:
+        """Gate resolved URLs once (normalisation, scope) and file them in ``entry``.
+
+        A URL belongs where its first occurrence in a complete resolution puts it: a result
+        with a lower ``order`` than the one already filed moves the URL.
+        """
+        for item in results:
+            resolved = normalize_url(item.url)
+            if not resolved or not self.scope.is_allowed(resolved):
+                continue
+            place = item.group if item.inferred else ""
+            previous = entry.placed.get(resolved)
+            if previous is not None:
+                if previous[0] <= item.order:
+                    continue
+                self._frontier_unplace(entry, resolved, previous[1])
+            entry.placed[resolved] = (item.order, place)
+            identity = self.dedup.resource_url_identity(resolved)
+            if item.inferred:
+                group = entry.groups.setdefault(place, _FrontierGroup())
+                group.members[resolved] = (identity, item.kind, item.order)
+                group.identities.add(identity)
+            else:
+                entry.stated[resolved] = (identity, item.kind)
+
+    @staticmethod
+    def _frontier_unplace(entry: _FrontierResolution, url: str, place: str) -> None:
+        if not place:
+            entry.stated.pop(url, None)
+            return
+        group = entry.groups.get(place)
+        if group is not None and group.members.pop(url, None) is not None:
+            group.identities = {member[0] for member in group.members.values()}
+
+    def _frontier_single_identity_assets(
+        self,
+        assets: Sequence[JSAsset],
+    ) -> dict[str, list[JSAsset]]:
+        """Collected assets by identity, for every asset that was served at one identity only.
+
+        One body served for several URLs - the fallback page a host answers every unknown path
+        with - is not evidence that any of those URLs exists, so such an asset confirms nothing.
+        """
+        singles: dict[str, list[JSAsset]] = {}
+        for asset in assets:
+            identities = {
+                self.dedup.resource_url_identity(url)
+                for url in (asset.url, *(entry.url for entry in asset.provenance))
+                if url
+            }
+            if len(identities) == 1:
+                singles.setdefault(identities.pop(), []).append(asset)
+        return singles
+
+    @staticmethod
+    def _frontier_is_script_body(body: bytes) -> bool:
+        """A non-empty body that does not start like an HTML document."""
+        head = body[:_FRONTIER_SNIFF_BYTES].lstrip(_FRONTIER_LEADING_NOISE)
+        return bool(head) and _FRONTIER_HTML_DOCUMENT.match(head) is None
+
+    async def _frontier_body_confirms(self, asset: JSAsset) -> bool:
+        """Whether a collected response is a script that may confirm an inferred base.
+
+        Isolated execution keeps bodies in the artifact store; such a body is read once per
+        content hash, and a body that is no longer available confirms nothing.
+        """
+        verdicts = self._frontier_state.script_bodies
+        verdict = verdicts.get(asset.content_hash)
+        if verdict is None:
+            body = asset.content
+            reference = self._asset_bodies.sources.get(asset.id)
+            if not body and reference is not None and self._artifact_store is not None:
+                try:
+                    body = await reference.load(self._artifact_store, asset)
+                except SourceUnavailable:
+                    body = b""
+            verdict = self._frontier_is_script_body(body)
+            verdicts[asset.content_hash] = verdict
+        return verdict
+
+    async def _frontier_group_confirmed(
+        self,
+        group: _FrontierGroup,
+        singles: Mapping[str, list[JSAsset]],
+    ) -> bool:
+        """Whether a member of the group was collected as a script of its own."""
+        for identity in sorted(group.identities.intersection(singles)):
+            for asset in singles[identity]:
+                if await self._frontier_body_confirms(asset):
+                    return True
+        return False
+
+    async def _frontier_runtime_offers(
+        self,
+        entry: _FrontierResolution,
+        *,
+        known_urls: set[str],
+        known_identities: set[str],
+        singles: Mapping[str, list[JSAsset]],
+    ) -> list[tuple[str, str]]:
+        """``(url, kind)`` of the entry's candidates that are not references yet.
+
+        A stated URL is offered until it is known. Of a group whose inferred base is not
+        confirmed, only the first ``_FRONTIER_INFERRED_BASE_PROBES`` members (in the order of a
+        complete resolution) are ever offered; once a member was collected as a script of its
+        own, every member is.
+        """
+        offers: list[tuple[str, str]] = []
+        for url in list(entry.stated):
+            identity, kind = entry.stated[url]
+            if url in known_urls or identity in known_identities:
+                del entry.stated[url]
+            else:
+                offers.append((url, kind))
+        for name in sorted(entry.groups):
+            group = entry.groups[name]
+            if not group.confirmed:
+                group.confirmed = await self._frontier_group_confirmed(group, singles)
+            pending = sorted(
+                (order, url, kind)
+                for url, (identity, kind, order) in group.members.items()
+                if url not in known_urls and identity not in known_identities
+            )
+            if not group.confirmed:
+                attempted = len(group.members) - len(pending)
+                pending = pending[: max(0, _FRONTIER_INFERRED_BASE_PROBES - attempted)]
+            elif not pending:
+                # Confirmed and fully requested: only `placed` is still needed.
+                group.members.clear()
+                group.identities.clear()
+            offers.extend((url, kind) for _order, url, kind in pending)
+        return offers
+
+    @staticmethod
+    def _frontier_needs_offers(entry: _FrontierResolution, new_singles: set[str]) -> bool:
+        """Whether an entry can name a new candidate this round.
+
+        Known URLs only accumulate, so an entry that offered nothing last round offers nothing
+        again unless its inputs changed (it is then dirty) or a newly collected response may
+        confirm one of its inferred groups.
+        """
+        return entry.dirty or any(
+            not group.confirmed and not group.identities.isdisjoint(new_singles)
+            for group in entry.groups.values()
+        )
 
     async def _expand_dependency_frontier(
         self,
         js_refs: list[JSReference],
         assets: list[JSAsset],
     ) -> tuple[list[JSReference], list[JSAsset]]:
-        """Resolve parsed module imports until no new in-scope URL remains or the global cap fires."""
+        """Follow statically known script references to a fixed point or the global cap.
+
+        Besides ES/dynamic imports this follows what a bundler runtime names without an
+        ``import``: webpack chunk maps, ``new Worker`` / ``SharedWorker`` targets, service-worker
+        registrations, ``importScripts``, Vite preload tables and Next.js build manifests. Every
+        candidate still passes scope here and SSRF, rate-limit and size policy in the download
+        stage; nothing is fetched outside those gates.
+        """
+        try:
+            return await self._expand_dependency_frontier_rounds(js_refs, assets)
+        finally:
+            # The evidence cache pins every legacy parse result, and with it the AST, that the
+            # analyze stage releases when it is done. It and the resolution memo are needed only
+            # while the fixed point is being computed.
+            self._frontier_facts.clear()
+            self._frontier_state = _FrontierState()
+
+    async def _expand_dependency_frontier_rounds(
+        self,
+        js_refs: list[JSReference],
+        assets: list[JSAsset],
+    ) -> tuple[list[JSReference], list[JSAsset]]:
+        """Fixed-point rounds of the dependency frontier, bounded in memory and work.
+
+        Each asset's references are resolved once per base and kept (`_FrontierState`); later
+        rounds only filter that memo against what is known, skip assets whose inputs did not
+        change, and resolve newly pooled chunk ids on their own. A round keeps only the
+        ``remaining`` smallest new URLs (the cap's URL-order contract) and counts the rest, and
+        it yields to the event loop after every asset.
+        """
+        state = self._frontier_state
         known_urls = {ref.url for ref in js_refs}
+        known_identities = {self.dedup.resource_url_identity(url) for url in known_urls}
         max_files = self.config.crawler.max_js_files
         iterations = 0
 
         while True:
-            candidate_paths: dict[str, dict[tuple[str, str, str, str], AssetProvenance]] = {}
+            evidence: list[tuple[JSAsset, _FrontierAssetFacts]] = []
             for asset in sorted(assets, key=lambda item: (item.url, item.content_hash)):
-                parse_result = self._parse_results.get(asset.content_hash)
-                if not parse_result or not parse_result.ast:
+                facts = self._frontier_asset_facts(asset)
+                if facts is None:
                     continue
-                try:
-                    ir = self.ir_builder.build(parse_result.ast, asset.url, asset.content_hash)
-                except Exception as exc:
+                if facts.error is not None:
                     self._add_completeness_issue(
                         code="dependency_frontier_ir_failed",
                         stage=PipelineStage.PARSE.value,
                         message="An asset could not contribute imports to the dependency frontier",
                         affected_count=1,
-                        details={"error": type(exc).__name__},
+                        details={"error": facts.error},
                     )
-                    continue
-                resolution_bases = sorted({
-                    asset.url,
-                    *(entry.url for entry in asset.provenance if entry.url),
-                })
-                for declaration in ir.imports:
-                    source = declaration.source.strip()
-                    if not source or source.startswith(("data:", "blob:", "node:")):
+                if (
+                    facts.runtime.truncated
+                    and asset.content_hash not in self._frontier_truncated_hashes
+                ):
+                    self._frontier_truncated_hashes.add(asset.content_hash)
+                    self._add_completeness_issue(
+                        code="dependency_frontier_truncated",
+                        stage=PipelineStage.PARSE.value,
+                        message=(
+                            "A bundle runtime named more script references than static "
+                            "evaluation retains"
+                        ),
+                        affected_count=1,
+                        details={
+                            "limit": (
+                                MAX_CHUNK_IDS
+                                if "chunk_ids" in facts.runtime.truncated
+                                else MAX_REFERENCES
+                            ),
+                            "truncated": True,
+                        },
+                    )
+                evidence.append((asset, facts))
+            chunk_ids = self._frontier_chunk_ids(evidence)
+            singles = self._frontier_single_identity_assets(assets)
+            new_singles = set(singles).difference(state.single_identities)
+            state.single_identities.update(new_singles)
+            selection = _FrontierSelection(max_files - len(known_urls))
+            unresolvable: dict[str, str] = {}
+            for asset, facts in evidence:
+                load_context = asset.load_context
+                bases = self._frontier_resolution_bases(
+                    asset, facts, chunk_ids.get(asset.content_hash, ()),
+                )
+                for base_url in bases:
+                    imports = self._frontier_import_targets(asset, facts, base_url)
+                    if not imports.dirty:
                         continue
-                    if not source.startswith((".", "/", "http://", "https://")):
-                        continue
-                    for base_url in resolution_bases:
-                        resolved = urljoin(base_url, source)
-                        if resolved in known_urls or not self.scope.is_allowed(resolved):
-                            continue
-                        path = AssetProvenance(
-                            url=resolved,
-                            initiator=base_url,
-                            load_context=asset.load_context or base_url,
-                            method=LoadMethod.DYNAMIC_IMPORT,
+                    offered = False
+                    for target in imports.targets:
+                        if target not in known_urls:
+                            selection.offer(
+                                target, base_url, load_context or base_url, LoadMethod.DYNAMIC_IMPORT
+                            )
+                            offered = True
+                    imports.dirty = offered
+                runtime = facts.runtime
+                runtime_offers: list[tuple[str, str, str]] = []
+                if not runtime.is_empty:
+                    documents = tuple(sorted({
+                        context
+                        for context in (
+                            load_context,
+                            *(entry.load_context for entry in asset.provenance),
                         )
-                        key = (path.url, path.initiator, path.load_context, path.method.value)
-                        candidate_paths.setdefault(resolved, {})[key] = path
+                        if context
+                    }))
+                    try:
+                        for base_url in bases:
+                            resolution = self._frontier_resolution(
+                                asset,
+                                runtime,
+                                base_url,
+                                documents,
+                                chunk_ids.get(asset.content_hash, ()),
+                            )
+                            if not self._frontier_needs_offers(resolution, new_singles):
+                                continue
+                            offers = await self._frontier_runtime_offers(
+                                resolution,
+                                known_urls=known_urls,
+                                known_identities=known_identities,
+                                singles=singles,
+                            )
+                            resolution.dirty = bool(offers)
+                            runtime_offers.extend((url, base_url, kind) for url, kind in offers)
+                    except (AtomicCommitError, UnsafePathError, MemoryError):
+                        raise
+                    except Exception as exc:
+                        # Runtime references are an addition to import resolution: one that
+                        # cannot be resolved is reported and must never cost the scan.
+                        unresolvable[asset.content_hash] = type(exc).__name__
+                        runtime_offers = []
+                for url, base_url, kind in runtime_offers:
+                    selection.offer(
+                        url,
+                        base_url,
+                        load_context or base_url,
+                        LoadMethod.MANIFEST if kind == KIND_NEXT_PAGE_CHUNK else LoadMethod.DYNAMIC_IMPORT,
+                    )
+                # One asset's resolution may be large; heartbeats and cancellation run between.
+                await asyncio.sleep(0)
+            for content_hash, error in sorted(unresolvable.items()):
+                self._frontier_discard_runtime_facts(content_hash, error)
+                self._add_completeness_issue(
+                    code="dependency_frontier_ir_failed",
+                    stage=PipelineStage.PARSE.value,
+                    message="An asset could not contribute imports to the dependency frontier",
+                    affected_count=1,
+                    details={"error": error},
+                )
 
-            ordered: list[JSReference] = []
-            for resolved in sorted(candidate_paths):
-                provenance = [
-                    candidate_paths[resolved][key]
-                    for key in sorted(candidate_paths[resolved])
-                ]
-                primary = provenance[0]
-                ordered.append(JSReference(
-                    url=resolved,
-                    initiator=primary.initiator,
-                    load_context=primary.load_context,
-                    method=primary.method,
-                    provenance=provenance,
-                ))
-            if not ordered:
+            discovered = len(selection.discovered)
+            if not discovered:
                 break
-            remaining = max(0, max_files - len(known_urls))
-            if len(ordered) > remaining:
+            if discovered > selection.limit:
                 self._add_completeness_issue(
                     code="dependency_frontier_truncated",
                     stage=PipelineStage.DOWNLOAD.value,
                     message="The global JavaScript cap truncated parsed dependency expansion",
-                    affected_count=len(ordered) - remaining,
-                    details={"limit": max_files, "discovered": len(known_urls) + len(ordered)},
+                    affected_count=discovered - selection.limit,
+                    details={"limit": max_files, "discovered": len(known_urls) + discovered},
                 )
-                ordered = ordered[:remaining]
+            ordered = selection.references()
             if not ordered:
                 break
 
             js_refs.extend(ordered)
             known_urls.update(ref.url for ref in ordered)
+            known_identities.update(self.dedup.resource_url_identity(ref.url) for ref in ordered)
             previous_hashes = {asset.content_hash for asset in assets}
             completed_download_refs = self._download_completion_tokens_from_state(
                 self._download_stage_state
             )
-            assets = await self._stage_download(
-                js_refs,
-                assets,
-                completed_download_refs,
-            )
-            new_assets = [asset for asset in assets if asset.content_hash not in previous_hashes]
-            if new_assets:
-                await self._stage_normalize(new_assets)
-                await self._stage_parse(new_assets)
+            remote_terminal("collection", "started")
+            # The round's stages checkpoint while they run; an interruption anywhere in the round
+            # must resume the same job, so those checkpoints keep its scope (_store_checkpoint_unlocked).
+            self._frontier_round_open = True
+            try:
+                assets = await self._stage_download(
+                    js_refs,
+                    assets,
+                    completed_download_refs,
+                )
+                new_assets = [asset for asset in assets if asset.content_hash not in previous_hashes]
+                if new_assets:
+                    await self._stage_normalize(new_assets)
+                    await self._stage_parse(new_assets)
+            finally:
+                self._frontier_round_open = False
             await self._store_checkpoint(
                 PipelineStage.PARSE,
                 self._seed_urls,
@@ -6770,6 +8908,183 @@ class Orchestrator:
         asset.ast_hash = None
         return False
 
+    async def _virtual_sources_of(
+        self, asset: JSAsset, sourcemap: object, *, keep_content: bool,
+    ) -> list[tuple[str, str | None, tuple[str, str], int]]:
+        """The original sources the script's item would analyze (`admitted_virtual_sources`); a map
+        held as an artifact is loaded here once to plan them. Without ``keep_content`` each item's
+        worker loads that artifact itself; the text of a map held in memory is always kept."""
+        from bundleInspector.core.virtual_source_work import admitted_sources
+
+        if isinstance(sourcemap, SourceMapInfo):
+            keep_content = True
+        else:
+            if type(sourcemap) is not SourceMapSnapshotReference or self._artifact_store is None:
+                return []
+            try:
+                sourcemap = await sourcemap.load(self._artifact_store, asset)
+            except (AtomicCommitError, UnsafePathError):
+                raise
+            except Exception:
+                # The script's own item discloses its unavailable map.
+                return []
+        admitted = await settled_io(admitted_sources, sourcemap)
+        return [
+            (path, content if keep_content else None, key, size)
+            for path, content, key, size in admitted
+        ]
+
+    async def _virtual_source_phase(
+        self,
+        payloads: list[tuple],
+        assets: list[JSAsset],
+        findings: list[Finding] | JournalFindings,
+        processed: set[str],
+        finding_groups: Any,
+        workers: int,
+    ) -> tuple[dict[int, Any], dict[str, list[dict[str, Any]]]]:
+        """R4-04 (`core.virtual_source_work`): analyze the admitted original sources of each
+        script's map as their own work items, before the scripts.
+
+        Returns the `VirtualSourceOutcomes` each script's item merges, by payload position, and
+        the durable outcome state by script content hash. A completed or failed outcome is a
+        journal page and checkpoint state once received (on the checkpoint schedule), so a resumed
+        run reuses it instead of analyzing that source again.
+        """
+        from bundleInspector.core.virtual_source_work import (
+            VIRTUAL_SOURCE_STATE_KEY,
+            VirtualSourceBudget,
+            VirtualSourceItem,
+            VirtualSourceOutcomes,
+            outcome_entries,
+            outcome_of,
+            outcome_state,
+            plan_items,
+            restore_outcomes,
+            store_outcome_findings,
+        )
+
+        isolated = self.config.performance.execution == "isolated"
+        journal = findings.journal if type(findings) is JournalFindings else None
+        pending_hashes = {payload[1].content_hash for payload in payloads}
+        previous = (
+            self._checkpoint_snapshot.stage_state.get(VIRTUAL_SOURCE_STATE_KEY)
+            if self._checkpoint_snapshot is not None else None
+        )
+        known, state = await settled_io(restore_outcomes, previous, journal, pending_hashes)
+        budget = VirtualSourceBudget()
+        items: list[VirtualSourceItem] = []
+        plans: dict[int, tuple[dict[tuple[str, str], Any], int]] = {}
+        for position, payload in enumerate(payloads):
+            if len(payload) != 5:
+                continue
+            admitted = await self._virtual_sources_of(payload[1], payload[3], keep_content=not isolated)
+            if not admitted:
+                continue
+            planned, reused, inline_bytes = plan_items(
+                position, admitted, known.get(payload[1].content_hash, {}), budget,
+            )
+            items.extend(planned)
+            plans[position] = (reused, inline_bytes)
+        received: dict[int, Any] = {}
+        durable = journal is not None and self._finding_store is not None
+        schedule = DurableCheckpointSchedule.for_performance(
+            self.config.performance, observed_count=0, durable_count=0,
+        )
+
+        async def keep(position: int, result: object) -> bool:
+            outcome = outcome_of(result)
+            received[position] = outcome
+            if not durable or outcome.status == "deadline":
+                return False
+            assert journal is not None
+            item = items[position]
+            blocks = await store_outcome_findings(journal, outcome)
+            if blocks is None:
+                return False
+            state.setdefault(payloads[item.asset_index][1].content_hash, []).append(
+                outcome_state(item.key, outcome, blocks),
+            )
+            if not schedule.observe():
+                return False
+            failures = self._checkpoint_persistence_failures
+            await self._store_checkpoint(
+                PipelineStage.PARSE, self._seed_urls, assets=assets,
+                findings=finding_groups.flattened() if finding_groups is not None else findings,
+                stage_state={
+                    "analyze_complete_hashes": sorted(processed),
+                    VIRTUAL_SOURCE_STATE_KEY: outcome_entries(state, pending_hashes),
+                    **(finding_groups.checkpoint_state() if finding_groups is not None else {}),
+                },
+            )
+            schedule.acknowledge()
+            return self._checkpoint_persistence_failures == failures
+
+        if items and not isolated:
+            offset = 0
+
+            async def batch_done(_batch: list[Any], results: list[Any]) -> None:
+                nonlocal offset
+                for result in results:
+                    await keep(offset, result)
+                    offset += 1
+
+            results = await _run_bounded_process_batches(
+                analyze_virtual_source_task,
+                [(item, payloads[item.asset_index][1].is_first_party, self.config) for item in items],
+                workers=workers,
+                timeout=self.config.parser.analysis_worker_timeout,
+                initializer=init_worker,
+                initargs=(self.config,),
+                timeout_for=lambda payload: _asset_work_timeout(self.config, None, virtual_bytes=payload[0].size),
+                startup_timeout=self.config.performance.worker_start_timeout_s,
+                on_batch=batch_done,
+            )
+            # Each batch was kept as it ended; keep any result a runner returned without one.
+            for position, result in enumerate(results):
+                if position not in received:
+                    await keep(position, result)
+        elif items:
+            async def receive_source(outcome: SlotOutcome) -> bool:
+                if (
+                    type(outcome.index) is not int or not 0 <= outcome.index < len(items)
+                    or outcome.index in received
+                ):
+                    raise WorkerFailure("virtual_source_result_identity_invalid")
+                value = outcome.error if outcome.error is not None else outcome.value
+                if type(value) is RemoteInputFailure and value.fatal:
+                    raise WorkerFailure("remote_analysis_storage_integrity_failed")
+                return await keep(outcome.index, value)
+
+            await run_configured_asset_slots(
+                analyze_remote_virtual_source,
+                (RemoteVirtualSourceRequest(
+                    position,
+                    item,
+                    payloads[item.asset_index][1].model_copy(update={"content": b"", "sourcemap_content": None}),
+                    payloads[item.asset_index][3]
+                    if type(payloads[item.asset_index][3]) is SourceMapSnapshotReference else None,
+                    payloads[item.asset_index][1].is_first_party,
+                ) for position, item in enumerate(items)),
+                config=self.config, initializer=initialize_remote_analysis_worker,
+                initargs=(self.config, self._artifact_store.base_path if self._artifact_store else None),
+                on_result=receive_source,
+                retain_values=False,
+                referenced_input_bytes=lambda request: request.referenced_bytes,
+                input_dimensions=lambda _request: AdmissionDimensions(virtual_sources=1),
+                work_bytes=lambda request: request.item.size,
+            )
+        if len(received) != len(items):
+            raise WorkerFailure("virtual_source_result_missing")
+        outcomes: dict[int, Any] = {}
+        for position, (reused, inline_bytes) in plans.items():
+            merged = dict(reused)
+            for item_position, item in enumerate(items):
+                if item.asset_index == position:
+                    merged[item.key] = received[item_position]
+            outcomes[position] = VirtualSourceOutcomes(merged, inline_bytes)
+        return outcomes, state
+
     def _retain_semantic_sarg(self, materialization: SargMaterialization) -> None:
         source_hash = materialization.source_file_hash
         if source_hash in self._semantic_sarg_conflicts:
@@ -6788,10 +9103,15 @@ class Orchestrator:
     async def _stage_analyze(
         self,
         assets: list[JSAsset],
-        existing_findings: list[Finding] | None = None,
+        existing_findings: Sequence[Finding] | None = None,
         processed_hashes: set[str] | None = None,
-    ) -> list[Finding]:
+    ) -> list[Finding] | JournalFindings:
         """Run detection rules."""
+        # Dependency expansion has reached its fixed point. Isolated analysis
+        # reparses inside its worker and does not need these import summaries.
+        # Retain only scalar, source-bound dimensions for its admission estimate.
+        admission_dimensions = snapshot_parse_dimensions(self._parse_summaries)
+        self._parse_summaries.clear()
         self.progress.start_stage(PipelineStage.ANALYZE, len(assets))
         self._semantic_sarg_materializations.clear()
         self._semantic_sarg_conflicts.clear()
@@ -6799,20 +9119,12 @@ class Orchestrator:
         # Register default rules
         self.rule_engine.register_defaults()
 
-        findings: list[Finding] = list(existing_findings or [])
-        processed = set(processed_hashes or [])
-        unavailable_resume_hashes = (
-            self._resume_missing_ast_hashes - self._resume_rebuilt_ast_hashes
+        workers = (
+            configured_worker_count(self.config)
+            if self.config.performance.execution == "isolated"
+            else _parallel_workers()
         )
-
-        workers = _parallel_workers()
-        to_analyze = [
-            asset
-            for asset in assets
-            if asset.content_hash not in processed
-            and asset.content_hash not in unavailable_resume_hashes
-        ]
-        injected_serial_collaborator = workers == 1 and any(
+        injected_serial_collaborator = self.config.performance.execution == "legacy" and workers == 1 and any(
             method in vars(collaborator)
             for collaborator, methods in (
                 (self.parser, ("parse",)),
@@ -6829,6 +9141,50 @@ class Orchestrator:
             )
             for method in methods
         )
+        findings: list[Finding] | JournalFindings
+        if (
+            not injected_serial_collaborator
+            and supports_analysis_finding_journal(self._finding_store)
+        ):
+            journal = await self._finding_store.create_analysis_finding_journal(self.job_id)
+            findings = JournalFindings(
+                journal, existing_findings.blocks if type(existing_findings) is JournalFindings else (),
+            )
+            # The analysis findings (these and every later one) keep room in the journal for the
+            # copies the later stages write (`AnalysisFindingAdmission`).
+            open_admission = getattr(self._finding_store, "open_analysis_finding_admission", None)
+            if callable(open_admission):
+                open_admission(later_copies=self._journal_later_copies(), base=findings)
+            if existing_findings and type(existing_findings) is not JournalFindings:
+                await settled_io(findings.extend, existing_findings)
+        else:
+            findings = list(existing_findings or [])
+        processed = set(processed_hashes or [])
+        finding_groups = None
+        if self.config.performance.execution == "isolated" and type(findings) is JournalFindings:
+            from bundleInspector.core.remote_finding_groups import (
+                RemoteFindingGroups,
+                analysis_input_bindings,
+            )
+
+            finding_groups = RemoteFindingGroups(
+                assets, findings,
+                self._checkpoint_snapshot if existing_findings is not None else None, processed,
+                input_bindings=analysis_input_bindings(assets, self._line_mappers, self._sourcemaps),
+            )
+            findings = finding_groups.flattened()
+        unavailable_resume_hashes = (
+            self._resume_missing_ast_hashes - self._resume_rebuilt_ast_hashes
+        )
+
+        to_analyze = [
+            asset
+            for asset in assets
+            if asset.content_hash not in processed
+            and asset.content_hash not in unavailable_resume_hashes
+        ]
+        for asset in to_analyze:
+            remote_asset(asset, "admitted")
         if len(to_analyze) >= 1 and not injected_serial_collaborator:
             # The production serial path uses the same process boundary as parallel mode. The
             # worker parses and analyzes its asset, keeping the large AST inside the killable
@@ -6846,17 +9202,21 @@ class Orchestrator:
                     self.config,
                 )
                 payloads.append(base_payload)
-            results = await _run_bounded_process_batches(
-                analyze_asset_task_with_telemetry,
-                payloads,
-                workers=workers,
-                timeout=self.config.parser.analysis_worker_timeout,
-                initializer=init_worker,
-                initargs=(self.config,),
-            )
-            recovered: list[_AssetAnalysisResult] = []
-            for payload, res in zip(payloads, results, strict=True):
+
+            def recover_result(
+                payload: tuple, res: _AssetAnalysisResult | BaseException | RemoteInputFailure,
+            ) -> _AssetAnalysisResult:
+                if type(res) is RemoteInputFailure:
+                    if res.index != payload[0] or res.fatal:
+                        raise WorkerFailure("remote_analysis_storage_integrity_failed")
+                    self._add_completeness_issue(
+                        code=res.code, stage=PipelineStage.ANALYZE.value,
+                        message="A stored analysis input is unavailable", retryable=True,
+                        affected_count=1,
+                    )
+                    res = WorkerFailure(res.code)
                 if isinstance(res, BaseException):
+                    remote_asset(payload[1], "failed")
                     url = payload[1].url[:120]
                     timed_out = isinstance(res, TimeoutError)
                     logger.warning(
@@ -6880,6 +9240,14 @@ class Orchestrator:
                                 "timeout_seconds": self.config.parser.analysis_worker_timeout,
                             },
                         )
+                    if isinstance(res, WorkerResourceError):
+                        self._add_completeness_issue(
+                            code=res.code,
+                            stage=PipelineStage.ANALYZE.value,
+                            message="Asset analysis exceeded a resource limit or failed bounded transport",
+                            retryable=True,
+                            affected_count=1,
+                        )
                     res = (
                         payload[0],
                         False,
@@ -6897,30 +9265,46 @@ class Orchestrator:
                         {},
                         (),
                     )
-                recovered.append(res)
-            for (
-                idx,
-                parse_success,
-                parse_errors,
-                ast_hash,
-                parser_used,
-                worker_findings,
-                incomplete_events,
-                canary_telemetry,
-                semantic_sarg_materializations,
-            ) in sorted(
-                recovered, key=lambda item: item[0]
-            ):
+                return cast(_AssetAnalysisResult, res)
+
+            # Scripts whose analysis result arrived (R4-04: their sources' outcomes are merged).
+            analyzed_positions: set[int] = set()
+
+            async def apply_result(result: _AssetAnalysisResult) -> None:
+                nonlocal findings
+                (
+                    idx,
+                    parse_success,
+                    parse_errors,
+                    ast_hash,
+                    parser_used,
+                    worker_findings,
+                    incomplete_events,
+                    canary_telemetry,
+                    semantic_sarg_materializations,
+                ) = result
                 asset = to_analyze[idx]
                 asset.parse_success = parse_success
                 asset.parser_used = parser_used
                 asset.parse_errors = parse_errors
+                if parse_success:
+                    analyzed_positions.add(idx)
+                remote_asset(
+                    asset, "partial" if not parse_success or parse_errors else "completed",
+                    incomplete_events=(incomplete_events,),
+                )
                 if not parse_success or parse_errors:
                     self._add_completeness_issue(
                         code="asset_analysis_incomplete",
                         stage=PipelineStage.ANALYZE.value,
                         message="A JavaScript asset was not fully analyzed",
                         affected_count=1,
+                        # Every parse error is a contribution here (remote has no
+                        # separate degraded-parse issue); a failed parse is loss.
+                        details=(
+                            asset_aggregate_issue_details(parse_errors, incomplete_events)
+                            if parse_success else {}
+                        ),
                     )
                 if not parse_success:
                     self._retry_barriers.add(
@@ -6935,7 +9319,15 @@ class Orchestrator:
                     )
                 if ast_hash:
                     asset.ast_hash = ast_hash
-                findings.extend(worker_findings)
+                self._cross_module_summaries.add(
+                    getattr(worker_findings, "cross_module_summary", None)
+                )
+                if finding_groups is not None:
+                    await settled_io(finding_groups.store, asset, worker_findings)
+                elif type(findings) is JournalFindings:
+                    await settled_io(findings.extend, worker_findings)
+                else:
+                    findings.extend(worker_findings)
                 self._promote_analysis_events(incomplete_events)
                 if canary_telemetry:
                     logger.info(
@@ -6945,20 +9337,166 @@ class Orchestrator:
                 for materialization in semantic_sarg_materializations:
                     self._retain_semantic_sarg(materialization)
                 if parse_success:
-                    processed.add(asset.content_hash)
+                    if (
+                        self.config.performance.execution != "isolated"
+                        or await self._persist_asset_metadata(asset) is not False
+                    ):
+                        processed.add(asset.content_hash)
                 self.progress.update(1)
-            if self._finding_store is not None:
-                await self._store_checkpoint(
-                    PipelineStage.ANALYZE,
-                    self._seed_urls,
-                    assets=assets,
-                    findings=findings,
-                    stage_state={
-                        "analyze_complete_hashes": sorted(processed),
-                    },
+
+            from bundleInspector.core.virtual_source_work import (
+                VIRTUAL_SOURCE_STATE_KEY,
+                outcome_entries,
+            )
+
+            # R4-04: each admitted original source is its own work item, before the scripts.
+            source_outcomes, source_state = await self._virtual_source_phase(
+                payloads, assets, findings, processed, finding_groups, workers,
+            )
+
+            def source_checkpoint_state() -> dict[str, Any]:
+                # Only scripts whose own result has not arrived need their sources' outcomes.
+                return {
+                    VIRTUAL_SOURCE_STATE_KEY: outcome_entries(source_state, (
+                        payload[1].content_hash for position, payload in enumerate(payloads)
+                        if position not in analyzed_positions and payload[1].content_hash not in processed
+                    )),
+                }
+
+            if self.config.performance.execution == "isolated":
+                restored_count = sum(asset.content_hash in processed for asset in assets)
+                schedule = DurableCheckpointSchedule.for_performance(
+                    self.config.performance,
+                    observed_count=restored_count,
+                    durable_count=restored_count,
                 )
+                checkpoint_enabled = self._finding_store is not None
+                next_index = 0
+                acknowledged_prefix = 0
+                received_indices: set[int] = set()
+
+                async def receive(outcome: SlotOutcome) -> bool:
+                    nonlocal next_index, acknowledged_prefix, findings
+                    if (
+                        type(outcome.index) is not int
+                        or not 0 <= outcome.index < len(payloads)
+                        or outcome.index in received_indices
+                        or (finding_groups is None and outcome.index != next_index)
+                    ):
+                        raise WorkerFailure("remote_analysis_result_identity_invalid")
+                    # Native journal pages commit in completion order. Only
+                    # bounded descriptors are reordered for checkpoints/reports.
+                    result = recover_result(
+                        payloads[outcome.index],
+                        outcome.error if outcome.error is not None else outcome.value,
+                    )
+                    if (
+                        type(result) is not tuple or len(result) != 9
+                        or type(result[0]) is not int or result[0] != outcome.index
+                    ):
+                        raise WorkerFailure("remote_analysis_result_identity_invalid")
+                    await apply_result(result)
+                    received_indices.add(outcome.index)
+                    next_index += 1
+                    terminal = next_index == len(payloads)
+                    due = schedule.observe() if checkpoint_enabled else False
+                    if checkpoint_enabled and (due or terminal):
+                        if finding_groups is not None:
+                            findings = finding_groups.flattened()
+                        failures = self._checkpoint_persistence_failures
+                        await self._store_checkpoint(
+                            PipelineStage.ANALYZE if terminal else PipelineStage.PARSE,
+                            self._seed_urls,
+                            assets=assets,
+                            findings=findings,
+                            stage_state={
+                                "analyze_complete_hashes": sorted(processed),
+                                **source_checkpoint_state(),
+                                **(finding_groups.checkpoint_state() if finding_groups is not None else {}),
+                            },
+                        )
+                        schedule.acknowledge()
+                        if self._checkpoint_persistence_failures != failures:
+                            # Not stored (R4-01): the analysis continues, but no result is
+                            # reported as committed to a durable snapshot.
+                            return False
+                        acknowledged_prefix = next_index
+                        # This exact result is included in the just-committed
+                        # snapshot even when an earlier input is still running.
+                        return True
+                    return finding_groups is None and outcome.index < acknowledged_prefix
+
+                await run_configured_asset_slots(
+                    analyze_remote_referenced_asset,
+                    (RemoteAnalysisRequest(
+                        (payload[0], payload[1].model_copy(update={"sourcemap_content": None}),
+                         *payload[2:]),
+                        self._asset_bodies.sources.get(payload[1].id),
+                        source_outcomes.get(position),
+                    ) for position, payload in enumerate(payloads)),
+                    config=self.config, initializer=initialize_remote_analysis_worker,
+                    initargs=(self.config, self._artifact_store.base_path
+                              if self._artifact_store else None),
+                    on_result=receive,
+                    retain_values=False,
+                    ordered_delivery=finding_groups is None,
+                    referenced_input_bytes=lambda request: request.referenced_bytes,
+                    input_dimensions=lambda request: remote_analysis_dimensions(
+                        request, admission_dimensions, self.config,
+                    ),
+                    work_bytes=lambda request: (
+                        request.source.size if request.source is not None
+                        else len(request.payload[1].content)
+                    ) + (
+                        request.virtual_source_outcomes.inline_bytes
+                        if request.virtual_source_outcomes is not None
+                        else virtual_source_work_bytes(request.payload[3])
+                    ),
+                )
+                if next_index != len(payloads):
+                    raise WorkerFailure("remote_analysis_result_missing")
+                if finding_groups is not None:
+                    findings = finding_groups.flattened()
+            else:
+                results = await _run_bounded_process_batches(
+                    analyze_asset_task_with_telemetry,
+                    [
+                        (*payload, source_outcomes[position]) if position in source_outcomes else payload
+                        for position, payload in enumerate(payloads)
+                    ],
+                    workers=workers,
+                    timeout=self.config.parser.analysis_worker_timeout,
+                    initializer=init_worker,
+                    initargs=(self.config,),
+                    timeout_for=lambda payload: _asset_work_timeout(
+                        self.config, payload[1].content, payload[3],
+                        payload[5].inline_bytes if len(payload) == 6 else None,
+                    ),
+                    startup_timeout=self.config.performance.worker_start_timeout_s,
+                )
+                # Preserve the legacy ordering: recover every worker failure first,
+                # then apply all results in input order and publish one terminal state.
+                recovered = [
+                    recover_result(payload, res)
+                    for payload, res in zip(payloads, results, strict=True)
+                ]
+                for result in sorted(recovered, key=lambda item: item[0]):
+                    await apply_result(result)
+                if self._finding_store is not None:
+                    await self._store_checkpoint(
+                        PipelineStage.ANALYZE,
+                        self._seed_urls,
+                        assets=assets,
+                        findings=findings,
+                        stage_state={
+                            "analyze_complete_hashes": sorted(processed),
+                            **source_checkpoint_state(),
+                        },
+                    )
             self._analyze_stage_state = {
                 "analyze_complete_hashes": sorted(processed),
+                **source_checkpoint_state(),
+                **(finding_groups.checkpoint_state() if finding_groups is not None else {}),
             }
             self._parse_results.clear()
             self.progress.complete_stage()
@@ -6975,7 +9513,8 @@ class Orchestrator:
         restored_count = sum(
             1 for asset in assets if asset.content_hash in processed
         )
-        schedule = DurableCheckpointSchedule(
+        schedule = DurableCheckpointSchedule.for_performance(
+            self.config.performance,
             observed_count=restored_count,
             durable_count=restored_count,
         )
@@ -7012,6 +9551,7 @@ class Orchestrator:
                     findings=findings,
                     stage_state={
                         "analyze_complete_hashes": sorted(processed),
+                        **(finding_groups.checkpoint_state() if finding_groups is not None else {}),
                     },
                 )
                 schedule.acknowledge()
@@ -7022,12 +9562,14 @@ class Orchestrator:
                 self.progress.update(1)
                 continue
             if not asset.parse_success:
+                remote_asset(asset, "partial")
                 await checkpoint_completed_attempt()
                 continue
 
             # Reuse parse result from _stage_parse instead of re-parsing
             parse_result = self._parse_results.get(asset.content_hash)
             if not parse_result or not parse_result.ast:
+                remote_asset(asset, "failed")
                 self._retry_barriers.add(PipelineStage.NORMALIZE.value)
                 self._add_completeness_issue(
                     code="analysis_parse_result_missing",
@@ -7039,11 +9581,14 @@ class Orchestrator:
                 await checkpoint_completed_attempt()
                 continue
 
-            content = decode_js_bytes(asset.content)
+            content = decode_js_bytes(asset.content, encoding=asset_text_encoding(asset))
 
             asset_findings: list[Finding] = []
             ir = None
             analysis_succeeded = True
+            analysis_partial = False
+            analysis_events = []
+            enrichment_events: list[dict[str, Any]] = []
             try:
                 # Build IR + run rules. A failure here (e.g. a RecursionError from a deep
                 # AST) must not abort the whole scan -- other assets' findings must survive.
@@ -7063,10 +9608,14 @@ class Orchestrator:
                     source_content=content,
                     is_first_party=asset.is_first_party,
                 )
+                context.metadata[SOURCE_ALIAS_URLS_METADATA_KEY] = source_alias_urls(
+                    asset.url, (item.url for item in asset.provenance)
+                )
                 asset_findings = self.rule_engine.analyze(ir, context)
                 if context.semantic_sarg_materialization is not None:
                     self._retain_semantic_sarg(context.semantic_sarg_materialization)
-                self._promote_analysis_events(context.metadata.get("analysis_incomplete", []))
+                analysis_events = context.metadata.get("analysis_incomplete", [])
+                self._promote_analysis_events(analysis_events)
             except Exception as e:
                 analysis_succeeded = False
                 logger.warning("asset_analyze_error", url=asset.url[:120], error=str(e))
@@ -7094,11 +9643,33 @@ class Orchestrator:
                         exception_type=type(e).__name__,
                     )
                     enrichment_event = _asset_enrichment_event()
+                    enrichment_events.append(enrichment_event)
                     self._promote_analysis_events([enrichment_event])
                     summary = _virtual_event_summary(enrichment_event)
                     if summary and summary not in asset.parse_errors:
                         asset.parse_errors.append(summary)
+                if analysis_succeeded:
+                    mapped_sourcemap = self._sourcemaps.get(asset.content_hash)
+                    self._cross_module_summaries.add(
+                        self._analyzer._recorded_cross_module_summary(
+                            asset,
+                            ir,
+                            context,
+                            asset_findings,
+                            self._line_mappers.get(asset.content_hash),
+                            mapped_sourcemap if isinstance(mapped_sourcemap, SourceMapInfo) else None,
+                            enrichment_events,
+                        )
+                    )
+                    self._promote_analysis_events(
+                        [
+                            event
+                            for event in enrichment_events
+                            if event.get("component") == CROSS_MODULE_COMPONENT
+                        ]
+                    )
             if ir is not None and getattr(ir, "partial", False):
+                analysis_partial = True
                 late_ir_errors = [
                     error
                     for error in (getattr(ir, "errors", ()) or ())
@@ -7112,8 +9683,13 @@ class Orchestrator:
             # (the parallel path gets this inside analyze_asset_standalone). Deduped vs asset_findings.
             virtual_events: list[dict[str, Any]] = []
             virtual_sarg_materializations: list[SargMaterialization] = []
+            sourcemap = self._sourcemaps.get(asset.content_hash)
+            # The referenced production path loads snapshots in its worker;
+            # legacy serial analysis receives restored in-memory maps.
+            if isinstance(sourcemap, SourceMapSnapshotReference):
+                raise SourceMapUnavailable()
             virtual_findings = self._analyzer._analyze_virtual_sources(
-                self._sourcemaps.get(asset.content_hash),
+                sourcemap,
                 asset.is_first_party,
                 asset_findings,
                 incomplete_events=virtual_events,
@@ -7134,10 +9710,22 @@ class Orchestrator:
                     stage=PipelineStage.ANALYZE.value,
                     message="A JavaScript asset was not fully analyzed",
                     affected_count=1,
+                    details=(
+                        asset_aggregate_issue_details(
+                            asset.parse_errors,
+                            [*analysis_events, *enrichment_events, *virtual_events],
+                        )
+                        if asset.parse_success else {}
+                    ),
                 )
 
             if analysis_succeeded:
                 processed.add(asset.content_hash)
+            remote_asset(
+                asset, "failed" if not analysis_succeeded
+                else "partial" if asset.parse_errors or analysis_partial else "completed",
+                incomplete_events=(analysis_events, virtual_events),
+            )
             await checkpoint_completed_attempt()
 
         # Free parse results to release memory
@@ -7145,6 +9733,7 @@ class Orchestrator:
 
         self._analyze_stage_state = {
             "analyze_complete_hashes": sorted(processed),
+            **(finding_groups.checkpoint_state() if finding_groups is not None else {}),
         }
         if checkpoint_enabled and pending_attempts == 0:
             if asset_hashes.issubset(processed):
@@ -7173,10 +9762,13 @@ class Orchestrator:
         findings: list[Finding],
     ) -> None:
         """Apply beautify and source map position data to findings."""
+        sourcemap = self._sourcemaps.get(asset.content_hash)
+        if isinstance(sourcemap, SourceMapSnapshotReference):
+            raise SourceMapUnavailable()
         self._apply_mappings(
             findings,
             self._line_mappers.get(asset.content_hash),
-            self._sourcemaps.get(asset.content_hash),
+            sourcemap,
         )
 
     def _apply_mappings(
@@ -7206,15 +9798,26 @@ class Orchestrator:
         """Delegate IR/runtime metadata annotation to the light AssetAnalyzer."""
         return self._analyzer._annotate_finding_metadata(asset, ir, findings)
 
-    async def _stage_correlate(self, findings: list[Finding]) -> CorrelationGraph:
+    async def _stage_correlate(
+        self, findings: list[Finding] | JournalFindings,
+    ) -> CorrelationGraph:
         """Build correlation graph."""
         self.progress.start_stage(PipelineStage.CORRELATE, 1)
+        journal_backed = (
+            type(findings) is JournalFindings
+            and _supports_journal_collaborators(self.correlator, self.classifier)
+        )
+        if type(findings) is JournalFindings and not journal_backed:
+            findings = await settled_io(list, findings)
 
         # enh2: flag endpoints declared in JS but never called during the crawl (hidden
         # AJAX-reachable surface). Runs before classify so severity bumps are scored. No-op
         # when no runtime baseline was captured (headless off / nothing observed).
         try:
-            from bundleInspector.correlator.dormant import annotate_dormant_endpoints
+            from bundleInspector.correlator.dormant import (
+                annotate_dormant_endpoints,
+                prepare_dormant_endpoint_annotator,
+            )
 
             # First-party origins: a *relative* declared endpoint resolves against the
             # app's own origin, so it is only "exercised" if that path was observed on a
@@ -7227,12 +9830,38 @@ class Orchestrator:
                 )
                 if origin is not None
             }
-            dormant_n = annotate_dormant_endpoints(
-                findings, self._observed_requests, self.config.rules,
-                primary_hosts=primary_hosts,
-                baseline_complete=self._runtime_observation_state == "collected",
-                inconclusive=self._inconclusive_requests,
-            )
+            if type(findings) is JournalFindings:
+                from bundleInspector.correlator.journal import transform_journal
+
+                annotate = prepare_dormant_endpoint_annotator(
+                    self._observed_requests, self.config.rules,
+                    primary_hosts=primary_hosts,
+                    baseline_complete=self._runtime_observation_state == "collected",
+                    inconclusive=self._inconclusive_requests,
+                ) if findings else None
+                dormant_n = 0
+                dormant_error = None
+                if annotate is not None:
+                    def annotate_one(finding: Finding) -> None:
+                        nonlocal dormant_n, dormant_error
+                        if dormant_error is None:
+                            try:
+                                dormant_n += annotate(finding)
+                            except Exception as error:
+                                # Preserve prior row changes and stop further
+                                # annotation, matching the list path's catch.
+                                dormant_error = error
+
+                    findings = transform_journal(findings, annotate_one)
+                    if dormant_error is not None:
+                        raise dormant_error
+            else:
+                dormant_n = annotate_dormant_endpoints(
+                    cast(list[Finding], findings), self._observed_requests, self.config.rules,
+                    primary_hosts=primary_hosts,
+                    baseline_complete=self._runtime_observation_state == "collected",
+                    inconclusive=self._inconclusive_requests,
+                )
             if dormant_n:
                 logger.info(
                     "dormant_endpoints_flagged",
@@ -7267,7 +9896,15 @@ class Orchestrator:
         except Exception as e:
             logger.warning("runtime_surface_error", error=str(e))
 
-        graph = self.correlator.correlate(findings)
+        await self._link_cross_module_flows(findings)
+
+        if type(findings) is JournalFindings:
+            from bundleInspector.correlator.journal import correlate_journal
+
+            graph, findings = correlate_journal(self.correlator, findings)
+        else:
+            graph = self.correlator.correlate(cast(list[Finding], findings))
+        self._findings = findings
         correlation_issue = correlation_graph_completeness_issue(graph)
         if correlation_issue is not None:
             self._add_completeness_issue(
@@ -7289,17 +9926,53 @@ class Orchestrator:
 
         return graph
 
+    async def _link_cross_module_flows(self, findings: list[Finding] | JournalFindings) -> None:
+        """Append the DOM flows that connect two analyzed ES modules (TNT-08).
+
+        Runs before the correlation graph is built, so a linked flow is correlated, classified
+        and reported like every other finding of its file. A flow restored with the findings of
+        a resumed job is not added again.
+        """
+        summaries = self._cross_module_summaries
+        if not len(summaries) and not summaries.rejected:
+            return
+        files = analyzed_files(self._assets)
+        min_confidence = self.config.rules.min_confidence
+        if type(findings) is JournalFindings:
+            flows, events = await settled_io(
+                new_cross_module_flows, findings, summaries, files, min_confidence=min_confidence
+            )
+            if flows:
+                await settled_io(findings.extend, flows)
+        else:
+            flows, events = new_cross_module_flows(
+                findings, summaries, files, min_confidence=min_confidence
+            )
+            findings.extend(flows)
+        self._promote_analysis_events(events)
+        if flows:
+            logger.info("cross_module_flows_linked", count=len(flows))
+
     async def _stage_classify(
         self,
-        findings: list[Finding],
+        findings: list[Finding] | JournalFindings,
         graph: CorrelationGraph,
     ) -> None:
         """Classify risk levels."""
         self.progress.start_stage(PipelineStage.CLASSIFY, len(findings))
 
-        for finding in findings:
+        def classify_one(finding: Finding) -> None:
             self.classifier.classify(finding, graph)
             self.progress.update(1)
+
+        if type(findings) is JournalFindings:
+            from bundleInspector.correlator.journal import transform_journal
+
+            findings = transform_journal(findings, classify_one)
+        else:
+            for finding in findings:
+                classify_one(finding)
+        self._findings = findings
 
         self.progress.complete_stage()
         logger.info("classify_complete")
@@ -7308,14 +9981,62 @@ class Orchestrator:
         self,
         seed_urls: list[str],
         assets: list[JSAsset],
-        findings: list[Finding],
+        findings: list[Finding] | JournalFindings,
         graph: CorrelationGraph,
-    ) -> Report:
+        *,
+        retain_asset_bodies: bool = True,
+    ) -> Report | JournalCommandReport:
         """Generate report."""
+        from bundleInspector.storage.finding_store import supports_report_source_reader
+
         self.progress.start_stage(PipelineStage.REPORT, 1)
+        defer_report_sources = (
+            not retain_asset_bodies and self._asset_bodies.enabled
+            and self._artifact_store is not None
+            and supports_report_source_reader(self._finding_store)
+        )
+        if self._artifact_store is not None:
+            for asset in assets:
+                try:
+                    if defer_report_sources:
+                        source = self._asset_bodies.sources.get(asset.id)
+                        if source is not None:
+                            await source.load(self._artifact_store, asset)
+                        raw_map = self._asset_bodies.maps.get(asset.id)
+                        if raw_map is not None:
+                            await raw_map.load(self._artifact_store, asset)
+                    else:
+                        await self._asset_bodies.materialize_report(asset, self._artifact_store)
+                except (SourceUnavailable, SourceMapUnavailable) as exc:
+                    self._add_completeness_issue(
+                        code=str(exc), stage=PipelineStage.REPORT.value,
+                        message="A stored report source is unavailable", retryable=True,
+                        affected_count=1,
+                    )
         completeness = self._build_completeness()
         issue_warnings = [issue.message for issue in completeness.issues]
 
+        from bundleInspector.core import report_finalizer as finalization
+        from bundleInspector.core.journal_report import (
+            finalize_journal_report,
+            supports_journal_report_finalization,
+        )
+
+        journal_finalization = (
+            type(findings) is JournalFindings
+            and finalize_report is finalization.finalize_report
+            and supports_journal_report_finalization()
+        )
+        journal_storage = (
+            journal_finalization
+            and "_persist_report" not in vars(self)
+            and getattr(self._persist_report, "__func__", None) is _NATIVE_PERSIST_REPORT
+            and mark_report_presentation_only is finalization.mark_report_presentation_only
+            and supports_journal_report_storage(self._finding_store)
+        )
+        if type(findings) is JournalFindings and not journal_finalization:
+            findings = await settled_io(list, findings)
+            self._findings = findings
         report = Report(
             job_id=self.job_id,
             seed_urls=seed_urls,
@@ -7324,7 +10045,7 @@ class Orchestrator:
                 self._resume_signature,
             ),
             assets=assets,
-            findings=findings,
+            findings=[] if type(findings) is JournalFindings else cast(list[Finding], findings),
             correlations=graph.to_correlations(),
             clusters=graph.clusters,
             completed_at=datetime.now(timezone.utc),
@@ -7350,40 +10071,229 @@ class Orchestrator:
             ),
         )
         mark_correlation_quality(report, graph)
+        from bundleInspector.core.report_budget import fit_report_for_projection
 
-        finalize_report(report)
-        report.compute_summary()
+        def record_report_fit_issue(**issue: Any) -> None:
+            self._add_completeness_issue(stage=PipelineStage.REPORT.value, **issue)
+
+        checkpoint_failures = self._checkpoint_persistence_failures
+        terminal_unstored = False
+
+        def disclose_terminal_checkpoint_failure() -> None:
+            # The terminal checkpoint is written after the report's completeness was built; when it
+            # cannot be stored, the report still discloses that resumability loss (R4-01), and it is
+            # not published (below): publication never passes an unstored terminal checkpoint.
+            nonlocal terminal_unstored
+            if self._checkpoint_persistence_failures == checkpoint_failures:
+                return
+            terminal_unstored = True
+            report.completeness = self._build_completeness()
+            finalization.normalize_report_completeness(report)
+            report.warnings = list(dict.fromkeys([*report.warnings, _CHECKPOINT_PERSISTENCE_FAILED_MESSAGE]))
+
+        if journal_finalization:
+            assert type(findings) is JournalFindings
+            from bundleInspector.core.terminal_analysis import capture_terminal_analysis_journal
+
+            _result, findings = finalize_journal_report(report, findings)
+            # R2-01b: fit the finalized report into the projection budget before any capture.
+            findings, report_fit = fit_report_for_projection(report, findings, record_report_fit_issue)
+            # The rewrites above go through the journal: disclose its record-limit rule before capture.
+            if self._fold_journal_degradation() or report_fit.changed:
+                report.completeness = self._build_completeness()
+                finalization.normalize_report_completeness(report)
+            self._findings = findings
+            remote_analysis(report)
+            if self._finding_store is not None:
+                from bundleInspector.storage.analysis_finding_journal import (
+                    AnalysisFindingLimitError,
+                )
+                from bundleInspector.storage.report_record_spool import SpoolLimitError
+
+                try:
+                    terminal = await settled_io(capture_terminal_analysis_journal, report, findings)
+                except (SpoolLimitError, AnalysisFindingLimitError) as error:
+                    if isinstance(error, SpoolLimitError) and error.scope != "record":
+                        raise
+                    if isinstance(error, AnalysisFindingLimitError) and error.reason is None:
+                        raise
+                    # A final finding over the record limit in its inert form, or an inert copy the
+                    # journal quotas leave no room for: the terminal checkpoint cannot hold this
+                    # report, so it is not stored (R4-01).
+                    self._record_checkpoint_persistence_failure(PipelineStage.ANALYZE.value, error)
+                else:
+                    await self._store_checkpoint(
+                        PipelineStage.ANALYZE, seed_urls, assets=report.assets,
+                        findings=findings, terminal_analysis_snapshot=terminal,
+                    )
+                disclose_terminal_checkpoint_failure()
+            if not journal_storage:
+                report.findings = await settled_io(list, findings)
+                self._findings = report.findings
+        else:
+            finalize_report(report)
+            if defer_report_sources:
+                from bundleInspector.core.report_finalizer import finalize_report_for_output
+
+                finalize_report_for_output(report)
+            report.compute_summary()
+            # R2-01b: fit the finalized report into the projection budget before any capture.
+            _fitted, report_fit = fit_report_for_projection(report, report.findings, record_report_fit_issue)
+            if report_fit.changed:
+                report.completeness = self._build_completeness()
+                finalization.normalize_report_completeness(report)
+                self._findings = report.findings
+            remote_analysis(report)
+            if self._finding_store is not None:
+                await self._store_checkpoint(
+                    PipelineStage.ANALYZE, seed_urls, assets=report.assets,
+                    findings=report.findings,
+                    terminal_analysis_snapshot=capture_terminal_analysis(report),
+                )
+                disclose_terminal_checkpoint_failure()
+        store_options: _ReportStoreOptions = {}
+        if journal_storage:
+            assert type(findings) is JournalFindings
+            store_options["findings"] = findings
+        if defer_report_sources:
+            from bundleInspector.reporter.source_session import register_report_sources
+            from bundleInspector.storage.report_source_reader import ReportSourceReader
+
+            assert self._artifact_store is not None
+            store_options["source_reader"] = ReportSourceReader(
+                report, self._artifact_store,
+                source_references=self._asset_bodies.sources.values(),
+            )
+            register_report_sources(report, store_options["source_reader"])
+        def disclose_presentation_copy(reason: Literal["persistence_failed", "mcp_publication_unavailable"]) -> None:
+            # The presentation-only copy goes through the journal too: what its quotas left out of
+            # this report is disclosed in it.
+            if self._fold_journal_degradation():
+                report.completeness = self._build_completeness()
+                finalization.normalize_report_completeness(report)
+                mark_report_presentation_only(report, reason=reason)
+
         if self._storage_owned is False:
             mark_report_presentation_only(
                 report,
                 reason="mcp_publication_unavailable",
             )
-            await self._persist_report(report)
-        elif self._storage_owned is not True or not await self._persist_report(report):
+            if journal_storage:
+                assert type(findings) is JournalFindings
+                _result, findings = finalize_journal_report(
+                    report, findings, provision_join_context=False,
+                )
+                disclose_presentation_copy("mcp_publication_unavailable")
+                self._findings = findings
+                store_options["findings"] = findings
+            if not terminal_unstored:
+                await self._persist_report(report, **store_options)
+            report_stored = False
+        else:
+            # Without a stored terminal checkpoint the report is not published; it is reported
+            # as presentation-only (`report_persistence_failed`) below.
+            report_stored = (
+                self._storage_owned is True
+                and not terminal_unstored
+                and await self._persist_report(report, **store_options)
+            )
+        from bundleInspector.reporter.journal_command import retain_journal_command_report
+
+        persistence_failed = self._storage_owned is not False and not report_stored
+        if persistence_failed:
             mark_report_presentation_only(report, reason="persistence_failed")
-        report.compute_summary()
+            if journal_storage:
+                assert type(findings) is JournalFindings
+                if await settled_io(findings.journal.has_room, findings.size_bytes, len(findings)):
+                    # Revoke per-finding join authority without rebuilding the raw
+                    # list. The existing command output prepares its own sanitized
+                    # spool when persistence did not publish a reusable generation.
+                    _result, findings = finalize_journal_report(
+                        report, findings, provision_join_context=False,
+                    )
+                    disclose_presentation_copy("persistence_failed")
+                    self._findings = findings
+                else:
+                    # The journal quotas leave no room for that copy (they also kept the terminal
+                    # checkpoint from being stored): the rows lose their join authority in memory,
+                    # as in legacy execution, instead of being left out of the report.
+                    report.findings = await settled_io(list, findings)
+                    finalize_report(report, provision_join_context=False)
+                    findings = report.findings
+                    self._findings = findings
+                    journal_storage = False
+        command_report = (
+            retain_journal_command_report(report, findings, allow_unstored=persistence_failed)
+            if journal_storage and type(findings) is JournalFindings
+            and (report_stored or persistence_failed) else None
+        )
+        if journal_storage and command_report is None:
+            # Public callers still receive a complete native list, allocated
+            # only after the journal-backed persistence attempt has settled.
+            report.findings = await settled_io(list, findings)
+            self._findings = report.findings
+        if command_report is None:
+            report.compute_summary()
+
+        if defer_report_sources and command_report is None:
+            assert self._artifact_store is not None
+            from bundleInspector.core.report_finalizer import finalize_report_for_output
+            from bundleInspector.reporter.prepared_snapshot import has_prepared_generation
+            from bundleInspector.reporter.source_session import report_source_reader
+
+            finalize_report_for_output(report)
+            if report_source_reader(report) is None and not has_prepared_generation(report):
+                for asset in assets:
+                    try:
+                        await self._asset_bodies.materialize_report(asset, self._artifact_store)
+                    except (SourceUnavailable, SourceMapUnavailable) as exc:
+                        self._add_completeness_issue(
+                            code=str(exc), stage=PipelineStage.REPORT.value,
+                            message="A stored report source is unavailable", retryable=True,
+                            affected_count=1,
+                        )
+                        report.completeness = self._build_completeness()
+                report.compute_summary()
 
         self.progress.update(1)
         self.progress.complete_stage()
 
-        return report
+        return command_report if command_report is not None else report
 
     async def _persist_asset(self, asset: JSAsset) -> bool:
         """Persist asset content and metadata before publishing its completion marker."""
         if not self._artifact_store:
             return False
 
+        persisted_bodies = PersistedBodyFallback() if self._asset_bodies.enabled else None
         try:
-            await self._artifact_store.store_js(asset.content, asset.url)
+            stored_asset = await self._asset_bodies.metadata_asset(
+                asset, self._artifact_store, self._sourcemaps,
+            )
+            if asset.id not in self._asset_bodies.sources:
+                source_body = asset.content
+                await self._artifact_store.store_js(source_body, asset.url)
+                if persisted_bodies is not None:
+                    persisted_bodies.remember_source(asset, source_body)
             if asset.sourcemap_content:
+                map_already_named = bool(asset.sourcemap_hash)
+                map_body, map_js_hash = asset.sourcemap_content, asset.content_hash
                 asset.sourcemap_hash = asset.sourcemap_hash or await self._artifact_store.store_sourcemap(
-                    asset.sourcemap_content,
-                    asset.content_hash,
+                    map_body,
+                    map_js_hash,
                 )
-            await self._artifact_store.store_asset_meta(asset)
-        except (AtomicCommitError, UnsafePathError):
+                stored_asset.sourcemap_hash = asset.sourcemap_hash
+                if persisted_bodies is not None and not map_already_named:
+                    persisted_bodies.remember_map(asset, map_body, map_js_hash)
+            await self._artifact_store.store_asset_meta(stored_asset)
+            await self._asset_bodies.release(asset, self._artifact_store, self._sourcemaps)
+        except (AtomicCommitError, UnsafePathError, MemoryError):
             raise
         except Exception as e:
+            if persisted_bodies is not None:
+                persisted_bodies.release(
+                    asset, self._asset_bodies.sources, self._asset_bodies.maps,
+                )
             logger.warning("asset_store_error", url=asset.url[:100], error=str(e))
             stage = self.progress.current_stage
             if stage not in {
@@ -7436,8 +10346,11 @@ class Orchestrator:
         if not self._artifact_store:
             return False
         try:
-            await self._artifact_store.store_asset_meta(asset)
-        except (AtomicCommitError, UnsafePathError):
+            stored_asset = await self._asset_bodies.metadata_asset(
+                asset, self._artifact_store, self._sourcemaps,
+            )
+            await self._artifact_store.store_asset_meta(stored_asset)
+        except (AtomicCommitError, UnsafePathError, MemoryError):
             raise
         except Exception as e:
             logger.warning("asset_meta_store_error", url=asset.url[:100], error=str(e))
@@ -7453,11 +10366,24 @@ class Orchestrator:
             return False
         return True
 
-    async def _persist_report(self, report: Report) -> bool:
+    @observe_remote_publication
+    async def _persist_report(
+        self,
+        report: Report,
+        *,
+        source_reader: ReportSourceReader | None = None,
+        findings: JournalFindings | None = None,
+    ) -> bool:
         """Persist findings and return whether the authoritative report commit succeeded."""
         finding_store = self._finding_store
         if not finding_store:
             return False
+        journal_findings = (
+            findings if type(findings) is JournalFindings
+            and supports_journal_report_storage(finding_store) else None
+        )
+        if findings is not None and journal_findings is None:
+            report.findings = await settled_io(list, findings)
 
         async def _store_finding(
             finding: Finding,
@@ -7475,26 +10401,46 @@ class Orchestrator:
             return None
 
         finding_batch_size = 16
-        for offset in range(0, len(report.findings), finding_batch_size):
+
+        def finding_batches() -> Iterable[list[Finding]]:
+            if journal_findings is not None:
+                iterator = iter(journal_findings)
+                while batch := list(islice(iterator, finding_batch_size)):
+                    yield batch
+                    del batch
+            else:
+                for offset in range(0, len(report.findings), finding_batch_size):
+                    yield report.findings[offset : offset + finding_batch_size]
+
+        for batch in finding_batches():
             errors = await asyncio.gather(
-                *(
-                    _store_finding(finding)
-                    for finding in report.findings[
-                        offset : offset + finding_batch_size
-                    ]
-                )
+                *(_store_finding(finding) for finding in batch)
             )
             for error in errors:
                 if error is not None:
                     raise error
+            del batch
         try:
-            await finding_store.store_report(report)
+            store_options: _ReportSourceOptions = (
+                {"source_reader": source_reader} if source_reader is not None else {}
+            )
+            if journal_findings is not None:
+                await finding_store.store_journal_report(report, journal_findings, **store_options)
+            else:
+                await finding_store.store_report(report, **store_options)
         except (AtomicCommitError, UnsafePathError):
             raise
         except Exception as e:
             logger.warning("report_store_error", report_id=report.id, error=str(e))
             return False
         return True
+
+
+_NATIVE_PERSIST_REPORT = Orchestrator._persist_report
+_JOURNAL_STAGE_PINS = tuple(
+    (name, getattr(Orchestrator, name))
+    for name in ("_stage_correlate", "_stage_classify", "_stage_report")
+)
 
 
 class BundleInspector:
@@ -7518,22 +10464,30 @@ class BundleInspector:
         self._on_stage_detail = on_stage_detail
         self._on_resume = on_resume
 
-    async def scan(self, urls: list[str]) -> Report:
+    @observe_remote_run
+    async def scan(
+        self, urls: list[str], *, retain_asset_bodies: bool = True,
+    ) -> Report | JournalCommandReport:
         """
         Scan URLs for JS security findings.
 
         Args:
             urls: URLs to scan
+            retain_asset_bodies: Keep source bytes in newly generated Reports. Defaults
+                to True; False permits stock isolated raw-off consumers to avoid hydration.
 
         Returns:
             Report with findings
         """
+        if type(retain_asset_bodies) is not bool:
+            raise ValueError("retain_asset_bodies must be boolean")
         # Ensure directories exist
         self.config.ensure_dirs()
 
         # Resume from the latest stored report when requested
         resumed_report = await self._try_resume_report(urls)
         if resumed_report is not None:
+            bind_remote_identity(self.config, urls)
             if self._on_resume:
                 self._on_resume(resumed_report)
             return resumed_report
@@ -7551,7 +10505,9 @@ class BundleInspector:
         if self._on_stage_detail:
             orchestrator.progress.on_stage_detail = self._on_stage_detail
 
-        return await orchestrator.run(urls)
+        return await orchestrator.run(
+            urls, **({"retain_asset_bodies": False} if not retain_asset_bodies else {}),
+        )
 
     async def _try_resume_report(self, urls: list[str]) -> Report | None:
         """Load the latest stored report for the configured job when resuming."""
@@ -7612,9 +10568,18 @@ class BundleInspector:
                 repaired = True
             if repaired:
                 report.compute_summary()
+                remote_analysis(report)
+                remote_terminal("publication", "started")
                 try:
-                    await FindingStore(job_root).store_report(report)
+                    await FindingStore(
+                        job_root, stream_reports=self.config.performance.execution == "isolated",
+                        **({
+                            "report_package_max_bytes": self.config.performance.report_package_quota_mib * 1024 * 1024,
+                        } if self.config.performance.execution == "isolated"
+                           and self.config.performance.report_package_enabled else {}),
+                    ).store_report(report)
                 except (AtomicCommitError, UnsafePathError):
+                    remote_terminal("publication", "failed")
                     raise
                 except Exception as e:
                     logger.warning(
@@ -7625,6 +10590,9 @@ class BundleInspector:
                     )
                     mark_report_presentation_only(report, reason="persistence_failed")
                     report.compute_summary()
+                    remote_terminal("publication", "failed")
+                else:
+                    remote_publication_result(report, True)
             return report
         except (AtomicCommitError, JobAccessError, UnsafePathError):
             raise
@@ -7637,7 +10605,7 @@ class BundleInspector:
             return None
 
     @classmethod
-    async def quick_scan(cls, url: str) -> Report:
+    async def quick_scan(cls, url: str) -> Report | JournalCommandReport:
         """
         Quick scan a single URL with default settings.
 

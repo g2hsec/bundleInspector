@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import pytest
@@ -15,6 +15,7 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors import endpoints as endpoints_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _ENCODED = base64.b64encode(_DECODED.encode("ascii")).decode("ascii")
@@ -431,7 +432,7 @@ def _snapshot(source: str, detector: EndpointDetector | None = None) -> _Snapsho
         file_hash="activation-fixture-hash",
         source_content=source,
     )
-    findings = list((detector or EndpointDetector()).match(ir, context))
+    findings = list(authenticated((detector or EndpointDetector()).match(ir, context), context.source_content))
 
     http: list[_HttpRow] = []
     graphql: list[_GraphqlRow] = []
@@ -531,6 +532,10 @@ for (const scenario of scenarios) {
     },
   };
   Object.assign(sandbox, scenario);
+  if (scenario.__replace_fetch_on_read) {
+    const key=scenario.__replace_fetch_on_read, value=sandbox[key];
+    Object.defineProperty(sandbox,key,{get(){sandbox.fetch=()=>undefined;return value}});
+  }
   vm.runInNewContext(source, sandbox, {filename: "fixture.js", timeout: 2000});
   traces.push(hits);
 }
@@ -538,11 +543,15 @@ process.stdout.write(JSON.stringify(traces));
 """
 
 
-def _node_traces(case: _Case) -> tuple[tuple[_RuntimeEvent, ...], ...]:
+def _node_traces(
+    case: _Case, *, source: str | None = None, replace_on_read: str | None = None,
+) -> tuple[tuple[_RuntimeEvent, ...], ...]:
     scenario_globals = [dict(scenario.globals) for scenario in case.scenarios]
+    if replace_on_read is not None:
+        scenario_globals = [dict(values, __replace_fetch_on_read=replace_on_read) for values in scenario_globals]
     try:
         completed = subprocess.run(
-            ["node", "-e", _NODE_DRIVER, case.source, json.dumps(scenario_globals)],
+            ["node", "-e", _NODE_DRIVER, source or case.source, json.dumps(scenario_globals)],
             check=False,
             capture_output=True,
             text=True,
@@ -571,9 +580,56 @@ def _node_traces(case: _Case) -> tuple[tuple[_RuntimeEvent, ...], ...]:
 def test_invocation_activation_public_scanner_contract(case: _Case) -> None:
     snapshot = _snapshot(case.source)
 
-    assert snapshot.http == tuple(sorted(case.http))
+    expected_http = case.http
+    if case.case_id in {"custom-then-http", "conditional-alternative-family"}:
+        expected_http = ()
+    elif case.case_id == "headers-shared-url":
+        # Each concrete contract is a separate row. Its variants ledger also
+        # records the other contract observed for this same method and URL.
+        variants = tuple(sorted(row.request_contract for row in case.http))
+        expected_http = tuple(replace(row, request_contract_variants=variants) for row in case.http)
+    assert snapshot.http == tuple(sorted(expected_http))
     assert snapshot.graphql == tuple(sorted(case.graphql))
-    assert snapshot.events == ()
+    reasons = {
+        "http-then-custom": ("ambient_property_read_unresolved",),
+        "custom-then-http": ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved"),
+        "headers-distinct-url": ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved"),
+        "headers-shared-url": ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved"),
+        "identical-completed-dedup": ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved"),
+        "conditional-alternative-family": ("ambient_property_read_unresolved", "escaped_callback_graph_unresolved"),
+        "call-info-nested-coordinate-collision": ("ambient_property_read_unresolved",),
+    }.get(case.case_id, ())
+    assert snapshot.events == tuple(sorted(_canonical({
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason, "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    }) for reason in reasons))
+
+
+@pytest.mark.parametrize("case", [case for case in _CASES if case.case_id in {
+    "custom-then-http", "conditional-alternative-family",
+}], ids=lambda case: case.case_id)
+def test_captured_transport_keeps_invocation_local_contract_after_global_getter(case):
+    captured = "const nativeFetch=fetch;\n" + case.source.replace(
+        "send(fetch,", "send(nativeFetch,",
+    ).replace("?fetch:", "?nativeFetch:")
+    snapshot = _snapshot(captured)
+    assert snapshot.http == tuple(sorted(replace(
+        row, line=row.line + 1,
+        call_sites=tuple((line + 1, column) for line, column in row.call_sites),
+    ) for row in case.http))
+    assert snapshot.graphql == case.graphql
+    assert snapshot.events == (_canonical({
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": "ambient_property_read_unresolved",
+        "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    }),)
+    getter = "safe" if case.case_id == "custom-then-http" else "flag"
+    assert _node_traces(case, replace_on_read=getter) == tuple(() for _ in case.scenarios)
+    assert _node_traces(case, source=captured, replace_on_read=getter) == tuple(
+        scenario.events for scenario in case.scenarios
+    )
 
 
 @pytest.mark.parametrize("case", [pytest.param(case, id=case.case_id) for case in _CASES])
@@ -685,7 +741,7 @@ def test_http_occurrence_cap_public_retention_and_private_telemetry(
         file_hash="cap-fixture-hash",
         source_content=source,
     )
-    findings = list(EndpointDetector().match(ir, context))
+    findings = list(authenticated(EndpointDetector().match(ir, context), context.source_content))
     endpoints = [finding for finding in findings if finding.value_type == "api_endpoint"]
 
     expected_values = frozenset(f"/api/cap/{ordinal}" for ordinal in range(_OCCURRENCE_LIMIT))

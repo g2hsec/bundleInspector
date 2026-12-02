@@ -17,6 +17,7 @@ import jsbeautifier
 from bundleInspector.normalizer.line_mapping import LineMapper, LineMapping
 from bundleInspector.parser.lexical_context import (
     LexicalGoal,
+    code_context_offsets,
     is_line_terminator,
     line_comment_end,
 )
@@ -49,6 +50,103 @@ _TS_JSX_MARKERS = re.compile(
     """,
     re.VERBOSE,
 )
+
+# jsbeautifier keeps `import {a} from "m"` on one line but breaks a re-export after its closing
+# brace (`export {a}` NEWLINE `from "m"`: its import-block state is entered only by `import`), and
+# it moves the attributes clause of an import to a new line (`import x from "m"` NEWLINE
+# `with {type: "json"}`, the same for `assert {` and for `import "m"`). Both forms are valid
+# ECMAScript -- the grammar continues there, so no automatic semicolon is inserted -- but
+# tree-sitter's semicolon heuristic ends the declaration at that newline and recovers a PARTIAL
+# parse (`missing ';'`). A partial AST loses the file's source authority, so a re-exporting module
+# (barrel) lost its endpoints, flows and cross-module facts. `_rejoin_module_clause_breaks` puts
+# these clauses back on one line. (An attributes clause on a re-export is not rejoined: the
+# tree-sitter grammar rejects it on one line as well, and the break keeps the re-export itself.)
+# The patterns only locate candidates: each match is then confirmed against the lexical state of
+# the whole text (`code_context_offsets`), so text inside strings, templates, comments and regular
+# expressions is never touched. Linear: every repetition is a single character class or an
+# alternative whose first character differs from the other alternatives, a binding name cannot be
+# shortened by backtracking (`(?![\w$])`), and a comment or string that one match attempt may scan
+# is bounded (an unterminated `/*` after each of many `export` keywords must not rescan the rest of
+# the text per keyword); a longer one only leaves that clause as jsbeautifier printed it.
+_BLOCK_COMMENT = r"/\*(?:[^*]|\*(?!/)){0,512}\*/"
+_SPACE = r"(?:[ \t\r\n]|" + _BLOCK_COMMENT + r")"
+_QUOTED_STRING = (
+    r"(?:\"(?:[^\"\\\n]|\\[\s\S]){0,2048}\"|'(?:[^'\\\n]|\\[\s\S]){0,2048}')"
+)
+_NAMED_BINDINGS = r"\{(?:[\w$\s,\\]|" + _QUOTED_STRING + "|" + _BLOCK_COMMENT + r")*"
+_BINDING_NAME = r"[\w$]+(?![\w$])"
+_NAMESPACE_BINDING = r"\*" + _SPACE + r"*as(?![\w$])" + _SPACE + "*" + _BINDING_NAME
+_IMPORT_CLAUSE = (
+    r"(?:" + _BINDING_NAME + r"(?:" + _SPACE + r"*," + _SPACE + r"*(?:" + _NAMESPACE_BINDING
+    + "|" + _NAMED_BINDINGS + r"\}))?|" + _NAMESPACE_BINDING + "|" + _NAMED_BINDINGS + r"\})"
+)
+_REEXPORT_FROM_BREAK = re.compile(
+    r"(?<![\w$.])export(?![\w$])" + _SPACE + "*" + _NAMED_BINDINGS
+    + r"(?P<close>\})(?P<gap>" + _SPACE + r"*)(?P<keyword>from)(?:[ \t]|" + _BLOCK_COMMENT
+    + r")*(?P<specifier>[\"'])"
+)
+_IMPORT_ATTRIBUTES_BREAK = re.compile(
+    r"(?<![\w$.])import(?![\w$])(?:" + _SPACE + "*" + _IMPORT_CLAUSE + _SPACE
+    + r"*(?P<keyword>from))?" + _SPACE + r"*(?P<specifier>" + _QUOTED_STRING + r")(?P<gap>"
+    + _SPACE + r"*)(?P<clause>with|assert)" + _SPACE + r"*\{"
+)
+_WHITESPACE_RUN = re.compile(r"[ \t\r\n]+")
+
+
+def _rejoin_module_clause_breaks(text: str) -> str:
+    """Rejoin the module-declaration line breaks jsbeautifier introduces (see above).
+
+    Between the two tokens of each confirmed clause, every whitespace run that contains a line
+    break becomes one space; tokens, comments and all other characters are kept, so literal
+    evidence and the whitespace-insensitive line mapping are unaffected. A break that a line
+    comment forces is left alone (the patterns admit block comments only).
+    """
+    # (offsets that must be executable code, whitespace runs to rejoin) per candidate clause.
+    candidates: list[tuple[tuple[int, ...], list[tuple[int, int]]]] = []
+    for pattern, anchor_groups in (
+        (_REEXPORT_FROM_BREAK, ("close", "keyword", "specifier")),
+        (_IMPORT_ATTRIBUTES_BREAK, ("keyword", "specifier", "clause")),
+    ):
+        for match in pattern.finditer(text):
+            gap_start, gap_end = match.span("gap")
+            runs = [
+                run.span()
+                for run in _WHITESPACE_RUN.finditer(text, gap_start, gap_end)
+                if "\n" in run.group() or "\r" in run.group()
+            ]
+            if runs:
+                # The declaration keyword, every token of the clause and every rejoined run must
+                # be executable code. An optional group that did not take part has offset -1.
+                anchors = [match.start()]
+                anchors.extend(
+                    offset
+                    for offset in (match.start(group) for group in anchor_groups)
+                    if offset >= 0
+                )
+                anchors.extend(start for start, _end in runs)
+                candidates.append((tuple(anchors), runs))
+    if not candidates:
+        return text
+    code_offsets = code_context_offsets(
+        text,
+        {offset for offsets, _runs in candidates for offset in offsets},
+    )
+    rejoined = sorted({
+        run
+        for offsets, runs in candidates
+        if all(offset in code_offsets for offset in offsets)
+        for run in runs
+    })
+    if not rejoined:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for start, end in rejoined:
+        parts.append(text[cursor:start])
+        parts.append(" ")
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _static_literal_multiset(source: str) -> Counter[str]:
@@ -207,8 +305,11 @@ class Beautifier:
             )
 
         try:
-            # Beautify
-            beautified = jsbeautifier.beautify(content, self.options)
+            # Beautify, then undo the module-declaration line breaks that make the structural
+            # parser recover only a partial AST (whitespace-only; see _rejoin_module_clause_breaks).
+            beautified = _rejoin_module_clause_breaks(
+                jsbeautifier.beautify(content, self.options)
+            )
 
             # Raw-vs-normalized monotonicity: formatting is allowed to move tokens, never to alter or
             # drop literal evidence. jsbeautifier has corrupted unsupported JSX shapes even when a

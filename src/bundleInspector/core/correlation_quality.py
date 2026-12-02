@@ -19,13 +19,16 @@ CorrelationQualityReason = Literal[
     "correlation_quality_invalid",
 ]
 
+_TRUNCATION_KEYS = (
+    "truncated_candidates",
+    "truncated_candidates_lower_bound",
+    "truncated_candidates_unknown",
+)
 _COUNTER_KEYS = (
     "candidate_attempts",
     "emitted",
     "duplicate_dropped",
-    "truncated_candidates",
-    "truncated_candidates_lower_bound",
-    "truncated_candidates_unknown",
+    *_TRUNCATION_KEYS,
 )
 _REASONS_BY_STATE: dict[CorrelationQualityState, frozenset[str]] = {
     "complete": frozenset({"correlation_analysis_complete"}),
@@ -145,7 +148,18 @@ def mark_correlation_quality_unavailable(
 
 
 def mark_correlation_quality(report: Report, graph: CorrelationGraph) -> None:
-    """Persist the exact bounded aggregate quality counters of a completed graph."""
+    """Persist the exact bounded aggregate quality counters of a completed graph.
+
+    The truncation counters and the ``truncated`` state follow the completeness projection
+    (``core.report_finalizer.correlation_graph_completeness_issue``): caps of the implied-relation
+    passes (``completeness_semantics.IMPLIED_RELATION_PASSES``, the same-file clique) are not lost
+    correlation coverage (CMP-02), so they never make the marker ``truncated`` and their exact
+    per-pass truncation counts are subtracted. Marker and completeness issue therefore always
+    describe the same truncation. The attempt/emission counters stay the graph totals.
+    """
+
+    # Imported here: the finalizer module itself imports this one.
+    from bundleInspector.core.report_finalizer import correlation_graph_completeness_issue
 
     telemetry = graph.telemetry
     counters = {key: _counter(telemetry.get(key)) for key in _COUNTER_KEYS}
@@ -167,9 +181,6 @@ def mark_correlation_quality(report: Report, graph: CorrelationGraph) -> None:
         )
         return
     concrete = cast(dict[str, int], counters)
-    truncated = bool(capped_passes) or concrete[
-        "truncated_candidates_lower_bound"
-    ] > 0
     if bool(capped_passes) is not (
         concrete["truncated_candidates_lower_bound"] > 0
     ):
@@ -178,6 +189,17 @@ def mark_correlation_quality(report: Report, graph: CorrelationGraph) -> None:
             reason_code="correlation_quality_invalid",
         )
         return
+    issue = correlation_graph_completeness_issue(graph)
+    for key in _TRUNCATION_KEYS:
+        projected = _counter(issue.details.get(key)) if issue is not None else 0
+        if projected is None:
+            mark_correlation_quality_unavailable(
+                report,
+                reason_code="correlation_quality_invalid",
+            )
+            return
+        concrete[key] = projected
+    truncated = issue is not None
     marker = {
         "revision": CORRELATION_QUALITY_REVISION,
         "state": "truncated" if truncated else "complete",

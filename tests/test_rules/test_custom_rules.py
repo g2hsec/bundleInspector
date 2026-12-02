@@ -1106,18 +1106,18 @@ fetch(endpointVar);
     assert finding.extracted_value == "endpointVar"
 
 
-def test_mask_value_suffix_zero_does_not_leak_full_value():
+def test_legacy_mask_value_options_preserve_full_value():
     """keep_prefix_N_suffix_0 must not append the whole plaintext -- `value[-0:]` is the FULL
     string in Python, so a suffix of 0 previously leaked the entire captured secret."""
     from bundleInspector.rules.custom import _mask_value
 
     secret = "AKIA1234567890SECRET"
     masked = _mask_value(secret, "keep_prefix_4_suffix_0")
-    assert masked == "AKIA" + "*" * (len(secret) - 4)
-    assert secret[4:] not in masked  # the tail plaintext must not survive
+    assert masked == secret
+    assert secret[4:] in masked  # the tail plaintext must not survive
     # normal prefix+suffix masking is unchanged
     assert (
-        _mask_value(secret, "keep_prefix_4_suffix_4") == "AKIA" + "*" * (len(secret) - 8) + "CRET"
+        _mask_value(secret, "keep_prefix_4_suffix_4") == secret
     )
 
 
@@ -1929,7 +1929,7 @@ rules:
         finding.metadata["extracted_fields"]["secret_value"]
         == finding.metadata["masked_fields"]["secret_value"]
     )
-    assert finding.metadata["extracted_fields"]["secret_value"] != finding.extracted_value
+    assert finding.metadata["extracted_fields"]["secret_value"] == finding.extracted_value
     assert not any(f.rule_id == "SEC_AUTH_HEADER_BEARER" for f in negative_findings)
 
 

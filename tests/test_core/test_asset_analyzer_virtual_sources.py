@@ -129,7 +129,20 @@ def test_tsx_sources_content_preserves_endpoint_sink_and_confirmed_taint() -> No
         incomplete_events=events,
     )
 
-    assert events == []
+    assert events == [
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": reason,
+            "partial_results": True,
+            "limit": 0,
+            "source_hash": hashlib.sha256(b"src/Component.tsx\0" + source.encode("utf-8")).hexdigest()[:16],
+            "virtual_source": True,
+            "coverage_preserved": True,
+        }
+        for reason in ("ambient_property_read_unresolved", "member_update_semantics_unresolved")
+    ]
     assert any(f.extracted_value == "/api/tsx-source" for f in findings)
     assert any(f.value_type == "dom_html_sink" and f.extracted_value == "innerHTML=" for f in findings)
     taint = next(f for f in findings if f.value_type == "taint_flow")
@@ -413,6 +426,19 @@ def test_virtual_duplicate_output_and_provenance_are_source_order_invariant() ->
     assert _semantic_snapshot(forward) == _semantic_snapshot(reverse)
 
 
+@pytest.mark.parametrize("reverse_names", [False, True])
+def test_virtual_sources_keep_each_flow_verdict_with_its_own_evidence(reverse_names):
+    direct = "document.body.innerHTML=location.hash"
+    callback = "let x=location.hash;queueMicrotask(()=>document.body.innerHTML=x)"
+    names = ["a.js", "z.js"] if not reverse_names else ["z.js", "a.js"]
+    entries = [(names[0], direct), (names[1], callback), ("another.js", direct)]
+    rows = _analyzer()._analyze_virtual_sources(_sourcemap(entries), True)
+    assert {
+        f.metadata["confirmed"]: {item["file_url"] for item in f.metadata["source_occurrences"]}
+        for f in rows if f.value_type == "taint_flow"
+    } == {True: {names[0], "another.js"}, False: {names[1]}}
+
+
 def test_provenance_cap_is_explicitly_disclosed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -438,6 +464,18 @@ def test_provenance_cap_is_explicitly_disclosed(
         and event.get("reason") == "occurrence_cap"
         for event in events
     )
+
+
+def test_virtual_location_totals_continue_past_the_retained_sample(monkeypatch):
+    monkeypatch.setattr(asset_analyzer_module, "_MAX_SOURCE_OCCURRENCES", 2)
+    sources = _sourcemap([(f"{n}.js", "debugger;") for n in range(7)])
+    events = []
+    rows = _analyzer()._analyze_virtual_sources(sources, True, incomplete_events=events)
+    marker = next(f for f in rows if f.value_type == "debugger_statement")
+    assert len(marker.metadata["source_occurrences"]) == 2
+    assert marker.metadata["source_occurrences_total"] == 7
+    assert marker.metadata["source_occurrences_truncated"] is True
+    assert [e["occurrence_count"] for e in events if e["reason"] == "occurrence_cap"] == [7]
 
 
 @pytest.mark.asyncio
@@ -575,17 +613,55 @@ async def test_enrichment_failure_report_is_serial_parallel_invariant(
     assert "sensitive-enrichment-detail" not in json.dumps(serial)
 
 
+def test_zero_finding_unused_export_scope_work_does_not_invent_partial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(export_scopes, "_MAX_EXPORT_AST_NODES", 2)
+    asset = _asset('const api = require("./api");')
+    events: list[dict[str, Any]] = []
+
+    findings = _analyzer().analyze_asset_standalone(asset, None, None, events)
+
+    assert findings == []
+    assert asset.parse_success is True
+    assert asset.parse_errors == []
+    assert events == []
+
+
 @pytest.mark.asyncio
 async def test_zero_finding_serial_analysis_still_projects_final_ir_partial(
     tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(export_scopes, "_MAX_EXPORT_AST_NODES", 2)
-    monkeypatch.delenv("BUNDLEINSPECTOR_PARALLEL", raising=False)
+    monkeypatch.setenv("BUNDLEINSPECTOR_PARALLEL", "1")
+    late_states: list[tuple[bool, bool, int]] = []
+
+    def install_late_export_cap(analyzer: Any) -> None:
+        native_annotate = analyzer._annotate_finding_metadata
+
+        def annotate_with_late_export_cap(
+            asset: Any,
+            ir: Any,
+            findings: list[Any],
+        ) -> None:
+            was_partial = ir.partial
+            native_annotate(asset, ir, findings)
+            # Empty findings skip metadata work. Exercise a real late IR consumer
+            # explicitly; lowering its unused cap alone does not truncate the IR.
+            export_scopes.build_commonjs_require_bindings(ir)
+            late_states.append((was_partial, ir.partial, len(findings)))
+
+        # The existing injected-collaborator seam keeps this serial regression
+        # in-process, including its deliberately reduced native cap.
+        monkeypatch.setattr(analyzer, "_annotate_finding_metadata", annotate_with_late_export_cap)
+
     source = 'const api = require("./api");'
     standalone_asset = _asset(source)
     standalone_events: list[dict[str, Any]] = []
-    standalone_findings = _analyzer().analyze_asset_standalone(
+    standalone_analyzer = _analyzer()
+    install_late_export_cap(standalone_analyzer)
+    standalone_findings = standalone_analyzer.analyze_asset_standalone(
         standalone_asset,
         None,
         None,
@@ -601,11 +677,13 @@ async def test_zero_finding_serial_analysis_still_projects_final_ir_partial(
     orchestrator = Orchestrator(config)
     monkeypatch.setattr(orchestrator, "_persist_ast", _noop)
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
+    install_late_export_cap(orchestrator._analyzer)
     serial_asset = _asset(source)
     await orchestrator._stage_parse([serial_asset])
     serial_findings = await orchestrator._stage_analyze([serial_asset])
 
     assert standalone_findings == serial_findings == []
+    assert late_states == [(False, True, 0), (False, True, 0)]
     assert standalone_events == [{
         "component": "intermediate_representation",
         "reason": "truncated",

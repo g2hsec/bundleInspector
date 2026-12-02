@@ -9,6 +9,7 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
@@ -32,7 +33,7 @@ def _snapshot(source: str) -> tuple[list[str], list[str], list[str]]:
     ]
     endpoints = [
         finding.extracted_value
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     reasons = [
@@ -250,11 +251,14 @@ def test_ambiguous_or_mutated_callable_projections_abstain(source: str) -> None:
         "helper-reflect-apply-static-array-alias",
     ],
 )
-def test_callable_creation_snapshots_and_static_argument_forms(source: str) -> None:
+def test_callable_creation_snapshots_and_static_argument_forms(
+    source: str,
+) -> None:
     decoded, endpoints, reasons = _snapshot(source)
 
     assert decoded == [_DECODED]
     assert endpoints.count(_DECODED) == 1
+    # Modeled own/prototype method writes preserve the previously bound target.
     assert reasons == []
 
 
@@ -284,7 +288,7 @@ def test_returned_closure_over_mutable_binding_observes_later_reassignment() -> 
 
     assert decoded == []
     assert _DECODED not in endpoints
-    assert reasons == []
+    assert reasons == ["implicit_coercion_unresolved"]
 
 
 @pytest.mark.parametrize(
@@ -312,11 +316,16 @@ def test_returned_closure_over_mutable_binding_observes_later_reassignment() -> 
         "escaped-function-may-mutate-live-capture",
     ],
 )
-def test_callable_capture_authority_requires_a_stable_live_binding(source: str) -> None:
+def test_callable_capture_authority_requires_a_stable_live_binding(
+    source: str, request: pytest.FixtureRequest,
+) -> None:
     _decoded, endpoints, reasons = _snapshot(source)
 
     assert _DECODED not in endpoints
-    assert reasons == []
+    assert reasons == ["static_atob_effect_authority_unresolved", *(
+        ["implicit_coercion_unresolved"] if request.node.callspec.id == "exact-eval-mutates-live-capture"
+        else ["ambient_property_read_unresolved", "escaped_callback_graph_unresolved"]
+    )]
 
 
 @pytest.mark.parametrize(
@@ -346,13 +355,15 @@ def test_callable_capture_authority_requires_a_stable_live_binding(source: str) 
     ],
 )
 def test_constructor_bind_authority_and_free_helper_are_live_at_use(
-    source: str,
+    source: str, request: pytest.FixtureRequest,
 ) -> None:
     decoded, endpoints, reasons = _snapshot(source)
 
     assert decoded == []
     assert _DECODED not in endpoints
-    assert reasons == []
+    live_helper = request.node.callspec.id == "returned-closure-observes-live-helper-reassignment"
+    assert endpoints == (["${dynamic}"] if live_helper else ["/safe"])
+    assert reasons == (["implicit_coercion_unresolved"] if live_helper else [])
 
 
 @pytest.mark.parametrize(
@@ -461,7 +472,7 @@ def test_constructor_bind_authority_and_free_helper_are_live_at_use(
             "if(globalThis.flag){window.atob=nativeAtob}"
             f'fetch(atob("{_ENCODED}"));',
             False,
-            ["static_atob_origin_ambiguous"],
+            ["static_atob_origin_ambiguous", "ambient_property_read_unresolved"],
         ),
     ],
     ids=[
@@ -492,6 +503,9 @@ def test_global_atob_value_state_is_source_ordered(
 
     assert (decoded == [_DECODED]) is expect_endpoint
     assert (endpoints.count(_DECODED) == 1) is expect_endpoint
+    # An exact identity function returns the original encoded string. A global
+    # condition can instead run a getter that revokes the later fetch lookup.
+    assert endpoints == ([_DECODED] if expect_endpoint else [] if expected_reasons else [_ENCODED])
     assert reasons == expected_reasons
 
 

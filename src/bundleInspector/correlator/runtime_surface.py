@@ -37,6 +37,7 @@ from bundleInspector.correlator.dormant import (
     _primary_origin_contract,
     _split,
 )
+from bundleInspector.storage.analysis_finding_journal import JournalFindings
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -47,7 +48,7 @@ from bundleInspector.storage.models import (
 
 
 def surface_runtime_endpoints(
-    findings: list[Finding],
+    findings: list[Finding] | JournalFindings,
     observed: Iterable[Any] | None,
     observed_websockets: Iterable[Any] | None = None,
     config: Any | None = None,
@@ -64,10 +65,12 @@ def surface_runtime_endpoints(
     enabled = (
         getattr(config, "runtime_endpoint_surfacing_enabled", True) if config is not None else True
     )
-    if not enabled:
+    categories = getattr(config, "enabled_categories", (Category.ENDPOINT,))
+    if not enabled or not any(category.strip().lower() == Category.ENDPOINT for category in categories):
         return 0
     if not observed and not observed_websockets:
         return 0
+    high_only = getattr(config, "min_confidence", "low").strip().lower() == Confidence.HIGH
 
     primary_origins, primary_legacy_hosts = _primary_origin_contract(primary_hosts)
     primary_known = bool(primary_origins or primary_legacy_hosts)
@@ -152,7 +155,7 @@ def surface_runtime_endpoints(
         confirmed = bool(
             facts & {"response_success", "response_redirect", "response_auth"}
         )
-        if not confirmed and facts <= {"response_absent"}:
+        if not confirmed and (high_only or facts <= {"response_absent"}):
             return
         seen_new.add(request_identity)
 

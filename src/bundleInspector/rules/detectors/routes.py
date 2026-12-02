@@ -14,7 +14,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Iterator
 from copy import deepcopy
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, cast
 
 from bundleInspector.core.url_utils import safe_urlsplit
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
@@ -47,6 +47,97 @@ _OBJECT_METHOD_ALIASES = _INTEGRITY_OPERATIONS | {
 }
 _NATIVE_BINDING_MUTATION = "<binding>"
 _ROUTE_NATIVE_ROOTS = {"Array", "Function", "Map", "Object", "Proxy", "Reflect", "Set"}
+
+# Next.js client manifests. `_buildManifest.js` assigns `self.__BUILD_MANIFEST` either an object
+# literal or a minified IIFE `function(s,a,...){return{...}}("chunk", ...)`; `_ssgManifest.js`
+# assigns `self.__SSG_MANIFEST = new Set([...pages])`. Page KEYS are the routes; the chunk file
+# names they map to carry a build content hash and are never a route.
+_NEXT_MANIFEST_OWNERS = frozenset({"self", "window", "globalThis"})
+_NEXT_BUILD_MANIFEST = "__BUILD_MANIFEST"
+_NEXT_SSG_MANIFEST = "__SSG_MANIFEST"
+_NEXT_REWRITE_PHASES = ("beforeFiles", "afterFiles", "fallback")
+# Framework page-module identifiers that Next.js never serves as URLs.
+NEXT_INTERNAL_PAGES = frozenset({"/_app", "/_document", "/_error", "/_not-found"})
+_NEXT_OPTIONAL_CATCH_ALL_SEGMENT = re.compile(r"\[\[\.\.\.[^\[\]/]{1,256}\]\]")
+_NEXT_CATCH_ALL_SEGMENT = re.compile(r"\[\.\.\.[^\[\]/]{1,256}\]")
+_NEXT_DYNAMIC_SEGMENT = re.compile(r"\[([^\[\]/.][^\[\]/]{0,255})\]")
+_NEXT_CONTENT_HASH_SUFFIX = re.compile(r"-([0-9a-f]{6,64})\Z")
+# A build content hash is random hex; a digit-free hex run shorter than this is a word
+# (`last-decade`, `add-facade`) in an unhashed (dev) build, never a hash to strip.
+_NEXT_DIGIT_FREE_HASH_MIN_LENGTH = 8
+_NEXT_ROUTE_GROUP_SEGMENT = re.compile(r"\([^().][^()]{0,255}\)")
+_NEXT_BUILD_PAGE_CHUNK_MARKERS = (
+    ("static/chunks/pages/", "pages"),
+    ("static/chunks/app/", "app"),
+)
+_NOT_NEXT_BUILD_OUTPUT = object()
+
+
+def next_page_route_pattern(page: str) -> str:
+    """Project a Next.js page path onto route syntax.
+
+    `[id]` -> `:id`; `[...slug]` and `[[...slug]]` (catch-all / optional catch-all) -> `*`.
+    Only whole path segments are dynamic in Next.js, so partial-segment brackets stay verbatim.
+    """
+    projected: list[str] = []
+    for segment in page.split("/"):
+        if _NEXT_OPTIONAL_CATCH_ALL_SEGMENT.fullmatch(segment) or _NEXT_CATCH_ALL_SEGMENT.fullmatch(
+            segment
+        ):
+            projected.append("*")
+            continue
+        dynamic = _NEXT_DYNAMIC_SEGMENT.fullmatch(segment)
+        projected.append(f":{dynamic.group(1)}" if dynamic else segment)
+    return "/".join(projected)
+
+
+def _next_build_output_page_route(value: str) -> object:
+    """Return the route of a Next.js build-output page chunk path.
+
+    Returns `_NOT_NEXT_BUILD_OUTPUT` when `value` is not a `static/chunks/{pages,app}/` chunk,
+    `None` for a build chunk that is not a routable page (internal page, app-router layout or
+    private folder, intercepting segment), else the hash-free route (`.../admin/users-4d5e6f.js`
+    -> `/admin/users`). The content hash is build noise and never part of a route; a short
+    digit-free hex-letter suffix is a word of an unhashed page (`blog/last-decade.js`) and is kept.
+    """
+    rest: str | None = None
+    router = ""
+    for marker, marker_router in _NEXT_BUILD_PAGE_CHUNK_MARKERS:
+        index = value.find(marker)
+        if index >= 0 and (index == 0 or value[index - 1] == "/"):
+            rest = value[index + len(marker):]
+            router = marker_router
+            break
+    if rest is None or not rest.endswith(".js") or len(rest) > _MAX_ROUTE_VALUE_LENGTH:
+        # Build output is always an emitted `.js` chunk; anything else keeps the source-path rule.
+        return _NOT_NEXT_BUILD_OUTPUT
+    stem = rest[:-3]
+    content_hash = _NEXT_CONTENT_HASH_SUFFIX.search(stem)
+    if content_hash is not None and (
+        any(character.isdigit() for character in content_hash.group(1))
+        or len(content_hash.group(1)) >= _NEXT_DIGIT_FREE_HASH_MIN_LENGTH
+    ):
+        stem = stem[: content_hash.start()]
+    segments = [segment for segment in stem.split("/") if segment]
+    if not segments:
+        return None
+    if router == "pages":
+        if segments[-1] == "index":
+            segments.pop()
+        route = "/" + "/".join(segments)
+    else:
+        if segments[-1] != "page":
+            return None
+        kept: list[str] = []
+        for segment in segments[:-1]:
+            if segment.startswith(("_", "(.")):
+                return None
+            if segment.startswith("@") or _NEXT_ROUTE_GROUP_SEGMENT.fullmatch(segment):
+                continue
+            kept.append(segment)
+        route = "/" + "/".join(kept)
+    route = next_page_route_pattern(route)
+    return None if route in NEXT_INTERNAL_PAGES else route
 
 
 class _InvalidStaticComposition:
@@ -903,6 +994,47 @@ class RouteDetector(BaseRule):
     _ROUTE_QUERY_FRAGMENT_CHARS = re.compile(r"^[\w\-.:*/\[\]~()%@${}?=&+,;!']*$")
 
     def __init__(self) -> None:
+        self._initialize_file_state()
+
+    # Instance state that describes one file only. One detector serves every file of its engine,
+    # of a worker process or of a validation run; `_forget_previous_file` removes all of it and
+    # `_initialize_file_state` rebinds fresh containers when the next `match` begins (R4 S-1).
+    _PER_FILE_STATE: tuple[str, ...] = (
+        "_named_nodes", "_route_component_names", "_context", "_static_work", "_catalog_items",
+        "_catalog_findings", "_catalog_paths_seen", "_next_manifest_routes", "_compiled_enum_cache",
+        "_reported_incomplete", "_active_collections", "_scopes", "_function_scope_ids", "_node_scope",
+        "_parent_node", "_binding_nodes", "_ambiguous_bindings", "_enum_members_by_binding",
+        "_node_order", "_final_snapshot_order", "_binding_execution_owners", "_binding_versions",
+        "_member_versions", "_member_version_source_ids", "_member_version_names",
+        "_member_version_index_source_id", "_member_version_epoch", "_member_version_index_epoch",
+        "_member_version_flat", "_member_version_flat_orders", "_execution_owner_nodes",
+        "_function_invocation_orders", "_function_dynamic_invocations", "_cross_owner_binding_versions",
+        "_cross_owner_member_versions", "_catalog_descriptor_calls_by_binding", "_active_runtime_owner",
+        "_active_runtime_before_order", "_catalog_native_aliases", "_catalog_native_alias_candidates",
+        "_catalog_integrity_alias_candidates", "_catalog_native_method_aliases",
+        "_catalog_native_mutations", "_catalog_native_restores", "_catalog_native_descriptor_aliases",
+        "_catalog_native_target_aliases", "_catalog_container_effects",
+        "_catalog_proxy_target_mutations", "_catalog_root_aliases", "_catalog_path_aliases",
+        "_catalog_object_path_aliases", "_catalog_abrupt_callable_owners",
+        "_catalog_abrupt_marked_nodes", "_catalog_active_catch_handlers",
+        "_catalog_catch_handler_by_node", "_catalog_interpreted_callable_owners",
+        "_catalog_static_method_callables", "_catalog_unreachable_nodes", "_catalog_unreachable_epoch",
+        "_catalog_visible_member_versions_cache", "_catalog_charge_visible_member_versions",
+        "_catalog_proxy_handler_properties_cache", "_catalog_accessor_execution_cache",
+        "_catalog_accessor_dependency_facts_cache", "_catalog_published_accessor_executions",
+        "_catalog_assign_source_entries_cache", "_catalog_assign_dependency_facts_cache",
+        "_catalog_object_setter_cache", "_catalog_define_properties_cache",
+        "_catalog_define_properties_dependency_facts_cache", "_catalog_dependency_facts",
+        "_catalog_local_evidence_stack", "_catalog_descriptor_field_work_charged",
+        "_active_catalog_work_state", "_catalog_pending_atomic_work_state",
+        "_catalog_budget_failed_states", "_catalog_budget_observed_work", "_catalog_candidate_work",
+        "_catalog_candidate_transactions", "_catalog_budget_rollback_epoch",
+        "_catalog_rolled_back_bulk_calls", "_catalog_rolled_back_state_bindings",
+        "_catalog_dependency_replay", "_catalog_restage_without_work", "_catalog_restage_work",
+    )
+
+    def _initialize_file_state(self) -> None:
+        """Bind the fresh per-file state (every name of ``_PER_FILE_STATE``)."""
         self._named_nodes: dict[str, dict] = {}
         self._route_component_names: set[str] = {"route"}
         self._context: AnalysisContext | None = None
@@ -910,6 +1042,7 @@ class RouteDetector(BaseRule):
         self._catalog_items = 0
         self._catalog_findings = 0
         self._catalog_paths_seen: set[str] = set()
+        self._next_manifest_routes: set[str] = set()
         self._compiled_enum_cache: dict[
             int,
             tuple[str, list[tuple[str, dict[str, Any], str]]],
@@ -1084,6 +1217,22 @@ class RouteDetector(BaseRule):
         self._catalog_restage_without_work = False
         self._catalog_restage_work = 0
 
+    def _forget_previous_file(self) -> None:
+        """Start a `match` from a fresh detector's state (R4 S-1).
+
+        A partial, empty or regex-fallback file returns before the route graph is rebuilt, which
+        kept the previous file's AST graph (`_node_order`, `_parent_node`, `_named_nodes`,
+        `_binding_nodes`, ...) alive through it. Only the names are removed and then rebound to new
+        containers: the previous containers are never mutated, because results of the earlier file
+        may still hold them, and the state of a file stays readable after its `match` until the
+        next `match` begins.
+        """
+        state = object.__getattribute__(self, "__dict__")
+        for name in RouteDetector._PER_FILE_STATE:
+            if name in state:
+                object.__delattr__(self, name)
+        RouteDetector._initialize_file_state(self)
+
     def _begin_catalog_local_evidence(
         self,
         *,
@@ -1213,15 +1362,17 @@ class RouteDetector(BaseRule):
         )
         return False
 
-    def _is_non_client_route_catalog_name(self, name: str) -> bool:
+    @classmethod
+    def _is_non_client_route_catalog_name(cls, name: str) -> bool:
         normalized = re.sub(r"[^A-Za-z0-9]+", "", name)
-        return bool(name and self._NON_CLIENT_ROUTE_CATALOG_NAME.match(normalized))
+        return bool(name and cls._NON_CLIENT_ROUTE_CATALOG_NAME.match(normalized))
 
-    def _is_route_catalog_name(self, name: str) -> bool:
+    @classmethod
+    def _is_route_catalog_name(cls, name: str) -> bool:
         return bool(
             name
-            and not self._is_non_client_route_catalog_name(name)
-            and self._ROUTE_CATALOG_NAME.search(name)
+            and not cls._is_non_client_route_catalog_name(name)
+            and cls._ROUTE_CATALOG_NAME.search(name)
         )
 
     def _is_semantic_route_enum_name(self, name: str) -> bool:
@@ -2529,7 +2680,8 @@ class RouteDetector(BaseRule):
                             children.append(item)
             stack.extend(reversed(children))
 
-    def _extract_property_name(self, key: Any) -> str:
+    @staticmethod
+    def _extract_property_name(key: Any) -> str:
         if not isinstance(key, dict):
             return ""
         name = key.get("name")
@@ -2538,7 +2690,8 @@ class RouteDetector(BaseRule):
         val = key.get("value")
         return val if isinstance(val, str) else ""
 
-    def _callee_last_name(self, callee: Any) -> str:
+    @classmethod
+    def _callee_last_name(cls, callee: Any) -> str:
         if not isinstance(callee, dict):
             return ""
         if callee.get("type") == "Identifier":
@@ -2546,15 +2699,16 @@ class RouteDetector(BaseRule):
         if callee.get("type") in ("MemberExpression", "SequenceExpression"):
             if callee.get("type") == "SequenceExpression":
                 exprs = callee.get("expressions", [])
-                return self._callee_last_name(exprs[-1]) if exprs else ""
+                return cls._callee_last_name(exprs[-1]) if exprs else ""
             prop = callee.get("property") or {}
             return prop.get("name", "") or ""
         return ""
 
-    def _object_name(self, callee: Any) -> str:
+    @classmethod
+    def _object_name(cls, callee: Any) -> str:
         if isinstance(callee, dict) and callee.get("type") == "MemberExpression":
             obj = callee.get("object") or {}
-            return obj.get("name", "") or self._callee_last_name(obj)
+            return obj.get("name", "") or cls._callee_last_name(obj)
         return ""
 
     def _resolve_static_string(
@@ -3060,7 +3214,8 @@ class RouteDetector(BaseRule):
         name = self._callee_last_name(node).lower()
         return bool(name and (name in self._route_component_names or name.endswith("route")))
 
-    def _path_looks_route(self, s: str) -> bool:
+    @classmethod
+    def _path_looks_route(cls, s: str) -> bool:
         if s in ("", "*", "/"):
             return True
         if any(c.isspace() for c in s) or "\\" in s:
@@ -3071,15 +3226,15 @@ class RouteDetector(BaseRule):
             return False
         path = parsed.path
         low_path = path.lower()
-        if any(low_path.endswith(ext) for ext in self.STATIC_ASSET_EXTENSIONS):
+        if any(low_path.endswith(ext) for ext in cls.STATIC_ASSET_EXTENSIONS):
             return False
-        if self._SVG_CMD.match(path):
+        if cls._SVG_CMD.match(path):
             return False
-        if not self._ROUTE_CHARS.fullmatch(path):
+        if not cls._ROUTE_CHARS.fullmatch(path):
             return False
         return bool(
-            self._ROUTE_QUERY_FRAGMENT_CHARS.fullmatch(parsed.query)
-            and self._ROUTE_QUERY_FRAGMENT_CHARS.fullmatch(parsed.fragment)
+            cls._ROUTE_QUERY_FRAGMENT_CHARS.fullmatch(parsed.query)
+            and cls._ROUTE_QUERY_FRAGMENT_CHARS.fullmatch(parsed.fragment)
         )
 
     def _catalog_path_looks_route(self, value: str) -> bool:
@@ -5109,21 +5264,6 @@ class RouteDetector(BaseRule):
                     )
                 for source_member, entry_kind, entry_node in source_entries:
                     proxy_set_status = "transparent"
-                    if target_proxy_chain is not None:
-                        proxy_set_status = self._catalog_proxy_chain_set_trap_status(
-                            target_proxy_chain,
-                            evaluation_order,
-                        )
-                        if proxy_set_status in {"abrupt", "false"}:
-                            return self._catalog_finish_composition_outcome(
-                                evidence,
-                                "abrupt",
-                            )
-                        if proxy_set_status not in {"normal", "transparent"}:
-                            return self._catalog_finish_composition_outcome(
-                                evidence,
-                                proxy_set_status,
-                            )
                     setter = target_setters.get(source_member)
                     write_is_blocked = bool(
                         source_member in target_blocked_writes
@@ -5220,6 +5360,29 @@ class RouteDetector(BaseRule):
                             visiting,
                             depth + 1,
                         )
+                    if target_proxy_chain is not None:
+                        trap_value = effective.value if effective.status == "exact" else None
+                        if effective.status == "abrupt":
+                            return self._catalog_finish_composition_outcome(evidence, "abrupt")
+                        if not isinstance(trap_value, dict) and (
+                            entry_kind == "getter"
+                            or not self._catalog_projection_expression_is_non_abrupt(
+                                entry_node, evaluation_order,
+                            )
+                        ):
+                            return self._catalog_finish_composition_outcome(evidence, "dynamic")
+                        proxy_set_status = self._catalog_proxy_chain_set_trap_status(
+                            target_proxy_chain,
+                            evaluation_order,
+                            member=source_member,
+                            value=trap_value,
+                        )
+                        if proxy_set_status in {"abrupt", "false"}:
+                            return self._catalog_finish_composition_outcome(evidence, "abrupt")
+                        if proxy_set_status not in {"normal", "transparent"}:
+                            return self._catalog_finish_composition_outcome(evidence, proxy_set_status)
+                        if proxy_set_status == "normal":
+                            continue
                     if entry_kind != "getter" and setter is None and write_is_blocked:
                         return self._catalog_finish_composition_outcome(
                             evidence,
@@ -7036,7 +7199,7 @@ class RouteDetector(BaseRule):
         report_dynamic_dependency: bool = False,
     ) -> dict[str, Any] | _InvalidStaticComposition | None:
         if node is _JS_UNDEFINED:
-            return _JS_UNDEFINED
+            return cast(_StaticUndefinedNode, _JS_UNDEFINED)
         if not isinstance(node, dict):
             return None
         if depth > _MAX_ROUTE_STATIC_DEPTH:
@@ -11829,7 +11992,7 @@ class RouteDetector(BaseRule):
             right,
             report_dynamic_dependency=report_dynamic_dependency,
         )
-        if left_value is right_value:
+        if left_value is right_value and isinstance(left_value, dict):
             return True
         if not isinstance(left_value, dict) or not isinstance(right_value, dict):
             return False
@@ -13740,6 +13903,11 @@ class RouteDetector(BaseRule):
         self,
         chain: list[_RouteProxyReference],
         evaluation_order: int,
+        *,
+        member: str,
+        value: dict[str, Any] | None,
+        states: dict[tuple[int, str], _RouteCatalogState] | None = None,
+        aliases: dict[tuple[int, str], tuple[int, str]] | None = None,
     ) -> str:
         for proxy in chain:
             status = self._catalog_proxy_trap_status(
@@ -13803,7 +13971,48 @@ class RouteDetector(BaseRule):
                 truthy = bool(literal) and not (isinstance(literal, float) and math.isnan(literal))
             else:
                 truthy = bool(literal)
-            return "normal" if truthy else "false"
+            if not truthy:
+                return "false"
+            # A true trap result does not bypass the immediate target's own
+            # non-configurable data/accessor invariants (ECMA-262 10.5.9).
+            # A nested proxy descriptor is not interchangeable with the
+            # innermost ordinary object's descriptor.
+            property_status, target_properties = self._catalog_captured_object_properties(
+                proxy.target,
+                evaluation_order,
+                states=states,
+                aliases=aliases,
+            )
+            if property_status != "normal":
+                return property_status
+            descriptor = next(
+                (item for name, item in target_properties if name == member), None,
+            )
+            if descriptor is None or descriptor.configurable is True:
+                return "normal"
+            if descriptor.configurable is not False:
+                return "dynamic"
+            if descriptor.kind == "accessor":
+                return "abrupt" if descriptor.setter is None else "normal"
+            if descriptor.writable is True:
+                return "normal"
+            if descriptor.writable is not False:
+                return "dynamic"
+            # A constant successful trap can ignore a dynamic incoming value on
+            # a configurable/writable target. Frozen data still requires an exact
+            # SameValue proof; an unknown value cannot satisfy that invariant.
+            if value is None:
+                return "dynamic"
+            if self._catalog_same_value(descriptor.value, value):
+                return "normal"
+            left_value = self._resolve_node(descriptor.value, set(), 0, evaluation_order)
+            right_value = self._resolve_node(value, set(), 0, evaluation_order)
+            if all(
+                isinstance(item, dict) and item.get("type") == "Literal" and "regex" not in item
+                for item in (left_value, right_value)
+            ):
+                return "abrupt"
+            return "dynamic"
         return "transparent"
 
     def _catalog_captured_proxy_set_method_is_callable(
@@ -14635,6 +14844,10 @@ class RouteDetector(BaseRule):
         set_status = self._catalog_proxy_chain_set_trap_status(
             chain,
             evaluation_order,
+            member=member,
+            value=value,
+            states=states,
+            aliases=aliases,
         )
         if set_status != "transparent":
             return set_status, target_state
@@ -20102,7 +20315,8 @@ class RouteDetector(BaseRule):
             )
         )
 
-    def _join(self, parent: str, seg: str, framework: str) -> str:
+    @staticmethod
+    def _join(parent: str, seg: str, framework: str) -> str:
         seg = (seg or "").strip()
         if seg.startswith("#/"):
             return seg
@@ -20188,13 +20402,17 @@ class RouteDetector(BaseRule):
     def _next_route_from_source(self, s: Any) -> str | None:
         if not isinstance(s, str):
             return None
+        build_route = _next_build_output_page_route(s)
+        if build_route is not _NOT_NEXT_BUILD_OUTPUT:
+            # A build-output chunk name carries a content hash; only its hash-free page is a route.
+            return cast("str | None", build_route)
         m = re.search(r"(?:/|^)(?:pages|app)/(.+?)(?:/page)?\.(?:t|j)sx?$", s)
         if not m:
             return None
         route = "/" + m.group(1)
         route = re.sub(r"/index$", "/", route)
-        route = re.sub(r"\[([^\]]{1,256})\]", r":\1", route)  # bounded: unbounded [^\]]+ was O(n^2)
-        return re.sub(r"/{2,}", "/", route)
+        route = re.sub(r"/{2,}", "/", next_page_route_pattern(route))
+        return None if route in NEXT_INTERNAL_PAGES else route
 
     # ---- emitters ----
     def _emit_route_object(
@@ -21697,9 +21915,483 @@ class RouteDetector(BaseRule):
                     seen=seen,
                 )
 
+    def _manifest_properties(self, node: Any) -> dict[str, dict[str, Any]] | None:
+        """Read exact own data properties; spreads/accessors/duplicates stay unresolved."""
+        if not isinstance(node, dict) or node.get("type") != "ObjectExpression":
+            return None
+        result: dict[str, dict[str, Any]] = {}
+        for prop in node.get("properties") or []:
+            if not self._spend_static_work():
+                return None
+            if (
+                not isinstance(prop, dict) or prop.get("type") != "Property"
+                or prop.get("kind", "init") != "init" or prop.get("method")
+                or prop.get("computed")
+            ):
+                return None
+            name = self._direct_property_name(prop)
+            value = prop.get("value")
+            if not name or name in result or name == "__proto__" or not isinstance(value, dict):
+                return None
+            result[name] = value
+        return result
+
+    def _emit_framework_manifests(
+        self, nodes: list[dict[str, Any]], seen: set[tuple[str, int]],
+    ) -> Iterator[RuleResult]:
+        """Recover literal React Router/Remix declarations, never live availability.
+
+        Manifest routes form a graph keyed by id/parentId, not a URL guessed from
+        a module filename. Parent paths retain optional parameter markers.
+        """
+        for node in nodes:
+            if node.get("type") != "AssignmentExpression" or node.get("operator") != "=":
+                continue
+            left = node.get("left") or {}
+            if not isinstance(left, dict) or left.get("type") != "MemberExpression":
+                continue
+            owner = left.get("object") or {}
+            member = left.get("property") or {}
+            if not isinstance(owner, dict) or not isinstance(member, dict):
+                continue
+            owner_name = owner.get("name")
+            name = member.get("value") if left.get("computed") else member.get("name")
+            if (
+                owner.get("type") != "Identifier" or owner_name not in {"window", "globalThis", "self"}
+                or name not in {"__reactRouterManifest", "__remixManifest"}
+                or self._route_scope_for(node).resolve(owner_name) is not None
+            ):
+                continue
+            manifest = self._manifest_properties(node.get("right"))
+            catalog = self._manifest_properties(manifest.get("routes")) if manifest else None
+            if catalog is None:
+                self._note_incomplete("route_manifest_unresolved")
+                continue
+            records: dict[str, tuple[str | None, str, dict[str, Any], str]] = {}
+            for route_id, entry in catalog.items():
+                props = self._manifest_properties(entry)
+                if props is None:
+                    self._note_incomplete("route_manifest_unresolved")
+                    continue
+                ident = self._direct_literal_string(props.get("id"))
+                module = self._direct_literal_string(props.get("module"))
+                parent = self._direct_literal_string(props.get("parentId"))
+                path = self._direct_literal_string(props.get("path")) if "path" in props else ""
+                if (
+                    ident != route_id or module is None or path is None
+                    or ("parentId" in props and parent is None)
+                    or len(path) > _MAX_ROUTE_VALUE_LENGTH
+                ):
+                    self._note_incomplete("route_manifest_unresolved")
+                    continue
+                records[route_id] = (parent, path, props.get("path", entry), module)
+            resolved: dict[str, str] = {}
+            for route_id in records:
+                chain: list[str] = []
+                active: set[str] = set()
+                cursor: str | None = route_id
+                valid = True
+                while cursor is not None and cursor not in resolved:
+                    if (
+                        not self._spend_static_work() or cursor in active
+                        or cursor not in records or len(chain) >= _MAX_ROUTE_STATIC_DEPTH
+                    ):
+                        valid = False
+                        break
+                    active.add(cursor)
+                    chain.append(cursor)
+                    cursor = records[cursor][0]
+                if not valid:
+                    self._note_incomplete("route_manifest_unresolved")
+                    continue
+                full = resolved.get(cursor, "") if cursor is not None else ""
+                staged: dict[str, str] = {}
+                for ident in reversed(chain):
+                    path = records[ident][1]
+                    if path.startswith("/"):
+                        if full and full != "/" and not (path == full or path.startswith(full.rstrip("/") + "/")):
+                            valid = False
+                            break
+                        full = path
+                    elif path:
+                        full = full.rstrip("/") + "/" + path
+                    else:
+                        full = full or "/"
+                    if len(full) > _MAX_ROUTE_VALUE_LENGTH:
+                        valid = False
+                        break
+                    staged[ident] = full
+                if not valid:
+                    self._note_incomplete("route_manifest_unresolved")
+                    continue
+                resolved.update(staged)
+            for route_id, full in resolved.items():
+                parent, raw_path, source_node, module = records[route_id]
+                if not raw_path:
+                    continue
+                for result in self._emit_catalog_route(
+                    full, source_node, declaration_name=name, member_name=route_id,
+                    framework="react-router-manifest", kind="framework_manifest_definition",
+                    confidence=Confidence.HIGH, catalog_size=len(records), seen=seen,
+                ):
+                    result.metadata["manifest_path"] = raw_path
+                    result.metadata["manifest_parent_path"] = resolved.get(parent, "") if parent is not None else ""
+                    result.metadata["chunk"] = module
+                    yield result
+
+    @staticmethod
+    def _unwrap_parenthesized(node: Any) -> Any:
+        depth = 0
+        while (
+            isinstance(node, dict)
+            and node.get("type") == "ParenthesizedExpression"
+            and depth < _MAX_ROUTE_STATIC_DEPTH
+        ):
+            node = node.get("expression")
+            depth += 1
+        return node
+
+    def _next_manifest_global_name(self, node: dict[str, Any]) -> str | None:
+        """Name assigned by an unshadowed `self|window|globalThis.<name> = ...` statement."""
+        if node.get("type") != "AssignmentExpression" or node.get("operator") != "=":
+            return None
+        left = node.get("left")
+        if not isinstance(left, dict) or left.get("type") != "MemberExpression":
+            return None
+        owner = left.get("object")
+        member = left.get("property")
+        if (
+            not isinstance(owner, dict)
+            or owner.get("type") != "Identifier"
+            or not isinstance(member, dict)
+        ):
+            return None
+        if left.get("computed"):
+            name = member.get("value") if member.get("type") == "Literal" else None
+        else:
+            name = member.get("name") if member.get("type") == "Identifier" else None
+        owner_name = owner.get("name")
+        if (
+            name not in {_NEXT_BUILD_MANIFEST, _NEXT_SSG_MANIFEST}
+            or owner_name not in _NEXT_MANIFEST_OWNERS
+            or self._route_scope_for(node).resolve(owner_name) is not None
+        ):
+            return None
+        return cast(str, name)
+
+    def _next_manifest_entries(
+        self, node: Any,
+    ) -> list[tuple[str, dict[str, Any], dict[str, Any]]] | None:
+        """Exact own data properties as (name, key node, value node); anything else is unresolved."""
+        node = self._unwrap_parenthesized(node)
+        if not isinstance(node, dict) or node.get("type") != "ObjectExpression":
+            return None
+        entries: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        names: set[str] = set()
+        for prop in node.get("properties") or []:
+            if not self._spend_static_work():
+                return None
+            if (
+                not isinstance(prop, dict) or prop.get("type") != "Property"
+                or prop.get("kind", "init") != "init" or prop.get("method")
+                or prop.get("computed")
+            ):
+                return None
+            name = self._direct_property_name(prop)
+            key = prop.get("key")
+            value = prop.get("value")
+            if (
+                not name or name in names or name == "__proto__"
+                or not isinstance(key, dict) or not isinstance(value, dict)
+            ):
+                return None
+            names.add(name)
+            entries.append((name, key, value))
+        return entries
+
+    def _next_build_manifest_body(
+        self, node: Any,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]] | None:
+        """Return (manifest object, IIFE parameter -> argument node) for a literal or IIFE body."""
+        node = self._unwrap_parenthesized(node)
+        if not isinstance(node, dict):
+            return None
+        if node.get("type") == "ObjectExpression":
+            return node, {}
+        if node.get("type") != "CallExpression":
+            return None
+        callee = self._unwrap_parenthesized(node.get("callee"))
+        if (
+            not isinstance(callee, dict)
+            or callee.get("type") not in {"FunctionExpression", "ArrowFunctionExpression"}
+            or callee.get("async")
+            or callee.get("generator")
+        ):
+            return None
+        names: list[str] = []
+        for param in callee.get("params") or []:
+            name = param.get("name") if isinstance(param, dict) else None
+            if not isinstance(param, dict) or param.get("type") != "Identifier" or not isinstance(name, str):
+                return None
+            names.append(name)
+        if len(set(names)) != len(names):
+            return None
+        body = callee.get("body")
+        returned: Any = None
+        if isinstance(body, dict) and body.get("type") == "BlockStatement":
+            statements = body.get("body") or []
+            if len(statements) != 1 or not isinstance(statements[0], dict):
+                return None
+            if statements[0].get("type") != "ReturnStatement":
+                return None
+            returned = self._unwrap_parenthesized(statements[0].get("argument"))
+        elif callee.get("type") == "ArrowFunctionExpression":
+            returned = self._unwrap_parenthesized(body)
+        if not isinstance(returned, dict) or returned.get("type") != "ObjectExpression":
+            return None
+        arguments = node.get("arguments") or []
+        if any(
+            not isinstance(argument, dict) or argument.get("type") == "SpreadElement"
+            for argument in arguments
+        ):
+            return None
+        bindings = {name: arguments[index] for index, name in enumerate(names) if index < len(arguments)}
+        return returned, bindings
+
+    def _next_manifest_string(
+        self, node: Any, bindings: dict[str, dict[str, Any]],
+    ) -> str | None:
+        """A direct string literal, or an IIFE parameter bound to one (minifier string pooling)."""
+        node = self._unwrap_parenthesized(node)
+        value = self._direct_literal_string(node)
+        if value is None and isinstance(node, dict) and node.get("type") == "Identifier":
+            bound = bindings.get(str(node.get("name") or ""))
+            value = self._direct_literal_string(self._unwrap_parenthesized(bound))
+        if value is not None and len(value) > _MAX_ROUTE_VALUE_LENGTH:
+            self._note_incomplete(
+                "route_static_value_length_exhausted",
+                value_length=len(value),
+                max_value_length=_MAX_ROUTE_VALUE_LENGTH,
+            )
+            return None
+        return value
+
+    def _emit_next_page_routes(
+        self,
+        pages: list[tuple[str, dict[str, Any], str | None]],
+        *,
+        declaration_name: str,
+        kind: str,
+        seen: set[tuple[str, int]],
+    ) -> Iterator[RuleResult]:
+        """Emit one client route per distinct Next.js page; internal page modules are not routes."""
+        emitted: set[str] = set()
+        for page, source_node, chunk in pages:
+            if not page.startswith("/") or page in NEXT_INTERNAL_PAGES:
+                continue
+            route = next_page_route_pattern(page)
+            if route in emitted or route in NEXT_INTERNAL_PAGES:
+                continue
+            emitted.add(route)
+            self._next_manifest_routes.add(route)
+            for result in self._emit_catalog_route(
+                route,
+                source_node,
+                declaration_name=declaration_name,
+                member_name=page,
+                framework="next",
+                kind=kind,
+                confidence=Confidence.HIGH,
+                catalog_size=len(pages),
+                seen=seen,
+            ):
+                result.metadata["manifest_path"] = page
+                result.metadata["chunk"] = chunk
+                yield result
+
+    def _next_rewrite_rules(
+        self, node: Any, bindings: dict[str, dict[str, Any]],
+    ) -> list[tuple[str, str, str, dict[str, Any]]]:
+        """(phase, source, destination, destination node) for every literal rewrite rule."""
+        node = self._unwrap_parenthesized(node)
+        groups: list[tuple[str, Any]] = []
+        if isinstance(node, dict) and node.get("type") == "ArrayExpression":
+            groups.append(("", node))
+        else:
+            entries = self._next_manifest_entries(node)
+            if entries is None:
+                self._note_incomplete("route_manifest_unresolved")
+                return []
+            phases = {name: value for name, _key, value in entries}
+            groups.extend(
+                (phase, phases[phase]) for phase in _NEXT_REWRITE_PHASES if phase in phases
+            )
+        rules: list[tuple[str, str, str, dict[str, Any]]] = []
+        for phase, group in groups:
+            group = self._unwrap_parenthesized(group)
+            if not isinstance(group, dict) or group.get("type") != "ArrayExpression":
+                self._note_incomplete("route_manifest_unresolved")
+                continue
+            for element in group.get("elements") or []:
+                if not self._spend_static_work():
+                    return rules
+                rule_entries = self._next_manifest_entries(element)
+                if rule_entries is None:
+                    self._note_incomplete("route_manifest_unresolved")
+                    continue
+                fields = {name: value for name, _key, value in rule_entries}
+                source = self._next_manifest_string(fields.get("source"), bindings)
+                destination_node = fields.get("destination")
+                destination = self._next_manifest_string(destination_node, bindings)
+                if source is None or destination is None or destination_node is None:
+                    self._note_incomplete("route_manifest_unresolved")
+                    continue
+                rules.append((phase, source, destination, destination_node))
+        return rules
+
+    def _emit_next_rewrites(
+        self, node: Any, bindings: dict[str, dict[str, Any]],
+    ) -> Iterator[RuleResult]:
+        """Report rewrites whose destination is an absolute URL (a server-side proxy target)."""
+        emitted: set[tuple[str, str]] = set()
+        for phase, source, destination, destination_node in self._next_rewrite_rules(node, bindings):
+            parsed = safe_urlsplit(destination)
+            if (
+                parsed.scheme.lower() not in {"http", "https", "ws", "wss"}
+                or not parsed.netloc
+                or (source, destination) in emitted
+            ):
+                continue
+            emitted.add((source, destination))
+            location = (destination_node.get("loc") or {}).get("start", {})
+            yield RuleResult(
+                rule_id=self.id,
+                category=self.category,
+                severity=Severity.INFO,
+                confidence=Confidence.HIGH,
+                title=f"Next.js Rewrite: {source[:40]} -> {destination[:60]}",
+                description=(
+                    f"Next.js build manifest rewrite proxies {source} to {destination}. The "
+                    "destination is requested server-side and may be an internal service; "
+                    "reachability is unverified."
+                ),
+                extracted_value=destination,
+                value_type="full_url",
+                line=location.get("line", 0),
+                column=location.get("column", 0),
+                ast_node_type=destination_node.get("type", "Literal"),
+                tags=["next", "rewrite", "proxy-destination"],
+                metadata={
+                    "framework": "next",
+                    "kind": "next_rewrite",
+                    "rewrite_source": source,
+                    "rewrite_destination": destination,
+                    "rewrite_phase": phase,
+                    "evidence_basis": "next_build_manifest",
+                    "execution": "unverified",
+                },
+            )
+
+    def _emit_next_build_manifest(
+        self, node: dict[str, Any], seen: set[tuple[str, int]],
+    ) -> Iterator[RuleResult]:
+        body = self._next_build_manifest_body(node.get("right"))
+        entries = self._next_manifest_entries(body[0]) if body is not None else None
+        if body is None or entries is None:
+            self._note_incomplete("route_manifest_unresolved")
+            return
+        bindings = body[1]
+        keyed: list[tuple[str, dict[str, Any], str | None]] = []
+        listed: list[tuple[str, dict[str, Any], str | None]] = []
+        rewrites: dict[str, Any] | None = None
+        for name, key, value in entries:
+            if name.startswith("/"):
+                chunk: str | None = None
+                chunks = self._unwrap_parenthesized(value)
+                if isinstance(chunks, dict) and chunks.get("type") == "ArrayExpression":
+                    for element in reversed(chunks.get("elements") or []):
+                        candidate = self._next_manifest_string(element, bindings)
+                        if candidate is not None:
+                            chunk = candidate
+                            break
+                keyed.append((name, key, chunk))
+            elif name == "sortedPages":
+                pages = self._unwrap_parenthesized(value)
+                if not isinstance(pages, dict) or pages.get("type") != "ArrayExpression":
+                    self._note_incomplete("route_manifest_unresolved")
+                    continue
+                for element in pages.get("elements") or []:
+                    page = self._next_manifest_string(element, bindings)
+                    if page is not None and isinstance(element, dict):
+                        listed.append((page, element, None))
+            elif name == "__rewrites":
+                rewrites = value
+        yield from self._emit_next_page_routes(
+            keyed + listed,
+            declaration_name=_NEXT_BUILD_MANIFEST,
+            kind="next_build_manifest",
+            seen=seen,
+        )
+        if rewrites is not None:
+            yield from self._emit_next_rewrites(rewrites, bindings)
+
+    def _emit_next_ssg_manifest(
+        self, node: dict[str, Any], seen: set[tuple[str, int]],
+    ) -> Iterator[RuleResult]:
+        created = self._unwrap_parenthesized(node.get("right"))
+        callee = created.get("callee") if isinstance(created, dict) else None
+        if (
+            not isinstance(created, dict)
+            or created.get("type") != "NewExpression"
+            or not isinstance(callee, dict)
+            or callee.get("type") != "Identifier"
+            or callee.get("name") != "Set"
+            or self._route_scope_for(callee).resolve("Set") is not None
+        ):
+            self._note_incomplete("route_manifest_unresolved")
+            return
+        arguments = created.get("arguments") or []
+        if not arguments:
+            return
+        pages_node = self._unwrap_parenthesized(arguments[0])
+        if (
+            len(arguments) != 1
+            or not isinstance(pages_node, dict)
+            or pages_node.get("type") != "ArrayExpression"
+        ):
+            self._note_incomplete("route_manifest_unresolved")
+            return
+        pages: list[tuple[str, dict[str, Any], str | None]] = []
+        for element in pages_node.get("elements") or []:
+            if not self._spend_static_work():
+                break
+            page = self._next_manifest_string(element, {})
+            if page is not None and isinstance(element, dict):
+                pages.append((page, element, None))
+        yield from self._emit_next_page_routes(
+            pages,
+            declaration_name=_NEXT_SSG_MANIFEST,
+            kind="next_ssg_manifest",
+            seen=seen,
+        )
+
+    def _emit_next_manifests(
+        self, nodes: list[dict[str, Any]], seen: set[tuple[str, int]],
+    ) -> Iterator[RuleResult]:
+        """Recover Next.js build/SSG manifest pages (and rewrite proxy targets) from their keys."""
+        for node in nodes:
+            if node.get("type") != "AssignmentExpression":
+                continue
+            name = self._next_manifest_global_name(node)
+            if name == _NEXT_BUILD_MANIFEST:
+                yield from self._emit_next_build_manifest(node, seen)
+            elif name == _NEXT_SSG_MANIFEST:
+                yield from self._emit_next_ssg_manifest(node, seen)
+
     def match(
         self, ir: IntermediateRepresentation, context: AnalysisContext
     ) -> Iterator[RuleResult]:
+        RouteDetector._forget_previous_file(self)
         ast = ir.raw_ast
         if not isinstance(ast, dict) or not ast:
             return
@@ -21708,6 +22400,7 @@ class RouteDetector(BaseRule):
         self._catalog_items = 0
         self._catalog_findings = 0
         self._catalog_paths_seen = set()
+        self._next_manifest_routes = set()
         self._compiled_enum_cache = {}
         self._reported_incomplete = set()
         self._active_collections = set()
@@ -21771,6 +22464,9 @@ class RouteDetector(BaseRule):
                     and local.get("name")
                 ):
                     self._route_component_names.add(str(local["name"]).lower())
+
+        yield from self._emit_framework_manifests(nodes, seen)
+        yield from self._emit_next_manifests(nodes, seen)
 
         # PASS 1 - router factory / constructor calls
         for n in nodes:
@@ -22127,7 +22823,9 @@ class RouteDetector(BaseRule):
         ]
         for s in sources:
             route = self._next_route_from_source(s)
-            if route and (route, -1) not in seen:
+            # A page already recovered from a Next build/SSG manifest key is not re-derived from
+            # the chunk file name that the same manifest maps it to.
+            if route and route not in self._next_manifest_routes and (route, -1) not in seen:
                 seen.add((route, -1))
                 yield RuleResult(
                     rule_id=self.id,
@@ -22156,3 +22854,377 @@ class RouteDetector(BaseRule):
             self._static_work,
             self._catalog_budget_observed_work,
         )
+
+
+# ---- route-record occurrence projection shared with the text-level ChunkAnalyzer ----
+#
+# The RuleEngine prefers this detector's structural `client_route` over ChunkAnalyzer's generic
+# `path:` regex clue at the same occurrence (file, line, value). ChunkAnalyzer reports a `path:`
+# literal that belongs to a route record at the record's start line and, when the nesting is
+# syntactically conclusive, with the same joined path this detector emits for that record, so the
+# two detectors name the same occurrence. Anything not conclusive keeps the raw literal: a
+# duplicate may remain, but no clue is ever dropped.
+
+RouteAstLink = tuple[dict[str, Any], str, int | None]
+
+
+class RouteRecordOccurrence(NamedTuple):
+    """Occurrence identity of a `path` literal that belongs to a route record."""
+
+    value: str
+    line: int
+
+
+_PROPERTY_AMBIGUOUS = object()
+
+
+def _route_effective_property(obj: dict[str, Any], name: str) -> object:
+    """Last-wins own property `name` (as `RouteDetector._prop_node` reads it), or None.
+
+    A spread after the last direct occurrence (or with no direct occurrence) may supply the key,
+    so the effective property is then `_PROPERTY_AMBIGUOUS`.
+    """
+    for prop in reversed(obj.get("properties") or []):
+        if not isinstance(prop, dict):
+            continue
+        if prop.get("type") == "SpreadElement":
+            return _PROPERTY_AMBIGUOUS
+        if RouteDetector._extract_property_name(prop.get("key")) == name:
+            return prop
+    return None
+
+
+def _route_has_direct_strong_key(obj: dict[str, Any]) -> bool | None:
+    """True/False for a spread-free object; None when a spread may contribute a strong key."""
+    found = False
+    for prop in obj.get("properties") or []:
+        if not isinstance(prop, dict):
+            continue
+        if prop.get("type") == "SpreadElement":
+            return None
+        if RouteDetector._extract_property_name(prop.get("key")) in RouteDetector.STRONG_KEYS:
+            found = True
+    return found
+
+
+def _route_link(chain: list[RouteAstLink], index: int) -> RouteAstLink | None:
+    return chain[index] if 0 <= index < len(chain) else None
+
+
+def _route_literal_true(prop: object) -> bool:
+    value = prop.get("value") if isinstance(prop, dict) else None
+    return isinstance(value, dict) and value.get("type") == "Literal" and value.get("value") is True
+
+
+def _route_is_jsx_route_call(call: Any) -> bool:
+    if not isinstance(call, dict) or call.get("type") != "CallExpression":
+        return False
+    if RouteDetector._callee_last_name(call.get("callee")).lower() not in RouteDetector.JSX_CALLEES:
+        return False
+    arguments = call.get("arguments") or []
+    name = RouteDetector._callee_last_name(arguments[0]).lower() if arguments else ""
+    return bool(name and (name == "route" or name.endswith("route")))
+
+
+def _route_root_container(
+    record: dict[str, Any], chain: list[RouteAstLink], array_index: int,
+) -> str | None:
+    """'' when the record's array is a top-level route collection the detector walks, else None."""
+    holder = _route_link(chain, array_index + 1)
+    if holder is None:
+        return None
+    node, field, position = holder
+    node_type = node.get("type")
+    if node_type == "Property" and field == "value":
+        owner = _route_link(chain, array_index + 2)
+        if (
+            RouteDetector._extract_property_name(node.get("key")) == "routes"
+            and owner is not None
+            and owner[0].get("type") == "ObjectExpression"
+            and _route_effective_property(owner[0], "routes") is node
+        ):
+            return ""
+        return None
+    if node_type == "CallExpression" and field == "arguments" and position == 0:
+        callee = node.get("callee")
+        name = RouteDetector._callee_last_name(callee).lower()
+        if name in RouteDetector.ROUTER_FACTORIES:
+            return ""
+        if name in RouteDetector.NG_MEMBERS and RouteDetector._object_name(callee).lower().endswith(
+            "routermodule"
+        ):
+            return ""
+        return None
+    if node_type == "NewExpression" and field == "arguments" and position == 0:
+        name = RouteDetector._callee_last_name(node.get("callee")).lower()
+        return "" if name in RouteDetector.VUE_CTORS else None
+    if node_type == "VariableDeclarator" and field == "init":
+        ident = node.get("id")
+        binding = (
+            ident.get("name")
+            if isinstance(ident, dict) and ident.get("type") == "Identifier"
+            else None
+        )
+        if (
+            isinstance(binding, str)
+            and (
+                RouteDetector._ROUTE_BINDING.match(binding)
+                or RouteDetector._is_route_catalog_name(binding)
+            )
+            and _route_has_direct_strong_key(record) is True
+        ):
+            return ""
+    return None
+
+
+def _route_object_record_full(
+    record: dict[str, Any],
+    chain: list[RouteAstLink],
+    record_index: int,
+    depth: int,
+    memo: dict[int, str | None],
+) -> str | None:
+    """Full path the detector emits for an object route record used as a parent, else None.
+
+    Sibling records share their parents, so each parent is projected once per AST (`memo`).
+    """
+    key = id(record)
+    if key not in memo:
+        memo[key] = _route_object_record_full_uncached(record, chain, record_index, depth, memo)
+    return memo[key]
+
+
+def _route_object_record_full_uncached(
+    record: dict[str, Any],
+    chain: list[RouteAstLink],
+    record_index: int,
+    depth: int,
+    memo: dict[int, str | None],
+) -> str | None:
+    if depth > _MAX_ROUTE_STATIC_DEPTH:
+        return None
+    path_prop = _route_effective_property(record, "path")
+    if path_prop is _PROPERTY_AMBIGUOUS:
+        return None
+    if isinstance(path_prop, dict):
+        segment = RouteDetector._direct_literal_string(path_prop.get("value"))
+        if segment is None or not RouteDetector._path_looks_route(segment):
+            return None
+    else:
+        index_prop = _route_effective_property(record, "index")
+        redirect_props = [
+            _route_effective_property(record, key) for key in ("redirectTo", "redirect")
+        ]
+        if _PROPERTY_AMBIGUOUS in (index_prop, *redirect_props):
+            return None
+        transparent = _route_literal_true(index_prop) or any(
+            isinstance(prop, dict)
+            and RouteDetector._direct_literal_string(prop.get("value")) is not None
+            for prop in redirect_props
+        )
+        if not transparent:
+            # The detector does not descend into a record without path, index or redirect.
+            return None
+        segment = ""
+    parent = _route_object_parent_full(record, chain, record_index, depth + 1, memo)
+    if parent is None:
+        if segment.startswith(("/", "#/")):
+            return RouteDetector._join("", segment, "")
+        return None
+    return RouteDetector._join(parent, segment, "")
+
+
+def _route_object_parent_full(
+    record: dict[str, Any],
+    chain: list[RouteAstLink],
+    record_index: int,
+    depth: int,
+    memo: dict[int, str | None],
+) -> str | None:
+    """Parent full path of an object record: '' at a recognized root, None when inconclusive."""
+    container = _route_link(chain, record_index + 1)
+    if container is None or container[0].get("type") != "ArrayExpression" or container[1] != "elements":
+        return None
+    holder = _route_link(chain, record_index + 2)
+    owner = _route_link(chain, record_index + 3)
+    if (
+        holder is not None
+        and holder[0].get("type") == "Property"
+        and holder[1] == "value"
+        and RouteDetector._extract_property_name(holder[0].get("key")) == "children"
+    ):
+        if (
+            owner is None
+            or owner[0].get("type") != "ObjectExpression"
+            or _route_effective_property(owner[0], "children") is not holder[0]
+        ):
+            return None
+        return _route_object_record_full(owner[0], chain, record_index + 3, depth, memo)
+    return _route_root_container(record, chain, record_index + 1)
+
+
+def _route_jsx_record_full(
+    call: dict[str, Any],
+    chain: list[RouteAstLink],
+    call_index: int,
+    depth: int,
+    memo: dict[int, str | None],
+) -> str | None:
+    """Full path the detector emits for a processed JSX route call used as a parent, else None."""
+    key = id(call)
+    if key not in memo:
+        memo[key] = _route_jsx_record_full_uncached(call, chain, call_index, depth, memo)
+    return memo[key]
+
+
+def _route_jsx_record_full_uncached(
+    call: dict[str, Any],
+    chain: list[RouteAstLink],
+    call_index: int,
+    depth: int,
+    memo: dict[int, str | None],
+) -> str | None:
+    if depth > _MAX_ROUTE_STATIC_DEPTH:
+        return None
+    arguments = call.get("arguments") or []
+    props = arguments[1] if len(arguments) > 1 else None
+    if not isinstance(props, dict) or props.get("type") != "ObjectExpression":
+        return None
+    path_prop = _route_effective_property(props, "path")
+    if path_prop is _PROPERTY_AMBIGUOUS:
+        return None
+    segment = (
+        RouteDetector._direct_literal_string(path_prop.get("value"))
+        if isinstance(path_prop, dict)
+        else None
+    )
+    if isinstance(path_prop, dict) and segment is None:
+        return None
+    parent = _route_jsx_parent_full(call, chain, call_index, depth + 1, memo)
+    if parent is None:
+        if segment is not None and segment.startswith(("/", "#/")):
+            return RouteDetector._join("", segment, "react")
+        return None
+    return RouteDetector._join(parent, segment or "", "react")
+
+
+def _route_jsx_parent_full(
+    call: dict[str, Any],
+    chain: list[RouteAstLink],
+    call_index: int,
+    depth: int,
+    memo: dict[int, str | None],
+) -> str | None:
+    """Parent full path of a JSX route call; '' when it is processed as a top-level route."""
+    offset = call_index + 1
+    link = _route_link(chain, offset)
+    if link is not None and link[0].get("type") == "ArrayExpression" and link[1] == "elements":
+        offset += 1
+        link = _route_link(chain, offset)
+    if (
+        link is None
+        or link[0].get("type") != "Property"
+        or link[1] != "value"
+        or RouteDetector._extract_property_name(link[0].get("key")) != "children"
+    ):
+        return ""
+    parent_props = _route_link(chain, offset + 1)
+    parent_call = _route_link(chain, offset + 2)
+    if (
+        parent_props is None
+        or parent_call is None
+        or parent_props[0].get("type") != "ObjectExpression"
+        or parent_call[0].get("type") != "CallExpression"
+        or parent_call[1] != "arguments"
+        or parent_call[2] != 1
+    ):
+        return ""
+    props = parent_props[0]
+    if _route_effective_property(props, "children") is not link[0]:
+        return None
+    path_prop = _route_effective_property(props, "path")
+    index_prop = _route_effective_property(props, "index")
+    strong = _route_has_direct_strong_key(props)
+    if _PROPERTY_AMBIGUOUS in (path_prop, index_prop) or strong is None:
+        return None
+    if (path_prop is None and not _route_literal_true(index_prop)) or not strong:
+        # The enclosing element is not a processed route: the detector visits this call as a
+        # top-level route of its own.
+        return ""
+    if not _route_is_jsx_route_call(parent_call[0]):
+        # A route-shaped parent whose component is not recognizable by name may be an imported
+        # Route alias the detector resolves; the join is then unknown here.
+        return None
+    return _route_jsx_record_full(parent_call[0], chain, offset + 2, depth, memo)
+
+
+def route_record_occurrence(
+    literal: dict[str, Any],
+    chain: list[RouteAstLink],
+    memo: dict[int, str | None] | None = None,
+) -> RouteRecordOccurrence | None:
+    """Occurrence identity of a `path` string literal inside a route record.
+
+    `chain` lists the literal's ancestors nearest-first as (node, field, index) links. Returns
+    None when the literal is not the effective `path` of a route record (array element, JSX
+    route props, or an object carrying a route key); otherwise the record's start line and the
+    joined path this detector emits for it, or the raw literal when the join is not conclusive.
+    `memo` (per AST) shares parent projections between sibling records.
+    """
+    if memo is None:
+        memo = {}
+    value = literal.get("value")
+    prop_link = _route_link(chain, 0)
+    object_link = _route_link(chain, 1)
+    if (
+        not isinstance(value, str)
+        or prop_link is None
+        or object_link is None
+        or prop_link[0].get("type") != "Property"
+        or prop_link[1] != "value"
+        or prop_link[0].get("kind", "init") != "init"
+        or prop_link[0].get("computed")
+        or prop_link[0].get("method")
+        or prop_link[0].get("shorthand")
+        or object_link[0].get("type") != "ObjectExpression"
+        or object_link[1] != "properties"
+    ):
+        return None
+    record = object_link[0]
+    if _route_effective_property(record, "path") is not prop_link[0]:
+        return None
+    container = _route_link(chain, 2)
+    if (
+        container is not None
+        and container[1] == "arguments"
+        and container[2] == 1
+        and _route_is_jsx_route_call(container[0])
+    ):
+        line = int(((container[0].get("loc") or {}).get("start") or {}).get("line") or 0)
+        parent = (
+            _route_jsx_parent_full(container[0], chain, 2, 0, memo)
+            if _route_has_direct_strong_key(record) is True
+            else None
+        )
+        if parent is not None:
+            return RouteRecordOccurrence(RouteDetector._join(parent, value, "react"), line)
+        if value.startswith(("/", "#/")):
+            return RouteRecordOccurrence(RouteDetector._join("", value, "react"), line)
+        return RouteRecordOccurrence(value, line)
+    in_array = (
+        container is not None
+        and container[0].get("type") == "ArrayExpression"
+        and container[1] == "elements"
+    )
+    if not in_array and _route_has_direct_strong_key(record) is not True:
+        return None
+    if not RouteDetector._path_looks_route(value):
+        # The detector never emits an object route for this path, so there is nothing to align.
+        return None
+    line = int(((record.get("loc") or {}).get("start") or {}).get("line") or 0)
+    parent = _route_object_parent_full(record, chain, 1, 0, memo) if in_array else None
+    if parent is not None:
+        return RouteRecordOccurrence(RouteDetector._join(parent, value, ""), line)
+    if value.startswith(("/", "#/")):
+        return RouteRecordOccurrence(RouteDetector._join("", value, ""), line)
+    return RouteRecordOccurrence(value, line)

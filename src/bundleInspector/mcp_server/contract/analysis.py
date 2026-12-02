@@ -25,6 +25,7 @@ from bundleInspector.core.completeness_limits import (
     MAX_COMPLETENESS_COUNTER,
     MAX_COMPLETENESS_STATUS_CODES,
 )
+from bundleInspector.core.evidence_meaning import ROUTE_DEFINITION_VALUE_TYPES, FindingMeaning
 from bundleInspector.mcp_server.contract.base import (
     ContractModel,
     StrictIJSONNonNegativeInt,
@@ -65,7 +66,7 @@ __all__ = [
     "StageCompleteness",
 ]
 
-ANALYSIS_SCHEMA_VERSION: Literal["mcp-ai-analysis-7"] = "mcp-ai-analysis-7"
+ANALYSIS_SCHEMA_VERSION: Literal["mcp-ai-analysis-9"] = "mcp-ai-analysis-9"
 
 _BoundedOpaqueToken = Annotated[
     str,
@@ -610,7 +611,7 @@ class AuthorizedAnalysis(ContractModel):
 class AuthorizedAnalysisPage(ContractModel):
     """One exact page of analyses authorized by the current protected grant."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analyses: tuple[AuthorizedAnalysis, ...] = Field(max_length=100)
     dashboard_analysis_ref: str | None = Field(
         default=None,
@@ -635,7 +636,7 @@ class AuthorizedAnalysisPage(ContractModel):
 class AnalysisManifest(ContractModel):
     """Describes an analysis without loading all findings (doc 09 sec. 7.2 MCP-AI-010, sec. 9.2)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     ref: AnalysisRef
     evidence_ref: EvidenceRef
     finalization_state: FinalizationState
@@ -766,7 +767,7 @@ class FindingContextLink(ContractModel):
 class FindingSummary(ContractModel):
     """Bounded finding summary returned by ``query_findings`` (doc 09 sec. 9.2 MCP-AI-011)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     finding_id: _BoundedOpaqueToken
     evidence_ref: EvidenceRef
     dashboard_finding_ref: str | None = Field(
@@ -777,6 +778,9 @@ class FindingSummary(ContractModel):
     confidence: str
     title: str
     value_type: str | None = None
+    extracted_value: str = Field(default="", max_length=2048)
+    value_truncated: StrictBool = False
+    meaning: FindingMeaning
     route_inventory: RouteInventorySummary | None = None
     tags: tuple[str, ...] = ()
     tags_total: StrictIJSONNonNegativeInt
@@ -802,12 +806,7 @@ class FindingSummary(ContractModel):
             self.tags_total > len(self.tags)
         ):
             raise ValueError("finding tag counts and truncation must agree")
-        route_inventory_required = self.category == "endpoint" and self.value_type in {
-            "client_route",
-            "route_path",
-            "chunk_route",
-            "nextjs_page",
-        }
+        route_inventory_required = self.category == "endpoint" and self.value_type in ROUTE_DEFINITION_VALUE_TYPES
         if route_inventory_required is not (self.route_inventory is not None):
             raise ValueError("route inventory must exist exactly for shared route finding types")
         return self
@@ -816,7 +815,7 @@ class FindingSummary(ContractModel):
 class FindingContext(ContractModel):
     """A finding summary plus typed availability links to its evidence (doc 09 MCP-AI-012)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     evidence_ref: EvidenceRef
     summary: FindingSummary
@@ -974,7 +973,7 @@ class CompletenessIssueView(ContractModel):
 class AnalysisCompletenessView(ContractModel):
     """Queryable completeness (doc 09 sec. 9.2 MCP-AI-017)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     evidence_ref: EvidenceRef
     status: Literal["complete", "partial", "failed", "cancelled"]
@@ -1025,10 +1024,10 @@ class FindingQuery(ContractModel):
     """Deterministic finding filter/sort (doc 09 sec. 9.2 MCP-AI-011).
 
     Every filter is an exact value or a bounded literal substring; no regex or expression language.
-    ``literal`` is a case-insensitive substring match on the redacted title, capped at 256 scalars.
+    ``literal`` is a case-insensitive substring match on the original projected title, capped at 256 scalars.
     """
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     category: str | None = None
     severity: str | None = None
     confidence: str | None = None
@@ -1049,7 +1048,7 @@ class FindingQuery(ContractModel):
 class FindingQueryPage(ContractModel):
     """One bounded, revision-bound page of finding summaries (doc 09 sec. 9.2 MCP-AI-011)."""
 
-    schema_version: Literal["mcp-ai-analysis-7"] = ANALYSIS_SCHEMA_VERSION
+    schema_version: Literal["mcp-ai-analysis-9"] = ANALYSIS_SCHEMA_VERSION
     analysis_ref: AnalysisRef
     findings: tuple[FindingSummary, ...]
     total: StrictNonNegativeInt

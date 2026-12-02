@@ -20,6 +20,8 @@ from scripts import verify_distribution_contents as verifier  # noqa: E402
 DEFAULT_MANIFEST = REPO_ROOT / "packaging" / "distribution-manifest.json"
 NORMALIZED_NAME = "bundleinspector"
 VERSION = "0.1.0"
+# Individually listed sources. Documentation is an explicit list that matches the Hatch sdist
+# include list: development documents kept in the local docs/ tree are never distributed.
 ROOT_FILES = (
     ".github/workflows/quality.yml",
     ".gitignore",
@@ -27,9 +29,13 @@ ROOT_FILES = (
     "README.en.md",
     "README.ko.md",
     "README.md",
+    "docs/CONFIG_REFERENCE.md",
+    "docs/CUSTOM_RULES.md",
+    "docs/USER_GUIDE.ko.md",
+    "docs/USER_GUIDE.md",
     "pyproject.toml",
 )
-TREE_ROOTS = ("benchmarks", "docs", "examples", "packaging", "scripts", "src", "tests")
+TREE_ROOTS = ("benchmarks", "examples", "native", "packaging", "scripts", "src", "tests")
 GENERATED_DIRECTORIES = {"__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 BASELINE_PATHS = (
     "benchmarks/baselines/correlator.json",
@@ -40,6 +46,8 @@ REQUIRED_POLICY_PATHS = (
     "benchmarks/packaging-constraints.txt",
     "benchmarks/performance-constraints.txt",
     "packaging/distribution-manifest.json",
+    "native/windows_host/launcher.c",
+    "native/windows_host/README.md",
     "tests/heldout/frozen-governance.sha256",
     "tests/heldout/frozen-governance.zip",
     "tests/heldout/source/heldout.json",
@@ -83,6 +91,15 @@ def _collect_tree(path: Path, repository_root: Path, output: set[str]) -> None:
         if stat.S_ISDIR(metadata.st_mode):
             if entry.name in GENERATED_DIRECTORIES:
                 continue
+            relative = child.relative_to(repository_root).as_posix()
+            if verifier.is_runtime_cache_path(relative):
+                # Match the canonical Hatch exclusion without opening the cache.
+                # Portable aliases are rejected rather than silently diverging
+                # from the case-sensitive build glob.
+                parts = relative.split("/")
+                if parts[:2] == ["docs", "performance"] and parts[-1] == "cache":
+                    continue
+                verifier._validate_sensitive_path(relative, "distribution source")
             _collect_tree(child, repository_root, output)
         elif stat.S_ISREG(metadata.st_mode):
             relative = _relative_posix(child, repository_root)

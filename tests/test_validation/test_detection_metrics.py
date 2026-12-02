@@ -368,10 +368,12 @@ def test_contract_metrics_penalize_extra_fields_and_pair_repeated_calls(tmp_path
 
 
 def test_manifest_rejects_assets_outside_corpus(tmp_path: Path) -> None:
-    outside = tmp_path.parent / "outside.js"
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    outside = tmp_path / "outside.js"
     outside.write_text("var x = 1;", encoding="utf-8")
     _write_manifest(
-        tmp_path,
+        corpus,
         [
             {
                 "case_id": "escape",
@@ -382,7 +384,7 @@ def test_manifest_rejects_assets_outside_corpus(tmp_path: Path) -> None:
     )
 
     with pytest.raises(CorpusError, match="inside corpus root"):
-        load_manifest(tmp_path)
+        load_manifest(corpus)
 
 
 def test_manifest_rejects_unknown_fields_and_duplicate_ground_truth(tmp_path: Path) -> None:
@@ -1176,7 +1178,7 @@ def test_corpus_builder_freezes_step45_semantic_boundaries_without_new_cases(
         "/api/corpus/encoded/object",
         "/api/corpus/encoded/optional",
     }
-    credential_endpoint = "/api/corpus/encoded/credential?access_token=***redacted***"
+    credential_endpoint = "/api/corpus/encoded/credential?access_token=QWxwaGE5eFZhcmlhbnQ3S2V5MjlQ"
     assert encoded_endpoint_values | {credential_endpoint} <= {
         item.value
         for item in endpoint_case.labels
@@ -1233,7 +1235,7 @@ def test_corpus_builder_freezes_step45_semantic_boundaries_without_new_cases(
     assert {
         (item.category, item.subtype, item.value, item.line) for item in endpoint_case.forbidden
     } >= {
-        ("endpoint", "api_endpoint", decoded_credential_endpoint, credential_line),
+        ("endpoint", "api_endpoint", "/api/corpus/encoded/credential?access_token=***redacted***", credential_line),
         ("secret", "potential_secret", credential_value, credential_line),
     }
 
@@ -1455,6 +1457,15 @@ def test_public_dynamic_route_corpus_case_requires_bounded_incompleteness(
         and prediction.value in dynamic_values
     }
     assert incomplete == [
+        {
+            "component": "endpoint_detector",
+            "rule_id": "endpoint-detector",
+            "phase": "http_provenance",
+            "reason": "member_update_semantics_unresolved",
+            "partial_results": True,
+            "limit": 0,
+            "coverage_preserved": True,
+        },
         {
             "component": "route_detector",
             "reason": "route_catalog_dynamic_mutation",

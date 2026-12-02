@@ -207,3 +207,121 @@ class LexicalGoal:
             self.last_token = char
             return
         self.last_token = "operand"
+
+
+def code_context_offsets(source: str, offsets: set[int]) -> set[int]:
+    """Return candidate offsets where a JS token may start, excluding inert lexical text."""
+    code_offsets: set[int] = set()
+    state = "code"
+    interpolation_depths: list[int] = []
+    lexical_goal = LexicalGoal()
+    index = 0
+    length = len(source)
+    while index <= length:
+        if index in offsets and state == "code":
+            code_offsets.add(index)
+        if index == length:
+            break
+        char = source[index]
+        next_char = source[index + 1] if index + 1 < length else ""
+
+        if state in {"single", "double"}:
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == ("'" if state == "single" else '"'):
+                state = "code"
+                lexical_goal.note_operand()
+            index += 1
+            continue
+        if state == "template":
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == "`":
+                state = "code"
+                lexical_goal.note_operand()
+                index += 1
+                continue
+            if char == "$" and next_char == "{":
+                interpolation_depths.append(0)
+                state = "code"
+                lexical_goal.enter_template_expression()
+                index += 2
+                continue
+            index += 1
+            continue
+        if state == "line_comment":
+            if is_line_terminator(char):
+                state = "code"
+            index += 1
+            continue
+        if state == "block_comment":
+            if char == "*" and next_char == "/":
+                state = "code"
+                index += 2
+            else:
+                index += 1
+            continue
+
+        if char == "/" and next_char == "/":
+            state = "line_comment"
+            index += 2
+            continue
+        if char == "/" and next_char == "*":
+            state = "block_comment"
+            index += 2
+            continue
+        if char == "'":
+            state = "single"
+            index += 1
+            continue
+        if char == '"':
+            state = "double"
+            index += 1
+            continue
+        if char == "`":
+            state = "template"
+            index += 1
+            continue
+        if char == "/" and lexical_goal.can_start_regex(source, index):
+            index += 1
+            in_class = False
+            while index < length:
+                current = source[index]
+                if (
+                    current == "\\"
+                    and index + 1 < length
+                    and not is_line_terminator(source[index + 1])
+                ):
+                    index += 2
+                    continue
+                if is_line_terminator(current):
+                    lexical_goal.note_operand()
+                    break
+                if current == "[":
+                    in_class = True
+                elif current == "]":
+                    in_class = False
+                elif current == "/" and not in_class:
+                    index += 1
+                    while index < length and source[index].isalpha():
+                        index += 1
+                    lexical_goal.note_operand()
+                    break
+                index += 1
+            continue
+        if interpolation_depths:
+            if char == "{":
+                interpolation_depths[-1] += 1
+            elif char == "}":
+                if interpolation_depths[-1] == 0:
+                    interpolation_depths.pop()
+                    state = "template"
+                    lexical_goal.note_operand()
+                    index += 1
+                    continue
+                interpolation_depths[-1] -= 1
+        lexical_goal.observe_code_char(source, index)
+        index += 1
+    return code_offsets

@@ -1371,18 +1371,23 @@ async def test_local_missing_explicit_sourcemap_honors_resolution_config(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("endpoint_count", "truncated_candidates"),
-    [(10, None), (12, 16)],
+    ("endpoint_count", "origin", "truncated_candidates"),
+    # WP-H CMP-02: 12 same-file findings exceed the 50-pair same-file sample, but that clique is
+    # implied by file grouping and is no longer reported as correlation truncation. Nine
+    # replayable endpoints that share one origin exceed the 30-pair config-edge cap, a genuine
+    # correlation truncation.
+    [(10, "", None), (12, "", None), (9, "https://api.example.com", 6)],
 )
 async def test_local_correlation_cap_completeness_is_persisted(
     tmp_path: Path,
     endpoint_count: int,
+    origin: str,
     truncated_candidates: int | None,
 ) -> None:
     source = tmp_path / f"correlation-{endpoint_count}.js"
     source.write_text(
         "\n".join(
-            f'fetch("/api/correlation-{index}");'
+            f'fetch("{origin}/api/correlation-{index}");'
             for index in range(endpoint_count)
         ),
         encoding="utf-8",
@@ -1424,7 +1429,7 @@ async def test_local_correlation_cap_completeness_is_persisted(
                 "retryable": False,
                 "affected_count": truncated_candidates,
                 "details": {
-                    "capped_passes": {"_add_same_file_edges": 1},
+                    "capped_passes": {"_add_config_edges": 1},
                     "truncated_candidates": truncated_candidates,
                     "truncated_candidates_lower_bound": truncated_candidates,
                     "truncated_candidates_unknown": 0,
@@ -2125,18 +2130,27 @@ async def test_local_checkpoint_writer_failure_propagates_once_with_primary_iden
 
     monkeypatch.setattr(FindingStore, "store_checkpoint", _fail_checkpoint)
 
-    with pytest.raises(RuntimeError) as raised:
-        await _run_local_analysis(
-            paths=[str(source)],
-            recursive=False,
-            include_json=False,
-            verbose=False,
-            quiet=True,
-            config=config,
-        )
+    # FIX-R4T2 (R4-01 c): a failing checkpoint writer no longer ends the analysis. Every failed
+    # write is counted, once, in the disclosed issue, which keeps the primary error identity; the
+    # final checkpoint was not stored either, so nothing is published.
+    report = await _run_local_analysis(
+        paths=[str(source)],
+        recursive=False,
+        include_json=False,
+        verbose=False,
+        quiet=True,
+        config=config,
+    )
 
-    assert raised.value is failure
-    assert calls == 1
+    losses = [
+        issue for issue in report.completeness.issues
+        if issue.code == "checkpoint_persistence_failed"
+    ]
+    assert losses and {issue.details["error_type"] for issue in losses} == {type(failure).__name__}
+    assert sum(issue.affected_count for issue in losses) == calls >= 1
+    assert len({(issue.stage, issue.message) for issue in losses}) == len(losses)
+    assert "report_persistence_failed" in {issue.code for issue in report.completeness.issues}
+    assert not list((config.cache_dir / config.job_id / "reports").glob("*.json"))
 
 
 @pytest.mark.asyncio

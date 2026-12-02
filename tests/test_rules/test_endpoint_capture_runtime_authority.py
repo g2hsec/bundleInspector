@@ -8,7 +8,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from typing import Any, TypeAlias
 
@@ -18,13 +18,15 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors import endpoints as endpoints_module
-from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from bundleInspector.rules.detectors.endpoints import _MAX_HTTP_FLOW_WORK, EndpointDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DYNAMIC = "${dynamic}"
 _OUTER_CANARY = "/api/outer-canary"
 _CAPTURE_LIMIT = 4_096
 _NODE_TIMEOUT_SECONDS = 10
-_SCANNER_TIMEOUT_SECONDS = 20
+# Only a hang guard: boundedness is asserted on deterministic evidence (D6), never on time.
+_SCANNER_HANG_GUARD_SECONDS = 600
 
 _JsonScalar: TypeAlias = bool | int | str | None
 _EndpointRow: TypeAlias = tuple[str, str]
@@ -37,6 +39,7 @@ class _Scenario:
     globals: tuple[tuple[str, _JsonScalar], ...] = ()
     box_calls_mutate: bool = False
     throw_name: str | None = None
+    box_value: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +50,7 @@ class _Case:
     expected_endpoints: tuple[_EndpointRow, ...] = ()
     scenarios: tuple[_Scenario, ...] = ()
     forbidden_endpoints: tuple[str, ...] = ()
+    expected_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +68,10 @@ class _WorkerObservation:
     digest: str
     events_are_private: bool
     outer_canary_present: bool
+    # Counted provenance work: walk steps plus cloned state (the walk's time is proportional to
+    # it) and the clone meter's containers; identical for the same source on every machine.
+    flow_work: int
+    cloned_containers: int
 
 
 def _scenario(
@@ -71,12 +79,14 @@ def _scenario(
     globals: tuple[tuple[str, _JsonScalar], ...] = (),
     box_calls_mutate: bool = False,
     throw_name: str | None = None,
+    box_value: bool = True,
 ) -> _Scenario:
     return _Scenario(
         requests=requests,
         globals=globals,
         box_calls_mutate=box_calls_mutate,
         throw_name=throw_name,
+        box_value=box_value,
     )
 
 
@@ -389,29 +399,81 @@ _CASES = (
 )
 
 
+_AMBIENT_CASES = _CASES
+_OBSERVABLE_REASONS = (
+    "exposed_array_state_unresolved", "ambient_property_read_unresolved",
+    "implicit_coercion_unresolved", "member_update_semantics_unresolved",
+)
+
+
+def _controlled_case(case: _Case) -> _Case:
+    source = case.source
+    if "globalThis.flag" in source or "globalThis.stop" in source:
+        # These scenario values are lexical inputs, not host property getters.
+        source = 'import{flag,stop}from"fixture-controls";' + source.replace(
+            "globalThis.flag", "flag",
+        ).replace("globalThis.stop", "stop")
+    if "globalThis.box" in source:
+        # Preserve the acquired request function across the intentionally
+        # unknown observable Get. Its reachable closure effects remain unknown.
+        source = "const send=fetch;" + source.replace("fetch(", "send(")
+    if "globalThis.mutate=" in source:
+        source = (
+            "Object.defineProperty(globalThis,'mutate',"
+            "{value:undefined,writable:true,configurable:true});" + source
+        )
+    reasons: tuple[str, ...] = ()
+    if case.case_id.startswith("get-unknown-observable-"):
+        reasons = _OBSERVABLE_REASONS
+    elif case.case_id == "get-equal-mutable-unexposed-control":
+        reasons = ("ambient_property_read_unresolved",)
+    elif case.case_id == "get-equal-mutable-externally-reachable":
+        reasons = (
+            "scalar_write_value_unresolved", "ambient_property_read_unresolved",
+            "implicit_coercion_unresolved",
+        )
+    updated = replace(case, source=source, expected_reasons=reasons)
+    if case.case_id == "get-unknown-observable-control-consumed":
+        # A falsy host Get selects the literal fallback independently of the
+        # escaped array. The runtime control below exercises that exact arm.
+        updated = replace(
+            updated,
+            expected_endpoints=((_DYNAMIC, "low"), ("/api/exact", "high")),
+            forbidden_endpoints=(),
+            scenarios=(*case.scenarios, _scenario(
+                "/api/exact", globals=(("flag", False),),
+                box_calls_mutate=True, box_value=False,
+            )),
+        )
+    return updated
+
+
+_CASES = tuple(_controlled_case(case) for case in _AMBIENT_CASES)
+
+
 _CAP_CASES = (
     _CapCase(
-        "capture-limit-exact-4096",
+        "capture-identifiers-4096-exceed-work-budget",
         _CAPTURE_LIMIT,
         False,
         "/api/capture-limit",
-        (("/api/capture-limit", "high"),),
-        False,
+        (),
+        True,
     ),
     _CapCase(
-        "capture-limit-first-overflow-4097",
+        "capture-identifiers-4097-exceed-work-budget",
         _CAPTURE_LIMIT + 1,
         False,
         "/api/capture-limit",
-        ((_DYNAMIC, "low"),),
+        (),
         True,
     ),
     _CapCase(
-        "generator-capture-barrier-first-overflow-4097",
+        "generator-identifiers-4097-exceed-work-budget",
         _CAPTURE_LIMIT + 1,
         True,
         "/api/generator-limit",
-        ((_DYNAMIC, "low"),),
+        (),
         True,
     ),
 )
@@ -437,7 +499,7 @@ def _scanner_snapshot(
     )
     findings = [
         finding
-        for finding in (detector or EndpointDetector()).match(ir, context)
+        for finding in authenticated((detector or EndpointDetector()).match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     ]
     rows: list[_EndpointRow] = []
@@ -461,7 +523,9 @@ def _assert_events_are_bounded_and_private(
     events: tuple[dict[str, object], ...],
 ) -> None:
     serialized = _canonical(events)
-    assert len(serialized.encode("utf-8")) < 256
+    assert len(events) <= 4
+    assert all(len(_canonical(event).encode("utf-8")) < 256 for event in events)
+    assert len(serialized.encode("utf-8")) < 1024
     assert case_id not in serialized
     assert source not in serialized
     assert "/api/" not in serialized
@@ -473,6 +537,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+(async () => {
 const traces = [];
 for (const scenario of payload.scenarios) {
   const requests = [];
@@ -492,7 +557,7 @@ for (const scenario of payload.scenarios) {
       if (scenario.box_calls_mutate && typeof sandbox.mutate === "function") {
         sandbox.mutate();
       }
-      return true;
+      return scenario.box_value;
     },
   });
   sandbox.box = box;
@@ -501,7 +566,21 @@ for (const scenario of payload.scenarios) {
   sandbox.self = sandbox;
   let throwName = null;
   try {
-    vm.runInNewContext(payload.source, sandbox, {filename: "fixture.js", timeout: 1000});
+    if (payload.source.includes('import{flag,stop}')) {
+      const context = vm.createContext(sandbox);
+      const dependency = new vm.SyntheticModule(['flag', 'stop'], function () {
+        this.setExport('flag', sandbox.flag);
+        this.setExport('stop', sandbox.stop);
+      }, {context});
+      const module = new vm.SourceTextModule(payload.source, {context, identifier: 'fixture.js'});
+      await module.link(specifier => {
+        if (specifier !== 'fixture-controls') throw new Error(specifier);
+        return dependency;
+      });
+      await module.evaluate({timeout: 1000});
+    } else {
+      vm.runInNewContext(payload.source, sandbox, {filename: "fixture.js", timeout: 1000});
+    }
   } catch (error) {
     throwName = error && typeof error.name === "string" ? error.name : "Error";
   }
@@ -509,6 +588,7 @@ for (const scenario of payload.scenarios) {
 }
 const canonical = JSON.stringify(traces);
 process.stdout.write(crypto.createHash("sha256").update(canonical).digest("hex").toUpperCase() + "\n");
+})().catch(error => { console.error(error); process.exitCode = 1; });
 """
 
 
@@ -528,12 +608,13 @@ def _node_runtime_digest(source: str, scenarios: tuple[_Scenario, ...]) -> str:
             {
                 "globals": dict(scenario.globals),
                 "box_calls_mutate": scenario.box_calls_mutate,
+                "box_value": scenario.box_value,
             }
             for scenario in scenarios
         ],
     }
     completed = subprocess.run(
-        ["node", "-e", _NODE_DRIVER],
+        ["node", "--experimental-vm-modules", "--no-warnings", "-e", _NODE_DRIVER],
         input=json.dumps(payload, allow_nan=False, separators=(",", ":")),
         capture_output=True,
         text=True,
@@ -573,11 +654,16 @@ def _capture_limit_event() -> dict[str, object]:
         "reason": "lexical_capture_limit_exhausted",
         "partial_results": True,
         "limit": _CAPTURE_LIMIT,
+        "coverage_preserved": True,
     }
 
 
 def _expected_cap_snapshot(case: _CapCase) -> _Snapshot:
-    events = (_capture_limit_event(),) if case.expect_limit_event else ()
+    # The budget charges syntax and declaration prepass work as well as
+    # identifiers. An incomplete owner inventory cannot authorize a URL read.
+    events = (_capture_limit_event(), {
+        **_capture_limit_event(), "reason": "exposed_callable_capture_unresolved", "limit": 0,
+    }) if case.expect_limit_event else ()
     return tuple(sorted(case.expected_endpoints)), events
 
 
@@ -598,10 +684,13 @@ import sys
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
+from bundleInspector.rules.detectors import endpoints as endpoints_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
+from tests.fixtures.wpa_lane_support import authenticated
 
 payload = json.loads(sys.stdin.read())
 detector = EndpointDetector()
+meter = endpoints_module._FLOW_CLONE_METER
 observations = []
 for item in payload["items"]:
     source = item["source"]
@@ -614,11 +703,17 @@ for item in payload["items"]:
         file_hash="capture-fixture-hash",
         source_content=source,
     )
+    # The walk resets its counter; an item without a walk then reads zero, not the last count.
+    detector._flow_work = 0
+    cloned_before = meter.containers
+    # Rows published under the external-code assumption are checked against their
+    # contract and their pinned record, then left out of the authenticated snapshot.
     findings = [
         finding
-        for finding in detector.match(ir, context)
+        for finding in authenticated(detector.match(ir, context), source)
         if finding.value_type == "api_endpoint"
     ]
+    cloned = meter.containers - cloned_before
     rows = []
     for finding in findings:
         contract = finding.metadata.get("request_contract")
@@ -636,7 +731,7 @@ for item in payload["items"]:
     if not isinstance(events, list) or not all(isinstance(event, dict) for event in events):
         raise SystemExit(3)
     event_text = json.dumps(events, allow_nan=False, separators=(",", ":"), sort_keys=True)
-    private = len(event_text.encode("utf-8")) < 256 and all(
+    private = len(events) <= 4 and len(event_text.encode("utf-8")) < 1024 and all(
         forbidden not in event_text for forbidden in item["forbidden"]
     )
     canonical = json.dumps(
@@ -647,9 +742,13 @@ for item in payload["items"]:
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest().upper()
     outer = item.get("outer")
-    observations.append(
-        [digest, private, bool(outer and any(row[0] == outer for row in rows))]
-    )
+    observations.append([
+        digest,
+        private,
+        bool(outer and any(row[0] == outer for row in rows)),
+        detector._flow_work,
+        cloned,
+    ])
 sys.stdout.write(json.dumps(observations, separators=(",", ":")))
 """
 
@@ -674,12 +773,12 @@ def _bounded_scanner_observations(
         try:
             stdout, stderr = process.communicate(
                 input=json.dumps(payload, allow_nan=False, separators=(",", ":")),
-                timeout=_SCANNER_TIMEOUT_SECONDS,
+                timeout=_SCANNER_HANG_GUARD_SECONDS,
             )
         except subprocess.TimeoutExpired as error:
             process.kill()
             process.communicate()
-            raise AssertionError("scanner_worker_timeout") from error
+            raise AssertionError("scanner_worker_hang_guard") from error
     finally:
         if process.poll() is None:
             process.kill()
@@ -698,14 +797,16 @@ def _bounded_scanner_observations(
     for item in decoded:
         if (
             not isinstance(item, list)
-            or len(item) != 3
+            or len(item) != 5
             or not isinstance(item[0], str)
             or not isinstance(item[1], bool)
             or not isinstance(item[2], bool)
+            or type(item[3]) is not int
+            or type(item[4]) is not int
             or not re.fullmatch(r"[0-9A-F]{64}", item[0])
         ):
             raise AssertionError("scanner_worker_output_contract")
-        observations.append(_WorkerObservation(item[0], item[1], item[2]))
+        observations.append(_WorkerObservation(*item))
     return tuple(observations)
 
 
@@ -725,10 +826,21 @@ def test_capture_runtime_node_authority(case: _Case) -> None:
 def test_capture_runtime_public_scanner_contract(case: _Case) -> None:
     endpoints, events = _scanner_snapshot(case.source)
     _assert_events_are_bounded_and_private(case.case_id, case.source, events)
-    assert events == ()
+    assert tuple(event["reason"] for event in events) == case.expected_reasons
     for forbidden in case.forbidden_endpoints:
         assert all(value != forbidden for value, _confidence in endpoints)
     assert endpoints == tuple(sorted(case.expected_endpoints))
+
+
+@pytest.mark.parametrize("case", [
+    pytest.param(case, id=case.case_id) for case in _AMBIENT_CASES
+    if case.family in {"tdz", "capture"}
+    and ("globalThis.flag" in case.source or "globalThis.stop" in case.source)
+])
+def test_ambient_branch_input_keeps_host_get_uncertainty(case: _Case) -> None:
+    endpoints, events = _scanner_snapshot(case.source)
+    assert endpoints == ()
+    assert "ambient_property_read_unresolved" in {event["reason"] for event in events}
 
 
 @pytest.mark.parametrize("case", [pytest.param(case, id=case.case_id) for case in _CAP_CASES])
@@ -744,6 +856,42 @@ def test_capture_limit_public_scanner_contract(case: _CapCase) -> None:
     assert observation.events_are_private
     assert not observation.outer_canary_present
     assert observation.digest == _snapshot_digest(_expected_cap_snapshot(case))
+
+
+@pytest.mark.parametrize(("identifier_count", "generator", "complete"), [
+    pytest.param(4084, False, True, id="ordinary-exact-work-limit"),
+    pytest.param(4085, False, False, id="ordinary-first-work-overflow"),
+    pytest.param(4079, True, True, id="generator-exact-work-limit"),
+    pytest.param(4080, True, False, id="generator-first-work-overflow"),
+])
+def test_capture_work_boundary_preserves_only_authenticated_owner(
+    identifier_count: int, generator: bool, complete: bool,
+) -> None:
+    # These bodies require 12/17 non-identifier work units respectively.
+    # Immutable cells isolate this inventory budget from retirement's separate
+    # proof that a mutable cell will never be written again.
+    source = _capture_source(identifier_count, generator).replace("{let target=", "{const target=")
+    parsed = parse_js(source)
+    assert parsed.success and parsed.ast is not None
+    kind = "FunctionExpression" if generator else "ArrowFunctionExpression"
+    functions = [node for node in _iter_nodes(parsed.ast) if node.get("type") == kind]
+    assert len(functions) == 1
+    names = EndpointDetector()._flow_bounded_capture_names(functions[0])
+    assert names == (frozenset({"fetch", "globalThis", "target"}) if complete else None)
+    target = "/api/generator-limit" if generator else "/api/capture-limit"
+    scenario = (_scenario(target),)
+    assert _node_runtime_digest(source, scenario) == _expected_runtime_digest(scenario)
+    endpoints, events = _scanner_snapshot(source)
+    assert endpoints == (((target, "high"),) if complete else ())
+    assert tuple(event["reason"] for event in events) == (() if complete else (
+        "lexical_capture_limit_exhausted", "exposed_callable_capture_unresolved",
+    ))
+
+
+def test_retirement_work_overflow_never_borrows_outer_same_name() -> None:
+    endpoints, events = _scanner_snapshot(_capture_source(4084, False))
+    assert endpoints == ()
+    assert tuple(event["reason"] for event in events) == ("exposed_callable_capture_unresolved",)
 
 
 def test_capture_runtime_manifest_is_bounded_and_complete() -> None:
@@ -838,6 +986,15 @@ def test_capture_limit_repeat_reverse_determinism_is_bounded() -> None:
     repeated = observations[len(forward) : 2 * len(forward)]
     reverse = tuple(reversed(observations[2 * len(forward) :]))
     assert all(observation.events_are_private for observation in observations)
+    # D6: boundedness rests on deterministic evidence, not on the worker's wall-clock time (its
+    # timeout is only a hang guard). Every scan stops at the documented lexical capture limit
+    # with the exact expected result, its provenance walk stays far inside the work budget, and
+    # its counted work is identical however often and in whatever order one detector repeats it.
+    assert [observation.digest for observation in first] == [
+        _snapshot_digest(_expected_cap_snapshot(case)) for case in _CAP_CASES
+    ]
+    assert all(0 < observation.flow_work < _MAX_HTTP_FLOW_WORK for observation in observations)
+    assert all(observation.cloned_containers > 0 for observation in observations)
     assert repeated == first
     assert reverse == first
 

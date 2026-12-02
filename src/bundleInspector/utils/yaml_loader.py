@@ -21,7 +21,7 @@ class _Line:
 def load_yaml(content: str) -> Any:
     """Load YAML using PyYAML when available, else a small fallback parser."""
     try:
-        import yaml  # type: ignore
+        import yaml
     except ImportError:
         return _FallbackYamlParser(content).parse()
     try:

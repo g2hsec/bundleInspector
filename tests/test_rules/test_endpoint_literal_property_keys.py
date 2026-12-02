@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import shutil
+import subprocess
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +17,7 @@ from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
+from tests.fixtures.wpa_lane_support import authenticated
 
 _DECODED = "/api/admin-export"
 _DYNAMIC = "${dynamic}"
@@ -626,7 +630,7 @@ def _snapshot(source: str) -> tuple[tuple[int, int], tuple[tuple[str, str], ...]
     )
     endpoints = tuple(
         (finding.extracted_value, finding.confidence.value)
-        for finding in EndpointDetector().match(ir, context)
+        for finding in authenticated(EndpointDetector().match(ir, context), context.source_content)
         if finding.value_type == "api_endpoint"
     )
     events = list(context.metadata.get("analysis_incomplete", []))
@@ -639,7 +643,45 @@ def test_literal_property_key_semantics(case: _Case) -> None:
 
     assert public_ownership == (1, 1)
     assert endpoints == ((case.expected_endpoint, case.expected_confidence),)
-    assert events == []
+    # A missed key reaches globalThis.safe. That host read is not proof of a
+    # primitive URL, so its Web IDL conversion may execute user code. Key
+    # spelling, decoded ownership and the exact/dynamic endpoint remain checked.
+    assert events == ([{
+        "component": "endpoint_detector",
+        "rule_id": "endpoint-detector",
+        "phase": "http_provenance",
+        "reason": reason,
+        "partial_results": True,
+        "limit": 0,
+        "coverage_preserved": True,
+    } for reason in ("ambient_property_read_unresolved", "implicit_coercion_unresolved")]
+        if case.expected_runtime == _SAFE else [])
+
+
+def test_literal_property_keys_match_javascript_values() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required for authored property-key fixtures")
+    script = r"""
+const vm=require('node:vm'),fs=require('node:fs');
+const result=JSON.parse(fs.readFileSync(0,'utf8')).map(source=>{
+ const calls=[],context={atob,fetch:value=>calls.push(String(value)),safe:'/api/safe'};
+ vm.runInNewContext(source,context,{timeout:1000});return calls;
+});process.stdout.write(JSON.stringify(result));
+"""
+    result = subprocess.run([node, "-e", script], input=json.dumps([case.source for case in _CASES]),
+                            text=True, capture_output=True, check=True, timeout=30)
+    assert json.loads(result.stdout) == [[case.expected_runtime] for case in _CASES]
+
+
+@pytest.mark.parametrize("source", [
+    "const target={};Reflect.set(target,0x20000000000001n,'/api/exact');fetch(target['9007199254740993']);",
+    "let target={};const original=target;Reflect.set(target,9007199254740993n,(target={},'/api/exact'));fetch(original['9007199254740993']);",
+    "const target={},receiver={};Reflect.set(target,9007199254740993n,'/api/exact',receiver);fetch(receiver['9007199254740993']);",
+    "const target={};const set=Reflect.set;set(target,9007199254740993n,'/api/exact');fetch(target['9007199254740993']);",
+])
+def test_reflect_set_literal_bigint_keeps_argument_and_receiver_identity(source: str) -> None:
+    assert _snapshot(source) == ((0, 0), (("/api/exact", "high"),), [])
 
 
 def test_literal_property_key_d3_identity_contract() -> None:

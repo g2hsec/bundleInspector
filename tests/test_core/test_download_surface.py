@@ -26,7 +26,7 @@ from bundleInspector.storage.models import (
 )
 
 
-def _ep(url, *, query=None, body=None, snippet="", value_type="api_path"):
+def _ep(url, *, query=None, body=None, snippet="", value_type="api_endpoint"):
     md: dict = {}
     rc: dict = {}
     if query is not None:
@@ -55,6 +55,11 @@ def test_client_route_inventory_is_not_a_download_request_surface():
         )
         is None
     )
+
+
+@pytest.mark.parametrize("value_type", ["api_path", "full_url", "relative_url", "request_site_candidate"])
+def test_location_clues_are_not_promoted_to_download_requests(value_type):
+    assert classify_download_surface(_ep("/getFile.do?fileNm=report.pdf", value_type=value_type)) is None
 
 
 # ---------------------------------------------------------------- FALSE-POSITIVE TRAPS (critical)
@@ -197,7 +202,7 @@ class TestGradedTiers_CouponDownloadsAreConsidered:
         # responseType:'blob' proves it returns a FILE -> the coupon-PDF download IS a real surface
         d = classify_download_surface(_ep("/event/couponDownload.do", query=["couponId"],
                                           snippet="xhr.responseType = 'blob';"))
-        assert d and d["certainty"] == "confirmed"
+        assert d and d["certainty"] == "strong_signal"
         assert d["signals"].get("mechanism")
 
     def test_mechanism_without_keyword_surfaces_as_possible(self):
@@ -210,7 +215,7 @@ class TestGradedTiers_CouponDownloadsAreConsidered:
         assert d and d["certainty"] == "possible" and d["primary_risk"] == "file_idor"
 
     def test_download_of_a_static_export_is_confirmed(self):
-        assert classify_download_surface(_ep("/download/data.csv"))["certainty"] == "confirmed"
+        assert classify_download_surface(_ep("/download/data.csv"))["certainty"] == "strong_signal"
 
     def test_nonfile_download_word_opts_out(self):
         # a "download count/agree" data endpoint is not a file, even at the possible tier

@@ -1,5 +1,7 @@
 """enh3: per-endpoint request contract + replayable PoC. Additive (endpoints unchanged),
-secrets redacted by default."""
+original header/body values retained (raw-value retention, 2026-11-20)."""
+
+import json
 
 from bundleInspector.config import Config
 from bundleInspector.parser.ir_builder import build_ir
@@ -66,13 +68,14 @@ def test_contract_urlencoded_body():
     assert set(c["body"]["shape"]) == {"user", "pass"}
 
 
-def test_contract_secret_redaction_default():
+def test_contract_keeps_original_header_value_and_auth_signal():
+    # Raw-value retention (user decision 2026-11-20, PROGRESS.md checkpoint 38; CONFIG_REFERENCE
+    # "Masking has been removed"; kept by the 2026-11-29 program, 00_WORKPLAN section 2 / OUT-01).
     c = _contracts(
         'fetch("https://api.acme.io/admin",{headers:{"Authorization":"Bearer AKIAIOSFODNN7EXAMPLE"}});'
     )[0].metadata["request_contract"]
-    assert c["headers"]["Authorization"].startswith("<REDACTED")
-    assert "AKIA" not in c["headers"]["Authorization"]  # raw secret never stored
-    assert c["auth"] is not None  # presence signal kept
+    assert c["headers"] == {"Authorization": "Bearer AKIAIOSFODNN7EXAMPLE"}
+    assert c["auth"] == {"scheme": "bearer", "in": "header", "header": "Authorization"}
 
 
 def test_no_contract_on_non_call_endpoints():
@@ -108,20 +111,25 @@ def test_poc_get_omits_method_and_body():
     assert build_curl(c).startswith("curl '")  # no -X for GET
 
 
-def test_poc_body_uses_placeholders_not_literal_body():
-    """A literal request body (raw_preview) must NEVER be emitted verbatim -- it can carry a
-    hardcoded credential the secret detector did not flag. raw/urlencoded bodies use placeholders."""
+def test_poc_body_reproduces_the_resolved_literal_body():
+    """Generated request examples keep the resolved literal body (raw_preview) verbatim and
+    correctly quoted (CONFIG_REFERENCE: masking removed from generated request examples)."""
     secret_body = '{"username":"admin","password":"hunter2"}'
     for kind in ("raw", "urlencoded"):
         c = {
             "method": "POST", "url": "https://api.acme.io/login",
             "headers": {}, "body": {"kind": kind, "raw_preview": secret_body},
         }
-        assert "hunter2" not in build_curl(c)
-        assert "hunter2" not in build_fetch(c)
+        assert build_curl(c) == (
+            "curl -X POST --data '" + secret_body + "' 'https://api.acme.io/login'"
+        )
+        assert build_fetch(c) == (
+            'fetch("https://api.acme.io/login", { method: "POST", body: '
+            + json.dumps(secret_body) + " })"
+        )
 
 
-def test_detector_discards_literal_body_values_before_contract_storage():
+def test_detector_stores_resolved_literal_bodies_in_the_contract():
     canary = "BI_CANARY_BODY_SECRET_7f9a2d91"
     findings = _contracts(
         f"""
@@ -132,7 +140,11 @@ def test_detector_discards_literal_body_values_before_contract_storage():
     contracts = [finding.metadata["request_contract"] for finding in findings]
 
     assert len(contracts) == 2
-    assert {contract["body"]["kind"] for contract in contracts} == {"raw", "urlencoded"}
-    for contract in contracts:
-        assert "raw_preview" not in contract["body"]
-        assert canary not in str(contract)
+    assert {contract["body"]["kind"]: contract["body"] for contract in contracts} == {
+        "raw": {"kind": "raw", "shape": {}, "raw_preview": canary},
+        "urlencoded": {
+            "kind": "urlencoded",
+            "shape": {"token": "string", "mode": "string"},
+            "raw_preview": f"token={canary}&mode=test",
+        },
+    }

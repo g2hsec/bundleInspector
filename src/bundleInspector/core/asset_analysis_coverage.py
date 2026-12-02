@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
+from bundleInspector.core.informational_events import status_issues
 from bundleInspector.core.resume_checkpoint import (
     ResumeVerificationResult,
 )
@@ -508,7 +509,7 @@ def _produce_asset_analysis_coverage(
 ) -> AssetAnalysisCoverageResultV2:
     legacy_complete = (
         request.completeness.status is CompletenessStatus.COMPLETE
-        and not request.completeness.issues
+        and not status_issues(request.completeness.issues)
     )
     legacy_retryable = any(issue.retryable for issue in request.completeness.issues)
     completed = tuple(

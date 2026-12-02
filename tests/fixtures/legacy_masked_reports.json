@@ -1,0 +1,337 @@
+{
+  "v1": {
+    "report": {
+      "id": "source-authority-v1-report",
+      "job_id": "source-authority-v1-job",
+      "created_at": "2026-11-20T10:11:56.466419Z",
+      "duration_seconds": 0.0,
+      "seed_urls": [],
+      "config": {},
+      "summary": {
+        "total_js_files": 0,
+        "total_findings": 0,
+        "findings_by_severity": {},
+        "findings_by_category": {},
+        "findings_by_tier": {},
+        "total_correlations": 0,
+        "total_clusters": 0
+      },
+      "assets": [
+        {
+          "id": "source-authority-v1-asset",
+          "url": "https://example.test/assets/source-authority-v1.js",
+          "content_hash": "60abb0afbfee890950199869163e58de4e94bc25e3c8e901f51596b414671d04",
+          "size": 34,
+          "content": "",
+          "source": "static",
+          "has_sourcemap": false,
+          "initiator": "",
+          "load_context": "",
+          "load_method": "script_tag",
+          "is_first_party": true,
+          "provenance": [],
+          "headers": {},
+          "status_code": 200,
+          "fetch_time": "2026-11-20T10:11:56.466419Z",
+          "normalized_hash": "60abb0afbfee890950199869163e58de4e94bc25e3c8e901f51596b414671d04",
+          "parse_success": true,
+          "parse_errors": [],
+          "content_type": "application/javascript"
+        }
+      ],
+      "findings": [
+        {
+          "id": "source-authority-v1-finding",
+          "rule_id": "secret.authority.v1",
+          "category": "secret",
+          "severity": "high",
+          "confidence": "high",
+          "title": "legacy literal secret",
+          "description": "",
+          "evidence": {
+            "file_url": "https://example.test/assets/source-authority-v1.js",
+            "file_hash": "60abb0afbfee890950199869163e58de4e94bc25e3c8e901f51596b414671d04",
+            "line": 1,
+            "column": 14,
+            "snippet": "***redacted***",
+            "snippet_lines": [
+              0,
+              0
+            ],
+            "ast_node_type": ""
+          },
+          "extracted_value": "[MASKED]",
+          "value_type": "",
+          "masked_value": "[MASKED]",
+          "risk_score": 0.0,
+          "impact_score": 0.0,
+          "likelihood_score": 0.0,
+          "correlation_ids": [],
+          "tags": [],
+          "metadata": {
+            "static_composed": false,
+            "resolved_match_start": 0,
+            "resolved_match_end": 16
+          },
+          "created_at": "2026-11-20T10:11:56.466419Z",
+          "meaning": {
+            "schema_version": 1,
+            "kind": "credential_candidate",
+            "basis": "text",
+            "execution": "not_applicable",
+            "security_impact": "unverified",
+            "source_context_roles": [],
+            "source_context_basis": "none",
+            "limitations": [
+              "credential_validity_unverified",
+              "exploitability_unverified"
+            ]
+          },
+          "value_hash": "71fa3f9df4110598"
+        }
+      ],
+      "correlations": [],
+      "clusters": [],
+      "errors": [],
+      "warnings": [],
+      "completeness": {
+        "status": "complete",
+        "issues": [],
+        "is_complete": true,
+        "retryable": false
+      },
+      "source_redaction_authority": {
+        "version": 1,
+        "coordinate_space": "normalized_utf8",
+        "report_id": "source-authority-v1-report",
+        "job_id": "source-authority-v1-job",
+        "witnesses": [
+          {
+            "content_hash": "60abb0afbfee890950199869163e58de4e94bc25e3c8e901f51596b414671d04",
+            "content_size": 34,
+            "byte_start": 15,
+            "byte_end": 31,
+            "pattern_digest": "b9730cb9241311ca105b322559da743b3b55370f606cf21ab728a5c6d8c772c4"
+          }
+        ],
+        "raw_pattern_count": 1,
+        "raw_pattern_bytes": 16,
+        "expanded_pattern_count": 2,
+        "expanded_pattern_bytes": 60,
+        "secret_subject_commitment": "55feb05de7aee2d7701f0eb21071a73a9fefe2a5aad601d95baf3ffd1a2ddc71",
+        "asset_set_commitment": "6db8229d42c3c33dcee1ff3ce795601d61627532408c3d6c6fa7a7cd1868bc3b",
+        "authentication": "0c801749f4f73e71387d220bd6d13a142fe4a7fe87b91132182588ba0e304025"
+      },
+      "_redaction_profile_version": 2
+    },
+    "key_hex": "4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+    "original_values": [
+      "A1b2C3d4E5f6G7h8"
+    ],
+    "source_base64": "Y29uc3QgdG9rZW4gPSAnQTFiMkMzZDRFNWY2RzdoOCc7Cg=="
+  },
+  "v2": {
+    "report": {
+      "id": "source-authority-v2-report",
+      "job_id": "source-authority-v2-job",
+      "created_at": "2026-11-20T10:11:57.490321Z",
+      "duration_seconds": 0.0,
+      "seed_urls": [],
+      "config": {},
+      "summary": {
+        "total_js_files": 1,
+        "total_findings": 1,
+        "findings_by_severity": {
+          "critical": 1,
+          "high": 0,
+          "medium": 0,
+          "low": 0,
+          "info": 0
+        },
+        "findings_by_category": {
+          "endpoint": 0,
+          "secret": 1,
+          "config": 0,
+          "domain": 0,
+          "flag": 0,
+          "debug": 0,
+          "sink": 0,
+          "upload": 0
+        },
+        "findings_by_tier": {
+          "P0": 0,
+          "P1": 0,
+          "P2": 0,
+          "P3": 0
+        },
+        "total_correlations": 0,
+        "total_clusters": 0
+      },
+      "assets": [
+        {
+          "id": "source-authority-v2-report-asset",
+          "url": "https://example.test/assets/source-authority-v2.js",
+          "content_hash": "605cb630b8e753ec43b7d06f7ab40853bc29910dc6798a334866dd546a455c96",
+          "size": 62,
+          "content": "",
+          "source": "static",
+          "has_sourcemap": false,
+          "initiator": "",
+          "load_context": "",
+          "load_method": "script_tag",
+          "is_first_party": true,
+          "provenance": [],
+          "headers": {},
+          "status_code": 200,
+          "fetch_time": "2026-11-20T10:11:57.490321Z",
+          "normalized_hash": "605cb630b8e753ec43b7d06f7ab40853bc29910dc6798a334866dd546a455c96",
+          "parse_success": true,
+          "parse_errors": [],
+          "content_type": "application/javascript"
+        }
+      ],
+      "findings": [
+        {
+          "id": "88ef6b6e-9132-49ce-82e9-59e23d164859",
+          "rule_id": "secret-detector",
+          "category": "secret",
+          "severity": "critical",
+          "confidence": "high",
+          "title": "Hardcoded Aws Access Key",
+          "description": "Found hardcoded aws_access_key in source code",
+          "evidence": {
+            "file_url": "https://example.test/assets/source-authority-v2.js",
+            "file_hash": "605cb630b8e753ec43b7d06f7ab40853bc29910dc6798a334866dd546a455c96",
+            "line": 2,
+            "column": 12,
+            "snippet": "const note = \"한글\";\nconst key = \"***redacted***\";\n",
+            "snippet_lines": [
+              1,
+              3
+            ],
+            "ast_node_type": "Literal"
+          },
+          "extracted_value": "AKIA************MNOP",
+          "value_type": "aws_access_key",
+          "masked_value": "AKIA************MNOP",
+          "risk_score": 0.0,
+          "impact_score": 0.0,
+          "likelihood_score": 0.0,
+          "correlation_ids": [],
+          "tags": [
+            "secret",
+            "aws_access_key"
+          ],
+          "metadata": {
+            "matched_text": "AKIA************MNOP",
+            "match_uses_capture_group": false,
+            "matched_pattern_type": "aws_access_key",
+            "contextual_type_override": null,
+            "static_composed": false,
+            "resolved_match_start": 0,
+            "resolved_match_end": 20,
+            "source_start": 31,
+            "source_end": 56,
+            "decoded_source_provenance": {
+              "version": 1,
+              "coordinate_space": "unicode_code_point",
+              "file_hash": "605cb630b8e753ec43b7d06f7ab40853bc29910dc6798a334866dd546a455c96",
+              "value_start": 0,
+              "value_end": 20,
+              "source_spans": [
+                {
+                  "value_start": 0,
+                  "value_end": 1,
+                  "source_start": 32,
+                  "source_end": 36,
+                  "kind": "escape",
+                  "mode": "string"
+                },
+                {
+                  "value_start": 1,
+                  "value_end": 20,
+                  "source_start": 36,
+                  "source_end": 55,
+                  "kind": "identity",
+                  "mode": "string"
+                }
+              ]
+            },
+            "is_first_party": true
+          },
+          "created_at": "2026-11-20T10:11:57.476321Z",
+          "meaning": {
+            "schema_version": 1,
+            "kind": "credential_candidate",
+            "basis": "syntax",
+            "execution": "not_applicable",
+            "security_impact": "unverified",
+            "source_context_roles": [],
+            "source_context_basis": "none",
+            "limitations": [
+              "credential_validity_unverified",
+              "exploitability_unverified"
+            ]
+          },
+          "value_hash": "389a6891a991feb6"
+        }
+      ],
+      "correlations": [],
+      "clusters": [],
+      "errors": [],
+      "warnings": [],
+      "completeness": {
+        "status": "complete",
+        "issues": [],
+        "is_complete": true,
+        "retryable": false
+      },
+      "source_redaction_authority": {
+        "version": 2,
+        "coordinate_space": "normalized_utf8",
+        "decode_profile": "js-cooked-provenance/v1",
+        "report_id": "source-authority-v2-report",
+        "job_id": "source-authority-v2-job",
+        "recipes": [
+          {
+            "finding_id": "88ef6b6e-9132-49ce-82e9-59e23d164859",
+            "content_hash": "605cb630b8e753ec43b7d06f7ab40853bc29910dc6798a334866dd546a455c96",
+            "content_size": 62,
+            "segments": [
+              {
+                "value_start": 0,
+                "value_end": 1,
+                "byte_start": 36,
+                "byte_end": 40,
+                "decode_mode": "js_string_escape_v1"
+              },
+              {
+                "value_start": 1,
+                "value_end": 20,
+                "byte_start": 40,
+                "byte_end": 59,
+                "decode_mode": "utf8_identity_v1"
+              }
+            ],
+            "pattern_authentication": "a70a525f4eddd0228247fac787867b497ef6fb10ee4f4169dcce5a7afd18a1c0",
+            "authentication": "a944597dc209c98b5b9286891a5320b2f100619049fd73d101bd1f52e34e3fc5"
+          }
+        ],
+        "protected_intervals": [],
+        "raw_pattern_count": 1,
+        "raw_pattern_bytes": 20,
+        "expanded_pattern_count": 2,
+        "expanded_pattern_bytes": 68,
+        "secret_subject_commitment": "15ed2b509c974e8cbe93fdfcd89bfe1e7d869c4508bb3d2cfd1e89d45e2824ec",
+        "asset_set_commitment": "c72595c83344679c93138dbffb0c800beb11eaeba91b37f615af0d181a2d4a78",
+        "authentication": "41f7cf74a02f4a680c89c1c0659fa54a7d603a2ea28e8c7fa12bfe228e6fa6cf"
+      },
+      "_redaction_profile_version": 2
+    },
+    "key_hex": "4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c",
+    "original_values": [
+      "AKIAABCDEFGHIJKLMNOP"
+    ],
+    "source_base64": "Y29uc3Qgbm90ZSA9ICLtlZzquIAiOwpjb25zdCBrZXkgPSAiXHg0MUtJQUFCQ0RFRkdISUpLTE1OT1AiOwo="
+  }
+}

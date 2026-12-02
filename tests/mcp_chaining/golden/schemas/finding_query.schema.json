@@ -14,7 +14,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Deterministic finding filter/sort (doc 09 sec. 9.2 MCP-AI-011).\n\nEvery filter is an exact value or a bounded literal substring; no regex or expression language.\n``literal`` is a case-insensitive substring match on the redacted title, capped at 256 scalars.",
+  "description": "Deterministic finding filter/sort (doc 09 sec. 9.2 MCP-AI-011).\n\nEvery filter is an exact value or a bounded literal substring; no regex or expression language.\n``literal`` is a case-insensitive substring match on the original projected title, capped at 256 scalars.",
   "properties": {
     "category": {
       "anyOf": [
@@ -115,8 +115,8 @@
       "title": "Risk Tier"
     },
     "schema_version": {
-      "const": "mcp-ai-analysis-7",
-      "default": "mcp-ai-analysis-7",
+      "const": "mcp-ai-analysis-9",
+      "default": "mcp-ai-analysis-9",
       "title": "Schema Version",
       "type": "string"
     },

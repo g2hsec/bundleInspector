@@ -26,14 +26,22 @@ from bundleInspector.storage.models import (
     Report,
     Severity,
 )
+from tests.fixtures.wpa_lane_support import authenticated
 
 
-def _endpoints(src):
+def _endpoint_snapshot(src):
     ir = build_ir(parse_js(src).ast, "f.js", "h")
     eng = RuleEngine(Config().rules)
     eng.register_defaults()
     ctx = AnalysisContext(file_url="f.js", file_hash="h", source_content=src)
-    return [f for f in eng.analyze(ir, ctx) if f.category == Category.ENDPOINT]
+    return (
+        [f for f in authenticated(eng.analyze(ir, ctx), ctx.source_content) if f.category == Category.ENDPOINT],
+        ctx.metadata.get("analysis_incomplete", []),
+    )
+
+
+def _endpoints(src):
+    return _endpoint_snapshot(src)[0]
 
 
 # ------------------------------------------------------------------ Item 1: recursion budget
@@ -41,8 +49,21 @@ def _endpoints(src):
 def test_deep_concat_does_not_zero_the_file():
     concat = "+".join(['"x"'] * 2000)
     src = f'fetch("/api/normal");fetch({concat});fetch("/api/second");'
-    vals = {f.extracted_value for f in _endpoints(src)}
-    assert "/api/normal" in vals and "/api/second" in vals  # no RecursionError, others kept
+    findings, events = _endpoint_snapshot(src)
+    # The request before the unsupported expression is authenticated. The call after it
+    # is not certified as a request, but its target is no longer erased: a literal clue.
+    assert [(f.value_type, f.extracted_value) for f in findings] == [
+        ("api_endpoint", "/api/normal"), ("api_path", "/api/second"),
+    ]
+    assert [event["reason"] for event in events] == [
+        "partial_ast_authority", "unsupported_expression_ast",
+        "partial_recovery_completion_budget_exhausted",
+    ]
+    # A completely parsed expression still reaches both later calls.
+    bounded = src.replace(concat, '"x"+"x"')
+    findings, events = _endpoint_snapshot(bounded)
+    assert [f.extracted_value for f in findings] == ["/api/normal", "xx", "/api/second"]
+    assert events == []
 
 
 def test_deep_nested_object_does_not_crash():
@@ -66,13 +87,21 @@ def test_deep_logical_chain_in_nonhttp_pass_does_not_wipe_endpoints():
     # GraphQL/URL context must not RecursionError-abort match() and wipe the file's plain
     # endpoints. The scalar/bool spine (_resolve_static_value) is depth-guarded AND every
     # match() pass is wrapped in try/except RecursionError.
-    for expr in [
-        "||".join(f'"s{i}"' for i in range(600)),
-        "0" + "".join(f"?{i}:{i}" for i in range(400)),
-        "!" * 600 + "x",
+    for expr, suffix_reachable in [
+        ("||".join(f'"s{i}"' for i in range(600)), False),
+        ("0" + "".join(f"?{i}:{i}" for i in range(400)), True),
+        ("!" * 600 + "x", False),
     ]:
-        vals = {f.extracted_value
-                for f in _endpoints(f'new WebSocket({expr});fetch("/api/plain-endpoint");')}
+        source = f'new WebSocket({expr});fetch("/api/plain-endpoint");'
+        original, events = _endpoint_snapshot(source)
+        endpoints = [f.extracted_value for f in original if f.value_type == "api_endpoint"]
+        assert endpoints == (["/api/plain-endpoint"] if suffix_reachable else [])
+        if not suffix_reachable:
+            assert any(event.get("reason") in {
+                "provenance_recursion_exhausted", "unsupported_expression_ast",
+            } for event in events)
+        assert not any(event.get("reason") == "rule_execution_error" for event in events)
+        vals = {f.extracted_value for f in _endpoints('fetch("/api/plain-endpoint");' + source)}
         assert "/api/plain-endpoint" in vals
 
 

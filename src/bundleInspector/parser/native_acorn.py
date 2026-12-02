@@ -13,10 +13,14 @@ back to the existing esprima chain. The native path therefore can never *reduce*
 detection relative to the default parser -- on files esprima can parse it produces an
 equivalent AST (verified byte-identical on the detection-invariance corpus), and on
 modern syntax that esprima can only regex-fallback it produces a *more* complete AST.
+The one ESTree difference that consumers depend on -- TemplateElement spans, which ESTree
+limits to the raw text while esprima spans the whole template token -- is normalized to the
+esprima shape by ``_esprima_template_elements``.
 """
 
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import shutil
@@ -138,6 +142,7 @@ def parse_source(source: str, *, temp_dir: Path | None = None) -> dict[str, Any]
         ast = json.loads(proc.stdout)
         if not isinstance(ast, dict):
             return None
+        _esprima_template_elements(ast, source)
         attach_ast_source_coordinate_metadata(ast, source, "utf16_code_unit")
         return ast
     except Exception:
@@ -149,3 +154,78 @@ def parse_source(source: str, *, temp_dir: Path | None = None) -> dict[str, Any]
                 os.unlink(tmp_path)
             except OSError:
                 pass
+
+
+def _esprima_template_elements(ast: dict[str, Any], source: str) -> None:
+    """Give acorn's TemplateElements esprima's token coordinates and exact raw text, in place.
+
+    ESTree (acorn) spans a TemplateElement over its raw text only and normalizes CR / CRLF in
+    ``value.raw``. esprima and the structural backend -- whose shape every consumer is written
+    against -- span the whole template token including its delimiters (the opening backtick or
+    `}` and the closing backtick or `${`) and keep the element's exact source text as ``raw``.
+    Without this the IR builder decodes each non-empty element one unit past its own range and
+    rejects it. The delimiters are ASCII characters on the element's first and last line, so only
+    the offsets (UTF-16 code units, like every acorn coordinate) and the columns move.
+    """
+    if "`" not in source:
+        return
+    # UTF-16 start offset of every astral character, to map an acorn offset to a code point index
+    # when ``raw`` must be re-sliced from the source (only a source with a CR can differ).
+    astral_starts: list[int] | None = None
+    if "\r" in source:
+        astral_starts = []
+        if len(source.encode("utf-16-le", errors="surrogatepass")) // 2 != len(source):
+            unit = 0
+            for char in source:
+                if ord(char) > 0xFFFF:
+                    astral_starts.append(unit)
+                    unit += 2
+                else:
+                    unit += 1
+    pending: list[Any] = [ast]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+            continue
+        if not isinstance(node, dict):
+            continue
+        if node.get("type") == "TemplateLiteral" and isinstance(node.get("quasis"), list):
+            for quasi in node["quasis"]:
+                if isinstance(quasi, dict) and quasi.get("type") == "TemplateElement":
+                    _widen_template_element(quasi, source, astral_starts)
+        pending.extend(value for value in node.values() if isinstance(value, (dict, list)))
+
+
+def _widen_template_element(
+    element: dict[str, Any],
+    source: str,
+    astral_starts: list[int] | None,
+) -> None:
+    """Widen one acorn TemplateElement to its token span; a malformed element stays untouched."""
+    span = element.get("range")
+    location = element.get("loc")
+    if (
+        not isinstance(span, list)
+        or len(span) != 2
+        or not all(type(offset) is int for offset in span)
+        or not isinstance(location, dict)
+    ):
+        return
+    start, end = span
+    closing = 1 if element.get("tail") is True else 2
+    if astral_starts is not None:
+        value = element.get("value")
+        if isinstance(value, dict):
+            first = start - bisect.bisect_left(astral_starts, start)
+            last = end - bisect.bisect_left(astral_starts, end)
+            value["raw"] = source[first:last]
+    element["range"] = [start - 1, end + closing]
+    if type(element.get("start")) is int:
+        element["start"] = start - 1
+    if type(element.get("end")) is int:
+        element["end"] = end + closing
+    for key, delta in (("start", -1), ("end", closing)):
+        point = location.get(key)
+        if isinstance(point, dict) and type(point.get("column")) is int:
+            point["column"] += delta

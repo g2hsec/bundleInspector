@@ -244,7 +244,7 @@ async def test_orchestrator_retains_worker_semantic_sarg_ephemerally(
     )
     monkeypatch.setattr(orchestrator, "_store_checkpoint", skip_checkpoint)
 
-    assert await orchestrator._stage_analyze([asset]) == []
+    assert len(await orchestrator._stage_analyze([asset])) == 0
     assert orchestrator._semantic_sarg_materializations == {
         asset.content_hash: materialization,
     }

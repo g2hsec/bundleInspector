@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import json
 import os
 import stat
 import subprocess
@@ -16,7 +17,6 @@ from cryptography.exceptions import InvalidTag
 
 import bundleInspector.storage.atomic as atomic_module
 import bundleInspector.storage.finding_store as finding_store_module
-from bundleInspector.reporter.redaction import REDACTED, SecretPatternBudgetExceeded
 from bundleInspector.storage.artifact_store import (
     ArtifactKeyUnavailableError,
     ArtifactStore,
@@ -91,7 +91,7 @@ async def test_checkpoint_is_sealed_and_restores_distinct_secret_semantics(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_finding_store_never_persists_semantic_request_body_canary(tmp_path) -> None:
+async def test_finding_store_preserves_semantic_request_body_canary(tmp_path) -> None:
     canary = "BI_CANARY_BODY_SECRET_7f9a2d91"
     finding = Finding(
         rule_id="endpoint-detector",
@@ -127,20 +127,16 @@ async def test_finding_store_never_persists_semantic_request_body_canary(tmp_pat
     restored_finding = await store.get_finding(finding.id)
     restored_report = await store.get_report(report.id)
 
-    assert canary not in report_path.read_text(encoding="utf-8")
-    assert all(
-        canary.encode() not in path.read_bytes()
-        for path in tmp_path.rglob("*")
-        if path.is_file()
-    )
+    assert canary in report_path.read_text(encoding="utf-8")
+
     assert restored_finding is not None
     assert restored_report is not None
-    assert canary not in restored_finding.model_dump_json()
-    assert canary not in restored_report.model_dump_json()
+    assert canary in restored_finding.model_dump_json()
+    assert canary in restored_report.model_dump_json()
 
 
 @pytest.mark.asyncio
-async def test_finding_store_redacts_values_containing_an_existing_mask_at_rest(
+async def test_finding_store_preserves_values_containing_legacy_mask_text(
     tmp_path,
 ) -> None:
     secret = "AT_REST_MASK_SOURCE_SECRET_0123456789"
@@ -184,19 +180,15 @@ async def test_finding_store_redacts_values_containing_an_existing_mask_at_rest(
     restored_payload = restored.model_dump_json()
     persisted_payload = report_path.read_bytes()
     for canary in (secret, prefix_canary, suffix_canary):
-        assert canary not in restored_payload
-        assert canary.encode() not in persisted_payload
-        assert all(
-            canary.encode() not in path.read_bytes()
-            for path in tmp_path.rglob("*")
-            if path.is_file()
-        )
+        assert canary in restored_payload
+        assert canary.encode() in persisted_payload
+
     assert restored.findings[0].extracted_value == stored_mask
-    assert 'token=***redacted***' in restored.findings[1].evidence.snippet
+    assert restored.findings[1].evidence.snippet == endpoint_finding.evidence.snippet
 
 
 @pytest.mark.asyncio
-async def test_finding_store_closes_semantic_uri_transforms_before_raw_authority_is_lost(
+async def test_finding_store_preserves_uri_spellings_across_restart(
     tmp_path: Path,
 ) -> None:
     case_secret = "casecanaryxqz"
@@ -253,14 +245,14 @@ async def test_finding_store_closes_semantic_uri_transforms_before_raw_authority
         unicode_secret,
         encoded_context_label,
     ):
-        assert reversible.casefold() not in serialized
-        assert reversible.casefold().encode("utf-8") not in first_bytes.lower()
+        assert reversible.casefold() in serialized
+        assert reversible.casefold() in json.dumps(json.loads(first_bytes), ensure_ascii=False).casefold()
     assert first_bytes == second_bytes
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("store_kind", ("finding", "report"))
-async def test_sensitive_persistence_budget_overflow_fails_before_any_file_write(
+async def test_obsolete_mask_byte_budget_does_not_reject_original_values(
     tmp_path: Path,
     store_kind: str,
 ) -> None:
@@ -278,21 +270,21 @@ async def test_sensitive_persistence_budget_overflow_fails_before_any_file_write
     )
     store = FindingStore(tmp_path)
 
-    with pytest.raises(SecretPatternBudgetExceeded, match="byte budget"):
-        if store_kind == "finding":
-            await store.store_finding(finding)
-        else:
-            await store.store_report(Report(
-                id="persistence-budget-report",
-                job_id="persistence-budget-job",
-                findings=[finding],
-            ))
-
-    assert not any(path.is_file() for path in tmp_path.rglob("*"))
+    if store_kind == "finding":
+        await store.store_finding(finding)
+        restored = await store.get_finding(finding.id)
+        assert restored is not None and restored.extracted_value == raw
+    else:
+        report = Report(id="persistence-budget-report", job_id="persistence-budget-job", findings=[finding])
+        await store.store_report(report)
+        restored_report = await store.get_report(report.id)
+        assert restored_report is not None
+        assert restored_report.findings[0].extracted_value == raw
+        assert restored_report.source_redaction_authority is None
 
 
 @pytest.mark.asyncio
-async def test_many_valid_unique_masks_fall_back_to_one_canonical_storage_marker(
+async def test_many_legacy_masks_do_not_replace_distinct_original_values(
     tmp_path: Path,
 ) -> None:
     findings = [
@@ -329,13 +321,10 @@ async def test_many_valid_unique_masks_fall_back_to_one_canonical_storage_marker
 
     assert path.read_bytes() == first_payload
     assert len(restored.findings) == len(findings)
-    assert all(
-        finding.extracted_value == REDACTED
-        and finding.masked_value == REDACTED
-        for finding in restored.findings
-    )
+    assert [f.extracted_value for f in restored.findings] == [f.extracted_value for f in findings]
+    assert all(f.masked_value is None for f in restored.findings)
     for finding in findings:
-        assert finding.extracted_value.encode("utf-8") not in first_payload
+        assert finding.extracted_value.encode("utf-8") in first_payload
         assert finding.masked_value.encode("utf-8") not in first_payload
 
 

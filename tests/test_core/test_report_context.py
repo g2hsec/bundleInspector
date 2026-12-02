@@ -254,3 +254,114 @@ def test_complete_join_snapshot_scans_the_finding_collection_once() -> None:
 
     assert snapshot is not None and len(snapshot.finding_refs) == 512
     assert counted.iterations == 1
+
+
+def test_rebinding_retries_previous_and_occupied_refs_in_draw_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suffixes = iter(("1", "2", "3", "4", "4", "3", "5"))
+    draws: list[str] = []
+
+    def token_hex(length: int) -> str:
+        assert length == 16
+        suffix = next(suffixes) * 32
+        draws.append(suffix)
+        return suffix
+
+    monkeypatch.setattr(report_context_module.secrets, "token_hex", token_hex)
+    report = Report(
+        id="repair-report",
+        job_id="repair-job",
+        findings=[_finding("stable"), _finding("stale")],
+    )
+    assert report_context_module.provision_dashboard_join_context(report)
+    report.findings[1].id = "rebound"
+    findings = report.findings
+
+    assert report_context_module.provision_dashboard_join_context(report)
+
+    snapshot = dashboard_join_references(report)
+    assert snapshot is not None
+    assert snapshot.finding_refs == (
+        f"dashboard-finding-{'3' * 32}",
+        f"dashboard-finding-{'5' * 32}",
+    )
+    assert draws == [value * 32 for value in ("1", "2", "3", "4", "4", "3", "5")]
+    assert report.findings is findings
+    assert not report_context_module.provision_dashboard_join_context(report)
+    assert len(draws) == 7
+
+
+def test_provisioning_checks_occupied_refs_without_copying_or_iterating_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = Report(id="bounded-allocation-report", job_id="bounded-allocation-job")
+    report_context_module.provision_dashboard_join_context(report)
+    report.findings.extend(_finding(f"finding-{index}") for index in range(512))
+    findings = report.findings
+
+    class MembershipOnlySet:
+        def __init__(self) -> None:
+            self.values: set[str] = set()
+            self.checks = 0
+            self.additions = 0
+
+        def __contains__(self, value: str) -> bool:
+            self.checks += 1
+            return value in self.values
+
+        def add(self, value: str) -> None:
+            self.additions += 1
+            self.values.add(value)
+
+        def __iter__(self):
+            raise AssertionError("occupied references must not be copied or traversed")
+
+    occupied_sets: list[MembershipOnlySet] = []
+
+    def tracked_set(*iterables):
+        assert not iterables, "occupied references must not be copied"
+        occupied = MembershipOnlySet()
+        occupied_sets.append(occupied)
+        return occupied
+
+    draws = 0
+
+    def token_hex(length: int) -> str:
+        nonlocal draws
+        assert length == 16
+        draws += 1
+        return f"{draws:032x}"
+
+    monkeypatch.setattr(report_context_module, "set", tracked_set, raising=False)
+    monkeypatch.setattr(report_context_module.secrets, "token_hex", token_hex)
+
+    assert report_context_module.provision_dashboard_join_context(report)
+    assert not report_context_module.provision_dashboard_join_context(report)
+
+    assert report.findings is findings
+    assert draws == 512
+    assert len(occupied_sets) == 2
+    assert [(item.checks, item.additions) for item in occupied_sets] == [(512, 512)] * 2
+    assert occupied_sets[0].values == occupied_sets[1].values
+    assert len(occupied_sets[0].values) == 512
+
+
+def test_unhashable_previous_reference_fails_before_random_draw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = Report(id="malformed-report", findings=[_finding("malformed-finding")])
+    report_context_module.provision_dashboard_join_context(report)
+    finding = report.findings[0]
+    assert finding.dashboard_join_context is not None
+    malformed = finding.dashboard_join_context.model_copy(update={"finding_ref": []})
+    finding.dashboard_join_context = malformed
+
+    def unexpected_draw(_length: int) -> str:
+        pytest.fail("an unhashable previous reference must fail before a random draw")
+
+    monkeypatch.setattr(report_context_module.secrets, "token_hex", unexpected_draw)
+
+    with pytest.raises(TypeError, match="unhashable"):
+        report_context_module.provision_dashboard_join_context(report)
+    assert finding.dashboard_join_context is malformed

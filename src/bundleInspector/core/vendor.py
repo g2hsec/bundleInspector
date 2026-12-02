@@ -246,7 +246,10 @@ def classify_vendor_file(url: str, content: str | None = None) -> str | None:
     """Return the third-party library name/reason for a JS asset URL, else None (first-party)."""
     if not url:
         return None
-    path = safe_urlparse(url).path or url
+    parsed = safe_urlparse(url)
+    # Only the path names a file: a URL without one (``https://jquery.com``) is never classified by
+    # its host (R3-04). A bare path / file name has no scheme or authority and is used as is.
+    path = parsed.path if parsed.scheme or parsed.netloc else url
     base = path.rsplit("/", 1)[-1].lower()
     if not base:
         return None

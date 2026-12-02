@@ -162,22 +162,34 @@ def test_detector_note_union_survives_both_dashboard_islands() -> None:
         "globalThis.outer?(globalThis.inner?(a[0]=globalThis.safe):0):0;\n"
         "send();"
     )
-    parsed = parse_js(source)
-    assert parsed.success
-    assert not parsed.partial
-    assert parsed.ast is not None
-    context = AnalysisContext(
-        file_url="https://example.test/app.js",
-        file_hash="detected-dashboard-note-union",
-        source_content=source,
-    )
-    ir = build_ir(parsed.ast, context.file_url, context.file_hash)
-    detector = EndpointDetector()
-    results = [
-        result
-        for result in detector.match(ir, context)
-        if result.value_type == "api_endpoint" and result.extracted_value == "${dynamic}"
-    ]
+    def detect(text):
+        parsed = parse_js(text)
+        assert parsed.success and not parsed.partial and parsed.ast is not None
+        context = AnalysisContext(
+            file_url="https://example.test/app.js",
+            file_hash="detected-dashboard-note-union",
+            source_content=text,
+        )
+        ir = build_ir(parsed.ast, context.file_url, context.file_hash)
+        detector = EndpointDetector()
+        results = [result for result in detector.match(ir, context)
+                   if result.value_type == "api_endpoint"]
+        return results, detector, context
+
+    original, _, original_context = detect(source)
+    assert original == []
+    assert original_context.metadata["analysis_incomplete"] == [{
+        "component": "endpoint_detector", "rule_id": "endpoint-detector",
+        "phase": "http_provenance", "reason": reason, "partial_results": True, "limit": 0,
+        "coverage_preserved": True,
+    } for reason in [
+        "ambient_property_read_unresolved", "escaped_callback_graph_unresolved",
+        "exposed_array_state_unresolved",
+    ]]
+    # The original global getters can replace fetch before send is called.
+    # Preserve a concrete transport before those reads for the rendering test.
+    captured = "const request=fetch;" + source.replace("fetch(useArray", "request(useArray")
+    results, detector, context = detect(captured)
     assert len(results) == 1
     finding = detector.to_finding(results[0], context)
     report = Report(id="detected-dashboard-report", job_id="detected-job", findings=[finding])

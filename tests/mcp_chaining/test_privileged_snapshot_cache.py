@@ -272,6 +272,7 @@ async def test_generation_loader_drains_10k_with_one_prepare_and_bounded_decode(
 
     observed: list[str] = []
     cursor: str | None = None
+    page_count = 0
     while True:
         before = decode.call_count
         page = await service.query_findings(
@@ -281,6 +282,7 @@ async def test_generation_loader_drains_10k_with_one_prepare_and_bounded_decode(
             cursor=cursor,
         )
         assert decode.call_count - before == page.returned <= 100
+        page_count += 1
         observed.extend(item.finding_id for item in page.findings)
         cursor = page.next_cursor
         if cursor is None:
@@ -291,7 +293,9 @@ async def test_generation_loader_drains_10k_with_one_prepare_and_bounded_decode(
     assert loader.get_calls == 0
     assert matches.call_count == sort_key.call_count == payload.call_count == 10_000
     assert decode.call_count == 10_000
-    assert len(audit.events) == 100
+    # The byte budget can fit fewer than the signed item limit as the summary
+    # schema grows. Every returned row is still decoded exactly once.
+    assert len(audit.events) == page_count >= 100
     assert all(event.outcome == "read" for event in audit.events)
 
 

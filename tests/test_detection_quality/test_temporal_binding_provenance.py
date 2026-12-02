@@ -422,8 +422,10 @@ def test_conventional_parameter_names_are_not_dom_receiver_provenance(
     "source",
     [
         (
+            # (a URL attribute: the value must control the URL's start -- WP-Z Z-7; a bare
+            # `location.hash` is a same-document fragment reference)
             "function f(){const target=document.querySelector('iframe');"
-            'target.setAttribute("src",location.hash)}'
+            'target.setAttribute("src",location.hash.slice(1))}'
         ),
         (
             "function f(){const frame=document.createElement('iframe');"
