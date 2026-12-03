@@ -2407,8 +2407,8 @@ def build_corpus(root: Path) -> tuple[int, int]:
         "`gates.json` is enforced by `scripts/run_detection_metrics.py`. The committed "
         "`baseline.json` is enforced with `--fail-on-regression` and is updated only through "
         "`scripts/update_detection_baseline.py --output <reviewed-path>`. The repository-visible "
-        "frozen set is governed by [`docs/HELDOUT_GOVERNANCE.md`](../../docs/HELDOUT_GOVERNANCE.md) "
-        "and must not be described as an unseen statistical test set.\n",
+        "frozen set under `tests/heldout/` must not be described as an unseen statistical test "
+        "set.\n",
         encoding="utf-8",
         newline="\n",
     )

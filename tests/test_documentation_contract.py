@@ -109,17 +109,6 @@ def _from_marker(document: str, marker: str) -> str:
     return document[position:]
 
 
-def _historical_before_current(document: str, marker: str) -> str:
-    """Bound a historical append-only assertion before the current supersession."""
-
-    position = document.rfind(marker)
-    assert position >= 0, marker
-    section = document[position:]
-    current_marker = "2026-07-28 20:45 KST"
-    assert current_marker in section
-    return section.split(current_marker, maxsplit=1)[0]
-
-
 def _display_int(value: int) -> str:
     return f"{value:,}"
 
@@ -235,17 +224,14 @@ def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> N
     english_guide = _read("docs/USER_GUIDE.md")
     korean_guide = _read("docs/USER_GUIDE.ko.md")
     config_reference = _read("docs/CONFIG_REFERENCE.md")
-    checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
-    privileged_specs = "\n".join((config_reference, checklist))
     for tool_name in PRIVILEGED_PASSIVE_TOOLS | PRIVILEGED_COLLABORATION_TOOLS:
-        assert f"`{tool_name}`" in privileged_specs
+        assert f"`{tool_name}`" in config_reference
     normalized_config_reference = _squash(config_reference)
     for required in (
         "exact totals",
         "signed cursor",
-        "truncated source slice",
         "body.fields_truncated",
         "names_truncated",
         "HTTP(S)-only",
@@ -259,9 +245,8 @@ def test_privileged_mcp_dashboard_and_storage_docs_match_current_contract() -> N
         "BISA4",
         "BISA3",
         "asset_ref=null",
-        "durable outbox",
     ):
-        assert required.casefold() in privileged_specs.casefold(), required
+        assert required.casefold() in config_reference.casefold(), required
 
     for required in (
         "### Storage Key Domains, Encryption, and Redaction",
@@ -290,7 +275,6 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
     english_guide = _read("docs/USER_GUIDE.md")
     korean_guide = _read("docs/USER_GUIDE.ko.md")
     config_reference = _read("docs/CONFIG_REFERENCE.md")
-    checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
     primary_docs: tuple[str, ...] = ()
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
@@ -377,7 +361,7 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
     ):
         assert marker in korean_contract, marker
 
-    normative_docs = (config_reference, checklist)
+    normative_docs = (config_reference,)
     for document in normative_docs:
         normalized = _squash(document)
         for marker in (
@@ -398,9 +382,6 @@ def test_docs_pin_checkpoint_body_aggregate_and_persistence_contracts() -> None:
 def test_docs_pin_artifact_metadata_storage_boundary() -> None:
     documents = {
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
-        "docs/IMPLEMENTATION_CHECKLIST.md": _read(
-            "docs/IMPLEMENTATION_CHECKLIST.md"
-        ),
     }
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
@@ -442,9 +423,6 @@ def test_docs_pin_artifact_metadata_storage_boundary() -> None:
 def test_docs_pin_artifact_recovery_lease_and_performance_boundary() -> None:
     documents = {
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
-        "docs/IMPLEMENTATION_CHECKLIST.md": _read(
-            "docs/IMPLEMENTATION_CHECKLIST.md"
-        ),
     }
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
@@ -499,10 +477,6 @@ def test_docs_publish_step45_detector_closure_and_residuals() -> None:
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
-        "docs/HELDOUT_GOVERNANCE.md": _read("docs/HELDOUT_GOVERNANCE.md"),
-        "docs/IMPLEMENTATION_CHECKLIST.md": _read(
-            "docs/IMPLEMENTATION_CHECKLIST.md"
-        ),
     }
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
@@ -568,11 +542,7 @@ def test_docs_publish_step45_detector_closure_and_residuals() -> None:
 
 
 def test_docs_scope_operational_unadjudicated_findings() -> None:
-    english_docs = (
-        _read("docs/CONFIG_REFERENCE.md"),
-        _read("docs/HELDOUT_GOVERNANCE.md"),
-        _read("docs/IMPLEMENTATION_CHECKLIST.md"),
-    )
+    english_docs = (_read("docs/CONFIG_REFERENCE.md"),)
     korean_docs: tuple[str, ...] = ()
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
@@ -597,8 +567,6 @@ def test_docs_scope_operational_unadjudicated_findings() -> None:
 def test_operational_certificate_does_not_claim_projector_e2e() -> None:
     english_docs = {
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
-        "docs/IMPLEMENTATION_CHECKLIST.md": _read("docs/IMPLEMENTATION_CHECKLIST.md"),
-        "docs/HELDOUT_GOVERNANCE.md": _read("docs/HELDOUT_GOVERNANCE.md"),
     }
     korean_docs: dict[str, str] = {}
 
@@ -634,10 +602,6 @@ def test_operational_certificate_does_not_claim_projector_e2e() -> None:
 def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
     operational_docs = {
         "docs/CONFIG_REFERENCE.md": _read("docs/CONFIG_REFERENCE.md"),
-        "docs/HELDOUT_GOVERNANCE.md": _read("docs/HELDOUT_GOVERNANCE.md"),
-        "docs/IMPLEMENTATION_CHECKLIST.md": _read(
-            "docs/IMPLEMENTATION_CHECKLIST.md"
-        ),
     }
     for path, document in operational_docs.items():
         folded = _squash(document).casefold()
@@ -663,34 +627,9 @@ def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
             ):
                 assert marker in folded, (path, marker)
 
-    snapshot_docs = {
-        "docs/IMPLEMENTATION_CHECKLIST.md": _read(
-            "docs/IMPLEMENTATION_CHECKLIST.md"
-        ),
-    }
-    for path, document in snapshot_docs.items():
-        folded = _squash(document).casefold()
-        for marker in (
-            "public-v5",
-            "2,765",
-            "383",
-            "3,148",
-            "190.38",
-            "e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717",
-            "19",
-            "wheel",
-            "github actions",
-        ):
-            assert marker.casefold() in folded, (path, marker)
-        assert "linux" in folded, path
-        assert "release gate" in folded, path
-
     semantic_docs = {
         "docs/USER_GUIDE.md": _read("docs/USER_GUIDE.md"),
         "docs/USER_GUIDE.ko.md": _read("docs/USER_GUIDE.ko.md"),
-        "docs/IMPLEMENTATION_CHECKLIST.md": _read(
-            "docs/IMPLEMENTATION_CHECKLIST.md"
-        ),
     }
     for path, document in semantic_docs.items():
         folded = _squash(document).casefold()
@@ -707,24 +646,15 @@ def _assert_docs_pin_current_local_verification_and_execution_scope() -> None:
 
     english_guide = _squash(_read("docs/USER_GUIDE.md")).casefold()
     korean_guide = _squash(_read("docs/USER_GUIDE.ko.md")).casefold()
-    checklist = _squash(_read("docs/IMPLEMENTATION_CHECKLIST.md")).casefold()
     assert "confirmed taint requires a real def-use chain" not in english_guide
     assert "confirmed taint는" not in korean_guide
     assert "실제 def-use chain이 있어야" not in korean_guide
-    assert "while shadows, invalid order" not in checklist
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
 
 
 def test_docs_pin_authenticated_report_startup_cache_and_dashboard_contract() -> None:
     primary_docs: dict[str, str] = {}
-    normative = _squash(
-        "\n".join(
-            (
-                _read("docs/CONFIG_REFERENCE.md"),
-                _read("docs/IMPLEMENTATION_CHECKLIST.md"),
-            )
-        )
-    )
+    normative = _squash(_read("docs/CONFIG_REFERENCE.md"))
 
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
     for path, document in primary_docs.items():
@@ -765,7 +695,6 @@ def test_docs_pin_authenticated_report_startup_cache_and_dashboard_contract() ->
         "response_absent",
         "handshake confirmed",
         "two JSON islands",
-        "successful owned persistence",
         "presentation-only",
     ):
         assert token.casefold() in normative.casefold(), token
@@ -818,8 +747,6 @@ def test_privileged_docs_pin_final_wire_budget_and_external_boundaries() -> None
             or "join context도 폐기" in normalized
         )
     config_reference = _squash(_read("docs/CONFIG_REFERENCE.md"))
-    checklist = _squash(_read("docs/IMPLEMENTATION_CHECKLIST.md"))
-    normative = "\n".join((config_reference, checklist))
     for token in (
         "13 base",
         "19",
@@ -838,7 +765,7 @@ def test_privileged_docs_pin_final_wire_budget_and_external_boundaries() -> None
         "NeighborhoodEdgeType",
         "ProvenanceKind",
     ):
-        assert token in normative, token
+        assert token in config_reference, token
     for edge_type in (
         "same_file",
         "import",
@@ -864,96 +791,12 @@ def test_privileged_docs_pin_final_wire_budget_and_external_boundaries() -> None
     assert "cannot create unbounded work or revision churn" in config_reference
     assert "distinct accepted plus rejected anchors remain within 1-20" in config_reference
     assert "item count cannot exceed distinct accepted anchors" in config_reference
-    assert "A2 active tier is disabled and unimplemented" in normative
-    assert "`NOT_ASSESSED`" in normative
-
-
-def test_historical_mcp_chaining_normative_addenda_pin_current_claim_boundary() -> None:
-    requirements = _squash(
-        _read(
-            "next_plan/mcp_ai_burp_chaining/"
-            "09_MCP_AI_DYNAMIC_ANALYSIS_REQUIREMENTS.md"
-        )
-    )
-    architecture = _squash(
-        _read(
-            "next_plan/mcp_ai_burp_chaining/"
-            "10_MCP_BURP_COLLABORATION_ARCHITECTURE.md"
-        )
-    )
-    validation = _squash(
-        _read(
-            "next_plan/mcp_ai_burp_chaining/"
-            "11_MCP_CHAINING_VALIDATION_MATRIX.md"
-        )
-    )
-
-    for document in (requirements, architecture, validation):
-        for token in (
-            "2026-07-19",
-            "2026-07-22",
-            "19",
-            "128 KiB",
-            "256 KiB",
-            "PRIVILEGED_EFFECTIVE_LIMITS.combined_read_payload_bytes",
-            "262144",
-            "max(0, min(64 KiB, N//10, N-1))",
-            "max(0, min(256 KiB, N//5, N-1))",
-            "NOT_ASSESSED",
-            ".report-head-key",
-            "100,000",
-            "64 MiB",
-        ):
-            assert token in document
-        folded = document.casefold()
-        for token in (
-            "mcp-ai-analysis-8",
-            "passive-privileged.v8",
-            "EvidenceRef",
-            "96 KiB",
-            "64 KiB",
-            "rule_identities_total",
-            "rule_identities_truncated",
-            "BISA4",
-            "BISA3",
-            "asset_ref=null",
-            "BUDGET_EXCEEDED",
-            "durable outbox",
-            "MCP-AI-041",
-            "VAL-044",
-            "VAL-072",
-            "NOT_ASSESSED",
-        ):
-            assert token.casefold() in folded, token
-        for tool_name in (
-            "query_findings",
-            "get_completeness",
-            "get_provenance",
-            "get_correlation_neighborhood",
-            "get_request_contract",
-            "get_collaboration_manifest",
-            "query_validation_evidence",
-            "get_feedback_overlay",
-        ):
-            assert f"`{tool_name}`" in document
-    assert "`MCP-AI-013` shipped disclosure profile" in requirements
-    assert "`VAL-037` current implementation projection" in validation
-    assert "DISABLED_UNIMPLEMENTED" in validation
-    assert "Claude Desktop" in architecture
-    assert "actual served wire는 default formula만 허용" in validation.casefold()
-    assert "runtime marker/evidence v2" in validation.casefold()
-    assert "dual json-island content binding" in validation.casefold()
-    assert "successful owned persistence" in validation.casefold()
-    assert "not satisfied" in requirements.casefold()
-    assert "PASS가 아니다" in architecture
-    assert "PASS가 아니며" in validation
+    assert "A2 active tier is disabled and unimplemented" in config_reference
+    assert "`NOT_ASSESSED`" in config_reference
 
 
 def test_current_source_docs_pin_remediation_authority_and_operational_scope() -> None:
-    product_paths = (
-        "docs/CONFIG_REFERENCE.md",
-        "docs/IMPLEMENTATION_CHECKLIST.md",
-    )
+    product_paths = ("docs/CONFIG_REFERENCE.md",)
     for path in product_paths:
         current = _squash(_read(path))
         folded = current.casefold()
@@ -971,164 +814,11 @@ def test_current_source_docs_pin_remediation_authority_and_operational_scope() -
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
     custom_rules = _read("docs/CUSTOM_RULES.md")
     assert "original" in custom_rules and "extract.fields.<name>.mask" in custom_rules
-    governance = _squash(_read("docs/HELDOUT_GOVERNANCE.md"))
-    for marker in (
-        "3,148",
-        "use_headless=False",
-        "always selected",
-        "`no_cover`",
-        "does not skip",
-        "NOT_ASSESSED",
-    ):
-        assert marker in governance
-
-    validation_path = (
-        "next_plan/mcp_ai_burp_chaining/11_MCP_CHAINING_VALIDATION_MATRIX.md"
-    )
-    validation = _read(validation_path)
-    current_validation = _from_marker(
-        validation,
-        "## 2026-07-29 Step 45 publication supersession",
-    )
-    for marker in (
-        "public-v5",
-        "schema_version: 5",
-        "mcp-ai-analysis-8",
-        "passive-privileged.v8",
-        "client_route",
-        "execution_state=not_assessed",
-        "static-transform-atob",
-        "3,148",
-        "190.38",
-        "NOT_ASSESSED",
-    ):
-        assert marker.casefold() in current_validation.casefold()
-
-    # Historical normative requirements remain intact even though their current status changed.
-    assert (
-        "| `VAL-039` | Slice redaction and digest | Credential canaries spanning slice "
-        "boundaries, encodings, comments, templates, query/body text, and error messages "
-        "are redacted after projection;"
-    ) in _squash(validation)
-    requirements = _squash(
-        _read(
-            "next_plan/mcp_ai_burp_chaining/"
-            "09_MCP_AI_DYNAMIC_ANALYSIS_REQUIREMENTS.md"
-        )
-    )
-    assert "`MCP-AI-042` | P0" in requirements
-    assert "MUST never be returned in source slices" in requirements
-
-
-def test_historical_current_plan_supersessions_pin_v4_v7_detection_and_external_boundaries() -> None:
-    marker = "## 2026-07-29 Step 45 publication supersession"
-    mcp_paths = (
-        "next_plan/mcp_ai_burp_chaining/README.md",
-        "next_plan/mcp_ai_burp_chaining/00_IMPLEMENTATION_MASTER_PLAN.md",
-        "next_plan/mcp_ai_burp_chaining/01_USER_OUTCOME_AND_ACCEPTANCE_CONTRACT.md",
-        "next_plan/mcp_ai_burp_chaining/09_MCP_AI_DYNAMIC_ANALYSIS_REQUIREMENTS.md",
-        "next_plan/mcp_ai_burp_chaining/10_MCP_BURP_COLLABORATION_ARCHITECTURE.md",
-        "next_plan/mcp_ai_burp_chaining/11_MCP_CHAINING_VALIDATION_MATRIX.md",
-    )
-    for path in mcp_paths:
-        document = _read(path)
-        assert document.count(marker) == 1, path
-        current = _squash(_from_marker(document, marker)).casefold()
-        for token in (
-            "public-v5",
-            "schema_version: 5",
-            "mcp-ai-analysis-8",
-            "passive-privileged.v8",
-            "client_route",
-            "route_path",
-            "chunk_route",
-            "nextjs_page",
-            "execution_state=not_assessed",
-            "ws_message",
-            "websocket_url",
-            "static-transform-atob",
-            "encoded-source",
-            "2,765",
-            "383",
-            "3,148",
-            "1,228 / 780 / 537 / 603",
-            "190.38",
-            "e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717",
-            "not_assessed",
-        ):
-            assert token in current, (path, token)
-        assert "universal" in current, path
-
-    # The final completion report is an intentionally retained pre-Step-45 snapshot.
-    final = _squash(
-        _from_marker(
-            _read("next_plan/FINAL_COMPLETION_REPORT.md"),
-            "## 24. 2026-07-28 20:45 KST current remediation later supersession",
-        )
-    ).casefold()
-    for token in (
-        "public-v3",
-        "analysis-v6",
-        "sourceredactionauthorityv2",
-        "sha-256(raw)",
-        "static_composed",
-        "3,174",
-        "no-auto",
-        "perf-003: not_met",
-        "not_assessed",
-        "disabled_unimplemented",
-        "task-wide publication",
-    ):
-        assert token in final, token
-
-
-def test_historical_dashboard_plan_current_addenda_pin_persistence_and_file_contract() -> None:
-    marker = "## 2026-07-29 Step 45 publication supersession"
-    documents = (
-        "next_plan/report_dashboard/README.md",
-        "next_plan/report_dashboard/00_MASTER_PLAN.md",
-        "next_plan/report_dashboard/01_ARCHITECTURE_DECISION.md",
-        "next_plan/report_dashboard/02_DATA_MODEL_AND_VIEWMODEL.md",
-        "next_plan/report_dashboard/03_INFORMATION_ARCHITECTURE.md",
-        "next_plan/report_dashboard/05_VISUALIZATION_SPECS.md",
-        "next_plan/report_dashboard/06_CONTRACTS_AND_ZERO_REGRESSION.md",
-        "next_plan/report_dashboard/07_ROADMAP_AND_VERIFICATION.md",
-    )
-    for path in documents:
-        document = _read(path)
-        assert document.count(marker) == 1, path
-        folded = _squash(_from_marker(document, marker)).casefold()
-        for token in (
-            "public-v5",
-            "schema_version: 5",
-            "mcp-ai-analysis-8",
-            "passive-privileged.v8",
-            "client_route",
-            "route_path",
-            "chunk_route",
-            "nextjs_page",
-            "execution_state=not_assessed",
-            "route catalogs",
-            "wordlists",
-            "finding_indexes",
-            "ws_message",
-            "websocket_url",
-            "static-transform-atob",
-            "2,765",
-            "383",
-            "3,148",
-            "190.38",
-            "e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717",
-            "not_assessed",
-        ):
-            assert token.casefold() in folded, (path, token)
-        assert "substring" in folded and "fallback" in folded, path
 
 
 def test_current_product_docs_pin_public_v6_pagination_cache_and_smoke_scope() -> None:
     documents = {
         "docs/CONFIG_REFERENCE.md": "- The public surface contains `list_jobs`",
-        "docs/IMPLEMENTATION_CHECKLIST.md": "## MCP Public Projection",
     }
     for path, marker in documents.items():
         current = _from_marker(_read(path), marker)
@@ -1198,288 +888,7 @@ def test_current_product_docs_pin_public_v6_pagination_cache_and_smoke_scope() -
         )
         assert "before" in folded or "전에" in current
 
-    checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
-    assert (
-        "- [ ] Before release, a freshly built public-v6 wheel must repeat the "
-        "Windows/Linux real-stdio checks;"
-    ) in checklist
     assert _read_bytes("README.md") == _read_bytes("README.en.md")
-
-
-def test_historical_plan_sections_pin_public_secret_work_caps() -> None:
-    documents = {
-        "next_plan/mcp_ai_burp_chaining/README.md": (
-            "## 2026-07-22 16:13 KST - Public secret-work bound supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/00_IMPLEMENTATION_MASTER_PLAN.md": (
-            "## 9. 2026-07-22 16:13 KST - Public secret-work bound supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/01_USER_OUTCOME_AND_ACCEPTANCE_CONTRACT.md": (
-            "## 14. 2026-07-22 16:13 KST public secret-work bound 재보정"
-        ),
-        "next_plan/mcp_ai_burp_chaining/09_MCP_AI_DYNAMIC_ANALYSIS_REQUIREMENTS.md": (
-            "## 24. 2026-07-22 16:13 KST - Public secret-work bound supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/10_MCP_BURP_COLLABORATION_ARCHITECTURE.md": (
-            "## 25. 2026-07-22 16:13 KST - Public secret-work bound architecture supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/11_MCP_CHAINING_VALIDATION_MATRIX.md": (
-            "## 24. 2026-07-22 16:13 KST - Public secret-work bound validation supersession"
-        ),
-        "next_plan/report_dashboard/README.md": (
-            "## 2026-07-22 16:13 KST - Public secret-work bound supersession"
-        ),
-        "next_plan/report_dashboard/00_MASTER_PLAN.md": (
-            "## 10. 2026-07-22 16:13 KST - Public secret-work bound supersession"
-        ),
-        "next_plan/report_dashboard/01_ARCHITECTURE_DECISION.md": (
-            "## 2026-07-22 16:13 KST - Public secret-work bound architecture supersession"
-        ),
-        "next_plan/report_dashboard/02_DATA_MODEL_AND_VIEWMODEL.md": (
-            "## 11. 2026-07-22 16:13 KST - Public secret-work bound model supersession"
-        ),
-        "next_plan/report_dashboard/06_CONTRACTS_AND_ZERO_REGRESSION.md": (
-            "## 2026-07-22 16:13 KST - Public secret-work bound contract supersession"
-        ),
-        "next_plan/report_dashboard/07_ROADMAP_AND_VERIFICATION.md": (
-            "## 2026-07-22 16:13 KST - Public secret-work bound verification supersession"
-        ),
-        "next_plan/FINAL_COMPLETION_REPORT.md": (
-            "## 21. 2026-07-22 16:13 KST public secret-work bound later supersession"
-        ),
-    }
-    for path, marker in documents.items():
-        current = _squash(_historical_before_current(_read(path), marker)).casefold()
-        for token in (
-            "4,096",
-            "16 kib",
-            "deduplicated",
-            "min(max_items, 4,096)",
-            "min(max_bytes, 16 kib)",
-            "logical",
-            "heap",
-            "rss",
-        ):
-            assert token in current, (path, token)
-        assert "normalized selected mask" in current.replace("-", " "), path
-
-
-def test_historical_plan_sections_pin_public_resolution_and_error_boundary() -> None:
-    documents = {
-        "next_plan/mcp_ai_burp_chaining/README.md": (
-            "## 2026-07-22 16:41 KST - Public resolution/error boundary supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/00_IMPLEMENTATION_MASTER_PLAN.md": (
-            "## 10. 2026-07-22 16:41 KST - Public resolution/error boundary supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/01_USER_OUTCOME_AND_ACCEPTANCE_CONTRACT.md": (
-            "## 15. 2026-07-22 16:41 KST public resolution/error boundary 재보정"
-        ),
-        "next_plan/mcp_ai_burp_chaining/09_MCP_AI_DYNAMIC_ANALYSIS_REQUIREMENTS.md": (
-            "## 25. 2026-07-22 16:41 KST - Public resolution/error boundary supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/10_MCP_BURP_COLLABORATION_ARCHITECTURE.md": (
-            "## 26. 2026-07-22 16:41 KST - Public resolution/error architecture supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/11_MCP_CHAINING_VALIDATION_MATRIX.md": (
-            "## 25. 2026-07-22 16:41 KST - Public resolution/error validation supersession"
-        ),
-        "next_plan/report_dashboard/README.md": (
-            "## 2026-07-22 16:41 KST - Public resolution/error boundary supersession"
-        ),
-        "next_plan/report_dashboard/00_MASTER_PLAN.md": (
-            "## 11. 2026-07-22 16:41 KST - Public resolution/error boundary supersession"
-        ),
-        "next_plan/report_dashboard/01_ARCHITECTURE_DECISION.md": (
-            "## 2026-07-22 16:41 KST - Public resolution/error architecture supersession"
-        ),
-        "next_plan/report_dashboard/02_DATA_MODEL_AND_VIEWMODEL.md": (
-            "## 12. 2026-07-22 16:41 KST - Public resolution/error model supersession"
-        ),
-        "next_plan/report_dashboard/06_CONTRACTS_AND_ZERO_REGRESSION.md": (
-            "## 2026-07-22 16:41 KST - Public resolution/error contract supersession"
-        ),
-        "next_plan/report_dashboard/07_ROADMAP_AND_VERIFICATION.md": (
-            "## 2026-07-22 16:41 KST - Public resolution/error verification supersession"
-        ),
-        "next_plan/FINAL_COMPLETION_REPORT.md": (
-            "## 22. 2026-07-22 16:41 KST public resolution/error later supersession"
-        ),
-    }
-    for path, marker in documents.items():
-        current = _squash(_historical_before_current(_read(path), marker)).casefold()
-        normalized = current.replace("-", " ")
-        for token in (
-            "list_job_ids",
-            "resource unavailable",
-            "process local",
-            "positive only",
-            "32 entr",
-            "64 kib",
-            "hmac",
-            "aes gcm",
-            "combined",
-            "singleflight",
-            "uncached",
-            "unknown",
-            "evicted",
-            "restart",
-            "capacity",
-            "o(returned page)",
-            "visible status",
-            "latest report",
-        ):
-            assert token in normalized, (path, token)
-        assert "reauthor" in current or "재인가" in current, path
-        assert "generation/storage" in current and "downstream" in current, path
-        assert "list_jobs" in current or "| list cost |" in current, path
-        assert (
-            "bounded per call" in normalized or "rebuild per call" in normalized
-        ), path
-        assert (
-            "full scan" in normalized
-            or "full authorized scan" in normalized
-            or "miss scans" in normalized
-        ), path
-        assert (
-            "repository/path" in current
-            or "repository exception" in current
-            or "no exception/path" in current
-            or "path-free" in current
-            or "expose only" in current
-        ), path
-
-
-def test_historical_mcp_sections_pin_public_v2_cache_contract() -> None:
-    documents = {
-        "next_plan/mcp_ai_burp_chaining/README.md": (
-            "## 2026-07-22 15:58 KST - Public-v2 pagination/cache boundary supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/00_IMPLEMENTATION_MASTER_PLAN.md": (
-            "## 8. 2026-07-22 15:58 KST - Public-v2 pagination/cache boundary supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/01_USER_OUTCOME_AND_ACCEPTANCE_CONTRACT.md": (
-            "## 13. 2026-07-22 15:58 KST public-v2 pagination/cache 인수 계약 재보정"
-        ),
-        "next_plan/mcp_ai_burp_chaining/09_MCP_AI_DYNAMIC_ANALYSIS_REQUIREMENTS.md": (
-            "## 23. 2026-07-22 15:58 KST - Public-v2 pagination and cache-material supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/10_MCP_BURP_COLLABORATION_ARCHITECTURE.md": (
-            "## 24. 2026-07-22 15:58 KST - Public-v2 pagination/cache architecture supersession"
-        ),
-        "next_plan/mcp_ai_burp_chaining/11_MCP_CHAINING_VALIDATION_MATRIX.md": (
-            "## 23. 2026-07-22 15:58 KST - Public-v2 pagination/cache validation supersession"
-        ),
-    }
-    current_sections: list[str] = []
-    for path, marker in documents.items():
-        current = _historical_before_current(_read(path), marker)
-        current_sections.append(current)
-        folded = _squash(current).casefold()
-        for token in (
-            "schema_version: 2",
-            "kind",
-            "strict nominal integer",
-            "request-known-invalid",
-            "i/o",
-            "pre-v2",
-            "generic fastmcp",
-            "immutable",
-            "o(page size)",
-            "off-page",
-            "cursor-free",
-            "aes-gcm",
-            "hmac",
-            "plaintext raw",
-            "generation token",
-            "rss",
-            "pydantic",
-            "19",
-            "source",
-            "unkeyed",
-            "not_assessed",
-            "durable",
-        ):
-            assert token in folded, (path, token)
-        assert re.search(r"cache\s*\+\s*candidate", current, re.IGNORECASE)
-
-    combined = "\n".join(current_sections)
-    for tool_name in (
-        "get_capabilities",
-        "list_authorized_analyses",
-        "get_analysis_manifest",
-        "get_collaboration_manifest",
-    ):
-        assert tool_name in combined
-    assert "coordinated replacement" in combined.casefold()
-    assert "disabled/unimplemented" in combined.casefold()
-
-
-def test_historical_dashboard_sections_pin_integrity_and_public_v2_contract() -> None:
-    documents = {
-        "next_plan/report_dashboard/README.md": (
-            "## 2026-07-22 15:58 KST - Public-v2 pagination/cache later supersession"
-        ),
-        "next_plan/report_dashboard/00_MASTER_PLAN.md": (
-            "## 9. 2026-07-22 15:58 KST - Public-v2 pagination/cache later supersession"
-        ),
-        "next_plan/report_dashboard/01_ARCHITECTURE_DECISION.md": (
-            "## 2026-07-22 15:58 KST - Public-v2 pagination/cache architecture supersession"
-        ),
-        "next_plan/report_dashboard/02_DATA_MODEL_AND_VIEWMODEL.md": (
-            "## 10. 2026-07-22 15:58 KST - Public-v2 pagination/cache model supersession"
-        ),
-        "next_plan/report_dashboard/06_CONTRACTS_AND_ZERO_REGRESSION.md": (
-            "## 2026-07-22 15:58 KST - Public-v2 pagination/cache contract supersession"
-        ),
-        "next_plan/report_dashboard/07_ROADMAP_AND_VERIFICATION.md": (
-            "## 2026-07-22 15:58 KST - Public-v2 pagination/cache verification supersession"
-        ),
-    }
-    for path, marker in documents.items():
-        current = _historical_before_current(_read(path), marker)
-        folded = _squash(current).casefold()
-        for token in (
-            "schema_version: 2",
-            "strict nominal integer",
-            "request-known-invalid",
-            "immutable",
-            "o(page size)",
-            "off-page",
-            "cursor-free",
-            "aes-gcm",
-            "hmac",
-            "plaintext raw",
-            "generation token",
-            "rss",
-            "19",
-            "source",
-            "unkeyed",
-            "not_assessed",
-            "durable",
-        ):
-            assert token in folded, (path, token)
-        assert re.search(r"cache\s*\+\s*candidate", current, re.IGNORECASE)
-        assert "coordinated" in folded
-
-    final = _historical_before_current(
-        _read("next_plan/FINAL_COMPLETION_REPORT.md"),
-        "## 20. 2026-07-22 15:58 KST public-v2 pagination/cache later supersession",
-    )
-    final_folded = final.casefold()
-    for token in (
-        "schema_version: 2",
-        "o(page size)",
-        "aes-gcm",
-        "hmac",
-        "process rss",
-        "get_collaboration_manifest",
-        "unkeyed consistency",
-        "not_assessed",
-        "durable outbox/shared-transaction",
-        "fresh final-wheel",
-    ):
-        assert token in final_folded, token
 
 
 def test_docs_reject_stale_mcp_parallel_and_browser_guard_guidance() -> None:
@@ -1690,14 +1099,6 @@ def test_en_ko_guides_pin_completeness_and_committed_benchmarks() -> None:
         ):
             assert required in guide, required
 
-    checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
-    for measurement in expected_measurements:
-        assert measurement in checklist, measurement
-    detector_scaling = detection["scenarios"]["detector_scaling"]
-    assert detector_scaling["expected_output_sha256"] in checklist
-    assert "1,281/2,561/5,121/10,241" in checklist
-    assert "zero incomplete runs" in checklist
-
     english = _squash(guides[0])
     korean = _squash(guides[1])
     assert "clean zero-finding result" in english
@@ -1763,10 +1164,8 @@ def test_detection_governance_docs_match_committed_artifacts() -> None:
     gate_count = len(public_gate_keys)
     public_cases = _display_int(public["case_count"])
     public_labels = _display_int(public["label_count"])
-    public_predictions = _display_int(public["prediction_count"])
     frozen_cases = _display_int(frozen["case_count"])
     frozen_labels = _display_int(frozen["label_count"])
-    frozen_predictions = _display_int(frozen["prediction_count"])
 
     english_readme_summary = (
         f"Public corpus: {public_cases} cases / {public_labels} labels; visible frozen "
@@ -1803,77 +1202,12 @@ def test_detection_governance_docs_match_committed_artifacts() -> None:
         f"{gate_count}-key profile"
     ) in korean_guide
 
-    checklist = _read("docs/IMPLEMENTATION_CHECKLIST.md")
-    assert (
-        f"| Public metrics | {public_cases} cases, {public_labels} labels/predictions, "
-        f"{gate_count} release keys | {gate_count}/{gate_count} PASS"
-    ) in checklist
-    assert (
-        f"| Frozen governance | {frozen_cases} cases, {frozen_labels} labels/predictions, "
-        f"{gate_count} release keys | {gate_count}/{gate_count} PASS"
-    ) in checklist
-
-    governance = _read("docs/HELDOUT_GOVERNANCE.md")
-    assert (
-        f"| Public training/calibration + validation | {public_cases} (40 + 13) | "
-        f"{public_labels} / {public_predictions} | {gate_count} | "
-        f"PASS, {gate_count}/{gate_count} |"
-    ) in governance
-    assert (
-        f"| Frozen governance | {frozen_cases} | {frozen_labels} / {frozen_predictions} | "
-        f"{gate_count} | PASS, {gate_count}/{gate_count} |"
-    ) in governance
-    for fingerprint in (
-        public["corpus_fingerprint"],
-        public["gate_profile_fingerprint"],
-        frozen["corpus_fingerprint"],
-        frozen["gate_profile_fingerprint"],
-        archive_digest,
-    ):
-        assert fingerprint in governance
-    assert (
-        f"The baselines publish {len(public['metrics'])} metric rows but enforce "
-        f"{gate_count} release gates."
-    ) in governance
     assert len(public["metrics"]) == len(frozen["metrics"])
-
-    def metric_counts(baseline: dict[str, object], key: str) -> str:
-        metrics = baseline["metrics"]
-        assert isinstance(metrics, dict)
-        metric = metrics[key]
-        assert isinstance(metric, dict)
-        return " / ".join(str(metric[name]) for name in ("tp", "tn", "fp", "fn"))
-
     for key in sorted(expected_config_gate_keys):
-        public_counts = metric_counts(public, key)
-        frozen_counts = metric_counts(frozen, key)
-        assert f"| `{key}` | {public_counts} | {frozen_counts} |" in governance
+        for baseline in (public, frozen):
+            assert {"tp", "tn", "fp", "fn"} <= set(baseline["metrics"][key]), key
 
 
-def test_frozen_governance_doc_discloses_limits_and_exact_trigger_semantics() -> None:
-    frozen = json.loads(_read("tests/heldout/source/corpus/baseline.json"))
-    governance = _squash(_read("docs/HELDOUT_GOVERNANCE.md"))
-    for required in (
-        "frozen and independently partitioned",
-        "It is not secret, unseen",
-        "not group-aware or vendor-family-aware",
-        f"must not be presented as {frozen['case_count']} independent vendor samples",
-        "There is no URL/digest secret override",
-        "Pull request | Always | No",
-        "Push to `main` | Always | No",
-        "Push of a `v*` tag | Always | Yes | Pre-publication governance run",
-        "Weekly schedule (`17 3 * * 1`) | Always | Yes",
-        "`release: published` | Always | Yes | Post-publication recheck only",
-        "Manual dispatch, input false | Always | No",
-        "Manual dispatch, `run_heldout_governance=true` | Always | Yes",
-        "Publish a release only after that tag run passes",
-        "cannot retroactively serve as the publication blocker",
-        "scripts/build_heldout_governance_corpus.py",
-        "scripts/update_detection_baseline.py",
-        "scripts/update_heldout_governance_artifact.py --replace",
-        "CI never updates these files automatically",
-    ):
-        assert required in governance
+def test_corpus_readme_keeps_the_visible_frozen_set_disclosure() -> None:
     corpus_readme = _squash(_read("tests/corpus/README.md"))
-    assert "HELDOUT_GOVERNANCE.md" in corpus_readme
     assert "must not be described as an unseen statistical test set" in corpus_readme

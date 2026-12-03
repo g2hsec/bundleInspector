@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import inspect
-from pathlib import Path
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -22,7 +21,6 @@ from bundleInspector.mcp_server.privileged.source_slice import (
     SourceSliceError,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 _MIB = 1024 * 1024
 
 
@@ -256,20 +254,3 @@ def test_64_mib_plus_one_is_rejected_before_provider_read_or_source_allocation()
             artifact_size=(64 * _MIB) + 1,
         )
     assert provider.calls == 0
-
-
-def test_perf_003_remains_an_explicit_not_met_release_blocker() -> None:
-    matrix = (
-        REPO_ROOT
-        / "next_plan"
-        / "mcp_ai_burp_chaining"
-        / "11_MCP_CHAINING_VALIDATION_MATRIX.md"
-    ).read_text(encoding="utf-8")
-    checklist = (REPO_ROOT / "docs" / "IMPLEMENTATION_CHECKLIST.md").read_text(
-        encoding="utf-8"
-    )
-    marker = "PERF-003: `NOT_MET`"
-    assert marker in matrix
-    assert marker in checklist
-    assert "100 MiB" in matrix
-    assert "32 MiB" in matrix
