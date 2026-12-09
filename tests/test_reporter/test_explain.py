@@ -34,6 +34,24 @@ def _f(cat, vt, *, meta=None, val="", snippet="", snippet_lines=(0, 0), line=1):
     )
 
 
+@pytest.mark.parametrize("utf16", [False, True])
+def test_megabyte_line_keeps_and_highlights_the_call_at_its_source_column(utf16):
+    from bundleInspector.rules.base import AnalysisContext
+
+    prefix = "a" * 799800 + ("😀" * 100 if utf16 else "b" * 200)
+    source = prefix + "fetch(path)" + " " * 248600
+    context = AnalysisContext("file:///dist.js", "", source)
+    context.__dict__["_snippet_utf16"] = utf16
+    column = 800000
+    text, bounds = context.get_snippet(1, column=column)
+    assert text.startswith("…") and "fetch(path)" in text and len(text) <= 504
+    f = _f(Category.ENDPOINT, "api_endpoint", val="/elsewhere", snippet=text, snippet_lines=bounds)
+    f.evidence.column = column
+    f.evidence.snippet_column_offset = context.snippet_column_offset(1, column)
+    f.evidence.snippet_column_utf16 = context.snippet_uses_utf16(1, column)
+    assert "<mark>fetch</mark>" in highlight_snippet(f)
+
+
 class TestExplainFinding:
     def test_legacy_api_remains_exactly_three_english_string_fields(self):
         explanation = explain_finding(_f(Category.SINK, "taint_flow"))

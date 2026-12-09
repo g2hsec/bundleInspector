@@ -414,7 +414,7 @@ async def test_real_remote_orchestrator_reaches_exact_signed_served_mcp(
     cache_dir = tmp_path / "cache"
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda _url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda _url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",

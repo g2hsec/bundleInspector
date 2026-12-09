@@ -43,7 +43,6 @@ from bundleInspector.core.informational_events import (
 from bundleInspector.core.informational_events import (
     CONFIDENCE_THRESHOLD_REASON as _CONFIDENCE_THRESHOLD_REASON,
 )
-from bundleInspector.core.informational_events import is_informational_issue
 from bundleInspector.storage.models import (
     AnalysisCompleteness,
     CompletenessIssue,
@@ -118,6 +117,7 @@ OUTPUT_INDEX_LIMIT_CODE: Final = "report_output_index_limit"
 
 # Report-level issue code -> why every finding is still reported.
 NOTE_CODES: Final[Mapping[str, str]] = {
+    "ast_persistence_skipped_large": "The parsed AST is available for analysis and is rebuilt on resume.",
     "report_file_metadata_elided": (
         "core.report_budget keeps every finding; the file-level metadata of a file is kept on its "
         "first finding and the other findings of that file reference it (file_metadata_ref). "
@@ -188,6 +188,9 @@ def finding_lane(finding: object) -> str:
     value_type = _field(finding, "value_type")
     if category != "endpoint" or not isinstance(value_type, str):
         return "other"
+    metadata = _field(finding, "metadata")
+    if value_type == "base_url" or (isinstance(metadata, Mapping) and "decoded_payload" in metadata):
+        return "lane_c"
     if value_type in NETWORK_REQUEST_VALUE_TYPES:
         return "lane_a"
     if value_type == "request_site_candidate":
@@ -243,7 +246,12 @@ class ConfidenceThresholdSummary:
 
 def is_confidence_threshold_issue(issue: CompletenessIssue | Mapping[str, Any]) -> bool:
     """Whether a completeness issue is the rule engine's confidence-threshold note."""
-    return is_informational_issue(issue)
+    details = _details(issue)
+    return (
+        _field(issue, "code") == "rule_analysis_incomplete"
+        and details.get("component") == CONFIDENCE_THRESHOLD_COMPONENT
+        and details.get("reason") == CONFIDENCE_THRESHOLD_REASON
+    )
 
 
 def confidence_threshold_summary(

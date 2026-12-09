@@ -1,6 +1,8 @@
-"""SSRF guard for external sourcemap fetching: a `sourceMappingURL` in the scanned JS is
-attacker-controlled, so the resolver must validate it against is_url_safe before any egress and
-degrade to "no sourcemap" (None) on block -- while inline data: maps and public CDNs are unaffected.
+"""Network policy for external sourcemap fetching: a `sourceMappingURL` in the scanned JS is
+target-controlled, so every hop is checked against the scope and the request-URL check (an
+http/https URL with a host) before any egress, degrading to "no sourcemap" (None) on refusal.
+Private, loopback and cloud-metadata hosts are fetched like public ones; inline data: maps never
+touch the network.
 """
 
 import base64
@@ -45,25 +47,29 @@ class _RedirectClient:
         return self.responses[url]
 
 
-async def test_fetch_sourcemap_blocks_cloud_metadata_ip():
+async def test_fetch_sourcemap_fetches_a_cloud_metadata_address():
     r = SourceMapResolver()
     r._client = _StubClient()
-    assert await r._fetch_sourcemap("http://169.254.169.254/latest/meta-data/app.js.map") is None
-    assert r._client.calls == []  # blocked before any egress
+    url = "http://169.254.169.254/latest/meta-data/app.js.map"
+    assert isinstance(await r._fetch_sourcemap(url), SourceMapInfo)
+    assert r._client.calls == [url]
 
 
-async def test_fetch_sourcemap_blocks_loopback_and_private_by_default():
-    for url in ("http://127.0.0.1/app.js.map", "http://10.0.0.5/app.js.map"):
+async def test_fetch_sourcemap_fetches_loopback_and_private_hosts():
+    for url in (
+        "http://127.0.0.1/app.js.map",
+        "http://localhost:3000/app.js.map",
+        "http://10.0.0.5/app.js.map",
+        "http://[fd00::5]/app.js.map",
+    ):
         r = SourceMapResolver()
         r._client = _StubClient()
-        assert await r._fetch_sourcemap(url) is None
-        assert r._client.calls == []
+        assert isinstance(await r._fetch_sourcemap(url), SourceMapInfo)
+        assert r._client.calls == [url]
 
 
-async def test_fetch_sourcemap_allows_public(monkeypatch):
-    """A public (safe) host must still be fetched -- the guard blocks only unsafe hosts."""
-    import bundleInspector.core.security as sec
-    monkeypatch.setattr(sec, "is_url_safe", lambda *a, **k: (True, "OK"))
+async def test_fetch_sourcemap_allows_public():
+    """A public host is fetched like any other host."""
     r = SourceMapResolver()
     r._client = _StubClient()
     out = await r._fetch_sourcemap("https://cdn.example.com/app.js.map")
@@ -71,39 +77,32 @@ async def test_fetch_sourcemap_allows_public(monkeypatch):
     assert r._client.calls == ["https://cdn.example.com/app.js.map"]
 
 
-async def test_allow_private_ips_permits_private_sourcemap():
-    """Authorized internal scanning (allow_private_ips=True) keeps fetching private-host maps,
-    mirroring how the download path already treats private JS hosts."""
-    r = SourceMapResolver(allow_private_ips=True)
-    r._client = _StubClient()
-    out = await r._fetch_sourcemap("http://10.0.0.5/app.js.map")
-    assert isinstance(out, SourceMapInfo)
-    assert r._client.calls == ["http://10.0.0.5/app.js.map"]
-
-
-async def test_resolve_external_ssrf_blocked_degrades_to_none():
+async def test_resolve_external_loopback_map_keeps_a_bounded_diagnostic():
     r = SourceMapResolver()
     r._client = _StubClient()
     js = "x=1;\n//# sourceMappingURL=http://127.0.0.1/app.js.map"
-    assert await r.resolve(js, "https://example.com/app.js") is None
-    assert r._client.calls == []
-    assert r.last_diagnostic.status == "failed"
-    assert r.last_diagnostic.reason == "unsafe_url"
+    assert isinstance(await r.resolve(js, "https://example.com/app.js"), SourceMapInfo)
+    assert r._client.calls == ["http://127.0.0.1/app.js.map"]
+    assert r.last_diagnostic.status == "resolved"
     assert "127.0.0.1" in (r.last_diagnostic.reference or "")
     assert "app.js.map" not in (r.last_diagnostic.reference or "")
 
 
-async def test_fetch_sourcemap_revalidates_redirect_target_before_second_egress(monkeypatch):
-    import bundleInspector.core.security as sec
+async def test_resolve_external_non_http_reference_degrades_to_none():
+    r = SourceMapResolver()
+    r._client = _StubClient()
+    js = "x=1;\n//# sourceMappingURL=ftp://maps.example.com/app.js.map"
+    assert await r.resolve(js, "https://example.com/app.js") is None
+    assert r._client.calls == []
+    assert r.last_diagnostic.status == "failed"
+    assert r.last_diagnostic.reason == "unsafe_url"
+    assert "app.js.map" not in (r.last_diagnostic.reference or "")
 
-    monkeypatch.setattr(
-        sec,
-        "is_url_safe",
-        lambda url, *_args: (not url.startswith("http://127.0.0.1"), "test policy"),
-    )
+
+async def test_fetch_sourcemap_revalidates_redirect_target_before_second_egress():
     start = "https://cdn.example.com/app.js.map"
     client = _RedirectClient({
-        start: _StubResp("", status=302, headers={"location": "http://127.0.0.1/private.map"}),
+        start: _StubResp("", status=302, headers={"location": "file:///etc/private.map"}),
     })
     resolver = SourceMapResolver()
     resolver._client = client
@@ -111,6 +110,23 @@ async def test_fetch_sourcemap_revalidates_redirect_target_before_second_egress(
     assert await resolver._fetch_sourcemap(start) is None
     assert client.calls == [start]
     assert resolver.last_diagnostic.reason == "unsafe_redirect"
+
+
+async def test_fetch_sourcemap_follows_a_redirect_to_an_internal_host():
+    start = "https://cdn.example.com/app.js.map"
+    internal = "http://10.0.0.5/maps/app.js.map"
+    client = _RedirectClient({
+        start: _StubResp("", status=302, headers={"location": internal}),
+        internal: _StubResp(_VALID_MAP),
+    })
+    resolver = SourceMapResolver()
+    resolver._client = client
+
+    result = await resolver._fetch_sourcemap(start)
+
+    assert isinstance(result, SourceMapInfo)
+    assert result.url == internal
+    assert client.calls == [start, internal]
 
 
 async def test_fetch_sourcemap_follows_bounded_safe_redirect_and_records_final_url(monkeypatch):
@@ -134,8 +150,8 @@ async def test_fetch_sourcemap_follows_bounded_safe_redirect_and_records_final_u
 
 
 async def test_resolve_inline_data_uri_bypasses_the_gate():
-    """Inline (data:) maps carry their own content and never hit the network, so the SSRF gate must
-    not be consulted and the map must still parse."""
+    """Inline (data:) maps carry their own content and never hit the network, so the request-URL
+    gate must not be consulted and the map must still parse."""
     r = SourceMapResolver()
     r._client = _StubClient()
     m = base64.b64encode(_VALID_MAP.encode()).decode()
@@ -158,11 +174,6 @@ async def test_resolve_distinguishes_absent_and_malformed_inline_map():
     assert resolver.last_diagnostic.status == "failed"
     assert resolver.last_diagnostic.discovered is True
     assert resolver.last_diagnostic.reason == "inline_decode_or_parse_error"
-
-
-def test_resolver_noarg_ctor_defaults_allow_private_false():
-    """Backward-compat: the no-arg constructor (asset_analyzer / offline callers) still works."""
-    assert SourceMapResolver().allow_private_ips is False
 
 
 async def test_urlencoded_inline_map_is_supported_and_size_capped():
@@ -304,14 +315,14 @@ async def test_setup_uses_pinned_transport_and_disables_environment_proxy(monkey
 
     monkeypatch.setattr(httpx, "AsyncClient", Client)
     monkeypatch.setattr("bundleInspector.core.safe_http.build_pinned_transport", transport)
-    resolver = SourceMapResolver(allow_private_ips=True)
+    resolver = SourceMapResolver()
 
     await resolver.setup()
 
     assert captured["transport"] is sentinel
     assert captured["trust_env"] is False
     assert captured["follow_redirects"] is False
-    assert captured["transport_args"] == {"allow_private_ips": True, "max_connections": 1}
+    assert captured["transport_args"] == {"max_connections": 1}
 
 
 async def test_every_redirect_hop_uses_shared_request_budget(monkeypatch):

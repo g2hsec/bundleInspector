@@ -20,6 +20,9 @@
     var normalized = raw.toLowerCase().replace(/-/g, "_");
     var key = null, fallback = raw.replace(/_/g, " ");
     if (dimension === "severity") { key = "severity." + normalized; }
+    else if (dimension === "tag" && value === "decoded-base64") {
+      return msg("filter.decoded_base64", "Found in decoded text");
+    }
     else if (dimension === "category") { key = "category." + normalized; }
     else if (dimension === "confidence") { key = "confidence." + normalized; }
     else if (dimension === "first_party" || dimension === "party") {

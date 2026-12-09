@@ -90,7 +90,7 @@ _ROUTE_PLACEHOLDER_CHARACTERS = frozenset(
 )
 # Options serialized only when non-default (see `_omit_default_valued_fields`).
 _SPARSE_CRAWLER_OPTIONS = frozenset({"route_param_placeholder", "probe_chunk_directories"})
-_SPARSE_PARSER_OPTIONS = frozenset({"probe_sourcemaps", "analysis_worker_timeout_per_mib"})
+_SPARSE_PARSER_OPTIONS = frozenset({"probe_sourcemaps", "analysis_worker_timeout_per_mib", "local_base_url"})
 
 
 def _omit_default_valued_fields(model: BaseModel, data: Any, names: frozenset[str]) -> Any:
@@ -149,11 +149,6 @@ class ScopeConfig(StrictConfigModel):
 
     # Third-party handling
     third_party_policy: ThirdPartyPolicy = ThirdPartyPolicy.TAG_ONLY
-
-    # SSRF opt-in: allow scanning targets that resolve to private/internal IP ranges
-    # (RFC1918/CGNAT/ULA) for AUTHORIZED internal/dev-server testing. Default off keeps full
-    # SSRF protection. Loopback / cloud-metadata / multicast / reserved stay blocked regardless.
-    allow_private_ips: bool = False
 
     # CDN patterns (common JS CDNs)
     cdn_patterns: list[str] = Field(default_factory=lambda: [
@@ -404,6 +399,7 @@ class ParserConfig(StrictConfigModel):
     """Parser configuration."""
     # Tolerance
     tolerant: bool = True
+    local_base_url: str | None = None
     partial_on_error: bool = True
 
     # Features
@@ -444,6 +440,19 @@ class ParserConfig(StrictConfigModel):
             raise ValueError("beautify_max_bytes must be >= 0")
         return value
 
+    @field_validator("local_base_url")
+    @classmethod
+    def _validate_local_document_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from pydantic_core import Url
+
+        url = Url(value)
+        if (not value.lower().startswith(("http://", "https://")) or not url.host
+                or url.username or url.password or len(str(url)) > 8192):
+            raise ValueError("base URL must identify an HTTP(S) document")
+        return str(url)
+
     @field_validator("analysis_worker_timeout")
     @classmethod
     def _validate_worker_timeout(cls, value: float) -> float:
@@ -463,8 +472,31 @@ class ParserConfig(StrictConfigModel):
 # Rule Configuration
 # =============================================================================
 
+class Base64RescanConfig(StrictConfigModel):
+    """Resource limits for static inspection of encoded text in local source files."""
+
+    enabled: bool = True
+    min_length: int = Field(default=16, ge=1)
+    max_depth: int = Field(default=2, ge=0, le=3)
+    include_embedded_runs: bool = True
+    include_svg_data_uri: bool = False
+    max_candidates_per_asset: int = Field(default=20_000, ge=0)
+    max_decoded_bytes_per_asset: int = Field(default=32 << 20, ge=0)
+    max_code_payloads_per_asset: int = Field(default=64, ge=0)
+    max_literal_bytes: int = Field(default=8 << 20, ge=1)
+
+
 class RuleConfig(StrictConfigModel):
     """Rule engine configuration."""
+    base64_rescan: Base64RescanConfig = Field(default_factory=Base64RescanConfig)
+
+    @model_serializer(mode="wrap")
+    def _serialize_pinned_shape(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        data = handler(self)
+        if not self.base64_rescan.model_dump(exclude_defaults=True):
+            data.pop("base64_rescan", None)
+        return data
+
     # Enabled categories
     enabled_categories: list[str] = Field(default_factory=lambda: [
         "endpoint", "secret", "config", "domain", "flag", "debug", "sink", "upload"

@@ -80,7 +80,7 @@ def _orchestrator(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr("bundleInspector.core.orchestrator.StaticCollector", _Static)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", _NoCollector)

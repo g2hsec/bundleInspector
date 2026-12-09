@@ -42,6 +42,7 @@ from bundleInspector.core.informational_events import status_events
 from bundleInspector.core.ir_cache_runtime import build_cached_ir
 from bundleInspector.core.parse_cache_runtime import bind_parser_asset, ir_cache_access
 from bundleInspector.core.resource_admission import settled_io
+from bundleInspector.core.source_limits import AstStorageLimit
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.core.virtual_source_work import (
     VIRTUAL_SOURCE_STATE_KEY,
@@ -174,6 +175,7 @@ class LocalAssetResult:
     parse_errors: list[str] = field(default_factory=list)
     ast_hash: str | None = None
     ast_persisted: bool = False
+    ast_skipped_large: bool = False
     analyzed: bool = False
     findings: list[Finding] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -312,6 +314,8 @@ def _analyze_loaded_asset(
             try:
                 outcome.ast_hash = asyncio.run(_artifacts.store_ast(parsed.ast, asset.content_hash))
                 outcome.ast_persisted = True
+            except AstStorageLimit:
+                outcome.ast_skipped_large = True
             except (AtomicCommitError, UnsafePathError):
                 outcome.fatal_storage_error = True
                 return outcome
@@ -715,6 +719,9 @@ async def run_local_isolated_analysis(
                 retryable=False,
                 affected_count=result.degraded_parse_count,
             )
+        if result.ast_skipped_large:
+            add_issue(AstStorageLimit.code, "parse", AstStorageLimit.message,
+                      retryable=False, details={"coverage_preserved": True})
         if result.failure_code is not None:
             stage = (
                 "parse"

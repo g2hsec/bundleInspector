@@ -265,7 +265,6 @@ Crawl and analyze one or more live target URLs (at least one URL required).
 | `--resume` | off | Reuse the latest stored report/checkpoint for the job id |
 | `--fail-on {info,low,medium,high,critical}` | — | Exit code **2** if any finding's effective severity is at or above this level (CI gate; effective severity, not the P0–P3 tier) |
 | `--fail-on-tier {P0,P1,P2}` | — | Exit code **2** if any finding's effective risk tier is at or above this tier (CI gate); combinable with `--fail-on` |
-| `--allow-private-ips` | off | Allow a target that resolves to a **private/internal** IP (RFC1918/CGNAT/ULA) for **authorized** internal/dev-server testing. Loopback, link-local, multicast & reserved ranges and the cloud-metadata addresses listed under [Throttling, scope & SSRF](#throttling-scope--ssrf) stay blocked. |
 | `--chains` | off | After the findings, print unified **ATTACK CHAINS** — the sink indicator + the CONFIRMED dataflow (`taint_flow`) + the upload↔sink correlation grouped per sink, so the reported `source → flow → sink` path (plus linked upload surface and same-file endpoints for replay) reads as one chain. Confirmed vs name-heuristic **candidate** chains are labelled; CONFIRMED is a scanner classification, not exploit proof. |
 | `--first-party-only` | off | **Noise reduction (non-destructive).** Vendor-file findings (`[3p:<lib>]`) **and** likely-false-positives (see [Noise reduction & triage](#noise-reduction--triage)) are always **labelled** and **sorted to the bottom**; this flag additionally **hides** them from the *console* for cleaner triage. Nothing is dropped from the saved report, and detection is unchanged. |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | Output verbosity controls |
@@ -279,6 +278,7 @@ Analyze local files, directories, or glob patterns (at least one path required).
 | `--config PATH` | — | Load a YAML/JSON config file |
 | `-r, --recursive / --no-recursive` | recursive | Recurse into directories |
 | `--include-json` | off | Also analyze `.json` files |
+| `--base-url URL` | unset | Supply the HTTP(S) document URL for relative paths and supported JavaScript Location expressions |
 | `-o, --output PATH` | `bundleInspector_local_report.<ext>` | Report output path |
 | `-f, --format {json,html,sarif}` | `html` | Report format; `html` renders the self-contained dashboard |
 | `--locale {en,ko,auto}` | `en` | Dashboard locale; `auto` resolves the browser language |
@@ -294,7 +294,11 @@ Analyze local files, directories, or glob patterns (at least one path required).
 
 For `scan` and `analyze`, dashboard-locale precedence is explicit CLI > `output.locale` > `en`.
 
+Local analysis can show how a URL depends on the page path. For example, `bundleInspector analyze dist/app.js --base-url https://example.test/guide/` resolves `fetch("./notes")` to `https://example.test/guide/notes`. The report records both the document and the resolved URL. Local Base64 findings point back to the encoded literal's line and column.
+
 ### `render` — saved report output
+
+Saved reports with explicit target membership show target and group totals in the dashboard overview. Select a row to filter findings. A shared finding counts once within its group. The unattributed row contains records without a recognized target.
 
 Render an authenticated stored report without collecting or analyzing again:
 
@@ -393,7 +397,6 @@ output:
 | `allowed_paths` / `denied_paths` | `[]` | Allow / deny path prefixes |
 | `third_party_policy` | `tag_only` | `analyze` \| `skip` \| `tag_only` |
 | `cdn_patterns` | 16 built-ins | Known CDNs for first/third-party heuristics |
-| `allow_private_ips` | `false` | Permit authorized RFC1918/CGNAT/ULA targets; loopback/metadata/reserved remain blocked |
 
 **`auth`** — credentials (cookie/header/bearer/basic names and values reject CR/LF/NUL;
 transport-controlled headers are rejected)
@@ -582,20 +585,19 @@ The guard reduces mutation risk from the scanner's own route/click exploration:
   sees is closed: no `SharedWorker`, `WebSocketStream`, `fetchLater`, shared storage, ad auctions
   or FedCM; no `RTCPeerConnection`, `AudioWorklet` or service-worker registration in any frame;
   no keepalive request from an unloading document; WebRTC limited to proxied transports and no
-  name resolution by Chromium itself (the validating proxy resolves every destination). A page's
-  WebSocket gets the SSRF and scope decisions of an HTTP request but stays **outside** the
+  name resolution by Chromium itself (the scan's SOCKS proxy resolves every destination). A page's
+  WebSocket gets the request-URL and scope decisions of an HTTP request but stays **outside** the
   state-change guard; the proxy also refuses hosts outside the scope's domain rules.
 
 This is a bounded traffic safeguard, not an absolute non-mutation proof. Keep interactive clicking
 off and prefer a profile with headless collection disabled when a target requires the narrowest
 traffic surface.
 
-### Throttling, scope & SSRF
+### Throttling & scope
 
 - **Per-domain adaptive rate limiting** — `rate_limit` seconds between requests (default `1.0`), automatic backoff on `429`/`5xx` (×2, capped at 60s), recovery on success; concurrency capped by `max_concurrent`.
-- **SSRF / scope guards** — every seed and every download is validated: localhost & cloud-metadata hosts, private/loopback/link-local/CGNAT IP ranges (incl. `169.254.169.254`), DNS-rebinding checks, and non-`http(s)` schemes are blocked; `ScopePolicy` enforces allow/deny domains.
-  - **Authorized internal scanning** — pass `--allow-private-ips` (or `scope.allow_private_ips: true`) to permit targets that resolve to **private** ranges (RFC1918/CGNAT/ULA) for a dev/staging server on an internal network. This is a deliberate opt-in (default **off**); loopback, link-local, multicast and reserved ranges — and the blocked-hostname list (`localhost`, …) — stay blocked either way.
-  - **Cloud metadata stays blocked regardless** — also where it lies inside an admitted range or in public space: `169.254.169.254` (AWS, Azure, GCP, OCI, DigitalOcean, … instance metadata), `169.254.170.2` (AWS ECS task metadata/credentials), `169.254.170.23` and `fd00:ec2::23` (AWS EKS Pod Identity Agent), `fd00:ec2::254` (AWS IMDS over IPv6), `fd20:ce::254` (Google Cloud metadata over IPv6), `100.100.100.200` (Alibaba Cloud), `169.254.0.23` (Tencent Cloud), `192.0.0.192` (Oracle Cloud legacy metadata) and `168.63.129.16` (Azure WireServer). IPv6 forms embedding one of the IPv4 addresses (NAT64, 6to4, Teredo, ISATAP, IPv4-mapped/-compatible) and names resolving to any of them are refused the same way.
+- **Scope guards** — every seed, download, redirect hop and source-map request is checked: `ScopePolicy` enforces allow/deny domains and paths, and only `http://` / `https://` URLs with a host are requested.
+- **No address-based blocking** — destinations are not filtered by IP address or host name. `localhost`, loopback, private (RFC1918/CGNAT/ULA), link-local and cloud-metadata hosts (`169.254.169.254`, …) are requested like any other host the scope admits, so internal dev/staging targets need no extra option. The default `third_party_policy: tag_only` admits every host a page references; when you scan a target you do not control from a machine that can reach an internal network or a cloud metadata service, narrow the scope (`allowed_domains` with `third_party_policy: skip`, or `denied_domains`).
 - **Original values** — findings, request contracts, stored reports, and all output formats preserve credentials, query/header values, and available body literals. Legacy mask options have no effect.
 - **Other hardening** — 10 MB download cap, 10-redirect cap, CR/LF/NUL validation on auth inputs, path-traversal protection for local analysis.
 
@@ -614,7 +616,7 @@ cannot be reduced to a universal “one user” equivalent. Moving `rate_limit` 
   `navigator.serviceWorker.register`, `importScripts`, Vite `__vite__mapDeps` preload lists, and
   the Next.js build manifest. The Next.js `_buildManifest.js` URL is derived from the page's
   `buildId`; the earlier fixed probes `/_buildManifest.js`, `/_ssgManifest.js` and
-  `/_next/static/chunks/webpack.js` are no longer sent. These URLs use the same scope, SSRF,
+  `/_next/static/chunks/webpack.js` are no longer sent. These URLs use the same scope,
   rate-limit and `max_js_files` limits as every download. When a bundle does not state a chunk
   URL's base, at most three URLs of that set are requested until one is collected; only a script
   body counts, not an HTML page the server returns for every path. One script resolves at most
@@ -666,12 +668,11 @@ the warning (and, when **0 JS files** were analyzed, a prominent remedy list at 
 
 | Situation (log event) | Why | Recommended option |
 |---|---|---|
-| `seed_url_blocked` / `ssrf_blocked` — *"Resolved IP is blocked"* | The target resolves to a **private/internal** IP | If it's an **authorized** internal/dev target: `--allow-private-ips` (or `scope.allow_private_ips: true`) |
-| `seed_url_blocked` — *"Blocked host"* | `localhost` / cloud-metadata hostname | **Blocked by design** — cannot be scanned (not bypassable) |
-| `seed_url_blocked` — *"Blocked/Unsupported scheme"* | non-`http(s)` URL (`javascript:`/`data:`/`file:`) | Use an `http://` or `https://` URL |
+| `seed_url_blocked` / `download_url_blocked` — *"Unsupported scheme"* / *"No hostname in URL"* | The URL is not an `http(s)` URL with a host (`javascript:`/`data:`/`file:`, a typo) | Use an `http://` or `https://` URL |
+| `Request error fetching …` — *"unable to resolve connection host"* | The target name does not resolve from this machine (VPN, internal DNS, typo) | Fix DNS or use the IP address / a hosts-file entry; internal and loopback targets are scanned directly |
 | `file_too_large` | JS asset exceeds `crawler.max_file_size` (10 MB default) | Raise it in `--config`, up to 67,108,864 bytes (64 MiB) |
 | `headless_error` | Playwright/Chromium missing or a TLS-intercepting proxy | `playwright install chromium`, or re-run with `--no-headless` (conservative profiles) |
-| **0 JS files analyzed** | seed blocked / out of scope / JS injected at runtime | See the printed remedy list: `--allow-private-ips`, widen `--scope`, or use a headless profile |
+| **0 JS files analyzed** | seed unreachable / out of scope / JS injected at runtime | See the printed remedy list: check the URL and network access, widen `--scope`, or use a headless profile |
 
 ---
 
@@ -1295,8 +1296,8 @@ is unchanged.
 
 The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent local pipeline):
 
-1. **Crawl** — discover JS (static HTML collector — external `<script src>` **and inline `<script>` bodies** — optional headless render with link and declared-route exploration, build-manifest probing, and a dependency frontier that follows imports plus runtime references: webpack chunk maps, workers, service-worker registrations, `importScripts`, Vite preload lists and the Next.js build manifest); SSRF-checked seeds; only response-observed headless HTTP/WS traffic feeds runtime analysis, while attempted/blocked/dispatched request telemetry remains separate.
-2. **Download** — fetch JS with per-domain rate limiting, a concurrency semaphore, SSRF revalidation, size caps, and content-hash dedup; decode pages and classic scripts with the browser's encoding rules (module scripts are UTF-8).
+1. **Crawl** — discover JS (static HTML collector — external `<script src>` **and inline `<script>` bodies** — optional headless render with link and declared-route exploration, build-manifest probing, and a dependency frontier that follows imports plus runtime references: webpack chunk maps, workers, service-worker registrations, `importScripts`, Vite preload lists and the Next.js build manifest); seeds checked for an `http(s)` URL with a host; only response-observed headless HTTP/WS traffic feeds runtime analysis, while attempted/blocked/dispatched request telemetry remains separate.
+2. **Download** — fetch JS with per-domain rate limiting, a concurrency semaphore, per-hop scope and URL checks, size caps, and content-hash dedup; decode pages and classic scripts with the browser's encoding rules (module scripts are UTF-8).
 3. **Normalize** — retain the raw content-hash artifact; optionally beautify eligible plain JS
    after a raw-literal monotonicity check, build generated/original line mappings, and resolve
    bounded inline + external source maps (a `sourceMappingURL` directive, else a

@@ -147,6 +147,12 @@ def test_the_summary_adds_up_every_file_and_ignores_other_issues() -> None:
         "5 results below rules.min_confidence=medium not reported (lane b 3 · lane c 1 · other 1)"
     )
     assert semantics.confidence_threshold_summary(AnalysisCompleteness()) is None
+    cache_note = CompletenessIssue(
+        code="ast_persistence_skipped_large", stage="parse", message="AST cache limit",
+        details={"filtered_count": 11},
+    )
+    assert not semantics.is_confidence_threshold_issue(cache_note)
+    assert semantics.confidence_threshold_summary(AnalysisCompleteness(issues=[cache_note])) is None
 
 
 def _summary(report: Report, monkeypatch: pytest.MonkeyPatch) -> str:

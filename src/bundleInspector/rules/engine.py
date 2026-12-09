@@ -74,6 +74,7 @@ logger = structlog.get_logger()
 _THRESHOLD_REMOVALS: ContextVar[list[Finding] | None] = ContextVar(
     "bundleinspector_threshold_removals", default=None,
 )
+_THRESHOLD_COUNT_KEYS = ("filtered_by_lane", "filtered_by_category", "filtered_by_rule")
 
 # Endpoint-detector value types that report a `path:` literal as an HTTP location clue or as the
 # target of a request (site); a ChunkAnalyzer `route_path` clue of the same occurrence repeats it.
@@ -293,6 +294,15 @@ class RuleEngine:
         Returns:
             List of findings
         """
+        from bundleInspector.parser.js_string_codec import authoritative_ast_source_coordinate_space
+
+        ast = getattr(ir, "raw_ast", None)
+        try:
+            context.__dict__["_snippet_utf16"] = (
+                isinstance(ast, dict) and authoritative_ast_source_coordinate_space(ast) == "utf16_code_unit"
+            )
+        except (TypeError, ValueError):
+            context.__dict__["_snippet_utf16"] = False
         if not self._partial_parse_replay:
             with eval_consumption_scope(ir, context):
                 findings = self._analyze_rules(ir, context)
@@ -533,7 +543,10 @@ class RuleEngine:
                         continue
                     start_line, end_line = finding.evidence.snippet_lines
                     finding.evidence.file_hash = context.file_hash
-                    finding.evidence.snippet = context.get_snippet_window(start_line, end_line)
+                    finding.evidence.snippet = context.get_snippet_window(
+                        start_line, end_line, line=finding.evidence.line,
+                        column=finding.evidence.column if finding.evidence.snippet_column_offset else None,
+                    )
                     mark_replayed_finding(
                         finding,
                         fragment,
@@ -1142,50 +1155,54 @@ class RuleEngine:
         recorded while nothing was removed.
         """
         from bundleInspector.core.completeness_semantics import finding_lane
+
+        if not removed:
+            return
+        tallies: dict[str, dict[str, int]] = {key: {} for key in _THRESHOLD_COUNT_KEYS}
+        for finding in removed:
+            for key, name in zip(_THRESHOLD_COUNT_KEYS, (
+                finding_lane(finding),
+                str(getattr(finding.category, "value", finding.category)),
+                str(finding.rule_id or "unknown"),
+            ), strict=True):
+                tallies[key][name] = tallies[key].get(name, 0) + 1
+        RuleEngine._merge_threshold_counts(context, min_confidence, len(removed), tallies)
+
+    @staticmethod
+    def _merge_threshold_counts(
+        context: AnalysisContext, min_confidence: str, total: int, tallies: Mapping[str, Any],
+    ) -> None:
+        """Accumulate native or child-rule counts in the file's single threshold note."""
         from bundleInspector.core.informational_events import (
             CONFIDENCE_THRESHOLD_COMPONENT,
             CONFIDENCE_THRESHOLD_REASON,
             is_informational_event,
         )
 
-        if not removed:
+        if type(total) is not int or total <= 0:
             return
-        keys = ("filtered_by_lane", "filtered_by_category", "filtered_by_rule")
-        tallies: dict[str, dict[str, int]] = {key: {} for key in keys}
-        for finding in removed:
-            for key, name in zip(keys, (
-                finding_lane(finding),
-                str(getattr(finding.category, "value", finding.category)),
-                str(finding.rule_id or "unknown"),
-            ), strict=True):
-                tallies[key][name] = tallies[key].get(name, 0) + 1
-        total = len(removed)
         events = context.metadata.setdefault("analysis_incomplete", [])
         if not isinstance(events, list):
             return
-        for index, existing in enumerate(events):
-            if not is_informational_event(existing):
-                continue
-            merged = dict(existing)
-            previous = existing.get("filtered_count")
-            merged["filtered_count"] = (
-                previous if isinstance(previous, int) and not isinstance(previous, bool) else 0
-            ) + total
-            for key in keys:
-                combined = dict(existing.get(key) or {})
-                for name, value in tallies[key].items():
-                    combined[name] = combined.get(name, 0) + value
-                merged[key] = dict(sorted(combined.items()))
-            events[index] = merged
-            return
-        events.append({
-            "component": CONFIDENCE_THRESHOLD_COMPONENT,
-            "phase": "post_process",
-            "reason": CONFIDENCE_THRESHOLD_REASON,
-            "min_confidence": min_confidence,
-            "filtered_count": total,
-            **{key: dict(sorted(tallies[key].items())) for key in keys},
-        })
+        note = next((e for e in events if isinstance(e, dict) and is_informational_event(e)), None)
+        if note is None:
+            note = {
+                "component": CONFIDENCE_THRESHOLD_COMPONENT,
+                "phase": "post_process",
+                "reason": CONFIDENCE_THRESHOLD_REASON,
+                "min_confidence": min_confidence,
+            }
+            events.append(note)
+        previous = note.get("filtered_count")
+        note["filtered_count"] = (previous if type(previous) is int else 0) + total
+        for key in _THRESHOLD_COUNT_KEYS:
+            combined: dict[str, int] = {}
+            for counts in (note.get(key), tallies.get(key)):
+                if isinstance(counts, Mapping):
+                    for name, count in counts.items():
+                        if isinstance(name, str) and type(count) is int and count > 0:
+                            combined[name] = combined.get(name, 0) + count
+            note[key] = dict(sorted(combined.items()))
 
     def _meets_confidence_threshold(self, result: RuleResult | Finding) -> bool:
         """Check if result meets minimum confidence threshold."""

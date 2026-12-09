@@ -18,7 +18,7 @@ from types import TracebackType
 from typing import Any, Literal
 from urllib.parse import unquote_to_bytes, urljoin, urlsplit, urlunsplit
 
-from bundleInspector.core.rate_limiter import AdaptiveRateLimiter, RateLimiter
+from bundleInspector.core.rate_limiter import AdaptiveRateLimiter, RateLimiter, http_retry_delay
 from bundleInspector.core.text_decode import loads_json_text, usv_text
 from bundleInspector.parser.lexical_context import code_context_offsets, line_comment_end
 
@@ -257,7 +257,6 @@ class SourceMapResolver:
     def __init__(
         self,
         timeout: float = 30.0,
-        allow_private_ips: bool = False,
         rate_limiter: RateLimiter | None = None,
         headers_for_url: Callable[[str], Mapping[str, str]] | None = None,
         is_allowed: Callable[[str], bool] | None = None,
@@ -272,7 +271,6 @@ class SourceMapResolver:
         resolver never follows more than :attr:`MAX_REDIRECTS` hops whatever the policy allows.
         """
         self.timeout = timeout
-        self.allow_private_ips = allow_private_ips
         self.rate_limiter = rate_limiter
         self.headers_for_url = headers_for_url
         self.is_allowed = is_allowed
@@ -332,10 +330,7 @@ class SourceMapResolver:
 
         self._client = httpx.AsyncClient(
             timeout=self.timeout,
-            transport=build_pinned_transport(
-                allow_private_ips=self.allow_private_ips,
-                max_connections=1,
-            ),
+            transport=build_pinned_transport(max_connections=1),
             # Redirect targets are attacker-controlled and must be validated one hop at a time.
             follow_redirects=False,
             trust_env=False,
@@ -428,8 +423,8 @@ class SourceMapResolver:
 
         Nothing announced this map, so every unsuccessful outcome - an HTTP error, a scope or
         network-policy rejection, an oversized or non-map body - leaves the diagnostic at
-        ``not_found``. The request itself runs under the same scope, SSRF, redirect, size and
-        rate-limit policy as a declared map, with a single attempt. ``follow_redirects`` /
+        ``not_found``. The request itself runs under the same scope, request-URL, redirect, size
+        and rate-limit policy as a declared map, with a single attempt. ``follow_redirects`` /
         ``max_redirects`` can only tighten the resolver's redirect policy for this request.
         """
         target = sourcemap_probe_url(js_url)
@@ -509,6 +504,10 @@ class SourceMapResolver:
     ) -> SourceMapInfo | None:
         """Parse already-available map content without performing network I/O."""
         reference = url or "embedded-source-map"
+        if (len(content) > self.MAX_SOURCEMAP_BYTES
+                or len(content.encode("utf-8", "surrogatepass")) > self.MAX_SOURCEMAP_BYTES):
+            self._record_failure("response_too_large", reference, inline=is_inline)
+            return None
         result = self._parse_sourcemap_json(content, is_inline=is_inline, url=url)
         if result is None:
             self._record_failure(
@@ -640,8 +639,9 @@ class SourceMapResolver:
 
         ``max_attempts`` overrides the configured retry budget (a speculative probe is
         sent once). ``follow_redirects`` / ``max_redirects`` tighten, never loosen, the
-        resolver's redirect policy for this request; every hop is scope- and SSRF-checked.
+        resolver's redirect policy for this request; every hop is scope- and request-URL-checked.
         """
+        from bundleInspector.core.safe_http import RedirectChain
         from bundleInspector.core.security import is_url_safe
 
         diagnostic_url = url
@@ -658,23 +658,22 @@ class SourceMapResolver:
             else min(self.max_redirects, self._redirect_bound(max_redirects))
         )
         current_url = url
+        chain = RedirectChain(redirect_limit)
         redirect_statuses = {301, 302, 303, 307, 308}
         try:
-            for hop in range(redirect_limit + 1):
-                # SSRF guard: validate immediately before every network egress. With automatic
-                # redirects disabled, no redirect can bypass this check or carry implicit auth /
-                # custom headers to another origin (this resolver deliberately sends none).
+            # The last visit only records the refusal if the previous response redirected.
+            for hop in range(redirect_limit + 2):
+                # Validate immediately before every network egress (scope, then an http/https URL
+                # with a host). With automatic redirects disabled, no redirect can bypass this check
+                # or carry implicit auth / custom headers to another origin (this resolver
+                # deliberately sends none).
                 if self.is_allowed is not None and not self.is_allowed(current_url):
                     self._record_failure(
                         "out_of_scope_redirect" if hop else "out_of_scope_url",
                         current_url,
                     )
                     return None
-                is_safe, _reason = is_url_safe(
-                    current_url,
-                    False,
-                    self.allow_private_ips,
-                )
+                is_safe, _reason = is_url_safe(current_url)
                 if not is_safe:
                     self._record_failure(
                         "unsafe_redirect" if hop else "unsafe_url",
@@ -682,6 +681,9 @@ class SourceMapResolver:
                     )
                     return None
 
+                if reason := chain.admit(current_url):
+                    self._record_failure(reason, current_url)
+                    return None
                 attempts = (
                     self.max_retries + 1 if max_attempts is None else max(1, max_attempts)
                 )
@@ -717,15 +719,14 @@ class SourceMapResolver:
                         if self.rate_limiter is not None:
                             self.rate_limiter.release_slot()
                     if (status_code == 429 or status_code >= 500) and attempt + 1 < attempts:
-                        await asyncio.sleep(self.retry_delay)
+                        await asyncio.sleep(http_retry_delay(
+                            status_code, response_headers.get("retry-after"), attempt, self.retry_delay,
+                        ))
                         continue
                     break
                 if status_code in redirect_statuses:
                     if not follows:
                         self._record_failure("redirect_not_followed", current_url)
-                        return None
-                    if hop >= redirect_limit:
-                        self._record_failure("redirect_limit", current_url)
                         return None
                     location = response_headers.get("location")
                     if not isinstance(location, str) or not location.strip():
@@ -740,7 +741,7 @@ class SourceMapResolver:
 
                 if status_code != 200:
                     self._record_failure(
-                        "http_status",
+                        "server_throttled" if status_code in {429, 503} else "http_status",
                         current_url,
                         http_status=status_code,
                     )

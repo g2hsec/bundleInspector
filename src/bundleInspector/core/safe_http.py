@@ -1,4 +1,4 @@
-"""HTTP transport primitives that bind DNS validation to the socket connection."""
+"""HTTP transport primitives that resolve a host once, at connect time, and dial that address."""
 
 from __future__ import annotations
 
@@ -14,11 +14,12 @@ from urllib.parse import urljoin, urlsplit
 import httpcore
 import httpx
 
-from bundleInspector.core.security import is_host_blocked, is_ip_blocked, is_url_safe
+from bundleInspector.core.security import is_url_safe
 from bundleInspector.core.text_decode import usv_text
 from bundleInspector.core.web_encoding import decode_html_document, decode_web_document
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+REDIRECT_CEILING = 20
 _MAX_RESOLVER_WORKERS = 16
 _MAX_RESOLVED_ADDRESSES = 8
 _RESOLVER_SEMAPHORES: weakref.WeakKeyDictionary[
@@ -82,7 +83,7 @@ def response_html_text(response: Any) -> tuple[str, str]:
 
 
 class UnsafeNetworkTarget(httpcore.ConnectError):
-    """Raised when a connection target violates the SSRF address policy."""
+    """Raised when a connection target is refused or has no usable address."""
 
 
 # What building an httpx request raises for a URL it cannot carry: InvalidURL (bad port, IDNA
@@ -145,6 +146,37 @@ class ResponseTooLarge(httpx.RequestError):
         )
 
 
+class RedirectPolicyError(httpx.TooManyRedirects):
+    """A manual redirect chain stopped before the next request."""
+
+    def __init__(self, reason: str, url: str):
+        self.reason = reason
+        super().__init__(reason, request=_request_or_none(url))
+
+
+class RedirectChain:
+    """Identify the actual HTTP destinations in one chain, before issuing each GET."""
+
+    def __init__(self, max_redirects: int):
+        self.limit = max(0, max_redirects)
+        self.seen: set[tuple[bytes, bytes, int | None, bytes]] = set()
+
+    def admit(self, url: str) -> str | None:
+        request = _request_or_none(url)
+        if request is None:
+            return "url_invalid"
+        target = request.url
+        key = (target.raw_scheme, target.raw_host, target.port, target.raw_path)
+        if key in self.seen:
+            return "redirect_loop"
+        if len(self.seen) > REDIRECT_CEILING:
+            return "redirect_ceiling"
+        if len(self.seen) > self.limit:
+            return "redirect_limit"
+        self.seen.add(key)
+        return None
+
+
 def normalized_origin(url: str) -> tuple[str, str, int] | None:
     """Return an exact HTTP origin with IDNA host and effective default port."""
     try:
@@ -185,7 +217,6 @@ async def get_with_safe_redirects(
     client: httpx.AsyncClient,
     url: str,
     *,
-    allow_private_ips: bool,
     follow_redirects: bool,
     max_redirects: int,
     is_allowed: Callable[[str], bool] | None = None,
@@ -196,20 +227,22 @@ async def get_with_safe_redirects(
 ) -> httpx.Response:
     """GET one URL with validated manual redirect hops and per-origin credentials.
 
-    URL syntax, blocked hostnames and IP literals are rejected before each request. Hostname DNS is
-    deliberately validated by ``PinnedNetworkBackend`` at connect time, where the checked address
-    is the address actually dialed; a separate preflight resolution would reintroduce a TOCTOU gap.
+    Before each request the URL must be an ``http``/``https`` URL with a host and, when
+    ``is_allowed`` is given, inside the scope; destinations are not restricted by address. The
+    host is resolved once, by ``PinnedNetworkBackend`` at connect time.
     ``redirect_refusal`` judges every redirect hop (not ``url`` itself) before it is requested: a
     returned reason refuses the hop with ``UnsafeRequestTarget``.
     """
     current_url = url
     redirect_count = 0
+    chain = RedirectChain(max_redirects)
     while True:
-        safe, reason = is_url_safe(
-            current_url,
-            resolve_dns=False,
-            allow_private_ips=allow_private_ips,
-        )
+        failure = chain.admit(current_url)
+        if failure == "url_invalid":
+            raise UnsafeRequestTarget(current_url, "URL cannot form an HTTP request")
+        if failure:
+            raise RedirectPolicyError(failure, current_url)
+        safe, reason = is_url_safe(current_url)
         if not safe:
             raise UnsafeRequestTarget(current_url, reason)
         if is_allowed is not None and not is_allowed(current_url):
@@ -218,11 +251,6 @@ async def get_with_safe_redirects(
             refusal = redirect_refusal(current_url)
             if refusal:
                 raise UnsafeRequestTarget(current_url, refusal)
-        if _request_or_none(current_url) is None:
-            # A target-chosen page, link or redirect URL that no HTTP request can carry (e.g. a
-            # punycode label the `idna` package rejects while the request reads its host): a policy
-            # refusal like any other, not an exception that ends the caller's collection.
-            raise UnsafeRequestTarget(current_url, "URL cannot form an HTTP request")
         if before_request is not None:
             await before_request(current_url)
 
@@ -249,12 +277,6 @@ async def get_with_safe_redirects(
         location = response.headers.get("location")
         if not follow_redirects or not location:
             return response
-        if redirect_count >= max(0, max_redirects):
-            await response.aclose()
-            raise httpx.TooManyRedirects(
-                f"Exceeded maximum allowed redirects ({max_redirects})",
-                request=httpx.Request("GET", current_url),
-            )
         try:
             next_url = urljoin(current_url, location)
         except (TypeError, ValueError):
@@ -330,10 +352,14 @@ def _response_from_decoded_body(
     return result
 
 
-def _resolve_validated_addresses(host: str, port: int, allow_private_ips: bool) -> list[str]:
-    """Resolve once, reject mixed safe/unsafe answers, and return a deterministic pinned set."""
-    if is_host_blocked(host, allow_private_ips):
-        raise UnsafeNetworkTarget(f"blocked connection host: {host}")
+def _resolve_validated_addresses(host: str, port: int) -> list[str]:
+    """Resolve once and return the deterministic set of addresses to dial.
+
+    Every answer is dialable whatever its address range; only an empty host, a name that does not
+    resolve and an empty answer are refused.
+    """
+    if not host:
+        raise UnsafeNetworkTarget("connection host is empty")
     try:
         answers = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
     except (socket.gaierror, UnicodeError) as exc:
@@ -343,21 +369,16 @@ def _resolve_validated_addresses(host: str, port: int, allow_private_ips: bool) 
     addresses = sorted({str(answer[4][0]) for answer in answers})
     if not addresses:
         raise UnsafeNetworkTarget(f"connection host resolved to no addresses: {host}")
-    blocked = [address for address in addresses if is_ip_blocked(address, allow_private_ips)]
-    if blocked:
-        # Reject the whole answer, rather than choosing a safe member from a rebinding/mixed set.
-        raise UnsafeNetworkTarget(f"connection host resolved to a blocked address: {host}")
     return addresses
 
 
 async def resolve_validated_addresses(
     host: str,
     port: int,
-    allow_private_ips: bool,
     *,
     timeout: float | None,
     max_addresses: int = _MAX_RESOLVED_ADDRESSES,
-    resolver: Callable[[str, int, bool], list[str]] | None = None,
+    resolver: Callable[[str, int], list[str]] | None = None,
 ) -> list[str]:
     """Resolve under a bounded worker budget and retain that slot until the worker exits."""
     loop = asyncio.get_running_loop()
@@ -387,9 +408,7 @@ async def resolve_validated_addresses(
             raise TimeoutError(f"DNS resolution timed out for {host}") from exc
 
     resolver_impl = resolver or _resolve_validated_addresses
-    worker = asyncio.create_task(
-        asyncio.to_thread(resolver_impl, host, port, allow_private_ips)
-    )
+    worker = asyncio.create_task(asyncio.to_thread(resolver_impl, host, port))
 
     def release_worker_slot(task: asyncio.Task[list[str]]) -> None:
         semaphore.release()
@@ -414,14 +433,15 @@ async def resolve_validated_addresses(
 
 
 class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
-    """Resolve and validate immediately before dialing the exact validated IP address.
+    """Resolve a host immediately before dialing and dial exactly the resolved addresses.
 
     httpcore still owns TLS and passes the original origin hostname as SNI, so certificate and Host
-    validation remain correct while the TCP destination cannot change between policy check and use.
+    validation remain correct. Resolution runs under the bounded worker budget of
+    ``resolve_validated_addresses``, and a value error that a hostile host or port raises below
+    the transport is turned into a connect error.
     """
 
-    def __init__(self, *, allow_private_ips: bool = False, backend: Any | None = None):
-        self.allow_private_ips = allow_private_ips
+    def __init__(self, *, backend: Any | None = None):
         self._backend = backend or httpcore.AnyIOBackend()
 
     async def connect_tcp(
@@ -435,12 +455,7 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         loop = asyncio.get_running_loop()
         deadline = None if timeout is None else loop.time() + max(0.0, timeout)
         try:
-            addresses = await resolve_validated_addresses(
-                host,
-                port,
-                self.allow_private_ips,
-                timeout=timeout,
-            )
+            addresses = await resolve_validated_addresses(host, port, timeout=timeout)
         except TimeoutError as exc:
             raise httpcore.ConnectTimeout(f"connection timed out resolving {host}") from exc
         except _CONNECT_VALUE_ERRORS as exc:
@@ -472,7 +487,7 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
             if isinstance(last_error, _CONNECT_VALUE_ERRORS):
                 raise httpcore.ConnectError(f"connection to {host} failed") from last_error
             raise last_error
-        raise UnsafeNetworkTarget(f"no validated address could be connected: {host}")
+        raise UnsafeNetworkTarget(f"no resolved address could be connected: {host}")
 
     async def connect_unix_socket(
         self,
@@ -487,11 +502,7 @@ class PinnedNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._backend.sleep(seconds)
 
 
-def build_pinned_transport(
-    *,
-    allow_private_ips: bool,
-    max_connections: int,
-) -> httpx.AsyncHTTPTransport:
+def build_pinned_transport(*, max_connections: int) -> httpx.AsyncHTTPTransport:
     """Create an HTTPX transport whose connection pool uses ``PinnedNetworkBackend``."""
     limits = httpx.Limits(
         max_connections=max(1, max_connections),
@@ -505,7 +516,5 @@ def build_pinned_transport(
     pool = getattr(transport, "_pool", None)
     if pool is None or not hasattr(pool, "_network_backend"):
         raise RuntimeError("installed httpx/httpcore does not expose a pinnable network backend")
-    pool._network_backend = PinnedNetworkBackend(
-        allow_private_ips=allow_private_ips
-    )
+    pool._network_backend = PinnedNetworkBackend()
     return transport

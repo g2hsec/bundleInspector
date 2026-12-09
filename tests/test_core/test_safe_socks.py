@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import pytest
 
@@ -74,12 +76,12 @@ async def test_proxy_dials_the_exact_validated_address_and_relays(monkeypatch) -
             await writer.wait_closed()
 
     upstream, upstream_port = await _start_server(echo)
-    resolver_calls: list[tuple[str, int, bool]] = []
+    resolver_calls: list[tuple[str, int]] = []
     dial_calls: list[tuple[str, int, float]] = []
     real_dial = safe_socks._open_connection_to_address
 
-    def resolve(host: str, port: int, allow_private_ips: bool) -> list[str]:
-        resolver_calls.append((host, port, allow_private_ips))
+    def resolve(host: str, port: int) -> list[str]:
+        resolver_calls.append((host, port))
         return ["127.0.0.1"]
 
     async def dial(
@@ -92,7 +94,7 @@ async def test_proxy_dials_the_exact_validated_address_and_relays(monkeypatch) -
 
     monkeypatch.setattr(safe_socks, "_resolve_validated_addresses", resolve)
     monkeypatch.setattr(safe_socks, "_open_connection_to_address", dial)
-    proxy = ValidatingSocksProxy(allow_private_ips=False, connect_timeout=2)
+    proxy = ValidatingSocksProxy(connect_timeout=2)
     await proxy.start()
     client_writer: asyncio.StreamWriter | None = None
     try:
@@ -105,7 +107,7 @@ async def test_proxy_dials_the_exact_validated_address_and_relays(monkeypatch) -
         client_writer.write(b"ping")
         await client_writer.drain()
         assert await asyncio.wait_for(client_reader.readexactly(4), timeout=2) == b"ping"
-        assert resolver_calls == [("public.example", upstream_port, False)]
+        assert resolver_calls == [("public.example", upstream_port)]
         assert len(dial_calls) == 1
         assert dial_calls[0][:2] == ("127.0.0.1", upstream_port)
         assert 0 < dial_calls[0][2] <= 2.0
@@ -119,27 +121,66 @@ async def test_proxy_dials_the_exact_validated_address_and_relays(monkeypatch) -
 
 
 @pytest.mark.asyncio
-async def test_proxy_rejects_blocked_or_mixed_dns_without_dialing(monkeypatch) -> None:
-    seen: list[tuple[str, int, bool]] = []
+async def test_proxy_refuses_an_unresolvable_destination_without_dialing(monkeypatch) -> None:
+    seen: list[tuple[str, int]] = []
 
-    def reject(host: str, port: int, allow_private_ips: bool) -> list[str]:
-        seen.append((host, port, allow_private_ips))
-        raise UnsafeNetworkTarget("mixed public/private DNS answer")
+    def reject(host: str, port: int) -> list[str]:
+        seen.append((host, port))
+        raise UnsafeNetworkTarget(f"unable to resolve connection host: {host}")
 
     async def forbidden_dial(*args, **kwargs):
-        raise AssertionError("blocked DNS answer must never reach the dialer")
+        raise AssertionError("an unresolvable destination must never reach the dialer")
 
     monkeypatch.setattr(safe_socks, "_resolve_validated_addresses", reject)
     monkeypatch.setattr(safe_socks, "_open_connection_to_address", forbidden_dial)
-    async with ValidatingSocksProxy(allow_private_ips=True) as proxy:
-        reader, writer, reply = await _connect_through_proxy(proxy, "rebind.example", 443)
+    async with ValidatingSocksProxy() as proxy:
+        reader, writer, reply = await _connect_through_proxy(proxy, "missing.example", 443)
         try:
             assert reply == 2
-            assert seen == [("rebind.example", 443, True)]
+            assert seen == [("missing.example", 443)]
             assert await reader.read() == b""
         finally:
             writer.close()
             await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("host", "address_type"), [("127.0.0.1", 1), ("localhost", 3)])
+async def test_proxy_dials_loopback_destinations(monkeypatch, host: str, address_type: int) -> None:
+    async def echo(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            writer.write(await reader.readexactly(4))
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    real_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(name: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        # A hermetic answer for the name; the real resolver code runs on it unchanged.
+        if name == "localhost":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        return real_getaddrinfo(name, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    upstream, upstream_port = await _start_server(echo)
+    try:
+        async with ValidatingSocksProxy(connect_timeout=2) as proxy:
+            client_reader, client_writer, reply = await _connect_through_proxy(
+                proxy, host, upstream_port, address_type=address_type,
+            )
+            try:
+                assert reply == 0
+                client_writer.write(b"ping")
+                await client_writer.drain()
+                assert await asyncio.wait_for(client_reader.readexactly(4), timeout=2) == b"ping"
+            finally:
+                client_writer.close()
+                await client_writer.wait_closed()
+    finally:
+        upstream.close()
+        await upstream.wait_closed()
 
 
 @pytest.mark.asyncio
@@ -200,7 +241,7 @@ async def test_proxy_preserves_reverse_relay_after_client_half_close(monkeypatch
     monkeypatch.setattr(
         safe_socks,
         "_resolve_validated_addresses",
-        lambda host, port, allow_private_ips: ["127.0.0.1"],
+        lambda host, port: ["127.0.0.1"],
     )
     proxy = ValidatingSocksProxy(connect_timeout=2)
     await proxy.start()

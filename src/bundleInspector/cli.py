@@ -726,13 +726,6 @@ def _normalize_locale_option(
     help=_FAIL_ON_TIER_HELP,
 )
 @click.option(
-    "--allow-private-ips",
-    is_flag=True,
-    default=False,
-    help="Allow scanning targets that resolve to private/internal IPs (RFC1918/CGNAT/ULA) "
-         "for AUTHORIZED internal testing. Loopback/cloud-metadata stay blocked. Default: off.",
-)
-@click.option(
     "--chains",
     is_flag=True,
     default=False,
@@ -780,7 +773,6 @@ def scan(
     rules_file: str | None,
     fail_on: str | None,
     fail_on_tier: str | None,
-    allow_private_ips: bool,
     chains: bool,
     first_party_only: bool,
 ) -> None:
@@ -827,7 +819,6 @@ def scan(
         resume=resume,
         job_id=job_id,
         rules_file=rules_file,
-        allow_private_ips=allow_private_ips,
         locale=locale,
     )
 
@@ -1111,7 +1102,6 @@ def _build_config(
     resume: bool = False,
     job_id: str | None = None,
     rules_file: str | None = None,
-    allow_private_ips: bool = False,
     locale: str | None = None,
 ) -> Config:
     """Build configuration from CLI options."""
@@ -1157,8 +1147,6 @@ def _build_config(
 
     if _param_supplied(ctx, "scope"):
         config.scope.allowed_domains = list(scope_domains)
-    if allow_private_ips:  # opt-in flag; only ever turns the allowance ON
-        config.scope.allow_private_ips = True
     if _param_supplied(ctx, "cookie") or extra_cookies:
         config.auth.cookies = cookie_dict
     if _param_supplied(ctx, "header") or extra_headers:
@@ -1516,7 +1504,8 @@ def _print_summary(
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style="bold cyan", justify="right")
     grid.add_column()
-    grid.add_row("Target", target)
+    attributed = isinstance(report, Report) and len(report.targets) >= 2
+    grid.add_row("Target", f"{len(report.targets)} targets" if attributed else target)
     grid.add_row("JS files", f"{report.summary.total_js_files} analyzed"
                              f"    [dim]|[/dim]    Duration {report.duration_seconds:.1f}s")
     fl = f"[bold]{report.summary.total_findings}[/bold] total"
@@ -1537,13 +1526,27 @@ def _print_summary(
         grid.add_row("Threshold", f"[yellow]{escape(threshold.summary_text())}[/yellow]")
     console.print(Panel(grid, title="[bold]Scan Summary[/bold]", border_style="blue",
                         box=box.ROUNDED, expand=False, padding=(0, 1)))
+    if isinstance(report, Report) and attributed:
+        from bundleInspector.core.targets import target_rollups
 
-    # No JS analyzed is almost always a fixable block/scope/network issue -- surface remedies.
+        rows = target_rollups(report)["targets"]
+        table = Table("Target", "Status", "JS files", "Findings (C/H/M)", "Coverage")
+        for entry in report.targets[:20]:
+            row = rows[entry.id]
+            counts = row["findings_by_severity"]
+            severe = "/".join(str(counts.get(level, 0)) for level in ("critical", "high", "medium"))
+            table.add_row(escape(entry.label), entry.status, str(row["assets_total"]),
+                          f"{row['findings_total']} ({severe})", row["coverage_status"])
+        console.print(table)
+        if len(report.targets) > 20:
+            console.print(f"(+{len(report.targets) - 20} more)")
+
+    # No JS analyzed is almost always a fixable URL/scope/network issue -- surface remedies.
     if report.summary.total_js_files == 0:
         console.print(
             "\n[yellow]No JS files were analyzed.[/yellow] Common causes & recommended options:\n"
-            "  - seed blocked by SSRF (resolves to an internal IP): if this is an AUTHORIZED "
-            "internal/dev target, re-run with [cyan]--allow-private-ips[/cyan]\n"
+            "  - seed not reachable (invalid or non-http(s) URL, name does not resolve, "
+            "connection refused): check the URL and that this machine can reach the target\n"
             "  - target out of scope: widen [cyan]--scope \"*.your-domain\"[/cyan]\n"
             "  - JS is injected at runtime: use a headless profile "
             "(needs [cyan]playwright install chromium[/cyan])\n"
@@ -1914,9 +1917,11 @@ def _format_cli_finding_line(finding: Finding) -> str:
 )
 @performance_receipt_options
 @report_source_session()
+@click.option("--base-url", metavar="URL", help="Document URL for resolving paths in local JavaScript.")
 def analyze(
     ctx: click.Context,
     paths: tuple[str],
+    base_url: str | None,
     config_file: str | None,
     recursive: bool,
     include_json: bool,
@@ -1968,6 +1973,11 @@ def analyze(
         locale=locale,
     )
 
+    if base_url is not None:
+        try:
+            config.parser.local_base_url = base_url
+        except ValueError as exc:
+            raise click.BadParameter("expected an absolute HTTP(S) page URL", param_hint="--base-url") from exc
     quiet = config.quiet
     verbose = config.verbose
     debug = config.log_level == LogLevel.DEBUG
@@ -2095,6 +2105,7 @@ async def _run_local_analysis(
 
     from bundleInspector.classifier.risk_model import RiskClassifier
     from bundleInspector.core.dedup import SOURCE_ALIAS_URLS_METADATA_KEY, source_alias_urls
+    from bundleInspector.core.source_limits import AstStorageLimit
     from bundleInspector.correlator.cross_module_taint import (
         FLOW_COUNT_STATE_KEY,
         SUMMARY_STATE_KEY,
@@ -2523,9 +2534,16 @@ async def _run_local_analysis(
 
     async def _store_ast(asset: JSAsset, ast: dict[str, Any]) -> bool:
         if not artifact_store:
+            asset.ast_hash = hashlib.sha256(
+                json.dumps(ast, separators=(",", ":"), sort_keys=True).encode()
+            ).hexdigest()[:16]
             return True
         try:
-            await artifact_store.store_ast(ast, asset.content_hash)
+            asset.ast_hash = await artifact_store.store_ast(ast, asset.content_hash)
+        except AstStorageLimit:
+            _add_issue(AstStorageLimit.code, "parse", AstStorageLimit.message,
+                       retryable=False, details={"coverage_preserved": True})
+            return False
         except (AtomicCommitError, UnsafePathError):
             raise
         except Exception as e:
@@ -3569,10 +3587,7 @@ async def _run_local_analysis(
                         # otherwise get_ast() on --resume never finds the file and every
                         # restored IR is dropped -> resumed report has 0 findings.
                         with measured_span("ast_serialize"):
-                            asset.ast_hash = hashlib.sha256(
-                                json.dumps(parse_result.ast, separators=(",", ":"), sort_keys=True).encode()
-                            ).hexdigest()[:16]
-                        ast_persisted = await _store_ast(asset, parse_result.ast)
+                            ast_persisted = await _store_ast(asset, parse_result.ast)
                         metadata_persisted = (
                             await _store_asset(asset, stage="parse")
                             if ast_persisted

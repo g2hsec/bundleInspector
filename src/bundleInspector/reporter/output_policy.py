@@ -22,7 +22,7 @@ def _crop_snippet(
 ) -> tuple[str, tuple[int, int]]:
     if not text:
         return "", bounds
-    lines = text.splitlines()
+    lines = text.split("\n")
     first = bounds[0] if bounds and bounds[0] > 0 else max(1, line - (len(lines) // 2))
     start = max(first, line - context)
     end = min(first + len(lines) - 1, line + context)
@@ -66,8 +66,15 @@ class _OutputPolicy:
         if not self.include_snippets:
             finding.evidence.snippet = ""
             finding.evidence.snippet_lines = (0, 0)
+            finding.evidence.snippet_column_offset = 0
+            finding.evidence.snippet_column_utf16 = False
             for key in ("matched_text", "original_snippet", "original_snippet_lines"):
                 finding.metadata.pop(key, None)
+            decoded = finding.metadata.get("decoded_payload")
+            if isinstance(decoded, dict):
+                finding.metadata["decoded_payload"] = {
+                    key: value for key, value in decoded.items() if key not in {"decoded_snippet", "snippet_start"}
+                }
         else:
             snippet, bounds = _crop_snippet(
                 finding.evidence.snippet, finding.evidence.snippet_lines,
@@ -75,6 +82,9 @@ class _OutputPolicy:
             )
             finding.evidence.snippet = snippet
             finding.evidence.snippet_lines = bounds
+            if not snippet or not bounds[0] <= finding.evidence.line <= bounds[1]:
+                finding.evidence.snippet_column_offset = 0
+                finding.evidence.snippet_column_utf16 = False
             original = finding.metadata.get("original_snippet")
             original_bounds = finding.metadata.get("original_snippet_lines")
             if isinstance(original, str) and isinstance(original_bounds, (list, tuple)):

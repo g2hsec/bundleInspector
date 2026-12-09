@@ -2,8 +2,8 @@
 
 `crawler.follow_redirects` / `crawler.max_redirects` bound every map request - declared,
 header-linked and probed - and never raise the resolver's own bound (`MAX_REDIRECTS`). Every hop
-that is followed is still scope- and SSRF-checked. The isolated preparation path takes the policy
-from the configuration; an in-process resolver takes it from its constructor.
+that is followed is still scope- and request-URL-checked. The isolated preparation path takes the
+policy from the configuration; an in-process resolver takes it from its constructor.
 """
 
 from __future__ import annotations
@@ -128,13 +128,27 @@ async def test_probe_under_a_disabled_redirect_policy_is_a_plain_miss() -> None:
     assert followed is not None and followed[1] == f"{ORIGIN}/maps/final.map"
 
 
-async def test_every_followed_hop_is_still_ssrf_checked() -> None:
-    client = _Client({f"{ORIGIN}/m0.map": _Response(302, location="http://169.254.169.254/latest/meta-data/")})
+async def test_every_followed_hop_is_still_url_checked() -> None:
+    client = _Client({f"{ORIGIN}/m0.map": _Response(302, location="ftp://maps.example.test/m1.map")})
     resolver = _resolver(client, follow_redirects=True, max_redirects=5)
 
     assert await resolver.resolve_reference("m0.map", f"{ORIGIN}/app.js") is None
     assert client.calls == [f"{ORIGIN}/m0.map"]
     assert resolver.last_diagnostic.reason == "unsafe_redirect"
+
+
+async def test_a_followed_hop_to_an_internal_address_is_requested() -> None:
+    metadata = "http://169.254.169.254/latest/meta-data/app.js.map"
+    client = _Client({
+        f"{ORIGIN}/m0.map": _Response(302, location=metadata),
+        metadata: _Response(200, text=MAP),
+    })
+    resolver = _resolver(client, follow_redirects=True, max_redirects=5)
+
+    info = await resolver.resolve_reference("m0.map", f"{ORIGIN}/app.js")
+
+    assert info is not None and info.url == metadata
+    assert client.calls == [f"{ORIGIN}/m0.map", metadata]
 
 
 # ------------------------------------------------------- isolated normalize stage (worker path)

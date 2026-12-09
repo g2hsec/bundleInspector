@@ -31,7 +31,7 @@ def _enable_headless(monkeypatch):
     monkeypatch.setattr(
         headless_module,
         "is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     _FakeSocksProxy.instances.clear()
 

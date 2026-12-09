@@ -469,7 +469,7 @@ def _rollback_receipt(value: object) -> dict[str, Any]:
 # Values and defaults are never filled in by this observer. Their exact canonical
 # bytes must agree with the native runtime's config_fingerprint instead.
 _RESOLVED_SECTIONS = {
-    "scope": "allow_private_ips allowed_domains allowed_paths cdn_patterns denied_domains denied_paths include_subdomains third_party_policy",
+    "scope": "allowed_domains allowed_paths cdn_patterns denied_domains denied_paths include_subdomains third_party_policy",
     "auth": "basic_auth bearer_token cookies headers",
     "crawler": "block_state_changing_requests cleanup_timeout_s explore_routes follow_redirects headless_wait_time interactive_clicking max_concurrent max_depth max_file_size max_js_files max_pages max_redirects max_retries max_route_exploration navigation_attempt_timeout page_timeout rate_limit request_timeout retry_delay use_headless user_agent",
     "parser": "analysis_worker_timeout beautify beautify_max_bytes build_call_graph extract_calls extract_imports extract_strings partial_on_error resolve_sourcemaps tolerant",
@@ -482,8 +482,9 @@ _RESOLVED_SECTIONS = {
 # supplied default is still rejected by `_validate_resolved_configuration`, because the native
 # canonical dump omits it.
 _OPTIONAL_RESOLVED_KEYS = {
+    "rules": frozenset({"base64_rescan"}),
     "crawler": frozenset({"probe_chunk_directories", "route_param_placeholder"}),
-    "parser": frozenset({"probe_sourcemaps", "analysis_worker_timeout_per_mib"}),
+    "parser": frozenset({"probe_sourcemaps", "analysis_worker_timeout_per_mib", "local_base_url"}),
 }
 _FEATURE_FLAGS = {
     "parse_cache": "parse_cache_enabled", "ir_cache": "ir_cache_enabled",

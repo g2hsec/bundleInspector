@@ -5,6 +5,8 @@ Base classes for rule engine.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from array import array
+from bisect import bisect_left
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -53,6 +55,8 @@ class AnalysisContext:
         self,
         line: int,
         context_lines: int = 3,
+        *,
+        column: int | None = None,
     ) -> tuple[str, tuple[int, int]]:
         """
         Get code snippet around a line.
@@ -67,24 +71,53 @@ class AnalysisContext:
         lines = self._snippet_lines()
         start = max(0, line - context_lines - 1)
         end = min(len(lines), line + context_lines)
-        return self._capped_snippet(lines[start:end]), (start + 1, end)
+        return self.get_snippet_window(start + 1, end, line=line, column=column), (start + 1, end)
 
-    def get_snippet_window(self, start_line: int, end_line: int) -> str:
+    def _snippet_start(self, line: int, column: int | None) -> tuple[int, int]:
+        """Window start in Python characters and in the parser's own column units."""
+        lines = self._snippet_lines()
+        if column is None or not 1 <= line <= len(lines) or len(lines[line - 1]) <= 500:
+            return 0, 0
+        raw = lines[line - 1]
+        if not getattr(self, "_snippet_utf16", False) or raw.isascii():
+            start = max(0, min(column, len(raw)) - 200)
+            return start, start
+        cache: tuple[list[str], dict[int, array[int]]] | None = self.__dict__.get("_snippet_astral")
+        if cache is None or cache[0] is not lines:
+            cache = self.__dict__["_snippet_astral"] = (lines, {})
+        if line not in cache[1]:
+            cache[1][line] = array("I", (i for i, c in enumerate(raw) if ord(c) > 0xFFFF))
+        astral = cache[1][line]
+
+        def units(index: int) -> int:
+            return index + bisect_left(astral, index)
+
+        focus = min(len(raw), bisect_left(range(len(raw) + 1), column, key=units))
+        start = max(0, focus - 200)
+        return start, units(start)
+
+    def snippet_column_offset(self, line: int, column: int | None) -> int:
+        """First source column shown on the matching line, before the display ellipsis."""
+        return self._snippet_start(line, column)[1]
+
+    def snippet_uses_utf16(self, line: int, column: int | None) -> bool:
+        return bool(getattr(self, "_snippet_utf16", False) and self.snippet_column_offset(line, column)
+                    and not self._snippet_lines()[line - 1].isascii())
+
+    def get_snippet_window(
+        self, start_line: int, end_line: int, *, line: int = 0, column: int | None = None,
+    ) -> str:
         """The capped snippet text of lines ``start_line..end_line`` (1-indexed, inclusive)."""
         lines = self._snippet_lines()
-        return self._capped_snippet(lines[max(0, start_line - 1):max(0, end_line)])
-
-    @staticmethod
-    def _capped_snippet(lines: list[str]) -> str:
-        # Cap per-line length: a minified single-line bundle is ONE multi-MB "line", so an
-        # uncapped snippet is the entire file -- copied into EVERY finding's evidence, that is
-        # O(findings x file-size) memory that OOMs the scan (thousands of findings x MBs).
-        _MAX_SNIPPET_LINE = 500
-        snippet_lines = [
-            ln if len(ln) <= _MAX_SNIPPET_LINE else ln[:_MAX_SNIPPET_LINE] + "..."
-            for ln in lines
-        ]
-        return "\n".join(snippet_lines)
+        offset, _ = self._snippet_start(line, column)
+        window = []
+        for number in range(max(1, start_line), min(len(lines), end_line) + 1):
+            raw = lines[number - 1]
+            start = offset if number == line else 0
+            prefix = "…" if start else ""
+            suffix = "..." if len(raw) > start + 500 else ""
+            window.append(prefix + raw[start:start + 500] + suffix)
+        return "\n".join(window)
 
     def _snippet_lines(self) -> list[str]:
         # Cache the line split on the context: get_snippet runs once per finding with the same
@@ -166,9 +199,9 @@ class BaseRule(ABC):
         Returns:
             Finding
         """
-        snippet, (start, end) = context.get_snippet(
-            result.snippet_line if result.snippet_line is not None else result.line
-        )
+        line = result.snippet_line if result.snippet_line is not None else result.line
+        column = result.column if line == result.line else None
+        snippet, (start, end) = context.get_snippet(line, column=column)
 
         evidence = Evidence(
             file_url=context.file_url,
@@ -177,6 +210,8 @@ class BaseRule(ABC):
             column=result.column,
             snippet=snippet,
             snippet_lines=(start, end),
+            snippet_column_offset=context.snippet_column_offset(line, column),
+            snippet_column_utf16=context.snippet_uses_utf16(line, column),
             ast_node_type=result.ast_node_type,
         )
 

@@ -224,6 +224,7 @@ class CompletenessIssueCode(str, Enum):
     DEPENDENCY_FRONTIER_TRUNCATED = "dependency_frontier_truncated"
     DEPENDENCY_FRONTIER_GUARD = "dependency_frontier_guard"
     PARSE_INCOMPLETE = "parse_incomplete"
+    AST_PERSISTENCE_SKIPPED_LARGE = "ast_persistence_skipped_large"
     DEGRADED_PARSE = "degraded_parse"
     PARSE_FAILED = "parse_failed"
     PARSE_EXCEPTION = "parse_exception"

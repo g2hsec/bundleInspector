@@ -1,7 +1,7 @@
 """FIX-R4G: real Chromium proves every traffic origin of a scan context blocked or routed.
 
-`context.route` is the scan's only request policy (SSRF check, scope, redirect policy, state-change
-guard, session filter). Real Chromium (Playwright 1.62, HeadlessChrome 151) showed traffic that
+`context.route` is the scan's only request policy (request-URL check, scope, redirect policy,
+state-change guard, session filter). Real Chromium (Playwright 1.62, HeadlessChrome 151) showed traffic that
 never reaches it: SharedWorker requests (R4-02), WebRTC STUN / TURN-UDP datagrams and the ICE
 agent's own name lookups (R4-03, S-4), WebSocket handshakes (R4-05), AudioWorklet module graphs,
 `fetchLater`, service-worker registration past Playwright's instance-level block, and keepalive
@@ -14,9 +14,9 @@ workers, fetchLater, WebTransport) are exercised over HTTPS in a context built f
 switches, script and proxy.
 
 The target binds only to the host-only test address (default 192.168.233.1, ports 18986-18989;
-override with BUNDLEINSPECTOR_R4G_TEST_HOST / BUNDLEINSPECTOR_R4G_TEST_PORT_BASE) - never loopback -
-and the scan runs with `allow_private_ips`. The module is skipped when Chromium is not installed or
-the test address cannot be bound. The test process refuses every DNS lookup except the test host.
+override with BUNDLEINSPECTOR_R4G_TEST_HOST / BUNDLEINSPECTOR_R4G_TEST_PORT_BASE) - never loopback.
+The module is skipped when Chromium is not installed or the test address cannot be bound. The test
+process refuses every DNS lookup except the test host.
 """
 
 from __future__ import annotations
@@ -291,7 +291,7 @@ async def _collect(url: str, scope: ScopeConfig | None = None, **crawler: Any) -
         "use_headless": True, "headless_wait_time": 1.5, "page_timeout": 20, "max_retries": 0,
     }
     options.update(crawler)
-    collector = HeadlessCollector(CrawlerConfig(**options), allow_private_ips=True)
+    collector = HeadlessCollector(CrawlerConfig(**options))
     try:
         _ = [ref async for ref in collector.collect(url, ScopePolicy(scope or ScopeConfig()))]
     finally:
@@ -417,7 +417,6 @@ async def test_r4_06_the_headless_crawl_never_follows_a_redirect_to_a_session_en
     crawler = HeadlessMultiPageCollector(
         CrawlerConfig(use_headless=True, max_depth=1, headless_wait_time=1.0, page_timeout=20, max_retries=0,
                       explore_routes=False),
-        allow_private_ips=True,
     )
     try:
         _ = [ref async for ref in crawler.collect(f"{ORIGIN}/sr/", ScopePolicy(ScopeConfig()))]
@@ -475,7 +474,7 @@ async def _secure_page(target: _Target, path: str, *, wait: float = _SETTLE) -> 
     if not target.secure:
         pytest.skip("no HTTPS test server (cryptography unavailable)")
     routed: list[tuple[str, str, str]] = []
-    proxy = ValidatingSocksProxy(allow_private_ips=True, connect_timeout=5)
+    proxy = ValidatingSocksProxy(connect_timeout=5)
     await proxy.start()
     try:
         async with async_playwright() as playwright:
@@ -573,7 +572,7 @@ setTimeout(function () {{ fetch('/r4g/report?done=1'); }}, 3000);
 """)
     asked: list[str] = []
     proxy = ValidatingSocksProxy(
-        allow_private_ips=True, connect_timeout=5, is_host_allowed=lambda host: asked.append(host) or True,
+        connect_timeout=5, is_host_allowed=lambda host: asked.append(host) or True,
     )
     await proxy.start()
     try:

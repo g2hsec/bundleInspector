@@ -1,4 +1,4 @@
-"""A loopback SOCKS5 proxy that binds DNS policy checks to the socket dial."""
+"""A loopback SOCKS5 proxy that resolves every destination itself and applies the host scope."""
 
 from __future__ import annotations
 
@@ -68,24 +68,22 @@ async def _open_connection_to_address(
 
 
 class ValidatingSocksProxy:
-    """SOCKS5 CONNECT proxy whose resolver result is the address actually dialed.
+    """SOCKS5 CONNECT proxy that resolves every requested name itself and dials that address.
 
     The browser retains the original hostname inside its TLS tunnel, so certificate validation and
-    SNI stay end-to-end while DNS rebinding cannot swap the TCP destination after validation.
-    ``is_host_allowed``, when given, is asked first for every requested host (a name or an IP
-    literal): a refused host gets "connection not allowed" without any DNS lookup or dial.
+    SNI stay end-to-end. Destinations are not restricted by address. ``is_host_allowed``, when
+    given, is asked first for every requested host (a name or an IP literal): a refused host gets
+    "connection not allowed" without any DNS lookup or dial.
     """
 
     def __init__(
         self,
         *,
-        allow_private_ips: bool = False,
         connect_timeout: float = 30.0,
         handshake_timeout: float = 10.0,
         max_clients: int = _DEFAULT_MAX_CLIENTS,
         is_host_allowed: Callable[[str], bool] | None = None,
     ) -> None:
-        self.allow_private_ips = allow_private_ips
         self.connect_timeout = max(0.1, float(connect_timeout))
         self.handshake_timeout = max(0.1, float(handshake_timeout))
         self.max_clients = max(1, int(max_clients))
@@ -202,7 +200,6 @@ class ValidatingSocksProxy:
             addresses = await resolve_validated_addresses(
                 host,
                 port,
-                self.allow_private_ips,
                 timeout=self.connect_timeout,
                 resolver=_resolve_validated_addresses,
             )
@@ -315,8 +312,8 @@ class ValidatingSocksProxy:
             except (TimeoutError, OSError, ValueError) as exc:
                 last_error = exc
         if last_error is not None:
-            raise OSError("all validated SOCKS destinations failed") from last_error
-        raise OSError("SOCKS destination resolved to no validated addresses")
+            raise OSError("all resolved SOCKS destinations failed") from last_error
+        raise OSError("SOCKS destination resolved to no addresses")
 
     @staticmethod
     async def _read_exact(reader: asyncio.StreamReader, size: int) -> bytes:

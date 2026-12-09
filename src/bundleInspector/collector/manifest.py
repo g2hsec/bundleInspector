@@ -20,8 +20,9 @@ import httpx
 from bundleInspector.collector.base import BaseCollector
 from bundleInspector.collector.scope import ScopePolicy, is_js_url, normalize_url
 from bundleInspector.config import AuthConfig, CrawlerConfig
-from bundleInspector.core.rate_limiter import RateLimiter
+from bundleInspector.core.rate_limiter import RateLimiter, http_retry_delay
 from bundleInspector.core.safe_http import (
+    RedirectPolicyError,
     ResponseTooLarge,
     UnsafeRequestTarget,
     build_pinned_transport,
@@ -82,12 +83,10 @@ class ManifestCollector(BaseCollector):
         crawler_config: CrawlerConfig,
         auth_config: AuthConfig | None = None,
         *,
-        allow_private_ips: bool = False,
         rate_limiter: RateLimiter | None = None,
     ):
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
-        self.allow_private_ips = allow_private_ips
         self.rate_limiter = rate_limiter
         self._client: httpx.AsyncClient | None = None
         self._auth_origins: set[tuple[str, str, int]] = set()
@@ -104,10 +103,7 @@ class ManifestCollector(BaseCollector):
             timeout=self.config.request_timeout,
             follow_redirects=False,
             max_redirects=self.config.max_redirects,
-            transport=build_pinned_transport(
-                allow_private_ips=self.allow_private_ips,
-                max_connections=self.config.max_concurrent,
-            ),
+            transport=build_pinned_transport(max_connections=self.config.max_concurrent),
             trust_env=False,
         )
 
@@ -139,7 +135,6 @@ class ManifestCollector(BaseCollector):
                 response = await get_with_safe_redirects(
                     client,
                     url,
-                    allow_private_ips=self.allow_private_ips,
                     follow_redirects=self.config.follow_redirects,
                     max_redirects=self.config.max_redirects,
                     is_allowed=scope.is_allowed,
@@ -161,7 +156,10 @@ class ManifestCollector(BaseCollector):
                 await self._record_rate_feedback("record_error", feedback_url, response.status_code)
                 if attempt + 1 < attempts:
                     await response.aclose()
-                    await asyncio.sleep(max(0.0, self.config.retry_delay))
+                    await asyncio.sleep(http_retry_delay(
+                        response.status_code, response.headers.get("retry-after"), attempt,
+                        self.config.retry_delay,
+                    ))
                     continue
             else:
                 await self._record_rate_feedback("record_success", feedback_url)
@@ -285,11 +283,11 @@ class ManifestCollector(BaseCollector):
                 "manifest_response_too_large",
             )
             return
-        except httpx.TooManyRedirects:
+        except httpx.TooManyRedirects as exc:
             logger.warning("Manifest request exceeded redirect limit for %s", manifest_url)
             self._record_terminal_failure(
                 manifest_url,
-                "redirect limit exceeded",
+                exc.reason if isinstance(exc, RedirectPolicyError) else "redirect limit exceeded",
                 "manifest_redirect_limit_exceeded",
             )
             return
@@ -521,11 +519,11 @@ class ManifestCollector(BaseCollector):
                     "response exceeded configured decoded-body limit",
                     "manifest_response_too_large",
                 )
-            except httpx.TooManyRedirects:
+            except httpx.TooManyRedirects as exc:
                 logger.warning("Chunk-directory request exceeded redirect limit for %s", dir_url)
                 self._record_terminal_failure(
                     dir_url,
-                    "redirect limit exceeded",
+                    exc.reason if isinstance(exc, RedirectPolicyError) else "redirect limit exceeded",
                     "manifest_redirect_limit_exceeded",
                 )
             except httpx.HTTPError as e:

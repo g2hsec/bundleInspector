@@ -2,7 +2,7 @@
 
 Before FIX-RX (reproduced with .test-tmp/rx/{url_helpers,resolve,url_surrogate,invalid_url,
 crawl}_probe.py):
-* `resolve_and_validate_host` and the pinned backend's `_resolve_validated_addresses` raised a raw
+* the seed DNS pre-check and the pinned backend's `_resolve_validated_addresses` raised a raw
   UnicodeError for a host whose IDNA encoding fails (a label over 63 characters, an empty label, a
   surrogate code point): `socket.getaddrinfo` encodes the host before any query and raises
   UnicodeError, which is neither `socket.gaierror` nor an httpx exception;
@@ -53,7 +53,7 @@ from bundleInspector.core.safe_http import (
     can_form_request,
     get_with_safe_redirects,
 )
-from bundleInspector.core.security import is_url_safe, resolve_and_validate_host
+from bundleInspector.core.security import is_url_safe
 from bundleInspector.core.text_decode import has_surrogate_code_point
 from tests.fixtures.fixrx_hostile_corpus import (
     ENDPOINT,
@@ -91,19 +91,16 @@ def _no_name_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("host", _IDNA_INVALID_HOSTS)
-def test_idna_invalid_hosts_are_unresolvable_not_raised(host: str) -> None:
-    assert resolve_and_validate_host(host) is False
-
-    safe, reason = is_url_safe(f"https://{host}/static/app.js")
-
-    assert safe is False
-    assert reason.startswith("Resolved IP is blocked for:")
+def test_the_request_url_check_judges_idna_invalid_hosts_without_resolving(host: str) -> None:
+    # The URL check is syntax only; the name is resolved (and refused) at connect time, below.
+    # The autouse fixture fails this test if the check queried DNS.
+    assert is_url_safe(f"https://{host}/static/app.js") == (True, "OK")
 
 
 @pytest.mark.parametrize("host", _IDNA_INVALID_HOSTS)
 def test_pinned_resolution_of_idna_invalid_hosts_is_a_connect_error(host: str) -> None:
     with pytest.raises(UnsafeNetworkTarget) as caught:
-        _resolve_validated_addresses(host, 443, False)
+        _resolve_validated_addresses(host, 443)
 
     assert isinstance(caught.value, httpcore.ConnectError)
     assert isinstance(caught.value.__cause__, UnicodeError)
@@ -111,7 +108,7 @@ def test_pinned_resolution_of_idna_invalid_hosts_is_a_connect_error(host: str) -
 
 def test_pinned_transport_maps_an_idna_invalid_host_to_an_httpx_connect_error() -> None:
     async def fetch() -> None:
-        transport = build_pinned_transport(allow_private_ips=False, max_connections=1)
+        transport = build_pinned_transport(max_connections=1)
         async with httpx.AsyncClient(transport=transport) as client:
             await client.get("https://" + "a" * 64 + ".example.com/static/app.js")
 
@@ -199,7 +196,6 @@ def _get(
             return await get_with_safe_redirects(
                 client,
                 url,
-                allow_private_ips=False,
                 follow_redirects=follow_redirects,
                 max_redirects=3,
                 headers_for_url=(lambda _url: headers) if headers else None,

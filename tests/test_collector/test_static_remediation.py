@@ -143,8 +143,8 @@ async def test_static_setup_uses_pinned_transport_without_global_credentials(
         async def aclose(self) -> None:
             return None
 
-    def build_transport(*, allow_private_ips: bool, max_connections: int) -> object:
-        captured["transport_policy"] = (allow_private_ips, max_connections)
+    def build_transport(*, max_connections: int) -> object:
+        captured["max_connections"] = max_connections
         return transport
 
     monkeypatch.setattr(static_module.httpx, "AsyncClient", Client)
@@ -152,13 +152,12 @@ async def test_static_setup_uses_pinned_transport_without_global_credentials(
     collector = StaticCollector(
         CrawlerConfig(max_concurrent=7),
         AuthConfig(bearer_token="secret", cookies={"sid": "cookie"}),
-        allow_private_ips=True,
     )
 
     await collector.setup()
 
     assert captured["transport"] is transport
-    assert captured["transport_policy"] == (True, 7)
+    assert captured["max_connections"] == 7
     assert captured["follow_redirects"] is False
     assert captured["trust_env"] is False
     assert "cookies" not in captured
@@ -247,7 +246,43 @@ async def test_static_manual_redirect_strips_auth_and_uses_shared_limiter() -> N
 
 
 @pytest.mark.asyncio
-async def test_static_redirect_to_metadata_is_blocked_before_second_request() -> None:
+async def test_static_redirect_to_a_metadata_address_is_followed() -> None:
+    calls: list[str] = []
+    metadata = "http://169.254.169.254/latest/meta-data/"
+
+    class Client:
+        async def get(self, url: str) -> httpx.Response:
+            calls.append(url)
+            if url == metadata:
+                return httpx.Response(
+                    200,
+                    text='<html><script src="/app.js"></script></html>',
+                    headers={"content-type": "text/html"},
+                    request=httpx.Request("GET", url),
+                )
+            return httpx.Response(
+                302,
+                headers={"location": metadata},
+                request=httpx.Request("GET", url),
+            )
+
+    collector = StaticCollector(CrawlerConfig())
+    collector._client = Client()
+
+    refs = [
+        ref
+        async for ref in collector.collect(
+            "https://example.com/root",
+            _scope(),
+        )
+    ]
+
+    assert calls == ["https://example.com/root", metadata]
+    assert [ref.url for ref in refs] == ["http://169.254.169.254/app.js"]
+
+
+@pytest.mark.asyncio
+async def test_static_redirect_to_a_non_http_scheme_is_refused_before_second_request() -> None:
     calls: list[str] = []
 
     class Client:
@@ -255,7 +290,7 @@ async def test_static_redirect_to_metadata_is_blocked_before_second_request() ->
             calls.append(url)
             return httpx.Response(
                 302,
-                headers={"location": "http://169.254.169.254/latest/meta-data/"},
+                headers={"location": "file:///etc/passwd"},
                 request=httpx.Request("GET", url),
             )
 
@@ -270,6 +305,9 @@ async def test_static_redirect_to_metadata_is_blocked_before_second_request() ->
         )
     ] == []
     assert calls == ["https://example.com/root"]
+    assert [
+        (failure["code"], failure["reason"]) for failure in collector.terminal_failures
+    ] == [("static_request_policy_blocked", "Unsupported scheme: file")]
 
 
 def test_dependency_lexer_handles_template_interpolation_and_control_header_regex() -> None:

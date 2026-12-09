@@ -11,8 +11,28 @@ import asyncio
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from types import TracebackType
 from urllib.parse import urlparse
+
+
+def http_retry_delay(status: int, retry_after: str | None, attempt: int, default: float) -> float:
+    """Delay for a retryable response, including both HTTP Retry-After representations."""
+    if status not in {429, 503}:
+        return max(0.0, default)
+    value = (retry_after or "").strip()
+    if value.isascii() and value.isdigit():
+        digits = value.lstrip("0")
+        return 60.0 if len(digits) > 2 else min(60, int(digits or "0"))
+    if value and len(value) <= 128:
+        try:
+            until = parsedate_to_datetime(value)
+            if until.tzinfo is not None:
+                return min(60, max(0, (until - datetime.now(timezone.utc)).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return float(min(60, 1 << min(6, max(0, attempt))))
 
 
 @dataclass
@@ -175,7 +195,7 @@ class AdaptiveRateLimiter(RateLimiter):
                 current = self._current_intervals.get(key, self.base_interval)
                 new_interval = min(
                     self.max_interval,
-                    current * self.backoff_factor
+                    (current if current > 0 else 0.5) * self.backoff_factor,
                 )
                 self._current_intervals[key] = new_interval
 

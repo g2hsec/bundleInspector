@@ -527,11 +527,13 @@ class AssetAnalyzer:
         ir_builder: IRBuilder,
         rule_engine: RuleEngine,
         dedup: DedupCache,
+        local_base_url: str | None = None,
     ) -> None:
         self.parser = parser
         self.ir_builder = ir_builder
         self.rule_engine = rule_engine
         self.dedup = dedup
+        self.local_base_url = local_base_url
 
     def _apply_mappings(
         self,
@@ -579,7 +581,7 @@ class AssetAnalyzer:
             finding.evidence.original_column = position.column
 
             source_content = original_sources.get(position.source)
-            if source_content:
+            if source_content and "decoded_payload" not in finding.metadata:
                 snippet, snippet_lines = self._build_snippet(
                     source_content,
                     position.line,
@@ -1148,8 +1150,17 @@ class AssetAnalyzer:
         """
         with measured_span("rules"):
             findings = self.rule_engine.analyze(ir, context)
+            if (context.file_url.startswith("file:") and ir.string_literals
+                    and self.rule_engine.config.base64_rescan.enabled):
+                from bundleInspector.rules.base64_rescan import Base64Rescanner
+
+                Base64Rescanner(self.rule_engine, context).run(ir, findings)
         try:
             with measured_span("annotate"):
+                if context.file_url.startswith("file:") and "endpoint" in self.rule_engine.config.enabled_categories:
+                    from bundleInspector.rules.location_urls import annotate_local_urls
+
+                    annotate_local_urls(ir, context, findings, self.local_base_url, self.rule_engine)
                 self._annotate_finding_metadata(None, ir, findings)
             with measured_span("map"):
                 self._apply_mappings(findings, line_mapper, sourcemap)
@@ -1334,7 +1345,7 @@ class AssetAnalyzer:
     @staticmethod
     def _cross_module_anchor(context: AnalysisContext, line: int, column: int) -> Finding:
         """A finding-shaped position holder with the evidence `BaseRule.to_finding` builds."""
-        snippet, snippet_lines = context.get_snippet(line)
+        snippet, snippet_lines = context.get_snippet(line, column=column)
         return Finding(
             rule_id="taint-flow-detector",
             category=Category.SINK,
@@ -1348,6 +1359,8 @@ class AssetAnalyzer:
                 column=column,
                 snippet=snippet,
                 snippet_lines=snippet_lines,
+                snippet_column_offset=context.snippet_column_offset(line, column),
+                snippet_column_utf16=context.snippet_uses_utf16(line, column),
             ),
             extracted_value="",
             value_type="taint_flow",
@@ -1389,6 +1402,10 @@ class AssetAnalyzer:
         metadata = self._file_metadata(asset, ir)
         function_defs = metadata.function_defs
         for finding in findings:
+            # A decoded carrier only establishes its own static contents and its
+            # source position. The parent program's imports/calls are a different context.
+            if "decoded_payload" in finding.metadata:
+                continue
             finding.metadata.setdefault("imports", metadata.imports)
             finding.metadata.setdefault("dynamic_imports", metadata.dynamic_imports)
             finding.metadata.setdefault("import_bindings", metadata.import_bindings)

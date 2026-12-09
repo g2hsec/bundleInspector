@@ -43,6 +43,7 @@ _HOOK_NAMES = (
     "_artifact_to_sarif", "_finding_to_result", "_stable_fingerprint", "_result_rule_id",
     "_get_rule_id", "_custom_rule_name", "_severity_to_level", "_generate_locations",
     "_generate_related_locations", "_generate_code_flows",
+    "_target_properties",
 )
 _HOOKS = tuple((name, getattr(native.SARIFReporter, name)) for name in _HOOK_NAMES)
 _SEMANTIC_NAMES = (
@@ -420,6 +421,7 @@ def iter_record_sarif(source: _RecordSource) -> Generator[str, None, None]:
                 "artifacts": _Array(source.counts["assets"], artifact_rows),
                 "results": _Array(source.counts["findings"], result_rows),
                 "taxonomies": reporter._generate_taxonomies(),
+                **reporter._target_properties(header),
             }
             yield from iter_json_chunks({
                 "$schema": reporter.SARIF_SCHEMA,

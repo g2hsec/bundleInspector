@@ -84,6 +84,15 @@ def test_storage_integrity_failure_is_fatal_before_analysis(monkeypatch):
     assert called == ["store"]
 
 
+def test_optional_oversized_ast_keeps_the_analysis_without_a_cache_receipt(monkeypatch):
+    from bundleInspector.core.source_limits import AstStorageLimit
+
+    result, called = _worker(monkeypatch, storage_error=AstStorageLimit())
+    assert result.analyzed and result.parse_success and result.ast_skipped_large
+    assert result.ast_hash is None and not result.ast_persisted and result.failure_code is None
+    assert called == ["store", "analyze"]
+
+
 def test_late_ir_and_virtual_errors_are_preserved(monkeypatch):
     def analyze(ir, context):
         ir.partial = True

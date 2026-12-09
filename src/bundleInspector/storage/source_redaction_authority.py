@@ -809,7 +809,8 @@ def _proof_mode(finding: Finding) -> _ProofMode | None:
     for name in ("virtual_source", "static_composed", "source_assignment_match"):
         if name in metadata and not isinstance(metadata[name], bool):
             return None
-    if metadata.get("virtual_source") is True or metadata.get("static_composed") is True:
+    if ("decoded_payload" in metadata or metadata.get("virtual_source") is True
+            or metadata.get("static_composed") is True):
         return None
     if metadata.get("source_assignment_match") is True:
         return "source_assignment"
@@ -2021,7 +2022,7 @@ def _prepared_v2_provenance_recipe(
     if not present or provenance is None:
         return None
     if (
-        finding.metadata.get("virtual_source") is True
+        "decoded_payload" in finding.metadata or finding.metadata.get("virtual_source") is True
         or provenance.file_hash != finding.evidence.file_hash
         or provenance.value_end - provenance.value_start != len(finding.extracted_value)
     ):
@@ -2100,7 +2101,7 @@ def _prepared_v2_identity_recipe(
     remaining_evidence_work: int,
     line_starts: array[int] | None = None,
 ) -> tuple[_PreparedRecipe, int] | None:
-    if finding.metadata.get("virtual_source") is True:
+    if "decoded_payload" in finding.metadata or finding.metadata.get("virtual_source") is True:
         return None
     content_hash = _evidence_target(facts, finding)
     if content_hash is None:
@@ -2173,7 +2174,7 @@ def _v2_secret_is_admitted(finding: Finding) -> bool:
     for name in ("virtual_source", "static_composed", "source_assignment_match"):
         if name in finding.metadata and not isinstance(finding.metadata[name], bool):
             return False
-    if finding.metadata.get("virtual_source") is True:
+    if "decoded_payload" in finding.metadata or finding.metadata.get("virtual_source") is True:
         return False
     present, provenance = _decoded_provenance(finding)
     if present:

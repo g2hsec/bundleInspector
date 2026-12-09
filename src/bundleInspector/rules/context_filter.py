@@ -200,6 +200,7 @@ def _location_path(location: str) -> str:
 
 # Static-transform metadata value -> required transform tag (occurrence-key multiplicity).
 _TRANSFORM_TAGS = {
+    "base64_literal": "static-transform-base64-literal",
     "atob": "static-transform-atob",
     "buffer_base64": "static-transform-base64",
 }

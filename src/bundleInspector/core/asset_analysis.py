@@ -89,7 +89,7 @@ def _build_analyzer(config: Config, artifacts: ArtifactStore | None = None) -> A
     ir_builder = IRBuilder.from_parser_config(config.parser)
     rule_engine = RuleEngine(config.rules)
     rule_engine.register_defaults()
-    return AssetAnalyzer(parser, ir_builder, rule_engine, DedupCache())
+    return AssetAnalyzer(parser, ir_builder, rule_engine, DedupCache(), config.parser.local_base_url)
 
 
 def init_worker(config: Config, artifacts: ArtifactStore | None = None) -> None:

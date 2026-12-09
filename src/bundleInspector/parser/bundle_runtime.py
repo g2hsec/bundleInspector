@@ -2124,8 +2124,8 @@ def resolve_runtime_urls(
     ``MAX_RESOLUTION_BASES`` pages. :func:`chunk_filename_demand` tells whether the limit cut
     anything. ``extra_ids_only`` resolves only ``extra_chunk_ids`` a rule does not list itself
     (no references, no listed ids): the increment for chunk ids that became known after an
-    earlier resolution of the same script, with results whose ``order`` merges into it. Scope,
-    SSRF and download policy are the caller's responsibility: nothing here performs I/O.
+    earlier resolution of the same script, with results whose ``order`` merges into it. Scope
+    and download policy are the caller's responsibility: nothing here performs I/O.
     """
     documents = _document_bases(script_url, document_urls)
     resolved: dict[str, ResolvedRuntimeUrl] = {}

@@ -198,6 +198,7 @@
         "dependency_frontier_truncated",
         "dependency_frontier_guard",
         "parse_incomplete",
+        "ast_persistence_skipped_large",
         "degraded_parse",
         "parse_failed",
         "parse_exception",

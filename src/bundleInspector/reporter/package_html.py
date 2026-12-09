@@ -37,6 +37,7 @@ _FIELD_ORDER = (
     "api_map", "chains", "graph", "file_graph", "access_scope", "catalogs",
     "secrets", "infrastructure", "static_runtime", "fuzzing", "search_index",
     "coverage", "correlation_quality", "derived_errors", "meta", "rollups",
+    "targets", "rollups_by_target", "rollups_by_group", "coverage_by_target",
 )
 
 
@@ -98,7 +99,7 @@ def _view_model(source: HTMLRecordSource, locale: str) -> dict[str, Any]:
     )
     views.update(graphs)
     views["derived_errors"] = errors
-    return {name: views[name] for name in _FIELD_ORDER}
+    return {name: views[name] for name in _FIELD_ORDER if name in views}
 
 
 def _join_binding(source: HTMLRecordSource) -> tuple[str, str]:

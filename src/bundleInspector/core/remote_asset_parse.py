@@ -33,6 +33,7 @@ from bundleInspector.core.parse_cache_runtime import (
     worker_parser,
 )
 from bundleInspector.core.progress import PipelineStage
+from bundleInspector.core.source_limits import AstStorageLimit
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.parser.bundle_runtime import BundleRuntimeFacts, analyze_parsed_bundle
 from bundleInspector.parser.ir_builder import IRBuilder
@@ -81,6 +82,7 @@ class RemoteParseSummary:
     parser_used: str | None = None
     ast_hash: str | None = None
     ast_persisted: bool = False
+    ast_skipped_large: bool = False
     imports: tuple[str, ...] = ()
     frontier_error: str | None = None
     failure_code: str | None = None
@@ -183,6 +185,8 @@ def parse_remote_asset_task(request: RemoteParseRequest) -> RemoteParseSummary:
             try:
                 summary.ast_hash = asyncio.run(_artifacts.store_ast(ast, request.content_hash))
                 summary.ast_persisted = True
+            except AstStorageLimit:
+                summary.ast_skipped_large = True
             except (AtomicCommitError, UnsafePathError):
                 summary.fatal_storage_error = True
                 return summary
@@ -410,6 +414,13 @@ async def run_remote_parse_stage(
                 owner._parse_summaries[asset.content_hash] = summary
             else:
                 owner._retry_barriers.add(PipelineStage.NORMALIZE.value)
+            if summary.ast_skipped_large:
+                owner._retry_barriers.add(PipelineStage.NORMALIZE.value)
+                owner._add_completeness_issue(
+                    code=AstStorageLimit.code, stage=PipelineStage.PARSE.value,
+                    message=AstStorageLimit.message, affected_count=1,
+                    details={"coverage_preserved": True},
+                )
             if summary.failure_code is not None:
                 owner._retry_barriers.add(PipelineStage.NORMALIZE.value)
                 owner._add_completeness_issue(

@@ -14,7 +14,7 @@ import logging
 import re
 import sys
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from copy import deepcopy
 from heapq import heappush, heapreplace
 from inspect import isawaitable
@@ -45,7 +45,7 @@ from bundleInspector.core.runtime_observation import (
     normalize_evidence_facts,
     runtime_evidence_order_key,
 )
-from bundleInspector.core.safe_http import normalized_origin
+from bundleInspector.core.safe_http import REDIRECT_CEILING, RedirectChain, normalized_origin
 from bundleInspector.core.safe_socks import SOCKS_PROXY_HOST, ValidatingSocksProxy
 from bundleInspector.core.security import (
     is_session_ending_label,
@@ -178,12 +178,12 @@ _IN_APP_NAVIGATION_SCRIPT = (
 """
 )
 
-# Every request policy of a scan context (SSRF check, scope, redirect policy, state-change guard,
-# session filter, credentials scoping) lives in the context route. Playwright continues every
-# request it cannot attribute to a page frame, and every redirect hop, WITHOUT calling routes, and
-# some browser traffic is never an HTTP request of a frame at all. Each such origin is closed below
-# (document redirect hops by `HeadlessCollector._guard_navigation_hops`, WebSockets by the
-# WebSocket route, hosts by the SOCKS proxy) or proven routed by the real-Chromium tests
+# Every request policy of a scan context (request-URL check, scope, redirect policy, state-change
+# guard, session filter, credentials scoping) lives in the context route. Playwright continues
+# every request it cannot attribute to a page frame, and every redirect hop, WITHOUT calling
+# routes, and some browser traffic is never an HTTP request of a frame at all. Each such origin is
+# closed below (document redirect hops by `HeadlessCollector._guard_navigation_hops`, WebSockets by
+# the WebSocket route, hosts by the SOCKS proxy) or proven routed by the real-Chromium tests
 # (tests/test_collector/test_fixr4g_real_chromium.py).
 #
 # Blink features removed from every realm of every renderer, because their traffic bypasses the
@@ -201,10 +201,10 @@ _DISABLED_BLINK_FEATURES = (
 # Chromium switches of the scan browser, besides the features above:
 # - WebRTC may only use proxied transports: no STUN, no TURN over UDP and no host candidates, so no
 #   datagram is ever sent to a page-chosen address (TURN over TCP goes through the SOCKS proxy);
-# - Chromium resolves no name itself. Every connection reaches the validating SOCKS proxy, which
-#   resolves and checks the destination; this stops the lookups Chromium makes on its own behalf
-#   (WebRTC ICE server names, DNS prefetch), which no validator would see. The proxy's own address
-#   stays resolvable.
+# - Chromium resolves no name itself. Every connection reaches the SOCKS proxy, which resolves the
+#   destination and applies the scope's host check; this also covers the lookups Chromium makes on
+#   its own behalf (WebRTC ICE server names, DNS prefetch), which no route would see. The proxy's
+#   own address stays resolvable.
 _SCAN_BROWSER_ARGS = (
     "--disable-blink-features=" + ",".join(_DISABLED_BLINK_FEATURES),
     "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -818,9 +818,9 @@ class _ScriptResponseCache:
     references the same bundle - the next crawled page, a route opened as a document - would
     therefore download it from the target again. This cache stands in for the browser's: a
     plain script GET whose response the server allowed to be stored is answered locally. It is
-    bounded in size and lives as long as its collector. Request policy (scope, SSRF, redirect
-    limits, the state-change guard) is evaluated before a lookup, exactly as for a request that
-    goes out to the network.
+    bounded in size and lives as long as its collector. Request policy (scope, request-URL check,
+    redirect limits, the state-change guard) is evaluated before a lookup, exactly as for a request
+    that goes out to the network.
     """
 
     def __init__(self, max_bytes: int) -> None:
@@ -1072,6 +1072,7 @@ class _ContextLifecycle:
         # Pages (by id) whose document redirect hops are judged by `_guard_navigation_hops`.
         self.guarded_pages: set[int] = set()
         self.route_tasks: set[asyncio.Task[Any]] = set()
+        self.settling_routes: set[asyncio.Task[Any]] = set()
         self.listeners: list[tuple[Any, str, Callable[..., Any]]] = []
         self.close_task: asyncio.Task[None] | None = None
         self.closed = False
@@ -1225,11 +1226,11 @@ class HeadlessCollector(BaseCollector):
     # neither sends a preflight nor hands one to the route. `_passes_state_change_guard` still
     # lets a browser-generated preflight through, should a browser ever route one.
     # Not covered, by construction: a WebSocket upgrade never reaches an HTTP route (Playwright
-    # routes HTTP only). A page's WebSocket goes through the WebSocket route, which applies the SSRF
-    # and scope decisions of an HTTP request and closes a refused socket, but not this guard: an
-    # admitted socket is observed through the page's `websocket` event, and what the application
-    # sends over it is outside the guard. `navigator.sendBeacon` and `<a ping>` arrive here as POST
-    # requests of resource type "ping" and are held.
+    # routes HTTP only). A page's WebSocket goes through the WebSocket route, which applies the
+    # request-URL and scope decisions of an HTTP request and closes a refused socket, but not this
+    # guard: an admitted socket is observed through the page's `websocket` event, and what the
+    # application sends over it is outside the guard. `navigator.sendBeacon` and `<a ping>` arrive
+    # here as POST requests of resource type "ping" and are held.
     _SAFE_HTTP_METHODS = frozenset({"GET", "HEAD"})
     # Request types through which the scanner's own UI driving navigates or calls the application;
     # while it drives the page, such a request to a session-ending target is held whatever its
@@ -1246,7 +1247,6 @@ class HeadlessCollector(BaseCollector):
         crawler_config: CrawlerConfig,
         auth_config: AuthConfig | None = None,
         *,
-        allow_private_ips: bool = False,
         rate_limiter: RateLimiter | None = None,
         body_sink: ReferenceBodySink | None = None,
     ) -> None:
@@ -1258,7 +1258,6 @@ class HeadlessCollector(BaseCollector):
 
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
-        self.allow_private_ips = allow_private_ips
         self.rate_limiter = rate_limiter
         self._body_sink = body_sink
         self._playwright: Playwright | None = None
@@ -1696,8 +1695,7 @@ class HeadlessCollector(BaseCollector):
             cleanup_failure: BaseException | None = None
             try:
                 try:
-                    if await self._cancel_tasks(lifecycle.route_tasks, deadline):
-                        raise asyncio.TimeoutError("headless route callbacks did not stop")
+                    await self._stop_context_routes(lifecycle, deadline)
                 except BaseException as exc:
                     cleanup_failure = exc
                 try:
@@ -2072,16 +2070,26 @@ class HeadlessCollector(BaseCollector):
                 )
 
     async def _cancel_tasks(
-        self, tasks: set[asyncio.Task[Any]], deadline: float
+        self, tasks: set[asyncio.Task[Any]], deadline: float,
+        *, wait_only: Collection[asyncio.Task[Any]] = (),
     ) -> set[asyncio.Task[Any]]:
         pending = {task for task in tasks if not task.done()}
         for task in pending:
-            task.cancel()
+            if task not in wait_only:
+                task.cancel()
         if pending:
             _, pending = await asyncio.wait(
                 pending, timeout=self._cleanup_remaining(deadline, cancelling=True)
             )
         return pending
+
+    async def _stop_context_routes(self, lifecycle: _ContextLifecycle, deadline: float) -> None:
+        # Cancel policy waits, but let Playwright acknowledge terminal route commands.
+        # Cancelling one after Chromium accepts it can leave the dispatcher waiting forever.
+        if await self._cancel_tasks(
+            lifecycle.route_tasks, deadline, wait_only=lifecycle.settling_routes,
+        ):
+            raise asyncio.TimeoutError("headless route callbacks did not stop")
 
     def _context_lifecycle(self, context: BrowserContext) -> _ContextLifecycle:
         key = id(context)
@@ -2140,9 +2148,7 @@ class HeadlessCollector(BaseCollector):
         lifecycle = self._seal_context(context)
         failure: BaseException | None = None
         try:
-            pending = await self._cancel_tasks(lifecycle.route_tasks, deadline)
-            if pending:
-                failure = asyncio.TimeoutError("headless route callbacks did not stop")
+            await self._stop_context_routes(lifecycle, deadline)
         except BaseException as exc:
             failure = exc
         try:
@@ -2159,6 +2165,8 @@ class HeadlessCollector(BaseCollector):
                     lambda done: self._on_context_close_done(lifecycle, done)
                 )
             await self._await_cleanup(asyncio.shield(lifecycle.close_task), deadline)
+            # A late request can enter the sealed handler while context.close() is in flight.
+            await self._stop_context_routes(lifecycle, deadline)
         except BaseException as exc:
             if failure is None:
                 failure = exc
@@ -2800,7 +2808,7 @@ class HeadlessCollector(BaseCollector):
 
     @staticmethod
     def _mapped_network_url(url: str) -> str | None:
-        """Map WebSocket schemes to their HTTP equivalents for shared SSRF/origin policy."""
+        """Map WebSocket schemes to their HTTP equivalents for shared request-URL/origin policy."""
         parsed = urlparse(url)
         scheme = (parsed.scheme or "").lower()
         mapped_scheme = {"http": "http", "https": "https", "ws": "http", "wss": "https"}.get(
@@ -2816,7 +2824,7 @@ class HeadlessCollector(BaseCollector):
         current = getattr(request, "redirected_from", None)
         seen: set[int] = set()
         hops = 0
-        traversal_limit = max(0, limit) + 1
+        traversal_limit = min(REDIRECT_CEILING, max(0, limit)) + 1
         while current is not None:
             marker = id(current)
             if marker in seen:
@@ -2865,7 +2873,6 @@ class HeadlessCollector(BaseCollector):
             if self._socks_proxy is not None:
                 return self._socks_proxy
             proxy = ValidatingSocksProxy(
-                allow_private_ips=self.allow_private_ips,
                 connect_timeout=max(0.1, self.config.request_timeout),
                 max_clients=self.config.max_concurrent,
                 is_host_allowed=self._socks_host_allowed,
@@ -2958,15 +2965,20 @@ class HeadlessCollector(BaseCollector):
         }
         guard_state_changes = bool(self.config.block_state_changing_requests)
 
+        async def _settle_route(command: Awaitable[None]) -> None:
+            task = asyncio.current_task()
+            if task is not None:
+                lifecycle.settling_routes.add(task)
+            await command
+
         async def _abort_route(route: Route) -> None:
             try:
-                await route.abort()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                # The page/context may close after the policy decision but before
-                # Playwright settles the route. There is no live route left to abort.
-                return
+                await _settle_route(route.abort())
+            except Exception as exc:
+                # A normal callback return leaves Playwright waiting for a successful
+                # command. A stale interception can no longer acknowledge even an abort.
+                logger.debug("Could not abort intercepted request", exc_info=True)
+                raise asyncio.CancelledError("Playwright route could not be aborted") from exc
 
         async def _dispatch_route(route: Route, request: Request) -> None:
             if not lifecycle.accepting:
@@ -2986,7 +2998,7 @@ class HeadlessCollector(BaseCollector):
             }
             scheme = (urlparse(request_url).scheme or "").lower()
             if scheme in self._LOCAL_SCHEMES:
-                await route.continue_(headers=request_headers)
+                await _settle_route(route.continue_(headers=request_headers))
                 return
             mapped_url = self._mapped_network_url(request_url)
             if mapped_url is None:
@@ -2997,15 +3009,13 @@ class HeadlessCollector(BaseCollector):
                 redirect_hops = self._redirect_hops(request, self.config.max_redirects)
                 if redirect_hops and not self.config.follow_redirects:
                     raise _RequestPolicyBlock("redirects are disabled")
+                if redirect_hops > REDIRECT_CEILING:
+                    raise _RequestPolicyBlock("redirect_ceiling")
                 if redirect_hops > self.config.max_redirects:
                     raise _RequestPolicyBlock("redirect limit exceeded")
-                is_safe, _ = is_url_safe(
-                    mapped_url,
-                    resolve_dns=False,
-                    allow_private_ips=self.allow_private_ips,
-                )
+                is_safe, _ = is_url_safe(mapped_url)
                 if not is_safe:
-                    raise _RequestPolicyBlock("SSRF policy rejected request")
+                    raise _RequestPolicyBlock("invalid request URL")
                 if not scope.is_allowed(mapped_url):
                     raise _RequestPolicyBlock("URL is outside configured scope")
                 session_block = self._session_ending_block(request, redirect_hops, mapped_url)
@@ -3041,10 +3051,12 @@ class HeadlessCollector(BaseCollector):
                 # The target already served this script to this collector under the same
                 # policy: answer locally instead of downloading it again.
                 try:
-                    await route.fulfill(
-                        status=cached_script.status,
-                        headers=self._script_cache.replay_headers(cached_script),
-                        body=cached_script.body,
+                    await _settle_route(
+                        route.fulfill(
+                            status=cached_script.status,
+                            headers=self._script_cache.replay_headers(cached_script),
+                            body=cached_script.body,
+                        )
                     )
                 except asyncio.CancelledError:
                     raise
@@ -3059,7 +3071,7 @@ class HeadlessCollector(BaseCollector):
             if normalized_origin(mapped_url) == target_origin:
                 for _, (name, value) in auth_by_lower.items():
                     request_headers[name] = value
-            continue_attempted = False
+            continued = False
             try:
                 async with self._request_semaphore:
                     if not lifecycle.accepting:
@@ -3071,8 +3083,8 @@ class HeadlessCollector(BaseCollector):
                     if not lifecycle.accepting:
                         await _abort_route(route)
                         return
-                    continue_attempted = True
-                    await route.continue_(headers=request_headers)
+                    await _settle_route(route.continue_(headers=request_headers))
+                    continued = True
                 if fallback_reason is not None:
                     with observed_span(
                         "download", component="headless_fallback_dispatch_" + fallback_reason,
@@ -3095,7 +3107,7 @@ class HeadlessCollector(BaseCollector):
                     request,
                     f"request dispatch failed: {type(exc).__name__}",
                 )
-                if not continue_attempted:
+                if not continued:
                     await _abort_route(route)
 
         async def _route_handler(route: Route, request: Request) -> None:
@@ -3105,13 +3117,14 @@ class HeadlessCollector(BaseCollector):
             try:
                 await _dispatch_route(route, request)
             except asyncio.CancelledError:
-                if lifecycle.accepting:
+                if lifecycle.accepting or task in lifecycle.settling_routes:
                     raise
                 # Cancellation of an owned callback during shutdown is expected.
                 # Do not turn it into an unhandled Playwright callback exception.
                 await _abort_route(route)
             finally:
                 if task is not None:
+                    lifecycle.settling_routes.discard(task)
                     lifecycle.route_tasks.discard(task)
                 self._release_closed_context(lifecycle)
 
@@ -3191,11 +3204,13 @@ class HeadlessCollector(BaseCollector):
         """Why a redirect hop of a document navigation must not be followed, or None.
 
         The route's own decision for a request that continues a redirect (`_dispatch_route`),
-        which Playwright never hands to the route for a hop: the redirect policy, the SSRF check,
-        the scope and the session filter.
+        which Playwright never hands to the route for a hop: the redirect policy, the request-URL
+        check, the scope and the session filter.
         """
         if not self.config.follow_redirects:
             return "redirects are disabled"
+        if hop > REDIRECT_CEILING:
+            return "redirect_ceiling"
         if hop > self.config.max_redirects:
             return "redirect limit exceeded"
         reason = self._request_policy_block(url, scope)
@@ -3226,7 +3241,7 @@ class HeadlessCollector(BaseCollector):
         target = await session.send("Target.getTargetInfo")
         # A page target's id is the id of its main frame.
         main_frame_id = str(((target or {}).get("targetInfo") or {}).get("targetId") or "")
-        hops: dict[str, int] = {}
+        chains: dict[str, tuple[int, RedirectChain]] = {}
 
         async def _on_paused(event: dict[str, Any]) -> None:
             task = asyncio.current_task()
@@ -3241,12 +3256,21 @@ class HeadlessCollector(BaseCollector):
                 url = str((event.get("request") or {}).get("url") or "")
                 if not lifecycle.accepting:
                     reason = "browser context is closing"
+                elif url.startswith(("http://", "https://")):
+                    parent = event.get("redirectedRequestId")
+                    key = str(event.get("networkId") or request_id)
+                    previous = chains.pop(str(event.get("networkId") or parent), None) if parent else None
+                    hops, chain = previous or (0, RedirectChain(self.config.max_redirects))
+                    if parent:
+                        hops += 1
+                        reason = self._navigation_hop_block(url, hops, scope)
+                    reason = reason or chain.admit(url)
+                    if reason is None:
+                        if key not in chains and len(chains) >= _MAX_GUARDED_NAVIGATIONS:
+                            chains.pop(next(iter(chains)))
+                        chains[key] = (hops, chain)
                 elif event.get("redirectedRequestId"):
-                    network_id = str(event.get("networkId") or request_id)
-                    if network_id not in hops and len(hops) >= _MAX_GUARDED_NAVIGATIONS:
-                        hops.pop(next(iter(hops)))
-                    hops[network_id] = hops.get(network_id, 0) + 1
-                    reason = self._navigation_hop_block(url, hops[network_id], scope)
+                    reason = self._navigation_hop_block(url, 1, scope)
                 if reason is None:
                     settled = True
                     await session.send("Fetch.continueRequest", {"requestId": request_id})
@@ -3318,7 +3342,7 @@ class HeadlessCollector(BaseCollector):
         return "request induced by UI exploration would end the session"
 
     def _request_policy_block(self, url: str, scope: ScopePolicy) -> str | None:
-        """The route's SSRF and scope decisions for a URL the route never sees.
+        """The route's request-URL and scope decisions for a URL the route never sees.
 
         Used for a page's WebSocket (a ws/wss URL is judged as its HTTP equivalent) and for a
         redirect hop of a document navigation.
@@ -3327,13 +3351,9 @@ class HeadlessCollector(BaseCollector):
         if mapped_url is None:
             return "unsupported network scheme"
         try:
-            is_safe, _ = is_url_safe(
-                mapped_url,
-                resolve_dns=False,
-                allow_private_ips=self.allow_private_ips,
-            )
+            is_safe, _ = is_url_safe(mapped_url)
             if not is_safe:
-                return "SSRF policy rejected request"
+                return "invalid request URL"
             if not scope.is_allowed(mapped_url):
                 return "URL is outside configured scope"
         except Exception as exc:
@@ -4372,7 +4392,6 @@ class HeadlessMultiPageCollector(BaseCollector):
         crawler_config: CrawlerConfig,
         auth_config: AuthConfig | None = None,
         *,
-        allow_private_ips: bool = False,
         rate_limiter: RateLimiter | None = None,
         body_sink: ReferenceBodySink | None = None,
     ) -> None:
@@ -4381,7 +4400,6 @@ class HeadlessMultiPageCollector(BaseCollector):
         self._collector = HeadlessCollector(
             crawler_config,
             auth_config,
-            allow_private_ips=allow_private_ips,
             rate_limiter=rate_limiter,
             body_sink=body_sink,
         )

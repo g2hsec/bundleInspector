@@ -1,8 +1,8 @@
 """WP-G (COL-05 / COL-06): route-driven headless exploration without redundant requests.
 
 The browser is simulated in memory. Every request the simulated page issues passes through the
-collector's real interception handler - scope, SSRF, the state-change guard and the script
-replay cache - before it reaches the in-memory site, so each test observes exactly which
+collector's real interception handler - scope, the request-URL check, the state-change guard and
+the script replay cache - before it reaches the in-memory site, so each test observes exactly which
 requests would have reached a target.
 """
 
@@ -407,7 +407,7 @@ def _simulated_browser(monkeypatch):
     monkeypatch.setattr(
         headless_module,
         "is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(headless_module.asyncio, "sleep", turn)
 
@@ -1194,7 +1194,7 @@ async def test_script_that_may_not_be_stored_is_requested_again() -> None:
     assert browser.replays == []
 
 
-async def test_replay_stays_behind_scope_ssrf_and_method_policy(monkeypatch) -> None:
+async def test_replay_stays_behind_scope_url_and_method_policy(monkeypatch) -> None:
     site = _spa()
     collector, browser, _ = _collector(site, max_route_exploration=0)
     await _collect(collector)
@@ -1210,7 +1210,7 @@ async def test_replay_stays_behind_scope_ssrf_and_method_policy(monkeypatch) -> 
     monkeypatch.setattr(
         headless_module,
         "is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (False, "blocked"),
+        lambda url: (False, "blocked"),
     )
     context = await collector._create_context(f"{ORIGIN}/", _scope())
     unsafe = _Route()
@@ -1221,7 +1221,7 @@ async def test_replay_stays_behind_scope_ssrf_and_method_policy(monkeypatch) -> 
     monkeypatch.setattr(
         headless_module,
         "is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     context = await collector._create_context(f"{ORIGIN}/", _scope())
     allowed = _Route()

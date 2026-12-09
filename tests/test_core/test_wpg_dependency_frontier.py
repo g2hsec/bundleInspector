@@ -278,18 +278,24 @@ async def test_out_of_scope_runtime_targets_are_never_requested(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_private_and_loopback_runtime_targets_stay_behind_the_ssrf_guard(
+async def test_private_loopback_and_metadata_runtime_targets_are_downloaded(
     tmp_path, monkeypatch
 ) -> None:
-    config = _config(tmp_path, "ssrf")
+    config = _config(tmp_path, "internal-targets")
     config.scope.third_party_policy = config.scope.third_party_policy.ANALYZE
     owner = Orchestrator(config)
     owner._seed_urls = [PAGE]
     requested: list[str] = []
+    internal = [
+        "http://127.0.0.1:8080/w.js",
+        "http://169.254.169.254/latest.js",
+        "http://10.0.0.5/internal.js",
+    ]
 
     def handler(request: httpx.Request) -> httpx.Response:
         requested.append(str(request.url))
-        return httpx.Response(200, content=b"self.x=1;")
+        # A distinct body per target, so content-hash dedup keeps every downloaded asset.
+        return httpx.Response(200, content=f"self.x={len(requested)};".encode())
 
     monkeypatch.setattr(
         orchestrator_module,
@@ -305,12 +311,11 @@ async def test_private_and_loopback_runtime_targets_stay_behind_the_ssrf_guard(
     await owner._stage_parse([root])
     refs, assets = await owner._expand_dependency_frontier([JSReference(url=root.url)], [root])
 
-    # In scope by policy (third-party ANALYZE) but rejected before any network egress.
-    assert requested == []
-    assert [asset.url for asset in assets] == [root.url]
+    # In scope by policy (third-party ANALYZE): internal destinations are fetched like any other.
+    assert sorted(requested) == sorted(internal)
+    assert sorted(asset.url for asset in assets) == sorted([root.url, *internal])
     assert len(refs) == 4
-    policy = next(issue for issue in owner._completeness_issues if issue.code == "download_policy_skip")
-    assert policy.affected_count == 3
+    assert "download_policy_skip" not in _issue_codes(owner)
 
 
 @pytest.mark.asyncio

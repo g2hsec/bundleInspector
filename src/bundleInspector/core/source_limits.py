@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 __all__ = [
+    "AstStorageLimit",
     "NORMALIZED_SOURCE_LINES_MAX",
     "SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX",
     "SOURCE_AUTHORITY_AGGREGATE_SCAN_BYTES_MAX",
@@ -19,6 +20,15 @@ __all__ = [
 ]
 
 SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX = 64 * 1024 * 1024
+
+
+class AstStorageLimit(ValueError):
+    """The optional serialized AST exceeds the artifact store's plaintext budget."""
+
+    code = "ast_persistence_skipped_large"
+    message = "The parsed AST exceeds the storage limit and will be rebuilt on resume"
+
+
 SOURCE_AUTHORITY_AGGREGATE_SCAN_BYTES_MAX = 64 * 1024 * 1024
 NORMALIZED_SOURCE_LINES_MAX = 1_000_000
 

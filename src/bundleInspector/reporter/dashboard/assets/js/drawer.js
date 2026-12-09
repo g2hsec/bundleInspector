@@ -204,6 +204,44 @@
       bodyWrap.appendChild(vsec);
     }
 
+    if (md.url_resolution && typeof md.url_resolution === "object") {
+      var urls = md.url_resolution, section = el("section", "bi-dr-sec");
+      section.appendChild(el("div", "bi-dr-h", msg("drawer.document_url", "Document URL resolution")));
+      if (md.definition_target) {
+        section.appendChild(meta(msg("field.definition", "Definition"), md.definition_target));
+      }
+      (Array.isArray(urls.variants) ? urls.variants : []).forEach(function (variant) {
+        section.appendChild(meta(variant.condition || variant.id, variant.template));
+      });
+      (Array.isArray(urls.absolute) ? urls.absolute : []).forEach(function (result) {
+        section.appendChild(meta(result.page_url, result.url));
+      });
+      bodyWrap.appendChild(section);
+    }
+    if (md.decoded_payload) {
+      var decoded = md.decoded_payload;
+      var dsec = el("section", "bi-dr-sec");
+      dsec.appendChild(el("div", "bi-dr-h", msg("drawer.decoded_source", "Base64 source")));
+      dsec.appendChild(meta(msg("field.location", "Location"),
+        String(decoded.literal_line) + ":" + String(decoded.literal_column)));
+      dsec.appendChild(meta(msg("field.encoding", "Encoding"), decoded.encoding));
+      dsec.appendChild(meta(msg("field.payload_mode", "Payload type"), decoded.mode));
+      dsec.appendChild(meta(msg("field.encoding_depth", "Encoding depth"), String(decoded.depth)));
+      if (finding.category !== "secret" && typeof decoded.decoded_snippet === "string") {
+        var preview = el("pre", "bi-code");
+        var left = decoded.match_start - decoded.snippet_start;
+        var right = decoded.match_end - decoded.snippet_start;
+        var sample = decoded.decoded_snippet;
+        if (left >= 0 && right > left) {
+          var chars = Array.from(sample);
+          preview.appendChild(document.createTextNode(chars.slice(0, left).join("")));
+          preview.appendChild(el("mark", "", chars.slice(left, right).join("")));
+          preview.appendChild(document.createTextNode(chars.slice(right).join("")));
+        } else { preview.textContent = sample; }
+        dsec.appendChild(preview);
+      }
+      bodyWrap.appendChild(dsec);
+    }
     // endpoint request contract (enh3)
     if (md.request_contract) {
       var contract = md.request_contract;

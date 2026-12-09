@@ -3,14 +3,15 @@
 import uuid
 from pathlib import Path
 
+import pytest
+
 from bundleInspector.core.security import (
-    is_host_blocked,
-    is_ip_blocked,
     is_path_safe,
     is_url_safe,
     mask_sensitive_value,
     sanitize_path,
     sanitize_url,
+    url_block_hint,
 )
 from bundleInspector.storage.models import (
     Category,
@@ -32,186 +33,88 @@ def _make_test_dir() -> Path:
     return path
 
 
-class TestSSRFProtection:
-    """Tests for SSRF protection."""
+class TestRequestUrlValidation:
+    """Request-URL validation: an http(s) URL with a host; no destination is blocked by address."""
 
     def test_safe_public_url(self):
         """Test that public URLs are allowed."""
-        is_safe, reason = is_url_safe("https://example.com/api/data", resolve_dns=False)
-        assert is_safe is True
+        assert is_url_safe("https://example.com/api/data") == (True, "OK")
 
-    def test_block_localhost(self):
-        """Test that localhost is blocked."""
-        is_safe, reason = is_url_safe("http://localhost/admin", resolve_dns=False)
-        assert is_safe is False
-        assert "Blocked host" in reason
-
-    def test_block_127_0_0_1(self):
-        """Test that 127.0.0.1 is blocked."""
-        is_safe, reason = is_url_safe("http://127.0.0.1:8080/", resolve_dns=False)
-        assert is_safe is False
-
-    def test_block_private_ip_10(self):
-        """Test that 10.x.x.x is blocked."""
-        is_safe, reason = is_url_safe("http://10.0.0.1/internal", resolve_dns=False)
-        assert is_safe is False
-
-    def test_block_private_ip_172(self):
-        """Test that 172.16.x.x is blocked."""
-        is_safe, reason = is_url_safe("http://172.16.0.1/", resolve_dns=False)
-        assert is_safe is False
-
-    def test_block_private_ip_192(self):
-        """Test that 192.168.x.x is blocked."""
-        is_safe, reason = is_url_safe("http://192.168.1.1/", resolve_dns=False)
-        assert is_safe is False
-
-    def test_block_aws_metadata(self):
-        """Test that AWS metadata endpoint is blocked."""
-        is_safe, reason = is_url_safe(
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://localhost/admin",
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
             "http://169.254.169.254/latest/meta-data/",
-            resolve_dns=False
-        )
-        assert is_safe is False
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://2130706433/",             # 127.0.0.1 as one decimal number
+            "http://0251.0376.0251.0376/",    # 169.254.169.254 in octal octets
+        ],
+    )
+    def test_internal_destinations_are_allowed(self, url):
+        """Loopback, private, link-local and cloud-metadata hosts are requestable URLs."""
+        assert is_url_safe(url) == (True, "OK")
 
     def test_block_javascript_scheme(self):
-        """Test that javascript: scheme is blocked."""
-        is_safe, reason = is_url_safe("javascript:alert(1)", resolve_dns=False)
-        assert is_safe is False
-        assert "Blocked scheme" in reason
+        """Test that javascript: scheme is refused."""
+        assert is_url_safe("javascript:alert(1)") == (False, "Unsupported scheme: javascript")
 
     def test_block_data_scheme(self):
-        """Test that data: scheme is blocked."""
-        is_safe, reason = is_url_safe(
-            "data:text/html,<script>alert(1)</script>",
-            resolve_dns=False
-        )
-        assert is_safe is False
+        """Test that data: scheme is refused."""
+        is_safe, reason = is_url_safe("data:text/html,<script>alert(1)</script>")
+        assert (is_safe, reason) == (False, "Unsupported scheme: data")
 
     def test_block_file_scheme(self):
-        """Test that file: scheme is blocked."""
-        is_safe, reason = is_url_safe("file:///etc/passwd", resolve_dns=False)
-        assert is_safe is False
+        """Test that file: scheme is refused."""
+        assert is_url_safe("file:///etc/passwd") == (False, "Unsupported scheme: file")
 
-    def test_block_empty_url(self):
-        """Test that empty URL is blocked."""
-        is_safe, reason = is_url_safe("", resolve_dns=False)
-        assert is_safe is False
+    def test_block_other_protocols(self):
+        """Only http and https are requested; every other protocol is refused."""
+        for scheme in ("ftp", "gopher", "dict", "ldap", "sftp", "ws"):
+            assert is_url_safe(f"{scheme}://10.0.0.5/x") == (False, f"Unsupported scheme: {scheme}")
 
-    def test_sanitize_url_returns_none_for_blocked(self):
-        """Test that sanitize_url returns None for blocked URLs."""
-        result = sanitize_url("http://localhost/admin")
-        assert result is None
+    def test_block_url_without_host(self):
+        """A URL that names no host cannot be requested."""
+        assert is_url_safe("http:///path-only") == (False, "No hostname in URL")
+        assert is_url_safe("https://:8443/") == (False, "No hostname in URL")
+
+    def test_block_empty_and_malformed_url(self):
+        """Test that empty and unparseable URLs are refused."""
+        assert is_url_safe("") == (False, "Empty URL")
+        is_safe, reason = is_url_safe("http://[::1/x")
+        assert is_safe is False
+        assert reason.startswith("Invalid URL:")
+
+    def test_sanitize_url_returns_none_for_unrequestable(self):
+        """Test that sanitize_url returns None for URLs that cannot be requested."""
+        assert sanitize_url("file:///etc/passwd") is None
 
     def test_sanitize_url_returns_url_for_safe(self):
-        """Test that sanitize_url returns URL for safe URLs."""
-        result = sanitize_url("https://example.com/api")
-        assert result == "https://example.com/api"
+        """Test that sanitize_url returns URL for requestable URLs, internal ones included."""
+        assert sanitize_url("https://example.com/api") == "https://example.com/api"
+        assert sanitize_url("http://localhost/admin") == "http://localhost/admin"
 
 
-class TestIPBlocking:
-    """Tests for IP address blocking."""
+class TestUrlBlockHint:
+    """Actionable remedy shown next to a refused request URL."""
 
-    def test_block_loopback_v4(self):
-        """Test that IPv4 loopback is blocked."""
-        assert is_ip_blocked("127.0.0.1") is True
-        assert is_ip_blocked("127.0.0.255") is True
+    def test_scheme_hint(self):
+        assert url_block_hint("Unsupported scheme: javascript") == (
+            "only http:// and https:// URLs are scanned"
+        )
 
-    def test_block_loopback_v6(self):
-        """Test that IPv6 loopback is blocked."""
-        assert is_ip_blocked("::1") is True
+    def test_malformed_url_hints(self):
+        for reason in ("No hostname in URL", "Empty URL", "Invalid URL: Invalid IPv6 URL"):
+            assert url_block_hint(reason) == "check the URL -- missing or invalid hostname"
 
-    def test_block_link_local(self):
-        """Test that link-local addresses are blocked."""
-        assert is_ip_blocked("169.254.0.1") is True
-        assert is_ip_blocked("169.254.169.254") is True
-
-    def test_allow_public_ip(self):
-        """Test that public IPs are allowed."""
-        assert is_ip_blocked("8.8.8.8") is False
-        assert is_ip_blocked("1.1.1.1") is False
-
-    def test_invalid_ip_returns_false(self):
-        """Test that invalid IP returns False (not blocked)."""
-        assert is_ip_blocked("not-an-ip") is False
-
-
-class TestSsrfBlockHint:
-    """Actionable remedy shown next to an SSRF/URL block -- conditional and honest."""
-
-    def test_private_ip_recommends_the_flag(self):
-        from bundleInspector.core.security import ssrf_block_hint
-        h = ssrf_block_hint("Resolved IP is blocked for: dev.example.com")
-        assert "--allow-private-ips" in h and "AUTHORIZED" in h
-
-    def test_localhost_metadata_does_not_recommend_the_flag(self):
-        from bundleInspector.core.security import ssrf_block_hint
-        h = ssrf_block_hint("Blocked host: localhost")
-        assert "--allow-private-ips" not in h and "design" in h
-
-    def test_scheme_and_malformed_hints(self):
-        from bundleInspector.core.security import ssrf_block_hint
-        assert "http" in ssrf_block_hint("Blocked scheme: javascript")
-        assert "hostname" in ssrf_block_hint("No hostname in URL")
-        assert "--allow-private-ips" not in ssrf_block_hint("Blocked scheme: file")
-
-
-class TestAllowPrivateIps:
-    """Opt-in SSRF bypass for authorized internal scanning (--allow-private-ips)."""
-
-    def test_private_ranges_permitted_when_flag_set(self):
-        # RFC1918 / CGNAT / IPv6-ULA are blocked by default but allowed with the opt-in.
-        for ip in ("10.100.166.159", "192.168.1.1", "172.16.0.1", "100.64.0.1", "fc00::1"):
-            assert is_ip_blocked(ip) is True                       # default: blocked
-            assert is_ip_blocked(ip, allow_private_ips=True) is False  # opt-in: allowed
-
-    def test_loopback_and_metadata_stay_blocked_with_flag(self):
-        # The opt-in must NOT open loopback / link-local (cloud metadata) / multicast / reserved.
-        for ip in ("127.0.0.1", "::1", "169.254.169.254", "169.254.0.1",
-                   "0.0.0.0", "224.0.0.1", "240.0.0.1"):
-            assert is_ip_blocked(ip, allow_private_ips=True) is True
-
-    def test_is_url_safe_allows_private_target_with_flag(self):
-        safe, _ = is_url_safe("http://10.100.166.159:18033/app.js",
-                              resolve_dns=False, allow_private_ips=True)
-        assert safe is True
-        # ...but still refuses without the flag,
-        blocked, _ = is_url_safe("http://10.100.166.159:18033/app.js", resolve_dns=False)
-        assert blocked is False
-
-    def test_is_url_safe_still_blocks_metadata_and_localhost_with_flag(self):
-        for url in ("http://169.254.169.254/latest/meta-data/",
-                    "http://127.0.0.1:8080/", "http://localhost/admin"):
-            safe, _ = is_url_safe(url, resolve_dns=False, allow_private_ips=True)
-            assert safe is False
-
-    def test_config_default_off(self):
-        from bundleInspector.config import Config
-        assert Config().scope.allow_private_ips is False
-
-
-class TestHostBlocking:
-    """Tests for hostname blocking."""
-
-    def test_block_localhost(self):
-        """Test that localhost variants are blocked."""
-        assert is_host_blocked("localhost") is True
-        assert is_host_blocked("LOCALHOST") is True
-        assert is_host_blocked("localhost.localdomain") is True
-
-    def test_block_metadata_endpoints(self):
-        """Test that cloud metadata endpoints are blocked."""
-        assert is_host_blocked("metadata.google.internal") is True
-        assert is_host_blocked("metadata.goog") is True
-
-    def test_allow_public_domain(self):
-        """Test that public domains are allowed."""
-        assert is_host_blocked("example.com") is False
-        assert is_host_blocked("google.com") is False
-
-    def test_block_empty_host(self):
-        """Test that empty hostname is blocked."""
-        assert is_host_blocked("") is True
+    def test_unknown_reason_hint(self):
+        assert url_block_hint("connection refused") == "verify the target is authorized and reachable"
+        assert url_block_hint("") == "verify the target is authorized and reachable"
 
 
 class TestPathTraversalProtection:
@@ -330,15 +233,6 @@ def test_is_path_safe_blocks_dotdot_traversal_with_symlinks_allowed():
     # a genuine child path under the base is still allowed with symlinks on (no over-blocking)
     ok2, _ = is_path_safe(base / "app.js", [base], allow_symlinks=True)
     assert ok2 is True
-
-
-def test_is_ip_blocked_catches_numeric_ip_encodings():
-    """Decimal / hex / octal encodings of loopback and cloud-metadata IPs must be blocked -- an
-    inet_aton-based HTTP client dials them even though ipaddress.ip_address rejects the string."""
-    assert is_ip_blocked("2130706433") is True            # decimal 127.0.0.1
-    assert is_ip_blocked("0x7f000001") is True            # hex 127.0.0.1
-    assert is_ip_blocked("0251.0376.0251.0376") is True   # octal 169.254.169.254 (cloud metadata)
-    assert is_ip_blocked("api.example.com") is False      # a real hostname is not an IP literal
 
 
 def test_legacy_masking_keeps_short_and_long_values():

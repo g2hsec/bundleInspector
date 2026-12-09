@@ -111,7 +111,7 @@ def is_replayable_http_finding(finding: Finding) -> bool:
     The name is retained for callers; a dynamic target still needs resolution
     before a replay, and this predicate never authorizes network execution.
     """
-    return _is_endpoint_with_type(finding, REPLAYABLE_HTTP_VALUE_TYPES)
+    return "decoded_payload" not in finding.metadata and _is_endpoint_with_type(finding, REPLAYABLE_HTTP_VALUE_TYPES)
 
 
 def is_http_location_finding(finding: Finding) -> bool:
@@ -131,6 +131,11 @@ def finding_meaning(finding: Finding) -> FindingMeaning:
     """
     value_type = finding.value_type
     metadata = finding.metadata if type(finding.metadata) is dict else {}
+    if finding.category == Category.ENDPOINT and (value_type == "base_url" or "decoded_payload" in metadata):
+        return FindingMeaning(
+            kind="string_clue", basis="syntax" if value_type == "base_url" else "text",
+            execution="not_applicable", security_impact="not_assessed",
+        )
     if is_network_request_finding(finding):
         observed = (
             finding.rule_id == "runtime_observed_endpoint"
@@ -251,12 +256,12 @@ def is_websocket_endpoint_finding(finding: Finding) -> bool:
 
 def is_network_request_finding(finding: Finding) -> bool:
     """Return whether a finding represents an HTTP or WebSocket network request."""
-    return _is_endpoint_with_type(finding, NETWORK_REQUEST_VALUE_TYPES)
+    return "decoded_payload" not in finding.metadata and _is_endpoint_with_type(finding, NETWORK_REQUEST_VALUE_TYPES)
 
 
 def is_fuzzable_path_finding(finding: Finding) -> bool:
     """Return whether a finding contributes an HTTP or client-route path inventory."""
-    return _is_endpoint_with_type(finding, FUZZABLE_PATH_VALUE_TYPES)
+    return "decoded_payload" not in finding.metadata and _is_endpoint_with_type(finding, FUZZABLE_PATH_VALUE_TYPES)
 
 
 def project_route_incomplete_details(

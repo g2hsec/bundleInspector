@@ -2,9 +2,8 @@
 
 This gate deliberately joins the existing corpus oracle to the two real scanner entry points:
 ``_run_local_analysis`` for local files and ``BundleInspector.scan`` for remote HTTP targets.
-The remote fixture is a real loopback HTTP server. A narrowly scoped validation-only policy
-adapter permits exactly that ephemeral origin while every production SSRF implementation and
-default remains unchanged.
+The remote fixture is a real loopback HTTP server, scanned through the unmodified production
+network path.
 """
 
 from __future__ import annotations
@@ -17,13 +16,11 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from unittest import mock
 from urllib.parse import urljoin, urlsplit
 
 from bundleInspector.cli import _run_local_analysis
@@ -293,9 +290,6 @@ _LANGUAGE_HINTS: Mapping[str, LanguageHint] = {
     "minified": "javascript",
 }
 _LOOPBACK_HOST = "127.0.0.1"
-_LOOPBACK_POLICY_LOCK = threading.Lock()
-_ACTIVE_LOOPBACK_PORTS: Counter[int] = Counter()
-_LOOPBACK_PATCH_STACK: ExitStack | None = None
 _EXPECTED_CAP_MESSAGE = "Correlation analysis reached one or more deterministic graph caps"
 _SUPPORT_STUB = b"export default null;\n"
 _SUPPORT_STUB_HASH = hashlib.sha256(_SUPPORT_STUB).hexdigest()
@@ -1148,7 +1142,6 @@ def _scan_config(root: Path, job_id: str) -> Config:
     )
     config.parser.beautify = False
     config.parser.resolve_sourcemaps = False
-    config.scope.allow_private_ips = False
     config.ensure_dirs()
     return config
 
@@ -1623,112 +1616,6 @@ class _FixtureHTTPServer:
         self._thread.join(timeout=5)
 
 
-def _is_exact_fixture_url(url: str, port: int) -> bool:
-    try:
-        parsed = urlsplit(url)
-        return (
-            parsed.scheme == "http"
-            and parsed.hostname == _LOOPBACK_HOST
-            and parsed.port == port
-            and parsed.username is None
-            and parsed.password is None
-        )
-    except (TypeError, ValueError, UnicodeError):
-        return False
-
-
-def _is_active_fixture_url(url: str) -> bool:
-    with _LOOPBACK_POLICY_LOCK:
-        active_ports = tuple(_ACTIVE_LOOPBACK_PORTS)
-    return any(_is_exact_fixture_url(url, port) for port in active_ports)
-
-
-@contextmanager
-def _allow_exact_validation_loopback(port: int) -> Iterator[None]:
-    """Permit one ephemeral fixture origin without changing production SSRF code or defaults."""
-    from bundleInspector.core import orchestrator as orchestrator_module
-    from bundleInspector.core import safe_http as safe_http_module
-
-    global _LOOPBACK_PATCH_STACK
-    with _LOOPBACK_POLICY_LOCK:
-        if _LOOPBACK_PATCH_STACK is None:
-            original_orchestrator_check = orchestrator_module.is_url_safe
-            original_safe_http_check = safe_http_module.is_url_safe
-            original_resolver = safe_http_module._resolve_validated_addresses
-
-            def orchestrator_check(
-                url: str,
-                resolve_dns: bool = True,
-                allow_private_ips: bool = False,
-            ) -> tuple[bool, str]:
-                if _is_active_fixture_url(url):
-                    return True, "exact validation fixture origin"
-                return original_orchestrator_check(url, resolve_dns, allow_private_ips)
-
-            def safe_http_check(
-                url: str,
-                resolve_dns: bool = True,
-                allow_private_ips: bool = False,
-            ) -> tuple[bool, str]:
-                if _is_active_fixture_url(url):
-                    return True, "exact validation fixture origin"
-                return original_safe_http_check(url, resolve_dns, allow_private_ips)
-
-            def exact_resolver(
-                host: str,
-                requested_port: int,
-                allow_private_ips: bool,
-            ) -> list[str]:
-                with _LOOPBACK_POLICY_LOCK:
-                    active = _ACTIVE_LOOPBACK_PORTS.get(requested_port, 0) > 0
-                if host == _LOOPBACK_HOST and active:
-                    return [_LOOPBACK_HOST]
-                return original_resolver(host, requested_port, allow_private_ips)
-
-            patch_stack = ExitStack()
-            try:
-                patch_stack.enter_context(
-                    mock.patch.object(
-                        orchestrator_module,
-                        "is_url_safe",
-                        orchestrator_check,
-                    )
-                )
-                patch_stack.enter_context(
-                    mock.patch.object(
-                        safe_http_module,
-                        "is_url_safe",
-                        safe_http_check,
-                    )
-                )
-                patch_stack.enter_context(
-                    mock.patch.object(
-                        safe_http_module,
-                        "_resolve_validated_addresses",
-                        exact_resolver,
-                    )
-                )
-            except Exception:
-                patch_stack.close()
-                raise
-            _LOOPBACK_PATCH_STACK = patch_stack
-        _ACTIVE_LOOPBACK_PORTS[port] += 1
-    try:
-        yield
-    finally:
-        with _LOOPBACK_POLICY_LOCK:
-            remaining = _ACTIVE_LOOPBACK_PORTS.get(port, 0) - 1
-            if remaining > 0:
-                _ACTIVE_LOOPBACK_PORTS[port] = remaining
-            else:
-                _ACTIVE_LOOPBACK_PORTS.pop(port, None)
-            if not _ACTIVE_LOOPBACK_PORTS:
-                patch_stack_to_close = _LOOPBACK_PATCH_STACK
-                _LOOPBACK_PATCH_STACK = None
-                if patch_stack_to_close is not None:
-                    patch_stack_to_close.close()
-
-
 def _verify_remote_discovery(
     report: Report,
     fixture: _FixtureHTTPServer,
@@ -1942,8 +1829,7 @@ async def _run_pipeline_corpus(
                 "j",
             )
             with _FixtureHTTPServer(shard, reverse=bool(repeat % 2)) as fixture:
-                with _allow_exact_validation_loopback(fixture.port):
-                    remote_report = await BundleInspector(remote_config).scan([fixture.seed_url])
+                remote_report = await BundleInspector(remote_config).scan([fixture.seed_url])
                 assert type(remote_report) is Report
                 static_count, manifest_count, manifest_only_count = _verify_remote_discovery(
                     remote_report,

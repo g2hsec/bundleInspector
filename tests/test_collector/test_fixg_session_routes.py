@@ -107,7 +107,7 @@ def _simulated_browser(monkeypatch):
     monkeypatch.setattr(
         headless_module,
         "is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(headless_module.asyncio, "sleep", turn)
 

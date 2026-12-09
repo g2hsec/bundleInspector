@@ -260,7 +260,6 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 | `--resume` | off | 해당 job id의 최신 저장 리포트/체크포인트 재사용 |
 | `--fail-on {info,low,medium,high,critical}` | — | effective severity가 이 수준 이상인 발견이 있으면 종료 코드 **2** (CI 게이트; P0–P3 등급이 아니라 effective severity 기준) |
 | `--fail-on-tier {P0,P1,P2}` | — | effective risk tier가 이 등급 이상인 발견이 있으면 종료 코드 **2** (CI 게이트); `--fail-on`과 함께 사용 가능 |
-| `--allow-private-ips` | off | **인가된** 내부/개발 서버 테스트용 — 대상이 **사설/내부** IP(RFC1918/CGNAT/ULA)로 resolve돼도 허용. 루프백·링크로컬·멀티캐스트·예약 대역과 [스로틀링, 스코프 & SSRF](#스로틀링-스코프--ssrf)에 나열한 클라우드 메타데이터 주소는 계속 차단. |
 | `--chains` | off | 발견 목록 뒤에 통합 **ATTACK CHAINS**를 출력 — sink 지표 + CONFIRMED 데이터플로우(`taint_flow`) + 업로드↔sink 상관관계를 sink별로 묶어 보고된 `source → flow → sink` 경로(연결된 업로드 표면·재요청용 동일-파일 엔드포인트 포함)를 한 체인으로 보여줌. CONFIRMED와 휴리스틱 **후보(candidate)** 체인을 구분 표기하며, CONFIRMED는 scanner classification이지 exploit proof가 아님. |
 | `--first-party-only` | off | **노이즈 감소(비파괴적).** 벤더 파일 발견(`[3p:<lib>]`) **및** 오탐 가능(likely-FP, [노이즈 감소 & 트리아지](#노이즈-감소--트리아지) 참고)은 항상 **라벨링**되고 **맨 아래로 정렬**됨. 이 플래그는 추가로 *콘솔*에서 **숨김**. 저장 리포트에선 안 지워지고 탐지도 불변. |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | 출력 상세도 제어 |
@@ -274,6 +273,7 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 | `--config PATH` | — | YAML/JSON 설정 파일 로드 |
 | `-r, --recursive / --no-recursive` | recursive | 디렉터리 재귀 |
 | `--include-json` | off | `.json` 파일도 분석 |
+| `--base-url URL` | 미지정 | 상대 경로와 지원하는 JavaScript Location 표현식을 해석할 HTTP(S) 문서 URL |
 | `-o, --output PATH` | `bundleInspector_local_report.<ext>` | 리포트 경로 |
 | `-f, --format {json,html,sarif}` | `html` | 리포트 형식; `html`은 대시보드를 렌더링 |
 | `--locale {en,ko,auto}` | `en` | 대시보드 locale; `auto`는 브라우저 언어를 해석 |
@@ -289,7 +289,11 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 
 `scan`과 `analyze`의 대시보드 locale 우선순위는 명시적 CLI > `output.locale` > `en`입니다.
 
+로컬 파일에서 `bundleInspector analyze dist/app.js --base-url https://example.test/guide/`를 실행하면 `fetch("./notes")`의 문서 기준 URL이 `https://example.test/guide/notes`로 표시됩니다. 보고서는 기준 문서와 해석 결과를 함께 기록합니다. Base64에서 발견한 항목은 원본 리터럴의 행과 열을 가리킵니다.
+
 ### `render` — 저장 보고서 출력
+
+대상 소속이 기록된 저장 보고서는 대시보드 개요에서 대상별·그룹별 합계를 보여 줍니다. 표의 행을 선택하면 해당 발견 항목을 볼 수 있습니다. 같은 그룹에서 공유하는 항목은 한 번 집계하며, 대상이 확인되지 않은 항목은 ‘대상 미지정’ 행에 표시합니다.
 
 수집·분석을 다시 실행하지 않고 인증된 저장 보고서를 출력합니다:
 
@@ -387,7 +391,6 @@ output:
 | `allowed_paths` / `denied_paths` | `[]` | 허용/차단 경로 프리픽스 |
 | `third_party_policy` | `tag_only` | `analyze` \| `skip` \| `tag_only` |
 | `cdn_patterns` | 내장 16개 | 1st/3rd-party 판별용 CDN 패턴 |
-| `allow_private_ips` | `false` | 인가된 RFC1918/CGNAT/ULA 대상 허용; loopback/metadata/reserved는 계속 차단 |
 
 **`auth`** — 자격증명(cookie/header/bearer/basic 이름과 값의 CR/LF/NUL 거부,
 transport-controlled header 거부)
@@ -571,20 +574,19 @@ bundleInspector scan https://target.example.com \
   닫습니다: `SharedWorker`, `WebSocketStream`, `fetchLater`, shared storage, 광고 경매, FedCM
   비활성화; 모든 frame에서 `RTCPeerConnection`, `AudioWorklet`, service worker 등록 제거;
   unload 중인 document의 keepalive request 거부; WebRTC는 proxy를 거치는 전송만 허용하고
-  Chromium이 직접 이름을 resolve하지 않음(검증 proxy가 모든 목적지를 resolve). page의
-  WebSocket은 HTTP request와 같은 SSRF·scope 판단을 받지만 상태변경 guard **밖**에 있으며,
+  Chromium이 직접 이름을 resolve하지 않음(스캔용 SOCKS proxy가 모든 목적지를 resolve). page의
+  WebSocket은 HTTP request와 같은 요청 URL·scope 판단을 받지만 상태변경 guard **밖**에 있으며,
   proxy는 scope의 도메인 규칙 밖 host도 거부합니다.
 
 이는 bounded traffic safeguard이지 절대적인 non-mutation 증명이 아닙니다. 가장 좁은 traffic
 surface가 필요하면 interactive clicking을 끄고 headless 수집을 비활성화한 profile을
 사용하세요.
 
-### 스로틀링, 스코프 & SSRF
+### 스로틀링 & 스코프
 
 - **도메인별 적응형 레이트리밋** — 요청 간 `rate_limit`초(기본 `1.0`), `429`/`5xx`에 자동 백오프(×2, 최대 60s), 성공 시 회복. 동시성은 `max_concurrent`로 제한.
-- **SSRF / 스코프 가드** — 모든 시드와 다운로드를 검증: localhost·클라우드 메타데이터 호스트, 사설/루프백/링크로컬/CGNAT IP(`169.254.169.254` 포함), DNS 리바인딩 체크, non-`http(s)` 스킴 차단. `ScopePolicy`가 허용/차단 도메인 강제.
-  - **인가된 내부 스캔** — 내부망의 dev/staging 서버처럼 대상이 **사설**(RFC1918/CGNAT/ULA) 대역으로 resolve되는 경우 `--allow-private-ips`(또는 `scope.allow_private_ips: true`)로 허용. 기본 **off**의 명시적 옵트인이며, 루프백·링크로컬·멀티캐스트·예약 대역과 차단 호스트명(`localhost` 등)은 플래그와 무관하게 계속 차단됩니다.
-  - **클라우드 메타데이터는 항상 차단** — 허용된 대역 안이나 공인 대역에 있어도 차단: `169.254.169.254`(AWS, Azure, GCP, OCI, DigitalOcean 등 인스턴스 메타데이터), `169.254.170.2`(AWS ECS task 메타데이터/자격증명), `169.254.170.23`·`fd00:ec2::23`(AWS EKS Pod Identity Agent), `fd00:ec2::254`(IPv6 AWS IMDS), `fd20:ce::254`(IPv6 Google Cloud 메타데이터), `100.100.100.200`(Alibaba Cloud), `169.254.0.23`(Tencent Cloud), `192.0.0.192`(Oracle Cloud legacy 메타데이터), `168.63.129.16`(Azure WireServer). 이 IPv4 주소를 담은 IPv6 형태(NAT64, 6to4, Teredo, ISATAP, IPv4-mapped/-compatible)와 이 주소들로 resolve되는 이름도 같은 방식으로 거부됩니다.
+- **스코프 가드** — 모든 시드·다운로드·redirect hop·소스맵 요청을 검사: `ScopePolicy`가 허용/차단 도메인과 경로를 적용하고, host가 있는 `http://`·`https://` URL만 요청합니다.
+- **주소 기반 차단 없음** — 목적지를 IP 주소나 host 이름으로 거르지 않습니다. `localhost`, 루프백, 사설(RFC1918/CGNAT/ULA), 링크로컬, 클라우드 메타데이터 호스트(`169.254.169.254` 등)도 스코프가 허용하는 다른 host와 똑같이 요청하므로 내부망 dev/staging 대상에 별도 옵션이 필요 없습니다. 기본 `third_party_policy: tag_only`는 페이지가 참조하는 모든 host를 허용하므로, 내부망이나 클라우드 메타데이터 서비스에 닿는 머신에서 직접 통제하지 않는 대상을 스캔할 때는 스코프를 좁히세요(`allowed_domains`와 `third_party_policy: skip`, 또는 `denied_domains`).
 - **원본 값 보존** — 시크릿, 요청 계약, 저장 보고서와 모든 출력 형식에서 자격증명·헤더·쿼리·확인된 body 값을 보존합니다. 기존 마스킹 옵션은 무시합니다.
 - **기타 하드닝** — 10 MB 다운로드 상한, 10 리다이렉트 상한, 인증 입력 CR/LF/NUL 검증, 로컬 분석 경로 순회 방지.
 
@@ -605,7 +607,7 @@ collector/navigation request와 target이 생성하는 browser traffic이 더해
   Next.js build manifest가 대상입니다. Next.js `_buildManifest.js` URL은 페이지의 `buildId`에서
   계산하며, 예전의 고정 탐색 경로 `/_buildManifest.js`, `/_ssgManifest.js`,
   `/_next/static/chunks/webpack.js`는 더 이상 요청하지 않습니다. 이 URL에도 모든 다운로드와
-  같은 scope·SSRF·rate-limit·`max_js_files` 제한이 적용됩니다. 번들이 chunk URL의 base를 밝히지
+  같은 scope·rate-limit·`max_js_files` 제한이 적용됩니다. 번들이 chunk URL의 base를 밝히지
   않으면 그 집합에서 하나가 실제로 수집될 때까지 최대 3개만 요청합니다. 이때 서버가 모든 경로에
   돌려주는 HTML 페이지는 수집으로 치지 않고 script body만 인정합니다. 스크립트 하나는 chunk rule
   전체를 합쳐 chunk 파일명을 최대 20,000개까지 계산하고, 비용이 큰 runtime은 더 적은 base URL(최소
@@ -653,12 +655,11 @@ collector/navigation request와 target이 생성하는 browser traffic이 더해
 
 | 상황 (로그 이벤트) | 이유 | 권장 옵션 |
 |---|---|---|
-| `seed_url_blocked` / `ssrf_blocked` — *"Resolved IP is blocked"* | 대상이 **사설/내부** IP로 resolve됨 | **인가된** 내부/개발 대상이면: `--allow-private-ips` (또는 `scope.allow_private_ips: true`) |
-| `seed_url_blocked` — *"Blocked host"* | `localhost` / 클라우드 메타데이터 호스트명 | **설계상 차단** — 스캔 불가(우회 불가) |
-| `seed_url_blocked` — *"Blocked/Unsupported scheme"* | non-`http(s)` URL(`javascript:`/`data:`/`file:`) | `http://` 또는 `https://` URL 사용 |
+| `seed_url_blocked` / `download_url_blocked` — *"Unsupported scheme"* / *"No hostname in URL"* | host가 있는 `http(s)` URL이 아님(`javascript:`/`data:`/`file:`, 오타) | `http://` 또는 `https://` URL 사용 |
+| `Request error fetching …` — *"unable to resolve connection host"* | 이 머신에서 대상 이름이 resolve되지 않음(VPN, 내부 DNS, 오타) | DNS를 고치거나 IP 주소·hosts 항목 사용. 내부망·루프백 대상은 그대로 스캔됨 |
 | `file_too_large` | JS가 `crawler.max_file_size`(기본 10 MB) 초과 | `--config`에서 최대 67,108,864 byte(64 MiB)까지 상향 |
 | `headless_error` | Playwright/Chromium 미설치 또는 TLS 가로채기 프록시 | `playwright install chromium`, 또는 `--no-headless`(conservative 프로파일) |
-| **JS 0개 분석** | 시드 차단 / 스코프 밖 / 런타임 주입 JS | 출력된 권장 목록 참고: `--allow-private-ips`, `--scope` 확대, 또는 헤드리스 프로파일 |
+| **JS 0개 분석** | 시드 접근 불가 / 스코프 밖 / 런타임 주입 JS | 출력된 권장 목록 참고: URL·네트워크 접근 확인, `--scope` 확대, 또는 헤드리스 프로파일 |
 
 ---
 
@@ -1261,8 +1262,8 @@ asyncio.run(main())
 
 `scan` 파이프라인은 8단계로 실행됩니다(`analyze`는 동등한 로컬 파이프라인 실행):
 
-1. **Crawl** — JS 발견(정적 HTML 수집기 — 외부 `<script src>` **및 인라인 `<script>` 본문** — 링크와 선언된 route를 탐색하는 선택적 헤드리스 렌더, 빌드 매니페스트 프로빙, import와 런타임 참조(webpack chunk map, worker, service worker 등록, `importScripts`, Vite preload 목록, Next.js build manifest)를 따라가는 dependency frontier); SSRF 검증 시드; response-observed headless HTTP/WS traffic만 runtime 분석에 들어가며 attempted/blocked/dispatched telemetry는 분리.
-2. **Download** — 도메인별 레이트리밋·동시성 세마포어·SSRF 재검증·크기 상한·콘텐츠 해시 중복 제거로 JS 다운로드. 페이지와 classic 스크립트는 브라우저의 인코딩 규칙으로 디코딩(module 스크립트는 UTF-8).
+1. **Crawl** — JS 발견(정적 HTML 수집기 — 외부 `<script src>` **및 인라인 `<script>` 본문** — 링크와 선언된 route를 탐색하는 선택적 헤드리스 렌더, 빌드 매니페스트 프로빙, import와 런타임 참조(webpack chunk map, worker, service worker 등록, `importScripts`, Vite preload 목록, Next.js build manifest)를 따라가는 dependency frontier); host가 있는 `http(s)` URL인지 검사한 시드; response-observed headless HTTP/WS traffic만 runtime 분석에 들어가며 attempted/blocked/dispatched telemetry는 분리.
+2. **Download** — 도메인별 레이트리밋·동시성 세마포어·hop별 스코프·URL 검사·크기 상한·콘텐츠 해시 중복 제거로 JS 다운로드. 페이지와 classic 스크립트는 브라우저의 인코딩 규칙으로 디코딩(module 스크립트는 UTF-8).
 3. **Normalize** — raw content-hash artifact를 유지하고, raw-literal monotonicity 검사를 통과한
    일반 JS만 선택적으로 beautify하며, generated/original line mapping과 bounded inline/external
    source map(`sourceMappingURL` directive, 없으면 `SourceMap`/`X-SourceMap` response header,

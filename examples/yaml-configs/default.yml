@@ -14,7 +14,6 @@ scope:
   denied_paths:
     - ".*\\.map$"
   third_party_policy: "tag_only"   # analyze | skip | tag_only
-  allow_private_ips: false
 
 crawler:
   max_depth: 2

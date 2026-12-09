@@ -58,6 +58,20 @@ class _WireStream(httpx.AsyncByteStream):
         self.closed = True
 
 
+@pytest.mark.parametrize(("locations", "reason", "calls"), [
+    (["/other", "https://EXAMPLE.com:443/start#new"], "redirect_loop", 2),
+    ([f"/step/{i}" for i in range(21)], "redirect_ceiling", 21),
+])
+async def test_redirect_guard_stops_before_reissuing_a_get(locations, reason, calls):
+    client = _StreamClient([_StreamResponse(302, [], location=loc) for loc in locations])
+    with pytest.raises(httpx.TooManyRedirects, match=reason):
+        await safe_http.get_with_safe_redirects(
+            client, "https://example.com/start", follow_redirects=True,
+            max_redirects=100, max_response_bytes=1,
+        )
+    assert len(client.calls) == calls
+
+
 @pytest.mark.parametrize(('coding', 'compress'), [('gzip', gzip.compress), ('deflate', zlib.compress)])
 @pytest.mark.parametrize('limit', [4, 1024])
 @pytest.mark.asyncio
@@ -70,7 +84,7 @@ async def test_bounded_response_decodes_once_and_preserves_wire_headers(coding, 
     transport = httpx.MockTransport(lambda request: httpx.Response(200, headers=headers, stream=stream, request=request))
     async with httpx.AsyncClient(transport=transport) as client:
         response = await safe_http.get_with_safe_redirects(
-            client, 'https://example.com/asset.js', allow_private_ips=False,
+            client, 'https://example.com/asset.js',
             follow_redirects=False, max_redirects=0, max_response_bytes=limit,
         )
     assert response.content == source
@@ -92,7 +106,7 @@ async def test_compressed_response_limit_counts_decoded_bytes():
     async with httpx.AsyncClient(transport=transport) as client:
         with pytest.raises(safe_http.ResponseTooLarge):
             await safe_http.get_with_safe_redirects(
-                client, 'https://example.com/asset.js', allow_private_ips=False,
+                client, 'https://example.com/asset.js',
                 follow_redirects=False, max_redirects=0, max_response_bytes=128,
             )
     assert stream.closed
@@ -106,7 +120,7 @@ async def test_compressed_redirect_body_stays_unread():
     ))
     async with httpx.AsyncClient(transport=transport) as client:
         response = await safe_http.get_with_safe_redirects(
-            client, 'https://example.com/asset.js', allow_private_ips=False,
+            client, 'https://example.com/asset.js',
             follow_redirects=False, max_redirects=0, max_response_bytes=128,
         )
     assert response.status_code == 302
@@ -127,7 +141,6 @@ async def test_redirect_body_is_unread_and_final_decoded_body_is_capped(monkeypa
         await safe_http.get_with_safe_redirects(
             client,
             "https://example.com/start",
-            allow_private_ips=False,
             follow_redirects=True,
             max_redirects=2,
             max_response_bytes=5,
@@ -140,7 +153,7 @@ async def test_redirect_body_is_unread_and_final_decoded_body_is_capped(monkeypa
 
 @pytest.mark.asyncio
 async def test_dns_resolution_obeys_timeout_without_unbounded_wait(monkeypatch) -> None:
-    def slow_resolver(_host: str, _port: int, _allow_private: bool) -> list[str]:
+    def slow_resolver(_host: str, _port: int) -> list[str]:
         time.sleep(0.15)
         return ["203.0.113.10"]
 
@@ -150,7 +163,6 @@ async def test_dns_resolution_obeys_timeout_without_unbounded_wait(monkeypatch) 
         await safe_http.resolve_validated_addresses(
             "slow.example",
             443,
-            False,
             timeout=0.01,
         )
     assert time.perf_counter() - started < 0.1

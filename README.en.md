@@ -30,7 +30,7 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 - **Collection that follows the bundle** — `scan` also requests the chunks, workers and manifests that collected scripts load at run time, honors `SourceMap` response headers, probes `<script>.map` once per first-party script that declares no map (off in `ultra-safe`/`conservative`), and with headless enabled opens the client routes the bundles declare, under the same state-change guard.
 - **Precision before presentation** — context/role-aware secret checks, evidence-backed flags, and endpoint-owned config paths suppress structural and public-literal noise at detection time. A finding is one observed **occurrence**, not a vulnerability count; raw detector severity remains auditable while effective severity drives triage.
 - **Offensive recon built in** — seven enhancements: client-side access-control gating, **dormant/hidden endpoints**, replayable curl/fetch PoCs, IDOR + HTTP method-flip hints, reconstructed SPA route maps, GraphQL/WebSocket surface, and **runtime-observed endpoints** whose responses were seen during the crawl but were missed statically.
-- **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting, adaptive backoff, and SSRF/scope guards also apply. Reports retain original finding and credential values — review a report before uploading SARIF/JSON/HTML to a shared system.
+- **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting, adaptive backoff, and scope guards also apply. Reports retain original finding and credential values — review a report before uploading SARIF/JSON/HTML to a shared system.
 - **Bounded and regression-gated** — required Tree-sitter JS/TS/TSX backends, optional Acorn,
   content-hash dedup, resumable checkpoints, and opt-in remote-scan asset multiprocessing. The
   default and local `analyze` paths are serial. Terminal collection loss, deterministic caps,
@@ -156,7 +156,7 @@ BundleInspector is a recon tool, not a DoS tool — and the defaults reflect tha
 
 - **Interactive clicking is OFF by default.** The crawler won't click buttons/tabs that could submit forms or trigger deletes.
 - **Exploration-induced state changes are blocked by default.** While route/click exploration is active, every request whose method is not `GET` or `HEAD` (a browser CORS preflight passes) is intercepted, recorded as a **blocked attempt**, and **not sent** unless an explicitly configured low-level collector callback approves it. A blocked attempt is not a dispatched or response-observed runtime request. Session-ending targets (logout, session or account deletion) are never opened.
-- **Throttled & scoped.** Per-domain rate limiting (default `1 req/s`) with `429`/`5xx` backoff, SSRF protection, and strict scope patterns.
+- **Throttled & scoped.** Per-domain rate limiting (default `1 req/s`) with `429`/`5xx` backoff and strict scope patterns. Destinations are not filtered by IP address: loopback, internal-network and cloud-metadata hosts are requested whenever the scope admits them, so narrow the scope when scanning from a machine with internal network access.
 
 Initial page-load requests are not covered by the exploration guard, and method-based interception
 does not recognize a semantically mutating `GET`. The guard can also be disabled or explicitly
@@ -196,7 +196,7 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 | `convert <report>` | Convert a report between JSON ⇄ HTML |
 | `version` | Print the version |
 
-Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--allow-private-ips`, `--chains`, and `--first-party-only`.
+Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--chains`, and `--first-party-only`.
 Dashboard locale defaults to `en`. For `scan`/`analyze`, precedence is explicit CLI > `output.locale` > `en`; for `convert`, it is explicit CLI > embedded report locale > `en`. The offline selector can switch language after the HTML opens.
 Full reference → [CLI section of the User Guide »](docs/USER_GUIDE.md#-cli-reference)
 

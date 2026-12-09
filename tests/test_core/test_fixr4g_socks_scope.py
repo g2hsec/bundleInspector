@@ -109,7 +109,7 @@ async def test_a_host_outside_the_scope_is_refused_before_any_lookup(monkeypatch
     looked_up: list[str] = []
     asked: list[str] = []
 
-    def resolver(host: str, port: int, allow_private_ips: bool) -> list[str]:
+    def resolver(host: str, port: int) -> list[str]:
         looked_up.append(host)
         raise safe_socks.UnsafeNetworkTarget("stop after the lookup")
 
@@ -120,7 +120,7 @@ async def test_a_host_outside_the_scope_is_refused_before_any_lookup(monkeypatch
         asked.append(host)
         return policy.is_host_allowed(host)
 
-    async with ValidatingSocksProxy(allow_private_ips=True, is_host_allowed=is_host_allowed) as proxy:
+    async with ValidatingSocksProxy(is_host_allowed=is_host_allowed) as proxy:
         refused = await _socks_connect(proxy, "tracker.evil.test", 443)
         in_scope = await _socks_connect(proxy, "app.example.com", 443)
 
@@ -134,7 +134,7 @@ async def test_a_failing_host_predicate_fails_closed(monkeypatch) -> None:
     looked_up: list[str] = []
     monkeypatch.setattr(
         safe_socks, "_resolve_validated_addresses",
-        lambda host, port, allow_private_ips: looked_up.append(host) or [],
+        lambda host, port: looked_up.append(host) or [],
     )
 
     def broken(host: str) -> bool:
@@ -150,7 +150,7 @@ async def test_a_failing_host_predicate_fails_closed(monkeypatch) -> None:
 async def test_without_a_predicate_the_proxy_behaves_as_before(monkeypatch) -> None:
     looked_up: list[str] = []
 
-    def resolver(host: str, port: int, allow_private_ips: bool) -> list[str]:
+    def resolver(host: str, port: int) -> list[str]:
         looked_up.append(host)
         raise safe_socks.UnsafeNetworkTarget("stop after the lookup")
 

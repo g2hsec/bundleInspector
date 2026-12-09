@@ -17,7 +17,7 @@ therefore fails closed instead of being silently ignored.
 
 | Field | Default | Meaning and validation |
 |---|---|---|
-| `scope` | `ScopeConfig()` | First/third-party and SSRF scope policy |
+| `scope` | `ScopeConfig()` | First/third-party scope policy |
 | `auth` | `AuthConfig()` | Credentials used by remote collectors |
 | `crawler` | `CrawlerConfig()` | Remote collection limits and behavior |
 | `parser` | `ParserConfig()` | Normalization, parsing, and IR extraction |
@@ -940,26 +940,18 @@ Linux-native acceptance, release publication, or a default transition.
 | `allowed_paths` | `[]` | Allowed path patterns |
 | `denied_paths` | `[]` | Denied path patterns |
 | `third_party_policy` | `tag_only` | `analyze`, `skip`, or `tag_only` |
-| `allow_private_ips` | `false` | Permit RFC1918/CGNAT/ULA destinations for authorized internal testing |
 | `cdn_patterns` | 16 built-ins | Known CDN patterns used by first/third-party classification |
 
 Each of `allowed_domains`, `denied_domains`, and `cdn_patterns` accepts at
 most 100 entries. Every entry must be a non-empty string of at most 256
 characters and may contain at most two `*` characters.
 
-`allow_private_ips` is a narrow SSRF opt-in. Loopback, link-local,
-multicast/reserved ranges, blocked hostnames such as `localhost`, and these cloud
-metadata and workload-credential addresses remain blocked, also where they lie inside
-a range the opt-in admits or in public space: `169.254.169.254` (AWS, Azure, GCP,
-OCI, DigitalOcean and other instance metadata), `169.254.170.2` (AWS ECS task
-metadata and credentials), `169.254.170.23` and `fd00:ec2::23` (AWS EKS Pod Identity
-Agent), `fd00:ec2::254` (AWS instance metadata over IPv6), `fd20:ce::254` (Google
-Cloud metadata over IPv6), `100.100.100.200` (Alibaba Cloud, CGNAT space),
-`169.254.0.23` (Tencent Cloud), `192.0.0.192` (Oracle Cloud legacy metadata) and
-`168.63.129.16` (Azure WireServer). An IPv6 address embedding one of the IPv4
-addresses (NAT64, 6to4, Teredo, ISATAP, IPv4-mapped or -compatible) and a name
-resolving to one of them are refused the same way. The CLI equivalent is
-`--allow-private-ips`.
+The scope is the only destination limit. No destination is refused for its IP
+address or host name: loopback, private (RFC1918/CGNAT/ULA), link-local and
+cloud-metadata hosts are requested whenever the scope admits them, and only
+`http`/`https` URLs with a host are requested. `tag_only` and `analyze` admit
+every host a page references; use `allowed_domains` with `skip`, or
+`denied_domains`, to keep a scan away from internal hosts it can reach.
 
 ## Auth
 
@@ -984,6 +976,8 @@ removes `Host`, `Content-Length`, and `Transfer-Encoding` if an unsafe object or
 in-place mutation bypasses the normal assignment boundary.
 
 ## Crawler
+
+Manual HTTP redirects stop on a repeated destination or after 20 redirects. A lower configured limit still applies. When a download stops, `download_policy_skip` records the reason and a URL with user information, query and fragment removed. On HTTP 429 or 503, static, manifest, script and source-map requests use the server's `Retry-After` delay up to 60 seconds. An absent or invalid value uses exponential backoff starting at one second.
 
 | Field | Default | Meaning and validation |
 |---|---|---|
@@ -1052,7 +1046,7 @@ assignments, evaluated statically for the chunk-table keys plus the ids of
 (`__NEXT_DATA__.buildId` or a sibling `_ssgManifest.js`, with `assetPrefix`);
 the earlier fixed probes `/_buildManifest.js`, `/_ssgManifest.js` and
 `/_next/static/chunks/webpack.js` were removed. Every such URL passes the same
-scope, SSRF, redirect, size and rate-limit path as any download and counts
+scope, request-URL, redirect, size and rate-limit path as any download and counts
 against `max_js_files`. A chunk URL whose base the bundle does not state is an
 inference: at most three URLs of such a set are requested until one of them is
 actually collected, which means served at one URL identity with a script body
@@ -1116,7 +1110,7 @@ restores link-free behavior.
 
 **Repeated script downloads.** Playwright disables the browser HTTP cache while
 request interception is active, so the collector replays, after every scope,
-SSRF, redirect and state-change check, a plain script `GET` whose earlier
+request-URL, redirect and state-change check, a plain script `GET` whose earlier
 response the server allowed to be stored (no `no-store`, `no-cache`,
 `max-age=0`, cookies or uncovered `Vary`; a freshness lifetime or validator
 present). The replay key is the URL plus the `Origin` request header, the cache
@@ -1139,7 +1133,7 @@ constructor and CLI do not expose the low-level confirmation handler. An
 attempted-and-blocked request is not dispatched and is never counted as a
 response-observed runtime endpoint.
 
-**Scan-browser traffic policy.** Every request policy of a headless scan (SSRF
+**Scan-browser traffic policy.** Every request policy of a headless scan (request-URL
 check, scope, redirect policy, session filter, state-change guard) lives in the
 context route, and Playwright continues any request it cannot attribute to a page
 frame without consulting it. Browser traffic that would bypass the route is
@@ -1153,14 +1147,14 @@ therefore closed, independently of the mutation guard:
   started while a document or a same-origin document embedding it unloads;
 - WebRTC may use proxied transports only (no STUN, no TURN over UDP, no host
   candidates: no datagram leaves for a page-chosen address), and Chromium
-  resolves no name itself: the validating SOCKS proxy resolves and checks every
-  destination, including ICE server names, and no DNS prefetch happens;
+  resolves no name itself: the scan's SOCKS proxy resolves every destination,
+  including ICE server names, and no DNS prefetch happens;
 - Playwright never hands a redirect hop to the route; every redirect hop of a
   document navigation (main frame, same-process frames, popups) gets the route's
-  decision - `follow_redirects` / `max_redirects`, SSRF check, scope, session
+  decision - `follow_redirects` / `max_redirects`, request-URL check, scope, session
   filter - from a second request interceptor before it is sent, and a refused hop
   fails the navigation (recorded as a blocked `document` request);
-- a page's WebSocket gets the SSRF and scope decisions of an HTTP request and is
+- a page's WebSocket gets the request-URL and scope decisions of an HTTP request and is
   closed when refused (recorded as a blocked `websocket` request). WebSockets stay
   outside the state-change guard: an admitted socket is observed, and what the
   application sends over it is not held;
@@ -1170,7 +1164,7 @@ therefore closed, independently of the mutation guard:
   (`denied_paths`, `allowed_paths`) of a WebSocket opened by a worker, or by a page
   that drives Playwright's in-page WebSocket hook itself, and of a redirect hop of a
   subresource request (script, `fetch`, image), are outside what a proxy can see;
-  such traffic still gets the SSRF policy and the host scope there.
+  such traffic still gets the host scope there.
 
 Dedicated-worker `fetch` and `importScripts`, paint worklets, CSP reports,
 prefetch / prerender, iframes, `EventSource`, XHR and dynamic `import()` reach
@@ -1182,6 +1176,7 @@ nothing through a scan browser.
 | Field | Default | Meaning and validation |
 |---|---|---|
 | `tolerant` | `true` | Permit tolerant/recovery parsing |
+| `local_base_url` | `null` | Document URL for resolving relative references in local `analyze` results. Accepts an absolute HTTP(S) URL without user information. The CLI option `--base-url` overrides this value. Resolution runs offline. |
 | `partial_on_error` | `true` | Return an explicitly incomplete recovery result when possible |
 | `extract_strings` | `true` | Populate IR string literals |
 | `extract_calls` | `true` | Populate IR call sites |
@@ -1244,12 +1239,12 @@ fetched over HTTP with status 200, never to inline scripts, and a directory with
 dependency-frontier round shares that budget, and `--resume` continues it). A
 probe miss is recorded as a `not_found` source-map diagnostic, never as a
 completeness issue.
-Probes and header-linked maps use the same scope, SSRF, redirect, size and
+Probes and header-linked maps use the same scope, request-URL, redirect, size and
 rate-limit path as other downloads, and the map feeds the same bounded
 virtual-source analysis in legacy and isolated execution. Every map request
 (directive, header or probe) follows `crawler.follow_redirects` and
 `max_redirects`, never more than 5 hops, and checks every hop for scope and
-SSRF; a redirect that is not followed or exceeds the limit is the source-map
+request-URL validity; a redirect that is not followed or exceeds the limit is the source-map
 failure `redirect_not_followed` or `redirect_limit`. Map JSON is first
 decoded strictly; only if that fails, a leading BOM or the `)]}'` guard line
 that the source-map specification tells consumers to skip is removed and raw
@@ -1283,8 +1278,23 @@ statements that did parse (tag `partial-parse`).
 
 ## Rules
 
+`rules.base64_rescan` controls static inspection of text carriers in local JavaScript files. The child finding's evidence coordinates identify the parent literal. Child credential diagnostics contain an occurrence identifier and the decoded content digest.
+
+| Option | Default | Meaning |
+|---|---:|---|
+| `enabled` | `true` | Inspect encoded text literals |
+| `min_length` | 16 | Minimum candidate length in characters |
+| `max_depth` | 2 | Number of decode layers, from 0 to 3 |
+| `include_embedded_runs` | `true` | Inspect encoded segments within longer strings |
+| `include_svg_data_uri` | `false` | Admit SVG text data URIs |
+| `max_candidates_per_asset` | 20,000 | Candidate budget, multiplied by four for first-party source |
+| `max_decoded_bytes_per_asset` | 33,554,432 | Total byte budget, multiplied by four for first-party source |
+| `max_code_payloads_per_asset` | 64 | Maximum decoded programs analyzed per asset |
+| `max_literal_bytes` | 8,388,608 | Maximum size of an encoded input |
+
 | Field | Default | Meaning and validation |
 |---|---|---|
+| `base64_rescan` | Defaults above | Settings for static inspection of encoded text in local JavaScript files |
 | `enabled_categories` | all 8 categories | `endpoint`, `secret`, `config`, `domain`, `flag`, `debug`, `sink`, `upload`; normalized, deduplicated, unknown values rejected |
 | `custom_rules_file` | `null` | JSON/YAML file, rule directory, or ruleset `meta.yml` path |
 | `min_confidence` | `low` | `low`, `medium`, or `high`; normalized and validated. Findings below it are not reported, but never silently: each file whose findings it removes records one analysis note (issue `rule_analysis_incomplete`, component `rule_engine`, reason `confidence_threshold_filtered`, not coverage loss) with `filtered_count` and the counts per rule, category and lane (`lane_a` requests, `lane_b` request-site candidates, `lane_c` literal clues including `graphql_document`, `other`). JSON completeness issues, the CLI summary (`Threshold` row) and the dashboard coverage section show it. The note is informational: no status counts it (`completeness.status`, `is_complete`, the public and privileged MCP completeness, SARIF `executionSuccessful`, per-asset statuses, `--resume` reuse of a stored report), so a run whose only issue is the note is `complete`. A finding the partial-parse replay recovers and the threshold removes is counted in the same note. Lane-B candidates are LOW, so `medium` and `high` hide them; a hidden candidate's path literal keeps its own `api_path` clue. `graphql_document` clues are LOW as well and are counted in `lane_c` when hidden |
@@ -1411,6 +1421,8 @@ An explicit CLI `-o/--output` path wins over `output_file`; `output_dir` is
 used for the generated default name when neither explicit path is present.
 
 ## Persistent Storage and MCP Contract
+
+The optional AST cache accepts serialized trees up to its 64 MiB plaintext limit. A larger tree produces the informational note `ast_persistence_skipped_large`. Analysis can still use the parsed tree in memory. A resume that needs the tree rebuilds it from the source.
 
 - Current `scan` and `analyze` jobs are registered to the fixed local MCP
   principal through a per-job `.owner` record. MCP lists only jobs owned by

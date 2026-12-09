@@ -195,8 +195,8 @@ async def test_manifest_setup_uses_pinned_transport_without_global_credentials(
         async def aclose(self) -> None:
             return None
 
-    def build_transport(*, allow_private_ips: bool, max_connections: int) -> object:
-        captured["transport_policy"] = (allow_private_ips, max_connections)
+    def build_transport(*, max_connections: int) -> object:
+        captured["max_connections"] = max_connections
         return transport
 
     monkeypatch.setattr(manifest_module.httpx, "AsyncClient", Client)
@@ -204,13 +204,12 @@ async def test_manifest_setup_uses_pinned_transport_without_global_credentials(
     collector = ManifestCollector(
         CrawlerConfig(max_concurrent=4),
         AuthConfig(bearer_token="secret", cookies={"sid": "cookie"}),
-        allow_private_ips=True,
     )
 
     await collector.setup()
 
     assert captured["transport"] is transport
-    assert captured["transport_policy"] == (True, 4)
+    assert captured["max_connections"] == 4
     assert captured["follow_redirects"] is False
     assert captured["trust_env"] is False
     assert "cookies" not in captured
@@ -268,8 +267,14 @@ async def test_manifest_manual_redirect_strips_auth_and_uses_shared_limiter() ->
 
 
 @pytest.mark.asyncio
-async def test_manifest_request_policy_blocks_metadata_but_honors_private_opt_in() -> None:
+async def test_manifest_requests_internal_hosts_and_refuses_only_non_http_urls() -> None:
     calls: list[str] = []
+    internal = [
+        "http://10.20.30.40/manifest.json",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1/manifest.json",
+        "http://localhost:3000/asset-manifest.json",
+    ]
 
     class Client:
         async def get(self, url: str) -> httpx.Response:
@@ -277,16 +282,16 @@ async def test_manifest_request_policy_blocks_metadata_but_honors_private_opt_in
             return httpx.Response(200, json={}, request=httpx.Request("GET", url))
 
     scope = ScopePolicy(ScopeConfig(third_party_policy=ThirdPartyPolicy.ANALYZE))
-    collector = ManifestCollector(CrawlerConfig(), allow_private_ips=True)
+    collector = ManifestCollector(CrawlerConfig())
     collector._client = Client()
 
-    response = await collector._request("http://10.20.30.40/manifest.json", scope)
-    assert response.status_code == 200
-    with pytest.raises(UnsafeRequestTarget):
-        await collector._request("http://169.254.169.254/latest/meta-data/", scope)
-    with pytest.raises(UnsafeRequestTarget):
-        await collector._request("http://127.0.0.1/manifest.json", scope)
-    assert calls == ["http://10.20.30.40/manifest.json"]
+    for url in internal:
+        response = await collector._request(url, scope)
+        assert response.status_code == 200
+    with pytest.raises(UnsafeRequestTarget) as refused:
+        await collector._request("ftp://127.0.0.1/manifest.json", scope)
+    assert refused.value.reason == "Unsupported scheme: ftp"
+    assert calls == internal
 
 
 @pytest.mark.asyncio

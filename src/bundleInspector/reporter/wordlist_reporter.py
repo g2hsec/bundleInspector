@@ -216,6 +216,8 @@ class WordlistReporter(BaseReporter):
         domains = set()
 
         for finding in report.findings:
+            if "decoded_payload" in finding.metadata or finding.value_type == "base_url":
+                continue
             value = finding.extracted_value
             if not value:
                 continue

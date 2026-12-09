@@ -642,6 +642,7 @@ def test_public_completeness_normalizes_negative_and_oversized_counters() -> Non
 
 def test_public_completeness_preserves_typed_collection_resume_and_graph_loss() -> None:
     reason_codes = (
+        "ast_persistence_skipped_large",
         "analysis_parse_result_missing",
         "collector_cap_events_truncated",
         "collector_cap_invalid",

@@ -78,6 +78,7 @@ from bundleInspector.storage.models import (
     Report,
     ReportSummary,
     RiskTier,
+    ScanTarget,
     Severity,
     SourceProtectedInterval,
     SourceRedactionAuthority,
@@ -190,6 +191,7 @@ _SAFE_RESPONSE_HEADERS = {
 }
 _MODEL_STRUCTURAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
+        ScanTarget: frozenset({"id"}),
         CompletenessIssue: frozenset({"code", "stage"}),
         DashboardAnalysisJoinContext: frozenset(
             {"context_id", "analysis_ref", "report_id", "job_id"}
@@ -233,6 +235,8 @@ _MODEL_STRUCTURAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProx
                 "sourcemap_hash",
                 "normalized_hash",
                 "ast_hash",
+                "target_ids",
+                "first_party_target_ids",
             }
         ),
         JSReferenceBodyRef: frozenset({"sha256"}),
@@ -243,6 +247,7 @@ _MODEL_STRUCTURAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProx
                 "rule_id",
                 "value_type",
                 "correlation_ids",
+                "target_ids",
                 "cluster_id",
             }
         ),
@@ -263,6 +268,7 @@ _MODEL_STRUCTURAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProx
 )
 _MODEL_LITERAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
+        ScanTarget: frozenset({"status"}),
         DashboardAnalysisJoinContext: frozenset({"version"}),
         DashboardFindingJoinContext: frozenset({"version"}),
         FindingSourceProtectionInterval: frozenset({"coordinate_space", "version"}),
@@ -275,6 +281,7 @@ _MODEL_LITERAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyTy
 )
 _MODEL_URI_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
+        ScanTarget: frozenset({"entry_urls", "final_urls", "origin"}),
         JSReference: frozenset({"url", "initiator", "load_context"}),
         AssetProvenance: frozenset({"url", "initiator", "load_context"}),
         JSAsset: frozenset({"url", "sourcemap_url", "initiator", "load_context"}),
@@ -312,6 +319,7 @@ _TRUSTED_MODEL_CHILD_FIELDS: Mapping[
                 "correlations": Correlation,
                 "findings": Finding,
                 "summary": ReportSummary,
+                "targets": ScanTarget,
             }
         ),
     }
@@ -352,6 +360,7 @@ _STORAGE_MODEL_CHILD_FIELDS: Mapping[
                 "dashboard_join_context": DashboardAnalysisJoinContext,
                 "findings": Finding,
                 "summary": ReportSummary,
+                "targets": ScanTarget,
             }
         ),
         SourceRedactionAuthority: MappingProxyType({"witnesses": SourceSecretWitness}),

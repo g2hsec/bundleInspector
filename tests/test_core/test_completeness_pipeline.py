@@ -58,8 +58,8 @@ async def _persist_ok(*_args: Any, **_kwargs: Any) -> bool:
 @pytest.mark.parametrize(
     ("scenario", "expected_reason"),
     [
-        ("ssrf", "unsafe_url"),
-        ("redirect_ssrf", "unsafe_redirect"),
+        ("refused_scheme", "unsafe_url"),
+        ("refused_redirect", "unsafe_redirect"),
         ("non_200", "http_status"),
         ("malformed", "malformed_sourcemap"),
     ],
@@ -82,13 +82,13 @@ async def test_discovered_sourcemap_failure_is_promoted_to_completeness(
 
         async def get(self, url: str) -> Response:
             self.calls.append(url)
-            if scenario == "redirect_ssrf":
-                return Response(302, location="http://127.0.0.1/private.map")
+            if scenario == "refused_redirect":
+                return Response(302, location="ftp://cdn.example.com/private.map")
             if scenario == "non_200":
                 return Response(404)
             if scenario == "malformed":
                 return Response(200, "not-json")
-            raise AssertionError("unsafe URL must be blocked before network egress")
+            raise AssertionError("a refused URL must be blocked before network egress")
 
         async def aclose(self) -> None:
             return None
@@ -101,21 +101,19 @@ async def test_discovered_sourcemap_failure_is_promoted_to_completeness(
     async def teardown(resolver: Any) -> None:
         resolver._client = None
 
-    def safe_url(url: str, *_args: Any) -> tuple[bool, str]:
-        return (not url.startswith("http://127.0.0.1"), "test policy")
-
     monkeypatch.setattr("bundleInspector.core.orchestrator.SourceMapResolver.setup", setup)
     monkeypatch.setattr("bundleInspector.core.orchestrator.SourceMapResolver.teardown", teardown)
-    monkeypatch.setattr("bundleInspector.core.security.is_url_safe", safe_url)
 
     config = _config(tmp_path, f"sourcemap-{scenario}")
     config.parser.resolve_sourcemaps = True
     orchestrator = Orchestrator(config)
     monkeypatch.setattr(orchestrator, "_persist_asset", _noop)
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
+    # The request-URL check refuses what no HTTP request can carry (here a non-HTTP scheme), on
+    # the declared reference and on every redirect hop.
     reference = (
-        "http://127.0.0.1/private.map"
-        if scenario == "ssrf"
+        "ftp://cdn.example.com/private.map"
+        if scenario == "refused_scheme"
         else "https://cdn.example.com/app.js.map"
     )
     asset = JSAsset(
@@ -135,7 +133,9 @@ async def test_discovered_sourcemap_failure_is_promoted_to_completeness(
     assert issues[0].stage == PipelineStage.NORMALIZE.value
     assert issues[0].details["reason"] == expected_reason
     assert "private.map" not in str(issues[0].details)
-    assert client.calls == ([] if scenario == "ssrf" else ["https://cdn.example.com/app.js.map"])
+    assert client.calls == (
+        [] if scenario == "refused_scheme" else ["https://cdn.example.com/app.js.map"]
+    )
 
 
 # The slow child records every start and every completed sleep in the directory named by this
@@ -409,14 +409,29 @@ async def test_checkpoint_merge_is_atomic_and_stage_cannot_cross_retry_barrier(t
     assert all(item.stage == PipelineStage.CRAWL.value for item in store.snapshots)
 
 
-def test_mixed_dns_answer_is_rejected(monkeypatch) -> None:
+def test_mixed_public_and_loopback_dns_answer_is_dialed_in_full(monkeypatch) -> None:
     answers = [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
     ]
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: answers)
-    with pytest.raises(UnsafeNetworkTarget):
-        safe_http._resolve_validated_addresses("example.com", 443, False)
+    assert safe_http._resolve_validated_addresses("example.com", 443) == [
+        "127.0.0.1",
+        "93.184.216.34",
+    ]
+
+
+def test_unresolvable_host_is_a_connect_error(monkeypatch) -> None:
+    def unresolvable(*_args: Any, **_kwargs: Any) -> Any:
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", unresolvable)
+    with pytest.raises(UnsafeNetworkTarget, match="unable to resolve connection host"):
+        safe_http._resolve_validated_addresses("missing.example", 443)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_args, **_kwargs: [])
+    with pytest.raises(UnsafeNetworkTarget, match="resolved to no addresses"):
+        safe_http._resolve_validated_addresses("empty.example", 443)
 
 
 @pytest.mark.asyncio
@@ -449,7 +464,7 @@ def test_pinned_transport_constructor_fails_closed_without_supported_pool(monkey
 
     monkeypatch.setattr(safe_http.httpx, "AsyncHTTPTransport", UnsupportedTransport)
     with pytest.raises(RuntimeError, match="pinnable"):
-        safe_http.build_pinned_transport(allow_private_ips=False, max_connections=1)
+        safe_http.build_pinned_transport(max_connections=1)
 
 
 def test_origin_bound_headers_strip_host_case_insensitively(tmp_path) -> None:

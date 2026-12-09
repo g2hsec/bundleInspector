@@ -106,7 +106,7 @@ from bundleInspector.core.performance_remote import (
     remote_terminal,
 )
 from bundleInspector.core.progress import PipelineStage, ProgressTracker, StageProgress
-from bundleInspector.core.rate_limiter import AdaptiveRateLimiter
+from bundleInspector.core.rate_limiter import AdaptiveRateLimiter, http_retry_delay
 from bundleInspector.core.remote_asset_lifetime import (
     RemoteAnalysisRequest,
     RemoteAssetBodies,
@@ -164,13 +164,15 @@ from bundleInspector.core.runtime_observation import (
     runtime_observation_marker,
 )
 from bundleInspector.core.safe_http import (
+    RedirectChain,
     build_pinned_transport,
     can_form_request,
     normalized_origin,
     origin_bound_auth_headers,
 )
-from bundleInspector.core.security import is_url_safe, ssrf_block_hint
+from bundleInspector.core.security import is_url_safe, url_block_hint
 from bundleInspector.core.semantic_sarg import SargMaterialization
+from bundleInspector.core.source_limits import AstStorageLimit
 from bundleInspector.core.terminal_analysis import capture_terminal_analysis
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.core.web_encoding import script_encoding as resolve_script_encoding
@@ -5616,14 +5618,12 @@ class Orchestrator:
                 set(completed),
             )
 
-        is_safe, reason = await asyncio.to_thread(
-            is_url_safe, url, True, self.config.scope.allow_private_ips
-        )
+        is_safe, reason = is_url_safe(url)
         if not is_safe:
             if self.config.crawler.use_headless:
                 self._note_runtime_observation_state("partial")
             logger.warning("seed_url_blocked", url=url[:100], reason=reason,
-                           hint=ssrf_block_hint(reason))
+                           hint=url_block_hint(reason))
             self._add_completeness_issue(
                 code="crawl_url_blocked",
                 stage=PipelineStage.CRAWL.value,
@@ -6130,7 +6130,6 @@ class Orchestrator:
             lambda: static_cls(
                 self.config.crawler,
                 self.config.auth,
-                allow_private_ips=self.config.scope.allow_private_ips,
                 rate_limiter=self.rate_limiter,
                 **self._collector_body_sink_kwargs(),
             ),
@@ -6143,7 +6142,6 @@ class Orchestrator:
                     lambda: headless_cls(
                         self.config.crawler,
                         self.config.auth,
-                        allow_private_ips=self.config.scope.allow_private_ips,
                         rate_limiter=self.rate_limiter,
                         **self._collector_body_sink_kwargs(),
                     ),
@@ -6197,7 +6195,6 @@ class Orchestrator:
             lambda: ManifestCollector(
                 self.config.crawler,
                 self.config.auth,
-                allow_private_ips=self.config.scope.allow_private_ips,
                 rate_limiter=self.rate_limiter,
             ),
         )
@@ -6321,7 +6318,6 @@ class Orchestrator:
             follow_redirects=False,
             max_redirects=self.config.crawler.max_redirects,
             transport=build_pinned_transport(
-                allow_private_ips=self.config.scope.allow_private_ips,
                 max_connections=self.config.crawler.max_concurrent,
             ),
             trust_env=False,
@@ -6372,12 +6368,12 @@ class Orchestrator:
 
             async def download_one(ref: JSReference) -> tuple[JSReference, JSAsset | None, bool]:
                 # Returns (ref, asset, terminal). `terminal` marks whether this ref is DONE for
-                # resume: True on success or a PERMANENT skip (SSRF / too-large), False on a
-                # TRANSIENT failure (5xx / 429 / network) so --resume retries it instead of silently
-                # dropping the asset and every finding it would have produced.
+                # resume: True on success or a PERMANENT skip (policy refusal / too-large), False on
+                # a TRANSIENT failure (5xx / 429 / network) so --resume retries it instead of
+                # silently dropping the asset and every finding it would have produced.
                 # DQ-I01: inline <script> content is already in-page first-party JS -- there is no URL
-                # to fetch, so synthesize the asset directly, bypassing the SSRF check, HTTP GET,
-                # rate limiter and download semaphore. Terminal (never needs a resume retry).
+                # to fetch, so synthesize the asset directly, bypassing the request-URL check, HTTP
+                # GET, rate limiter and download semaphore. Terminal (never needs a resume retry).
                 if ref.body_ref is not None:
                     async with download_semaphore:
                         try:
@@ -6422,12 +6418,6 @@ class Orchestrator:
                                 self.progress.update(1)
                             else:
                                 self.progress.update(0, failed=1)
-                                self._add_completeness_issue(
-                                    code="download_policy_skip",
-                                    stage=PipelineStage.DOWNLOAD.value,
-                                    message="A JavaScript asset was skipped by download policy",
-                                    affected_count=1,
-                                )
                             return ref, downloaded_asset, True
                         except httpx.HTTPStatusError as exc:
                             status = exc.response.status_code
@@ -6444,7 +6434,10 @@ class Orchestrator:
                                 )
                                 return ref, None, True
                             if attempt + 1 < attempts:
-                                await asyncio.sleep(self.config.crawler.retry_delay)
+                                await asyncio.sleep(http_retry_delay(
+                                    status, exc.response.headers.get("retry-after"), attempt,
+                                    self.config.crawler.retry_delay,
+                                ))
                                 continue
                             self.progress.update(0, failed=1)
                             self._add_completeness_issue(
@@ -6453,7 +6446,9 @@ class Orchestrator:
                                 message=f"JavaScript asset remained unavailable after {attempts} attempts",
                                 retryable=True,
                                 affected_count=1,
-                                details={"status": status, "attempts": attempts},
+                                details={"status": status, "attempts": attempts, **(
+                                    {"reason": "server_throttled"} if status in {429, 503} else {}
+                                )},
                             )
                             return ref, None, False
                         except asyncio.CancelledError:
@@ -6725,7 +6720,8 @@ class Orchestrator:
         content: bytes | None = None,
     ) -> JSAsset:
         """Synthesize a JSAsset from an inline <script> body (DQ-I01). No network: the content is
-        already in-page first-party JS, so SSRF/HTTP/rate-limit are correctly bypassed."""
+        already in-page first-party JS, so the request-URL check, HTTP and rate limiting are
+        correctly bypassed."""
         if content is None:
             content = (ref.inline_content or "").encode("utf-8")
         asset = JSAsset(
@@ -7106,13 +7102,27 @@ class Orchestrator:
         else:
             await context.__aexit__(None, None, None)
 
+    def _skip_download(self, url: str, reason: str) -> None:
+        try:
+            parsed = urlparse(url)
+            location = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1],
+                                       params="", query="", fragment="").geturl()[:2048]
+        except ValueError:
+            location = "[invalid URL]"
+        self._add_completeness_issue(
+            code="download_policy_skip", stage=PipelineStage.DOWNLOAD.value,
+            message=f"JavaScript download skipped ({reason}): {location}",
+            affected_count=1, details={"url": location, "reason": reason},
+        )
+
     async def _download_js(self, ref: JSReference) -> JSAsset | None:
-        """Download a JS file with per-hop SSRF validation and origin-bound credentials."""
+        """Download a JS file with per-hop scope / request-URL checks and origin-bound credentials."""
         try:
             client = self._download_client
             if not client:
                 raise RuntimeError("Download client not initialized")
             current_url = ref.url
+            chain = RedirectChain(self.config.crawler.max_redirects)
             redirect_count = 0
             response_headers: dict[str, str] = {}
             response_status = 0
@@ -7124,25 +7134,21 @@ class Orchestrator:
                         url=current_url[:100],
                         reason="redirect target is outside scope",
                     )
+                    self._skip_download(current_url, "scope")
                     return None
-                is_safe, reason = is_url_safe(
-                    current_url,
-                    False,
-                    self.config.scope.allow_private_ips,
-                )
+                is_safe, reason = is_url_safe(current_url)
                 if not is_safe:
                     logger.warning(
-                        "ssrf_blocked",
+                        "download_url_blocked",
                         url=current_url[:100],
                         reason=reason,
-                        hint=ssrf_block_hint(reason),
+                        hint=url_block_hint(reason),
                     )
+                    self._skip_download(current_url, "url_invalid")
                     return None
-                if not can_form_request(current_url):
-                    # No HTTP request can carry this URL (an `xn--` label the `idna` package
-                    # rejects, a port beyond 65535, ...): it can never be fetched, so it is a
-                    # permanent policy skip, not a transient failure `--resume` retries forever.
-                    logger.warning("download_url_unformable", url=current_url[:100])
+                refused = chain.admit(current_url)
+                if refused:
+                    self._skip_download(current_url, refused)
                     return None
 
                 if redirect_count:
@@ -7162,20 +7168,20 @@ class Orchestrator:
                     # of a redirect response (it does so even with redirects disabled): the
                     # target's Location names a host it cannot decode. Never fetchable either.
                     logger.warning("download_redirect_unformable", url=current_url[:100])
+                    self._skip_download(current_url, "url_invalid")
                     return None
                 async with self._entered_stream(stream_context, response):
                     if response.status_code in {301, 302, 303, 307, 308}:
                         location = response.headers.get("location")
                         if not self.config.crawler.follow_redirects or not location:
                             logger.warning("redirect_not_followed", url=current_url[:100])
-                            return None
-                        if redirect_count >= self.config.crawler.max_redirects:
-                            logger.warning("redirect_limit_reached", url=current_url[:100])
+                            self._skip_download(current_url, "redirect_not_followed")
                             return None
                         try:
                             current_url = urljoin(current_url, location)
                         except (TypeError, ValueError):
                             logger.warning("redirect_malformed", url=current_url[:100])
+                            self._skip_download(current_url, "url_invalid")
                             return None
                         redirect_count += 1
                         continue
@@ -7191,6 +7197,7 @@ class Orchestrator:
                                     limit_bytes=self.config.crawler.max_file_size,
                                     hint="raise crawler.max_file_size in --config to scan this asset",
                                 )
+                                self._skip_download(current_url, "size")
                                 return None
                         except ValueError:
                             pass
@@ -7207,11 +7214,13 @@ class Orchestrator:
                                     limit_bytes=self.config.crawler.max_file_size,
                                     hint="raise crawler.max_file_size in --config to scan this asset",
                                 )
+                                self._skip_download(current_url, "size")
                                 return None
                             chunks.append(chunk)
                     else:
                         chunk = await response.aread()
                         if len(chunk) > self.config.crawler.max_file_size:
+                            self._skip_download(current_url, "size")
                             return None
                         chunks.append(chunk)
                     content = b"".join(chunks)
@@ -7226,7 +7235,7 @@ class Orchestrator:
             # other content so embedded secrets (inline JS, __NEXT_DATA__ JSON, meta/data attrs) are
             # still scanned (INV-02). The helper body-sniffs and no-ops on real JS (even when
             # mislabeled text/html). The size LIMIT above applies to the full downloaded bytes.
-            # Run off the event loop (like the SSRF check / beautify): BeautifulSoup parsing of a
+            # Run off the event loop (like beautify): BeautifulSoup parsing of a
             # large HTML body + the secret-guard regex scan must not block the whole crawl.
             content, rewritten = await asyncio.to_thread(
                 self._sanitized_received_body,
@@ -7349,7 +7358,6 @@ class Orchestrator:
 
         sourcemap_resolver = SourceMapResolver(
             timeout=self.config.crawler.request_timeout,
-            allow_private_ips=self.config.scope.allow_private_ips,
             rate_limiter=self.rate_limiter,
             headers_for_url=self._origin_bound_auth_headers,
             is_allowed=self.scope.is_allowed,
@@ -8655,8 +8663,8 @@ class Orchestrator:
         Besides ES/dynamic imports this follows what a bundler runtime names without an
         ``import``: webpack chunk maps, ``new Worker`` / ``SharedWorker`` targets, service-worker
         registrations, ``importScripts``, Vite preload tables and Next.js build manifests. Every
-        candidate still passes scope here and SSRF, rate-limit and size policy in the download
-        stage; nothing is fetched outside those gates.
+        candidate still passes scope here and the request-URL, rate-limit and size policy in the
+        download stage; nothing is fetched outside those gates.
         """
         try:
             return await self._expand_dependency_frontier_rounds(js_refs, assets)
@@ -8881,9 +8889,6 @@ class Orchestrator:
             )
 
         if result.success and result.ast:
-            candidate_ast_hash = self.dedup.compute_hash(
-                json.dumps(result.ast, separators=(",", ":"), sort_keys=True).encode()
-            )[:16]
             # Store parse result for reuse in analyze stage
             self._parse_results[asset.content_hash] = result
             ast_persistence = await self._persist_ast(
@@ -8893,7 +8898,11 @@ class Orchestrator:
             if ast_persistence is False:
                 asset.ast_hash = None
                 return False
-            asset.ast_hash = candidate_ast_hash
+            asset.ast_hash = ast_persistence if isinstance(ast_persistence, str) else (
+                self.dedup.compute_hash(
+                    json.dumps(result.ast, separators=(",", ":"), sort_keys=True).encode()
+                )[:16]
+            )
             metadata_persistence = await self._persist_asset_metadata(asset)
             if metadata_persistence is False:
                 asset.ast_hash = None
@@ -10318,13 +10327,21 @@ class Orchestrator:
             return False
         return True
 
-    async def _persist_ast(self, content_hash: str, ast: dict[str, Any]) -> bool:
+    async def _persist_ast(self, content_hash: str, ast: dict[str, Any]) -> str | bool:
         """Persist a parsed AST before publishing its completion marker."""
         if not self._artifact_store:
             return False
 
         try:
-            await self._artifact_store.store_ast(ast, content_hash)
+            return await self._artifact_store.store_ast(ast, content_hash)
+        except AstStorageLimit:
+            self._retry_barriers.add(PipelineStage.NORMALIZE.value)
+            self._add_completeness_issue(
+                code=AstStorageLimit.code, stage=PipelineStage.PARSE.value,
+                message=AstStorageLimit.message, affected_count=1,
+                details={"coverage_preserved": True},
+            )
+            return False
         except (AtomicCommitError, UnsafePathError):
             raise
         except Exception as e:
@@ -10339,8 +10356,6 @@ class Orchestrator:
                 details={"error": type(e).__name__},
             )
             return False
-        return True
-
     async def _persist_asset_metadata(self, asset: JSAsset) -> bool:
         """Persist AST-linked metadata before publishing parse completion."""
         if not self._artifact_store:

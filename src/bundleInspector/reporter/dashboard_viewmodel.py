@@ -82,6 +82,7 @@ _DASHBOARD_SOFT_LIMIT_BYTES = 32 * 1024 * 1024
 
 # Enhancement tags surfaced as findings-table facets (the IA cross-cut set).
 _FACET_TAGS: tuple[str, ...] = (
+    "decoded-base64",
     "idor_candidate",
     "client_side_gated_endpoint",
     "dormant_endpoint",
@@ -1003,7 +1004,7 @@ def is_noise(finding: Finding) -> bool:
 
 
 def _primary_target(report: Report) -> str:
-    for url in report.seed_urls:
+    for url in ([report.targets[0].origin] if report.targets else report.seed_urls):
         try:
             host = urlsplit(url).hostname
         except (TypeError, ValueError):
@@ -2044,6 +2045,11 @@ def _build_view_model(
         "meta": meta,
         "rollups": rollups,
     }
+    if report.targets:
+        from bundleInspector.core.targets import dashboard_target_fields
+
+        model["schema"] = 2
+        model.update(dashboard_target_fields(report, finding_group_refs, facets))
     if defer_size_measurement:
         _apply_size_telemetry(model, defer_measurement=True)
     else:

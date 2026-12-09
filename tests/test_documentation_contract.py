@@ -7,6 +7,7 @@ from pathlib import Path
 
 from bundleInspector.config import (
     AuthConfig,
+    Base64RescanConfig,
     Config,
     CrawlerConfig,
     OutputConfig,
@@ -24,6 +25,7 @@ CONFIG_MODELS = (
     ParserConfig,
     RuleConfig,
     OutputConfig,
+    Base64RescanConfig,
 )
 MCP_TOOLS = {"list_jobs", "get_job_status", "get_report_page"}
 MCP_PAGE_KINDS = {"findings", "assets", "correlations", "clusters"}

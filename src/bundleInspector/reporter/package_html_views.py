@@ -12,6 +12,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
+from bundleInspector.core.targets import UNATTRIBUTED, Scope, TargetRollups
 from bundleInspector.reporter import dashboard_viewmodel as native
 from bundleInspector.reporter.package_html_index import HTMLIndex, dump, key, load
 from bundleInspector.reporter.redaction import is_canonical_redaction_mask
@@ -200,9 +201,9 @@ def _store_facets(index: HTMLIndex, facets: dict[str, dict], ordinal: int, seque
     return sequence
 
 
-def _facet_views(index: HTMLIndex) -> dict[str, Mapping[str, Any]]:
+def _facet_views(index: HTMLIndex, *, include_targets: bool = False) -> dict[str, Mapping[str, Any]]:
     result: dict[str, Mapping[str, Any]] = {}
-    for axis in _FACET_NAMES:
+    for axis in (*_FACET_NAMES, "target") if include_targets else _FACET_NAMES:
         def project(row: tuple, axis: str = axis) -> tuple[str, list]:
             encoded = row[0]
             return encoded.decode("utf-8", "surrogatepass"), index.array(
@@ -272,6 +273,23 @@ def build_views(
     effective_tier = dict.fromkeys(header.summary.findings_by_tier, 0)
     category_counts = dict.fromkeys((category.value for category in Category), 0)
     first_party = demoted = facet_sequence = 0
+    targets = None
+    if header.targets:
+        _execute(index, "CREATE TABLE html_target_unique (scope BLOB, metric TEXT, identity TEXT, "
+                 "PRIMARY KEY(scope, metric, identity)) WITHOUT ROWID")
+
+        def admit_unique(scope: Scope, metric: str, identity: str) -> bool:
+            cursor = index.execute("INSERT OR IGNORE INTO html_target_unique VALUES (?,?,?)",
+                                   (dump(scope), metric, identity))
+            try:
+                return cursor.rowcount == 1
+            finally:
+                cursor.close()
+
+        targets = TargetRollups(header, admit_unique)
+        for tid in (*targets.targets, UNATTRIBUTED):
+            _execute(index, "INSERT INTO html_facet_keys VALUES ('target',?,?)", (key(tid), facet_sequence))
+            facet_sequence += 1
     singleton = header.model_copy(deep=False, update={"findings": [], "assets": [], "correlations": [], "clusters": []})
     empty_catalogs = native._build_catalogs(singleton, {}, [])
     empty_secrets = native._build_secret_views(singleton, [], {})
@@ -286,6 +304,8 @@ def build_views(
             singleton, [finding], errors["fragments"], joins, {0: group_ref},
             explanation_catalog=i18n["catalogs"]["en"],
         )
+        if targets is not None:
+            facets["target"] = {tid: [0] for tid in targets.finding(finding, group_ref["group_id"])}
         facet_sequence = _store_facets(index, facets, ordinal, facet_sequence)
         _execute(index, "INSERT INTO html_view_rows VALUES ('fragments',?,0,?)", (ordinal, dump(fragments["0"])))
         builders: tuple[tuple[str, Callable[[], Any]], ...] = (
@@ -323,6 +343,8 @@ def build_views(
     singleton.findings = []
     assets_parsed = 0
     for ordinal, asset in enumerate(_records(records, "assets")):
+        if targets is not None:
+            targets.asset(asset)
         assets_parsed += bool(getattr(asset, "parse_success", False))
         if "search_index" in halted:
             continue
@@ -366,8 +388,8 @@ def build_views(
     access_report = SimpleNamespace(**{name: _CountOnly(counts[name]) for name in ("findings", "assets", "correlations", "clusters")})
     access_scope = native._build_access_scope(access_report, errors["access_scope"])
     return {
-        "schema": 1, "i18n": i18n,
-        "facets": _facet_views(index),
+        "schema": 2 if targets is not None else 1, "i18n": i18n,
+        "facets": _facet_views(index, include_targets=targets is not None),
         "fragments": index.mapping(
             "SELECT ordinal,payload FROM html_view_rows WHERE section='fragments' ORDER BY ordinal",
             project=lambda row: (str(row[0]), load(row[1])),
@@ -390,4 +412,5 @@ def build_views(
             "parse_success_rate": assets_parsed / counts["assets"] if counts["assets"] else None,
             "severity_split": severity_split,
         },
+        **(targets.dashboard_fields() if targets is not None else {}),
     }

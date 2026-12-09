@@ -5,16 +5,12 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-import subprocess
-import sys
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from bundleInspector.core import orchestrator as orchestrator_module
-from bundleInspector.core import safe_http as safe_http_module
 from bundleInspector.reporter.redaction import sanitize_report_copy
 from bundleInspector.rules.context_filter import ContextFilter
 from bundleInspector.storage.models import (
@@ -56,7 +52,6 @@ from bundleInspector.validation.pipeline_metrics import (
     PIPELINE_PROFILE_FINGERPRINT,
     REPEAT_COUNT,
     SHARD_COUNT,
-    _allow_exact_validation_loopback,
     build_pipeline_shards,
     run_pipeline_corpus,
 )
@@ -571,105 +566,6 @@ def test_remote_cap_refresh_leaves_direct_and_local_semantic_oracles_unchanged()
     assert EXPECTED_DIRECT_SEMANTIC_SHA256 == (
         "5f37c9d4060dda011be22e4c3740aec7d537fd409ef493df1d9c3a72c205524b"
     )
-
-
-def test_validation_loopback_adapter_is_exact_and_restores_production_policy() -> None:
-    port = 48_321
-    allowed = f"http://127.0.0.1:{port}/index.html"
-    other_port = f"http://127.0.0.1:{port + 1}/index.html"
-    localhost = f"http://localhost:{port}/index.html"
-
-    original_orchestrator_check = orchestrator_module.is_url_safe
-    original_safe_http_check = safe_http_module.is_url_safe
-    original_resolver = safe_http_module._resolve_validated_addresses
-    assert original_orchestrator_check(allowed, False)[0] is False
-    assert original_safe_http_check(allowed, False)[0] is False
-    with _allow_exact_validation_loopback(port):
-        assert orchestrator_module.is_url_safe(allowed, True)[0] is True
-        assert safe_http_module.is_url_safe(allowed, False)[0] is True
-        assert orchestrator_module.is_url_safe(other_port, False)[0] is False
-        assert safe_http_module.is_url_safe(localhost, False)[0] is False
-        assert safe_http_module._resolve_validated_addresses(
-            "127.0.0.1",
-            port,
-            False,
-        ) == ["127.0.0.1"]
-    assert orchestrator_module.is_url_safe is original_orchestrator_check
-    assert safe_http_module.is_url_safe is original_safe_http_check
-    assert safe_http_module._resolve_validated_addresses is original_resolver
-    assert original_orchestrator_check(allowed, False)[0] is False
-    assert original_safe_http_check(allowed, False)[0] is False
-
-
-def test_validation_loopback_adapter_supports_nested_origins_without_deadlock() -> None:
-    program = """
-from bundleInspector.core import orchestrator, safe_http
-from bundleInspector.validation.pipeline_metrics import _allow_exact_validation_loopback
-
-first = 48331
-second = 48332
-first_url = f"http://127.0.0.1:{first}/index.html"
-second_url = f"http://127.0.0.1:{second}/index.html"
-original_orchestrator = orchestrator.is_url_safe
-original_safe_http = safe_http.is_url_safe
-original_resolver = safe_http._resolve_validated_addresses
-with _allow_exact_validation_loopback(first):
-    with _allow_exact_validation_loopback(second):
-        assert orchestrator.is_url_safe(first_url, False)[0]
-        assert orchestrator.is_url_safe(second_url, False)[0]
-    assert orchestrator.is_url_safe(first_url, False)[0]
-    assert not orchestrator.is_url_safe(second_url, False)[0]
-assert orchestrator.is_url_safe is original_orchestrator
-assert safe_http.is_url_safe is original_safe_http
-assert safe_http._resolve_validated_addresses is original_resolver
-"""
-    completed = subprocess.run(
-        [sys.executable, "-c", program],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    assert completed.returncode == 0, completed.stderr
-
-
-@pytest.mark.asyncio
-async def test_validation_loopback_adapter_supports_overlapping_async_lanes() -> None:
-    first_port = 48_341
-    second_port = 48_342
-    first_entered = asyncio.Event()
-    second_entered = asyncio.Event()
-    original_orchestrator = orchestrator_module.is_url_safe
-    original_safe_http = safe_http_module.is_url_safe
-    original_resolver = safe_http_module._resolve_validated_addresses
-
-    async def first_lane() -> None:
-        with _allow_exact_validation_loopback(first_port):
-            first_entered.set()
-            await second_entered.wait()
-            assert orchestrator_module.is_url_safe(
-                f"http://127.0.0.1:{first_port}/index.html",
-                False,
-            )[0]
-
-    async def second_lane() -> None:
-        await first_entered.wait()
-        with _allow_exact_validation_loopback(second_port):
-            second_entered.set()
-            await asyncio.sleep(0)
-            assert safe_http_module.is_url_safe(
-                f"http://127.0.0.1:{second_port}/index.html",
-                False,
-            )[0]
-
-    await asyncio.wait_for(
-        asyncio.gather(first_lane(), second_lane()),
-        timeout=2,
-    )
-    assert orchestrator_module.is_url_safe is original_orchestrator
-    assert safe_http_module.is_url_safe is original_safe_http
-    assert safe_http_module._resolve_validated_addresses is original_resolver
 
 
 @pytest.mark.asyncio

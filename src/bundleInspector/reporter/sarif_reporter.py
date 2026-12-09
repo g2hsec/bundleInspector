@@ -181,6 +181,7 @@ class SARIFReporter(BaseReporter):
                 "_artifact_to_sarif", "_finding_to_result", "_stable_fingerprint",
                 "_result_rule_id", "_get_rule_id", "_custom_rule_name", "_severity_to_level",
                 "_generate_locations", "_generate_related_locations", "_generate_code_flows",
+                "_target_properties",
             ))
         )
 
@@ -282,6 +283,7 @@ class SARIFReporter(BaseReporter):
                 ),
             ),
             "taxonomies": self._generate_taxonomies(),
+            **self._target_properties(report),
         }
         sarif = {
             "$schema": self.SARIF_SCHEMA,
@@ -302,7 +304,16 @@ class SARIFReporter(BaseReporter):
             "artifacts": self._generate_artifacts(report),
             "results": self._generate_results(report, fingerprints or {}),
             "taxonomies": self._generate_taxonomies(),
+            **self._target_properties(report),
         }
+
+    @staticmethod
+    def _target_properties(report: Report) -> dict[str, Any]:
+        if not report.targets:
+            return {}
+        return {"properties": {"targets": [
+            target.model_dump(include={"id", "label", "origin"}) for target in report.targets
+        ]}}
 
     def _generate_tool(self, report: Report | None = None) -> dict[str, Any]:
         """Generate tool information."""
@@ -604,6 +615,7 @@ class SARIFReporter(BaseReporter):
                 "rawRiskScore": finding.risk_score,
                 "category": finding.category.value if finding.category else "unknown",
                 "valueType": finding.value_type,
+                **({"targetIds": finding.target_ids} if finding.target_ids else {}),
                 "meaning": meaning.model_dump(mode="json"),
             },
         }
@@ -878,5 +890,5 @@ class SARIFReporter(BaseReporter):
 
 _NATIVE_FULL_RUN_HOOKS = tuple(
     (name, getattr(SARIFReporter, name))
-    for name in ("_generate_run", "_generate_artifacts", "_generate_results")
+    for name in ("_generate_run", "_generate_artifacts", "_generate_results", "_target_properties")
 )

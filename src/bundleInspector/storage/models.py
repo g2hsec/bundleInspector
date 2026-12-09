@@ -490,7 +490,7 @@ class JSReference(BaseModel):
     script_encoding: str | None = None
     module_script: bool = False
     # In-page inline <script> body (DQ-I01). When set, the ref has no fetchable URL: the download
-    # stage synthesizes the asset directly from this content, bypassing SSRF/HTTP/rate-limit.
+    # stage synthesizes the asset directly from this content, bypassing URL checks/HTTP/rate-limit.
     inline_content: str | None = None
     # Legacy schema-v1 checkpoints may carry this raw browser-authenticated body. Schema v2 uses
     # body_ref so checkpoint JSON no longer embeds it; reports/public projections never expose refs.
@@ -568,6 +568,22 @@ class JSAsset(BaseModel):
     load_method: LoadMethod = LoadMethod.SCRIPT_TAG
     is_first_party: bool = True
     provenance: list[AssetProvenance] = Field(default_factory=list)
+    target_ids: list[str] = Field(default_factory=list)
+    first_party_target_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("target_ids", "first_party_target_ids")
+    @classmethod
+    def _unique_targets(cls, value: list[str]) -> list[str]:
+        return sorted(set(value))
+
+    @model_serializer(mode="wrap")
+    def _serialize_attribution(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        # An explicit return annotation would replace the generated model's serialization schema.
+        data = handler(self)
+        for key in ("target_ids", "first_party_target_ids"):
+            if not data.get(key):
+                data.pop(key, None)
+        return data
 
     # HTTP metadata
     headers: dict[str, str] = Field(default_factory=dict)
@@ -630,12 +646,23 @@ class Evidence(BaseModel):
     end_column: int | None = None
     snippet: str = ""  # Code snippet with context
     snippet_lines: tuple[int, int] = (0, 0)  # Start/end lines of snippet
+    snippet_column_offset: int = Field(default=0, ge=0)
+    snippet_column_utf16: bool = False
     ast_node_type: str = ""
 
     # Original position (before beautify)
     original_file_url: str | None = None
     original_line: int | None = None
     original_column: int | None = None
+
+    @model_serializer(mode="wrap")
+    def _sparse_column_offset(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        output = handler(self)
+        if not self.snippet_column_offset:
+            output.pop("snippet_column_offset", None)
+        if not self.snippet_column_utf16:
+            output.pop("snippet_column_utf16", None)
+        return output
 
 
 class Finding(BaseModel):
@@ -657,6 +684,19 @@ class Finding(BaseModel):
     # Extracted value
     extracted_value: str
     value_type: str = ""  # api_key, jwt, url, domain, etc.
+    target_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("target_ids")
+    @classmethod
+    def _unique_targets(cls, value: list[str]) -> list[str]:
+        return sorted(set(value))
+
+    @model_serializer(mode="wrap")
+    def _serialize_attribution(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        data = handler(self)
+        if not data.get("target_ids"):
+            data.pop("target_ids", None)
+        return data
     masked_value: str | None = None  # Legacy display field; new projections prefer extracted_value.
 
     @computed_field  # type: ignore[prop-decorator]
@@ -778,6 +818,24 @@ class ReportSummary(BaseModel):
     total_clusters: int = 0
 
 
+class ScanTarget(BaseModel):
+    """A target's recorded identity and outcome in a saved report."""
+
+    id: str = Field(pattern=r"^t-[0-9a-f]{12}$")
+    key: str
+    label: str
+    group: str | None = None
+    entry_urls: list[str] = Field(default_factory=list)
+    origin: str
+    final_urls: list[str] = Field(default_factory=list, max_length=16)
+    sub_job_id: str | None = None
+    status: Literal["complete", "partial", "failed", "blocked", "skipped"]
+    status_reason: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    duration_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+
+
 class Report(BaseModel):
     """Complete analysis report."""
 
@@ -789,7 +847,22 @@ class Report(BaseModel):
 
     # Input
     seed_urls: list[str] = Field(default_factory=list)
+    targets: list[ScanTarget] = Field(default_factory=list)
     config: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("targets")
+    @classmethod
+    def _unique_target_ids(cls, targets: list[ScanTarget]) -> list[ScanTarget]:
+        if len({target.id for target in targets}) != len(targets):
+            raise ValueError("duplicate report target ID")
+        return targets
+
+    @model_serializer(mode="wrap")
+    def _serialize_attribution(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
+        data = handler(self)
+        if not data.get("targets"):
+            data.pop("targets", None)
+        return data
 
     # Summary
     summary: ReportSummary = Field(default_factory=ReportSummary)

@@ -5,11 +5,14 @@ The real-Chromium behaviour of the same switches, script and routes is proven in
 - R4-02 / R4-03 / S-4: the browser is launched with the scan switches (Blink features off,
   WebRTC restricted to proxied transports, no name resolution by Chromium), and every context gets
   the policy init script before any page exists;
-- R4-05: page WebSockets pass a route that applies the HTTP request's SSRF and scope decisions;
+- R4-05: page WebSockets pass a route that applies the HTTP request's request-URL and scope
+  decisions;
 - R4-06: navigation redirect hops, and the navigation / API requests the scanner's own UI driving
   induces, are refused when they would end the session;
 - transport backstop: the SOCKS proxy admits a host only while every accepting context's scope
-  admits it.
+  admits it;
+- no address-based blocking: loopback, private, link-local and cloud-metadata destinations get the
+  same decisions as any other host (the real request-URL policy runs in these tests).
 """
 
 from __future__ import annotations
@@ -43,13 +46,6 @@ from tests.test_collector.test_headless import (
 def _enable_headless(monkeypatch):
     monkeypatch.setattr(headless_module, "PLAYWRIGHT_AVAILABLE", True)
     monkeypatch.setattr(headless_module, "ValidatingSocksProxy", _FakeSocksProxy)
-    monkeypatch.setattr(
-        headless_module,
-        "is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (
-            (False, "blocked") if "169.254.169.254" in url else (True, "OK")
-        ),
-    )
     _FakeSocksProxy.instances.clear()
 
 
@@ -146,10 +142,13 @@ async def _websocket_handler(collector: HeadlessCollector, scope: ScopePolicy):
         ("ws://app.example:8080/ok/socket", True, None),
         ("ws://app.example/denied/socket-from-page", False, "URL is outside configured scope"),
         ("wss://evil.test/exfil", False, "URL is outside configured scope"),
-        ("ws://169.254.169.254/latest", False, "SSRF policy rejected request"),
+        ("ws://169.254.169.254/latest", True, None),
+        ("ws://127.0.0.1:8080/live", True, None),
+        ("ws://10.0.0.5/live", True, None),
+        ("ws://:8080/socket", False, "invalid request URL"),
     ],
 )
-async def test_page_websockets_get_the_http_scope_and_ssrf_decision(_enable_headless, url, connected, reason) -> None:
+async def test_page_websockets_get_the_http_url_and_scope_decision(_enable_headless, url, connected, reason) -> None:
     collector = HeadlessCollector(CrawlerConfig())
     _context, handler = await _websocket_handler(collector, _denied_scope())
     socket = _WebSocketRoute(url)
@@ -178,6 +177,32 @@ async def test_a_sealed_context_connects_no_websocket(_enable_headless) -> None:
 
     assert socket.connected is False and socket.closed is not None
     assert collector.blocked_requests[-1]["reason"] == "browser context is closing"
+
+
+@pytest.mark.parametrize(
+    ("resource_type", "url"),
+    [
+        ("document", "http://127.0.0.1:8080/admin"),
+        ("script", "http://169.254.169.254/latest/meta-data/app.js"),
+        ("script", "http://[fd00:ec2::254]/latest/app.js"),
+        ("image", "http://10.0.0.7/pixel"),
+        ("xhr", "http://localhost/api"),
+        ("fetch", "http://[::1]/api"),
+        ("websocket", "ws://192.168.1.5/live"),
+        ("websocket", "wss://metadata.google.internal/live"),
+    ],
+)
+async def test_internal_network_targets_pass_the_route(_enable_headless, resource_type, url) -> None:
+    collector, handler = await _route_handler_for(
+        CrawlerConfig(block_state_changing_requests=False),
+        scope=ScopePolicy(ScopeConfig(third_party_policy=ThirdPartyPolicy.ANALYZE)),
+    )
+    route = _FakeRoute()
+
+    await handler(route, _FakeRequest(url=url, resource_type=resource_type))
+
+    assert route.continued and not route.aborted
+    assert collector.blocked_requests == []
 
 
 def _hop(url: str, *, resource_type: str = "document", method: str = "GET") -> _FakeRequest:
@@ -319,7 +344,9 @@ async def test_the_hop_guard_intercepts_document_requests_of_the_page(_enable_he
         ("https://example.com/users/me/delete", True, "redirect target would end the session"),
         ("https://example.com/denied/x", True, "URL is outside configured scope"),
         ("https://evil.test/collect", True, "URL is outside configured scope"),
-        ("http://169.254.169.254/latest/meta-data/", True, "SSRF policy rejected request"),
+        ("http://169.254.169.254/latest/meta-data/", True, None),        # no address-based block
+        ("http://localhost:3000/dashboard", True, None),
+        ("http://:8080/x", True, "invalid request URL"),
     ],
 )
 async def test_a_redirect_hop_gets_the_route_decision_before_it_is_sent(_enable_headless, url, hop, reason) -> None:
@@ -368,6 +395,19 @@ async def test_the_redirect_policy_applies_to_navigation_hops(_enable_headless) 
         "Fetch.continueRequest", "Fetch.continueRequest", "Fetch.failRequest",
     ]
     assert limited.blocked_requests[-1]["reason"] == "redirect limit exceeded"
+
+
+async def test_repeated_document_stops_before_redirect_and_a_new_navigation_starts_fresh(_enable_headless):
+    collector = HeadlessCollector(CrawlerConfig(max_redirects=10))
+    _context, _page, session = await _guarded_page(collector)
+    pause = session.handlers["Fetch.requestPaused"]
+    await pause(_paused("https://example.com/start", hop=False))
+    await pause(_paused("https://example.com/next", hop=True))
+    await pause(_paused("https://example.com/start#top", hop=True))
+    assert session.sent[-1][0] == "Fetch.failRequest"
+    assert collector.blocked_requests[-1]["reason"] == "redirect_loop"
+    await pause(_paused("https://example.com/start", hop=False))
+    assert session.sent[-1][0] == "Fetch.continueRequest"
     # Another navigation counts its own hops.
     await session.handlers["Fetch.requestPaused"](_paused("https://example.com/other", hop=True, network_id="net-2"))
     assert session.sent[-1][0] == "Fetch.continueRequest"

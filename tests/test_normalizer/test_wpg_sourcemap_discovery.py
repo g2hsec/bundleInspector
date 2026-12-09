@@ -153,17 +153,27 @@ async def test_missing_header_declared_map_is_a_reported_failure() -> None:
     assert resolver.last_diagnostic.http_status == 404
 
 
-async def test_header_declared_map_stays_behind_scope_and_ssrf_guards() -> None:
+async def test_header_declared_map_stays_behind_scope_and_url_guards() -> None:
     client = _Client(default=_Response(VALID_MAP))
     scoped = _resolver(client, is_allowed=lambda url: url.startswith("https://app.example.com/"))
 
     assert await scoped.resolve_reference("https://other.example.net/a.map", SCRIPT_URL) is None
     assert scoped.last_diagnostic.reason == "out_of_scope_url"
-    for reference in ("http://169.254.169.254/latest.map", "http://127.0.0.1/a.map", "http://10.0.0.5/a.map"):
-        unsafe = _resolver(client)
-        assert await unsafe.resolve_reference(reference, SCRIPT_URL) is None
-        assert unsafe.last_diagnostic.reason == "unsafe_url"
+    unsupported = _resolver(client)
+    assert await unsupported.resolve_reference("ftp://maps.example.com/a.map", SCRIPT_URL) is None
+    assert unsupported.last_diagnostic.reason == "unsafe_url"
     assert client.calls == []
+
+
+async def test_header_declared_map_on_an_internal_host_is_fetched() -> None:
+    references = ["http://169.254.169.254/latest.map", "http://127.0.0.1/a.map", "http://10.0.0.5/a.map"]
+    client = _Client(default=_Response(VALID_MAP))
+
+    for reference in references:
+        resolver = _resolver(client)
+        assert await resolver.resolve_reference(reference, SCRIPT_URL) is not None
+        assert resolver.last_diagnostic.status == "resolved"
+    assert client.calls == references
 
 
 async def test_directive_resolution_is_unchanged_by_the_shared_reference_path() -> None:
@@ -244,17 +254,20 @@ async def test_probe_follows_a_redirect_only_to_a_real_map() -> None:
     assert to_login.calls == [target, login]
 
 
-async def test_probe_stays_behind_scope_ssrf_size_and_rate_limit_policy(monkeypatch) -> None:
+async def test_probe_stays_behind_scope_url_size_and_rate_limit_policy(monkeypatch) -> None:
     client = _Client(default=_Response(VALID_MAP))
     out_of_scope = _resolver(client, is_allowed=lambda url: False)
     assert await out_of_scope.probe(SCRIPT_URL) is None
     assert out_of_scope.last_diagnostic.status == "not_found"
-
-    for private in ("http://127.0.0.1/app.js", "http://10.0.0.5/app.js", "http://169.254.169.254/a.js"):
-        blocked = _resolver(client)
-        assert await blocked.probe(private) is None
-        assert blocked.last_diagnostic.status == "not_found"
+    unsupported = _resolver(client)
+    assert await unsupported.probe("ftp://cdn.example.com/app.js") is None
+    assert unsupported.last_diagnostic.status == "not_found"
     assert client.calls == []  # none of the above reached the network
+
+    internal = ["http://127.0.0.1/app.js", "http://10.0.0.5/app.js", "http://169.254.169.254/a.js"]
+    for script in internal:
+        assert await _resolver(client).probe(script) is not None
+    assert client.calls == [f"{script}.map" for script in internal]
 
     acquired: list[str] = []
 

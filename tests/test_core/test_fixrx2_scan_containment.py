@@ -110,7 +110,7 @@ async def test_pinned_transport_surfaces_an_httpx_connect_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(safe_http, "_resolve_validated_addresses", lambda *_args: ["93.184.216.34"])
-    transport = safe_http.build_pinned_transport(allow_private_ips=False, max_connections=1)
+    transport = safe_http.build_pinned_transport(max_connections=1)
     transport._pool._network_backend = PinnedNetworkBackend(
         backend=_RaisingSocketBackend(OverflowError("port"))
     )
@@ -213,7 +213,7 @@ def _collector(error: BaseException | None, yielded: str | None) -> type[_Collec
 def _crawl_orchestrator(monkeypatch: pytest.MonkeyPatch, *, static: type, manifest: type) -> Orchestrator:
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr("bundleInspector.core.orchestrator.StaticCollector", static)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", manifest)

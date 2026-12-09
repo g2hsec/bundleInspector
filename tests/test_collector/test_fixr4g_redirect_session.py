@@ -60,7 +60,7 @@ async def test_a_refused_redirect_hop_is_never_requested() -> None:
 
     with pytest.raises(UnsafeRequestTarget) as raised:
         await get_with_safe_redirects(
-            site, f"{ORIGIN}/sr/go", allow_private_ips=False, follow_redirects=True, max_redirects=5,
+            site, f"{ORIGIN}/sr/go", follow_redirects=True, max_redirects=5,
             redirect_refusal=_refusal("redirect target would end the session"),
         )
 
@@ -74,16 +74,16 @@ async def test_the_refusal_judges_hops_only_and_is_optional() -> None:
 
     # The original URL is the caller's decision.
     direct = await get_with_safe_redirects(
-        site, f"{ORIGIN}/sr/logout", allow_private_ips=False, follow_redirects=True, max_redirects=5,
+        site, f"{ORIGIN}/sr/logout", follow_redirects=True, max_redirects=5,
         redirect_refusal=_refusal("refused"),
     )
     # An ordinary hop is followed; without a refusal every hop is (the earlier behaviour).
     ordinary = await get_with_safe_redirects(
-        site, f"{ORIGIN}/go-home", allow_private_ips=False, follow_redirects=True, max_redirects=5,
+        site, f"{ORIGIN}/go-home", follow_redirects=True, max_redirects=5,
         redirect_refusal=_refusal("refused"),
     )
     unchanged = await get_with_safe_redirects(
-        site, f"{ORIGIN}/sr/go", allow_private_ips=False, follow_redirects=True, max_redirects=5,
+        site, f"{ORIGIN}/sr/go", follow_redirects=True, max_redirects=5,
     )
 
     assert [direct.status_code, ordinary.status_code, unchanged.status_code] == [200, 200, 200]
@@ -95,7 +95,7 @@ async def test_redirects_disabled_never_consult_the_refusal() -> None:
     site = _Site({}, {"/sr/go": "/sr/logout"})
 
     response = await get_with_safe_redirects(
-        site, f"{ORIGIN}/sr/go", allow_private_ips=False, follow_redirects=False, max_redirects=5,
+        site, f"{ORIGIN}/sr/go", follow_redirects=False, max_redirects=5,
         redirect_refusal=lambda url: consulted.append(url) or "refused",
     )
 

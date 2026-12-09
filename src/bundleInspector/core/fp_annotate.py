@@ -102,6 +102,10 @@ def _fp_annotation(f: Finding) -> tuple[str | None, str] | None:
         return None
 
     tags = f.tags if isinstance(f.tags, list) else []
+    children = md.get("base64_children")
+    if (f.rule_id == "secret-detector" and f.value_type == "potential_secret" and "entropy" in tags
+            and isinstance(children, dict) and type(children.get("count")) is int and children["count"] > 0):
+        return "encoded_document_carrier", "Encoded source document with identified contents"
     # (E) the most specific reason first: a documentation example is noise whichever secret lane
     # (provider pattern, typed slot, generic slot or entropy fallback) reported it.
     if (

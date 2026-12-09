@@ -241,7 +241,7 @@ async def test_crawl_uses_multi_page_collectors_when_depth_enabled(monkeypatch):
     ):
         fake.instances.clear()
 
-    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.StaticCollector", FakeStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.MultiPageStaticCollector", FakeMultiPageStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.HeadlessCollector", FakeHeadlessCollector)
@@ -293,7 +293,7 @@ async def test_collectors_and_sourcemap_resolver_share_orchestrator_rate_limiter
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -332,7 +332,7 @@ async def test_run_integrates_headless_and_manifest_discovery_into_real_pipeline
     config.ensure_dirs()
     orchestrator = Orchestrator(config)
 
-    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.StaticCollector", IntegrationStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.HeadlessCollector", IntegrationHeadlessCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", IntegrationManifestCollector)
@@ -2081,7 +2081,7 @@ async def test_dependency_frontier_resolves_relative_import_for_every_content_pr
 
 
 @pytest.mark.asyncio
-async def test_download_scope_rejection_precedes_dns_validation(monkeypatch):
+async def test_download_scope_rejection_precedes_url_validation(monkeypatch):
     config = Config()
     config.scope.allowed_domains = ["example.com"]
     config.scope.third_party_policy = ThirdPartyPolicy.SKIP
@@ -2089,7 +2089,7 @@ async def test_download_scope_rejection_precedes_dns_validation(monkeypatch):
     orchestrator._download_client = object()
     validated: list[str] = []
 
-    def validate(url: str, *_args) -> tuple[bool, str]:
+    def validate(url: str) -> tuple[bool, str]:
         validated.append(url)
         return True, "OK"
 
@@ -2188,7 +2188,7 @@ async def test_stage_crawl_skips_completed_seed_collector_phases(monkeypatch):
 
     checkpoint_states: list[dict] = []
 
-    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.MultiPageStaticCollector", PhaseStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.HeadlessMultiPageCollector", PhaseHeadlessMultiPageCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", PhaseManifestCollector)
@@ -2247,7 +2247,7 @@ async def test_stage_crawl_replays_completed_headless_phase_for_legacy_bodyless_
     PhaseManifestCollector.instances.clear()
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -3362,7 +3362,7 @@ async def test_missing_descriptor_durably_reopens_headless_and_recovers_without_
     _RecoveredHeadlessCollector.instances.clear()
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.HeadlessCollector",
@@ -3482,7 +3482,7 @@ async def test_missing_inline_descriptor_reopens_only_static_owner(
     PhaseManifestCollector.instances.clear()
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -3530,7 +3530,7 @@ async def test_stage_crawl_checkpoints_partially_discovered_refs_inside_phase(mo
 
     checkpoint_payloads: list[tuple[list[str], dict]] = []
 
-    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.StaticCollector", StreamingStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", FakeManifestCollector)
 
@@ -3568,7 +3568,7 @@ async def test_stage_crawl_persists_page_level_phase_state_and_restores_it(monke
     checkpoint_states: list[dict] = []
     ResumablePhaseStaticCollector.loaded_states.clear()
 
-    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.MultiPageStaticCollector", ResumablePhaseStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", FakeManifestCollector)
 
@@ -3614,7 +3614,7 @@ async def test_stage_crawl_checkpoints_partial_refs_with_mid_page_progress_state
 
     checkpoint_payloads: list[tuple[list[str], dict]] = []
 
-    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+    monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe", lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.MultiPageStaticCollector", MidPageProgressStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", FakeManifestCollector)
 
@@ -3680,7 +3680,7 @@ async def _run_crawl_checkpoint_work_probe(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -3859,7 +3859,7 @@ async def test_crawl_geometric_checkpoint_replays_suffix_after_hard_process_deat
     seed_url = "https://example.com"
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -3958,7 +3958,7 @@ async def test_crawl_checkpoint_callback_failure_is_not_retried_or_masked(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -4004,7 +4004,7 @@ async def test_headless_checkpoint_callback_failure_is_not_swallowed(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -4073,7 +4073,7 @@ async def test_handled_headless_failure_flushes_typed_issue_before_next_phase(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -4137,7 +4137,7 @@ async def test_crawl_page_checkpoint_failure_does_not_trigger_ref_flush(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.MultiPageStaticCollector",
@@ -4191,7 +4191,7 @@ async def test_crawl_handled_exception_flushes_only_unpublished_suffix(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -4249,7 +4249,7 @@ async def test_crawl_retryable_failure_flushes_unpublished_suffix(monkeypatch):
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -4273,27 +4273,25 @@ async def test_crawl_retryable_failure_flushes_unpublished_suffix(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_crawl_unsafe_seed_returns_empty_and_records_completeness_issue(
-    monkeypatch,
-):
+async def test_crawl_unrequestable_seed_returns_empty_and_records_completeness_issue():
     orchestrator = Orchestrator(
         Config(crawler=CrawlerConfig(max_depth=0, use_headless=False))
     )
-    monkeypatch.setattr(
-        "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (
-            False,
-            "blocked test address",
-        ),
-    )
 
-    refs = await orchestrator._crawl_url("https://blocked.example")
+    refs = await orchestrator._crawl_url("ftp://blocked.example/app")
 
     assert refs == []
     assert [
-        (issue.code, issue.stage, issue.affected_count)
+        (issue.code, issue.stage, issue.affected_count, issue.message)
         for issue in orchestrator._completeness_issues
-    ] == [("crawl_url_blocked", "crawl", 1)]
+    ] == [
+        (
+            "crawl_url_blocked",
+            "crawl",
+            1,
+            "Seed URL was not crawled: Unsupported scheme: ftp",
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -4323,7 +4321,7 @@ async def test_crawl_accepts_declared_async_iterator_without_aclose(monkeypatch)
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -4708,7 +4706,7 @@ async def test_crawl_does_not_mark_transient_phase_complete(monkeypatch):
     TransientFailStaticCollector.instances.clear()
 
     monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe",
-                        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+                        lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.StaticCollector", TransientFailStaticCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", _FakeCollector)
 
@@ -4737,7 +4735,7 @@ async def test_crawl_marks_empty_but_ok_phase_complete(monkeypatch):
     orchestrator = Orchestrator(config)
 
     monkeypatch.setattr("bundleInspector.core.orchestrator.is_url_safe",
-                        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"))
+                        lambda url: (True, "OK"))
     monkeypatch.setattr("bundleInspector.core.orchestrator.StaticCollector", _FakeCollector)
     monkeypatch.setattr("bundleInspector.core.orchestrator.ManifestCollector", _FakeCollector)
 
@@ -4815,7 +4813,7 @@ async def _run_many_seed_crawl_work_probe(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -4906,7 +4904,7 @@ async def test_crawl_checkpoint_work_is_bounded_for_fine_grained_page_progress(
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.MultiPageStaticCollector",
@@ -4960,7 +4958,7 @@ async def test_resource_alias_keeps_captured_body_and_all_provenance(monkeypatch
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -5027,7 +5025,7 @@ async def test_historical_cache_collision_does_not_merge_trailing_slash_resource
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -5080,7 +5078,7 @@ async def test_historical_cache_collision_keeps_cross_seed_trailing_slash_resour
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -5223,7 +5221,7 @@ async def test_headless_phase_checkpoint_failure_survives_iterator_cleanup(
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -5276,7 +5274,7 @@ async def test_headless_phase_checkpoint_failure_is_not_swallowed(monkeypatch):
 
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.StaticCollector",
@@ -5357,7 +5355,7 @@ async def test_multipage_hard_death_replays_from_authenticated_geometric_frontie
     seed = "https://example.test"
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     monkeypatch.setattr(
         "bundleInspector.core.orchestrator.MultiPageStaticCollector",

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from typing import Any, cast
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
+from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX, AstStorageLimit
 from bundleInspector.reporter.redaction import redact_tree
 from bundleInspector.storage.atomic import (
     AtomicCommitError,
@@ -761,13 +762,17 @@ class ArtifactStore:
         """
         if not _safe_sha256(content_hash):
             raise ValueError("unsafe content_hash for AST storage path")
-        ast_payload = json.dumps(
-            ast,
-            separators=(",", ":"),
-            sort_keys=True,
-        ).encode("utf-8")
-        if len(ast_payload) > _MAX_EXACT_JS_BYTES:
-            raise ValueError("AST artifact plaintext exceeds the 64 MiB storage limit")
+        def encode() -> bytes:
+            encoder = json.JSONEncoder(separators=(",", ":"), sort_keys=True)
+            with io.BytesIO() as output:
+                for part in encoder.iterencode(ast):
+                    # ensure_ascii=True, so the character count is the byte count.
+                    if output.tell() + len(part) > _MAX_EXACT_JS_BYTES:
+                        raise AstStorageLimit("AST artifact plaintext exceeds the 64 MiB storage limit")
+                    output.write(part.encode("ascii"))
+                return output.getvalue()
+
+        ast_payload = await asyncio.to_thread(encode)
         ast_hash = hashlib.sha256(ast_payload).hexdigest()[:16]
 
         file_path = self._ast_path / f"{content_hash}_{ast_hash}.json"

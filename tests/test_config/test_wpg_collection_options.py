@@ -27,7 +27,6 @@ def test_new_collection_options_have_safe_documented_defaults() -> None:
     # Pre-existing safety defaults are untouched.
     assert config.crawler.interactive_clicking is False
     assert config.crawler.block_state_changing_requests is True
-    assert config.scope.allow_private_ips is False
 
 
 def test_default_serialization_keeps_the_pinned_configuration_shape() -> None:

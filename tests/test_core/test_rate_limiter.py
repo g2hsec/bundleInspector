@@ -93,6 +93,29 @@ class TestAdaptiveRateLimiter:
             limiter._get_domain(url), 0.1
         ) > 0.1
 
+    async def test_server_throttling_slowly_reopens_a_zero_interval(self):
+        limiter = AdaptiveRateLimiter(base_interval=0, recovery_factor=0.5)
+        url = "https://docs.example/"
+        await limiter.record_error(url, 503)
+        key = limiter._get_domain(url)
+        assert limiter._get_interval(key) == 1
+        await limiter.record_success(url)
+        assert limiter._get_interval(key) == 0.5
+
+    def test_retry_after_values_and_capped_fallback(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+
+        from bundleInspector.core.rate_limiter import http_retry_delay
+
+        now = datetime.now(timezone.utc)
+        assert http_retry_delay(429, "3", 0, 0) == 3
+        assert http_retry_delay(503, "9" * 5000, 0, 0) == 60
+        assert http_retry_delay(429, "yesterday", 2, 0) == 4
+        assert http_retry_delay(503, format_datetime(now - timedelta(days=1)), 0, 0) == 0
+        assert 7 <= http_retry_delay(429, format_datetime(now + timedelta(seconds=10)), 0, 0) <= 10
+        assert http_retry_delay(500, "50", 1, 0.75) == 0.75
+
     @pytest.mark.asyncio
     async def test_recovery_on_success(self):
         """Test that limiter recovers on successful requests."""

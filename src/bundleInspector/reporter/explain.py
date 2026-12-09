@@ -365,6 +365,22 @@ def highlight_snippet(finding: Finding) -> str:
                 esc = esc.replace(etok, f"<mark>{etok}</mark>")
                 applied.append(etok)
                 hit = True
+            offset = getattr(ev, "snippet_column_offset", 0)
+            if not hit and offset and ev is not None and n == ev.line:
+                # The leading ellipsis occupies one display column, but no source column.
+                prefix = int(raw.startswith("…"))
+                relative = ev.column - offset
+                if 0 <= relative <= 1000 and getattr(ev, "snippet_column_utf16", False):
+                    units = raw[prefix:].encode("utf-16-le", "surrogatepass")
+                    relative = len(units[:2 * relative].decode("utf-16-le", "surrogatepass"))
+                pos = relative + prefix
+                if 0 <= pos < len(raw):
+                    end = pos + 1
+                    while end < len(raw) and (raw[end].isalnum() or raw[end] in "_$"):
+                        end += 1
+                    esc = (_html.escape(raw[:pos]) + "<mark>" + _html.escape(raw[pos:end])
+                           + "</mark>" + _html.escape(raw[end:]))
+                    hit = True
             cls = "cl hl" if hit else "cl"
             gutter = str(n).rjust(width)
             rows.append(

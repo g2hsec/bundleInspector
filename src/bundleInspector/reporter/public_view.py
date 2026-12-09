@@ -71,6 +71,7 @@ _PUBLIC_ISSUE_CODES = (
             "analysis_parse_result_missing",
             "asset_analysis_failed",
             "asset_analysis_incomplete",
+            "ast_persistence_skipped_large",
             "browser_response_too_large",
             "collector_cap_events_truncated",
             "collector_cap_invalid",
@@ -1459,22 +1460,31 @@ class PublicReportProjector:
             if isinstance(raw_stage, str) and raw_stage in _PUBLIC_ISSUE_STAGES
             else "unknown"
         )
-        return {
-            "code": code,
-            "stage": stage,
-            "message": f"Analysis coverage was reduced ({code})",
-            "retryable": bool(issue.retryable),
-            "affected_count": issue.affected_count,
-            "details": (
-                {}
-                if (
-                    isinstance(raw_details, dict)
-                    and raw_details.get("component") == "route_detector"
-                )
-                or semantic_candidate
-                else PublicReportProjector._public_issue_details(raw_details)
-            ),
-        }
+        public_details: dict[str, object] = {} if (
+            isinstance(raw_details, dict) and raw_details.get("component") == "route_detector"
+        ) or semantic_candidate else PublicReportProjector._public_issue_details(raw_details)
+        if isinstance(raw_details, dict):
+            reason = raw_details.get("reason")
+            if code == "download_policy_skip" and stage == "download" and reason in (
+                "redirect_loop", "redirect_ceiling", "redirect_limit", "redirect_not_followed",
+                "scope", "url_invalid", "size", "storage_ceiling",
+            ):
+                public_details["reason"] = reason
+            if code == "download_transient_failure" and stage == "download" and reason == "server_throttled":
+                public_details["reason"] = reason
+            if (code == "rule_analysis_incomplete" and stage == "analyze"
+                    and raw_details.get("component") == "base64_rescan" and raw_details.get("partial_results") is True
+                    and raw_details.get("phase") in ("decode", "analyze") and reason in (
+                        "base64_rescan_candidate_cap", "base64_rescan_decoded_bytes_cap",
+                        "base64_rescan_literal_too_large", "base64_rescan_code_payload_cap",
+                        "base64_rescan_depth_limit", "base64_rescan_deadline", "base64_rescan_parse_failed",
+                        "base64_rescan_failed",
+                    )):
+                public_details.update(component="base64_rescan", phase=raw_details["phase"], reason=reason)
+        message = ("Analysis completed without caching the oversized AST" if code == "ast_persistence_skipped_large"
+                   else f"Analysis coverage was reduced ({code})")
+        return {"code": code, "stage": stage, "message": message, "retryable": bool(issue.retryable),
+                "affected_count": issue.affected_count, "details": public_details}
 
     @staticmethod
     def _public_issue_details(details: object) -> dict[str, object]:

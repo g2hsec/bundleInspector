@@ -45,6 +45,8 @@ def is_informational_event(event: object) -> bool:
 
 def is_informational_issue(issue: object) -> bool:
     """Whether a completeness issue (a model or its JSON mapping) is a promoted informational event."""
+    if _field(issue, "code") == "ast_persistence_skipped_large":
+        return True
     return _field(issue, "code") in INFORMATIONAL_ISSUE_CODES and is_informational_event(
         _field(issue, "details")
     )

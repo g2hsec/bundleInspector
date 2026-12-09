@@ -317,6 +317,23 @@ def test_archived_flow_uses_each_endpoints_own_file(
     assert all(url == artifact.as_uri() for url in requests)
 
 
+def test_target_group_opens_shared_findings_once_offline(browser: Browser, tmp_path: Path) -> None:
+    from tests.test_reporter.test_target_rollups import report_with_targets
+
+    report = report_with_targets()
+    artifact = _write_dashboard(tmp_path / "targets.html", report, locale="ko")
+    page = browser.new_page()
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    table = page.get_by_role("table", name="대상 그룹", exact=True)
+    row = table.locator("tbody tr")
+    expect(row.locator("td").nth(2)).to_have_text("2")
+    row.press("Enter")
+    expect(page.locator('button[data-dimension="target"][aria-pressed="true"]')).to_have_count(2)
+    expect(page.locator(".bi-result-count")).to_contain_text("2")
+    assert not errors and requests == [artifact.as_uri()]
+
+
 def test_file_dashboard_live_interactions_accessibility_and_offline_contract(
     browser: Browser,
     tmp_path: Path,

@@ -28,7 +28,6 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.job_repository import JobRepository
 from bundleInspector.storage.models import Category, EdgeType, Finding, Report
-from bundleInspector.validation.pipeline_metrics import _allow_exact_validation_loopback
 
 _LOOPBACK_HOST = "127.0.0.1"
 # Random-looking synthetic key ids (fragments): a zero fill such as AKIA0000000000000002 is a
@@ -79,7 +78,7 @@ OPERATIONAL_LANES: Mapping[str, _OperationalLane] = {
 
 
 class _LoopbackFixture:
-    """Bounded HTTP origin used through the validation-only exact-origin policy adapter."""
+    """Bounded loopback HTTP origin, scanned through the unmodified production network path."""
 
     def __init__(self, assets: Mapping[str, str], *, reverse_scripts: bool = False) -> None:
         ordered_paths = list(assets)
@@ -200,7 +199,6 @@ def _scan_config(
     )
     config.parser.beautify = False
     config.parser.resolve_sourcemaps = resolve_sourcemaps
-    config.scope.allow_private_ips = False
     config.ensure_dirs()
     return config
 
@@ -242,8 +240,7 @@ async def _remote_scan(
         resolve_sourcemaps=resolve_sourcemaps,
         use_headless=use_headless,
     )
-    with _allow_exact_validation_loopback(fixture.port):
-        report = await BundleInspector(config).scan([fixture.seed_url])
+    report = await BundleInspector(config).scan([fixture.seed_url])
     return config, report
 
 
@@ -738,9 +735,12 @@ async def test_sourcemap_enabled_disabled_is_truthful_in_local_and_remote_scans(
         for issue in remote_enabled.completeness.issues
         if issue.code == "sourcemap_resolution_failed"
     ]
+    # The loopback fixture origin is requested like any host: the declared map is fetched once and
+    # its 404 is the recorded failure.
     assert len(remote_map_issues) == 1
-    assert remote_map_issues[0].details["reason"] == "unsafe_url"
-    assert missing_map_requests == 0
+    assert remote_map_issues[0].details["reason"] == "http_status"
+    assert remote_map_issues[0].details["http_status"] == 404
+    assert missing_map_requests == 1
 
 
 class _RuntimeRequest:

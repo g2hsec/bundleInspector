@@ -30,7 +30,7 @@
 - **번들을 따라가는 수집** — `scan`은 수집한 스크립트가 런타임에 불러오는 chunk·worker·manifest도 요청하고, `SourceMap` response header를 따르며, 소스맵을 선언하지 않은 first-party 스크립트마다 `<script>.map`을 한 번 탐색하고(`ultra-safe`/`conservative`에서는 off), headless가 켜져 있으면 번들이 선언한 client route를 같은 상태변경 guard 아래에서 엽니다.
 - **표시보다 먼저 정밀도 확보** — 문맥·역할 기반 시크릿 판정, 근거가 있는 플래그, endpoint가 소유하는 config 경로를 통해 구조적 신호와 공개 literal 노이즈를 탐지 단계에서 억제합니다. finding 하나는 관측된 **occurrence** 하나이지 취약점 수가 아니며, raw detector severity는 감사용으로 보존하고 effective severity를 트리아지에 사용합니다.
 - **공격 정찰 기능 내장** — 7가지 고도화: 클라이언트 사이드 접근제어 게이팅, **휴면/은닉 엔드포인트**, 재현 가능한 curl/fetch PoC, IDOR + HTTP 메서드-플립 힌트, SPA 라우트 맵 복원, GraphQL/WebSocket 표면, 그리고 정적 분석은 놓쳤지만 크롤 중 response가 관측된 **런타임 엔드포인트**.
-- **기본이 안전** — route/click 탐색이 활성화된 동안 유발된 상태변경 요청은 기본적으로 가로채어 blocked attempt로 기록하고 차단하며, 차단된 시도는 response-observed runtime evidence로 취급하지 않습니다. 도메인별 레이트리밋·적응형 백오프, SSRF·스코프 가드를 적용합니다. 보고서와 MCP는 자격증명을 포함한 원본 값을 보존하므로 SARIF/JSON/HTML을 공유 시스템에 올리기 전에 검토하세요.
+- **기본이 안전** — route/click 탐색이 활성화된 동안 유발된 상태변경 요청은 기본적으로 가로채어 blocked attempt로 기록하고 차단하며, 차단된 시도는 response-observed runtime evidence로 취급하지 않습니다. 도메인별 레이트리밋·적응형 백오프, 스코프 가드를 적용합니다. 보고서와 MCP는 자격증명을 포함한 원본 값을 보존하므로 SARIF/JSON/HTML을 공유 시스템에 올리기 전에 검토하세요.
 - **자원 경계와 회귀 gate** — 필수 Tree-sitter JS/TS/TSX 백엔드, 선택적 Acorn,
   콘텐츠 해시 중복 제거, 재개 가능한 체크포인트, 원격 `scan` 자산 분석의 opt-in
   멀티프로세싱을 제공합니다. 기본값과 로컬 `analyze` 경로는 serial입니다. terminal 수집 손실,
@@ -154,7 +154,7 @@ BundleInspector는 DoS 도구가 아니라 정찰 도구이며, 기본값이 이
 
 - **인터랙티브 클릭 기본 OFF.** 폼 제출·삭제를 유발할 수 있는 버튼/탭을 크롤러가 클릭하지 않습니다.
 - **탐색 유발 상태변경 기본 차단.** route/click 탐색이 활성화된 동안 method가 `GET`·`HEAD`가 아닌 모든 요청(브라우저의 CORS preflight는 통과)을 가로채어 **blocked attempt**로 기록한 뒤 **전송하지 않습니다**. 명시적으로 설정한 저수준 collector callback이 승인하면 예외입니다. 차단된 시도는 dispatched 또는 response-observed runtime request가 아닙니다. 세션을 끝내는 대상(logout, 세션·계정 삭제)은 열지 않습니다.
-- **속도 제한 + 스코프.** 도메인별 레이트리밋(기본 `1 req/s`) + `429`/`5xx` 백오프, SSRF 방어, 엄격한 스코프 패턴.
+- **속도 제한 + 스코프.** 도메인별 레이트리밋(기본 `1 req/s`) + `429`/`5xx` 백오프, 엄격한 스코프 패턴. 목적지를 IP 주소로 거르지 않으므로 스코프가 허용하면 루프백·내부망·클라우드 메타데이터 호스트도 요청합니다. 내부망에 접근할 수 있는 머신에서 스캔할 때는 스코프를 좁히세요.
 
 초기 page-load 요청은 탐색 guard 대상이 아니며 method 기반 차단은 의미상 상태를 바꾸는 `GET`을
 판별하지 못합니다. 설정으로 guard를 끄거나 저수준 callback으로 승인할 수도 있습니다. 가장 좁은
@@ -197,7 +197,7 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 자주 쓰는 플래그: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`,
 `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `-w/--wordlist`,
 `--locale {en,ko,auto}`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {심각도}`,
-`--fail-on-tier {P0,P1,P2}`, `--allow-private-ips`, `--chains`, `--first-party-only`.
+`--fail-on-tier {P0,P1,P2}`, `--chains`, `--first-party-only`.
 대시보드 locale 기본값은 `en`입니다. `scan`/`analyze` 우선순위는 명시적 CLI > `output.locale` > `en`이고, `convert`는 명시적 CLI > embedded report locale > `en`입니다. HTML을 연 뒤에도 offline selector로 언어를 바꿀 수 있습니다.
 전체 레퍼런스 → [사용설명서 CLI 섹션 »](docs/USER_GUIDE.ko.md#-cli-레퍼런스)
 

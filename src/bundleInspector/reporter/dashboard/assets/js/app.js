@@ -160,8 +160,13 @@
         || !Array.isArray(rep.correlations) || !Array.isArray(rep.clusters)) {
       throw new Error("Report data does not match the dashboard contract.");
     }
-    if (mod.schema !== SUPPORTED_SCHEMA) {
+    var attributed = Array.isArray(rep.targets) && rep.targets.length > 0;
+    if (mod.schema !== (attributed ? 2 : SUPPORTED_SCHEMA)) {
       throw new Error("Dashboard schema " + String(mod.schema) + " is not supported.");
+    }
+    if (attributed && (!Array.isArray(mod.targets) || !mod.rollups_by_target
+        || !mod.rollups_by_group || !mod.coverage_by_target || !mod.facets || !mod.facets.target)) {
+      throw new Error("Dashboard target summary is incomplete.");
     }
     if (!mod.meta || !mod.rollups || !mod.facets || !mod.fragments) {
       throw new Error("Dashboard model is incomplete.");
@@ -487,7 +492,9 @@
   function openFilter(filter) {
     state.pendingFacets = filter || {};
     var statuses = filter && (filter.status || filter.confirmed) || [];
-    if (statuses.indexOf("demoted") >= 0) { state.firstPartyOnly = false; updateTopControls(); }
+    if (statuses.indexOf("demoted") >= 0 || (filter && filter.target)) {
+      state.firstPartyOnly = false; updateTopControls();
+    }
     state.active = "findings";
     renderSection();
   }
@@ -672,6 +679,51 @@
     return section;
   }
 
+  function targetStatus(value) {
+    var names = {
+      complete: msg("target.complete", "Complete"), partial: msg("target.partial", "Partial"),
+      failed: msg("target.failed", "Failed"), blocked: msg("target.blocked", "Blocked"),
+      skipped: msg("target.skipped", "Skipped")
+    };
+    return names[value] || value;
+  }
+
+  function targetOverview() {
+    var section = el("section", "bi-section"), records = [];
+    var groups = new Map();
+    model.targets.forEach(function (target) {
+      if (target.group) {
+        if (!groups.has(target.group)) { groups.set(target.group, []); }
+        groups.get(target.group).push(target.id);
+      }
+      records.push({ name: target.label, group: target.group || "", ids: [target.id],
+        status: targetStatus(target.status), row: model.rollups_by_target[target.id] });
+    });
+    if (model.rollups_by_target.__unattributed__) {
+      records.push({ name: msg("target.unattributed", "Unattributed"), group: "", status: "—",
+        ids: ["__unattributed__"], row: model.rollups_by_target.__unattributed__ });
+    }
+    var columns = [
+      { label: msg("overview.target", "Target"), value: function (r) { return r.name; } },
+      { label: msg("target.group", "Group"), value: function (r) { return r.group; } },
+      { label: msg("table.status", "Status"), value: function (r) { return r.status; } },
+      { label: msg("overview.js_files", "JS files"), value: function (r) { return r.row.assets_total; } },
+      { label: msg("table.findings", "Findings"), value: function (r) { return r.row.findings_total; } },
+      { label: msg("target.shared", "Shared findings"), value: function (r) { return r.row.shared_findings; } },
+      { label: msg("target.coverage", "Coverage"), value: function (r) { return targetStatus(r.row.coverage_status); } }
+    ];
+    function select(row) { openFilter({ target: row.ids }); }
+    section.appendChild(recordTable(msg("target.targets", "Targets"), records, columns, null, select));
+    if (groups.size) {
+      var groupRows = Array.from(groups, function (pair) {
+        return { group: pair[0], ids: pair[1], row: model.rollups_by_group[pair[0]] };
+      });
+      section.appendChild(recordTable(msg("target.groups", "Target groups"), groupRows,
+        [columns[1]].concat(columns.slice(3)), null, select));
+    }
+    return section;
+  }
+
   function renderOverview() {
     var rollups = model.rollups || {}, meta = model.meta || {}, fragment = document.createDocumentFragment();
     var occurrences = model.occurrences || {}, split = rollups.first_party_vs_demoted || {};
@@ -705,6 +757,7 @@
         cell.appendChild(el("div", "v", pair[1])); strip.appendChild(cell);
       });
     overview.appendChild(strip); fragment.appendChild(overview);
+    if (model.targets) { fragment.appendChild(targetOverview()); }
 
     var risk = el("section", "bi-section");
     risk.appendChild(el("h3", "bi-sub", msg("overview.risk_posture", "Risk posture")));
@@ -1108,6 +1161,11 @@
     ];
     var dimensions = dimensionCandidates.filter(function (pair) { return !!facetMap[pair[0]]; })
       .map(function (pair) { return { key: pair[0], label: pair[1] }; });
+    if (facetMap.target) {
+      var labels = new Map(model.targets.map(function (t) { return [t.id, t.label]; }));
+      dimensions.unshift({ key: "target", label: msg("overview.target", "Target"),
+        valueLabel: function (id) { return labels.get(id) || msg("target.unattributed", "Unattributed"); } });
+    }
     var engine = BI.facets.engine(findings.length, facetMap, baseIndexes);
     var initial = state.pendingFacets || {};
     state.pendingFacets = null;

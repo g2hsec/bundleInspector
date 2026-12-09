@@ -748,12 +748,10 @@ class _FakeSocksProxy:
     def __init__(
         self,
         *,
-        allow_private_ips: bool,
         connect_timeout: float,
         max_clients: int,
         is_host_allowed=None,
     ):
-        self.allow_private_ips = allow_private_ips
         self.connect_timeout = connect_timeout
         self.max_clients = max_clients
         self.is_host_allowed = is_host_allowed
@@ -784,7 +782,7 @@ def _enable_headless(monkeypatch):
     monkeypatch.setattr(
         headless_module,
         "is_url_safe",
-        lambda url, resolve_dns=True, allow_private_ips=False: (True, "OK"),
+        lambda url: (True, "OK"),
     )
     _FakeSocksProxy.instances.clear()
 
@@ -1081,15 +1079,15 @@ async def test_idna_equivalent_exact_origin_receives_credentials(_enable_headles
 
 
 @pytest.mark.asyncio
-async def test_route_blocks_unsafe_document_subresources_and_websockets(
+async def test_route_aborts_document_subresource_and_websocket_urls_the_url_policy_refuses(
     _enable_headless,
     monkeypatch,
 ):
-    validated: list[tuple[str, bool, bool]] = []
+    validated: list[str] = []
 
-    def validate(url, resolve_dns=True, allow_private_ips=False):
-        validated.append((url, resolve_dns, allow_private_ips))
-        return False, "Resolved IP is blocked"
+    def validate(url):
+        validated.append(url)
+        return False, "No hostname in URL"
 
     monkeypatch.setattr(headless_module, "is_url_safe", validate)
     collector, handler = await _route_handler_for(
@@ -1097,13 +1095,13 @@ async def test_route_blocks_unsafe_document_subresources_and_websockets(
         scope=ScopePolicy(ScopeConfig(third_party_policy=ThirdPartyPolicy.ANALYZE)),
     )
     for resource_type, url in (
-        ("document", "http://127.0.0.1/admin"),
-        ("script", "http://169.254.169.254/latest/meta-data/app.js"),
-        ("image", "http://10.0.0.7/pixel"),
-        ("xhr", "http://localhost/api"),
-        ("fetch", "http://[::1]/api"),
-        ("websocket", "ws://192.168.1.5/live"),
-        ("websocket", "wss://metadata.google.internal/live"),
+        ("document", "https://example.com/admin"),
+        ("script", "https://cdn.example.net/app.js"),
+        ("image", "https://img.example.org/pixel"),
+        ("xhr", "https://api.example.com/api"),
+        ("fetch", "https://[2001:db8::1]/api"),
+        ("websocket", "ws://live.example.com/live"),
+        ("websocket", "wss://stream.example.com/live"),
     ):
         route = _FakeRoute()
         await handler(route, _FakeRequest(url=url, resource_type=resource_type))
@@ -1111,44 +1109,11 @@ async def test_route_blocks_unsafe_document_subresources_and_websockets(
 
     assert collector.blocked_request_count == 7
     assert len(collector.blocked_requests) == 7
-    # DNS is validated and pinned by the SOCKS dial itself; route preflight performs syntax/IP-
-    # literal policy only, avoiding duplicate DNS egress before scope rejection.
-    assert all(not resolve_dns for _, resolve_dns, _ in validated)
-    assert all(not allow_private for _, _, allow_private in validated)
-    assert any(url.startswith("http://192.168.1.5") for url, _, _ in validated)
-    assert any(url.startswith("https://metadata.google.internal") for url, _, _ in validated)
-
-
-@pytest.mark.asyncio
-async def test_allow_private_policy_reaches_route_validator_and_pinning_proxy(
-    _enable_headless,
-    monkeypatch,
-):
-    calls: list[tuple[str, bool]] = []
-
-    def validate(url, resolve_dns=True, allow_private_ips=False):
-        calls.append((url, allow_private_ips))
-        return allow_private_ips, "private blocked"
-
-    monkeypatch.setattr(headless_module, "is_url_safe", validate)
-    scope = ScopePolicy(
-        ScopeConfig(
-            allow_private_ips=True,
-            third_party_policy=ThirdPartyPolicy.ANALYZE,
-        )
-    )
-    collector, handler = await _route_handler_for(
-        CrawlerConfig(block_state_changing_requests=False),
-        scope=scope,
-        allow_private_ips=True,
-    )
-    route = _FakeRoute()
-    await handler(route, _FakeRequest(url="http://10.10.1.5/app.js", resource_type="script"))
-
-    assert route.continued and not route.aborted
-    assert calls == [("http://10.10.1.5/app.js", True)]
-    assert _FakeSocksProxy.instances[-1].allow_private_ips is True
-    assert collector.allow_private_ips is True
+    assert {row["reason"] for row in collector.blocked_requests} == {"invalid request URL"}
+    # WebSocket URLs are judged as their HTTP equivalents; nothing is resolved before the dial.
+    assert "http://live.example.com/live" in validated
+    assert "https://stream.example.com/live" in validated
+    assert len(validated) == 7
 
 
 @pytest.mark.asyncio
@@ -1177,12 +1142,12 @@ async def test_route_validation_exception_and_unsupported_scheme_fail_closed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_during_continue", [False, True])
-async def test_route_settlement_race_does_not_escape_playwright_callback(
-    _enable_headless,
-    monkeypatch,
-    fail_during_continue,
+@pytest.mark.parametrize(("allowed", "abort_fails"), [(True, False), (True, True), (False, True)])
+async def test_failed_route_settlement_releases_playwright_dispatcher(
+    _enable_headless, monkeypatch, allowed, abort_fails,
 ):
+    handled = asyncio.get_running_loop().create_future()
+
     class ClosingRoute(_FakeRoute):
         def __init__(self):
             super().__init__()
@@ -1190,29 +1155,86 @@ async def test_route_settlement_race_does_not_escape_playwright_callback(
 
         async def continue_(self, headers=None):
             await super().continue_(headers=headers)
-            if fail_during_continue:
-                raise RuntimeError("Target page, context or browser has been closed")
+            raise RuntimeError("Request could not be continued")
 
         async def abort(self):
             self.abort_attempts += 1
-            self.aborted = True
-            raise RuntimeError("Route is already handled")
+            if abort_fails:
+                raise RuntimeError("Route is already handled")
+            await super().abort()
+            handled.set_result(True)
 
     monkeypatch.setattr(
         headless_module,
         "is_url_safe",
-        lambda *args, **kwargs: (fail_during_continue, "blocked"),
+        lambda *args, **kwargs: (allowed, "blocked"),
     )
-    _, handler = await _route_handler_for(
+    collector, handler = await _route_handler_for(
         CrawlerConfig(block_state_changing_requests=False)
     )
     route = ClosingRoute()
 
-    await handler(route, _FakeRequest(url="https://example.com/api"))
+    callback = asyncio.create_task(handler(route, _FakeRequest(url="https://example.com/api")))
+    # Playwright waits for both our callback and acknowledgement of a route command.
+    dispatcher = asyncio.gather(handled, callback)
+    try:
+        if abort_fails:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(dispatcher, timeout=1)
+        else:
+            await asyncio.wait_for(dispatcher, timeout=1)
+    finally:
+        handled.cancel()
 
-    assert route.abort_attempts == (0 if fail_during_continue else 1)
-    assert route.aborted is (not fail_during_continue)
-    assert route.continued is fail_during_continue
+    assert callback.cancelled() is abort_fails
+    assert route.abort_attempts == 1
+    assert route.continued is allowed
+    assert collector.blocked_request_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["continue", "fulfill", "abort"])
+async def test_context_close_waits_for_in_flight_route_command(_enable_headless, command):
+    sent = asyncio.Event()
+    acknowledge = asyncio.Event()
+    commands = []
+    completed = []
+
+    class Route:
+        async def send(self, name):
+            commands.append(name)
+            sent.set()
+            await acknowledge.wait()
+            completed.append(name)
+
+        async def continue_(self, headers):
+            await self.send("continue")
+
+        async def fulfill(self, **kwargs):
+            await self.send("fulfill")
+
+        async def abort(self):
+            await self.send("abort")
+
+    context = _FakeContext(_FakePage())
+    collector = HeadlessCollector(CrawlerConfig())
+    collector._browser = _FakeBrowser(context)
+    await collector._create_context("https://example.com", _scope())
+    url = "https://other.test/" if command == "abort" else "https://example.com/app.js"
+    response = _FakeResponse(url, resource_type="script")
+    if command == "fulfill":
+        response.headers["cache-control"] = "immutable"
+        collector._script_cache.admit(response, b"let value = 1", None)
+
+    callback = asyncio.create_task(context.routes[0][1](Route(), response.request))
+    await asyncio.wait_for(sent.wait(), timeout=1)
+    close = asyncio.create_task(collector._close_context(context))
+    asyncio.get_running_loop().call_soon(acknowledge.set)
+    await asyncio.wait_for(asyncio.gather(callback, close), timeout=1)
+
+    assert commands == completed == [command]
+    assert context.closed
+    assert not collector._has_pending_cleanup()
 
 
 @pytest.mark.asyncio
@@ -2939,7 +2961,7 @@ def test_policy_blocked_runtime_request_is_endpoint_scoped_and_credential_free(
                 "?access_token=secret#fragment"
             ),
         ),
-        "SSRF policy rejected request",
+        "invalid request URL",
     )
 
     identity = ("GET", "https://example.com/api/policy")
