@@ -6,8 +6,11 @@ conversion as an unresolved effect and used to publish `UNKNOWN` for every uploa
 (`{method: "POST", body: formData}`). When the only unresolved part is the conversion of another
 member whose value comes from outside the walk's view (a parameter, a global, an external result),
 the strict lane now publishes the init's own verb under the explicit projection assumption
-`init_member_conversion_preserves_method`. `UNKNOWN` stays when `method` itself is unresolved, and
-when this file's own code (an accessor, an in-file object) may rewrite it during the conversion.
+`init_member_conversion_preserves_members` (F02-7 §12.2.1 generalised the former
+`init_member_conversion_preserves_method`: the conversion is assumed to preserve every member the
+init holds, so its headers and body are kept too). `UNKNOWN` stays when `method` itself is
+unresolved, and when this file's own code (an accessor, an in-file object) may rewrite it during the
+conversion.
 """
 
 from __future__ import annotations
@@ -16,7 +19,8 @@ import pytest
 
 from tests.fixtures.wpa_lane_support import analyze, is_assumed, method_of
 
-_ASSUMPTION = "init_member_conversion_preserves_method"
+# F02-7 §12.2.1: the member-preservation assumption replaced the verb-only one.
+_ASSUMPTION = "init_member_conversion_preserves_members"
 
 
 def _requests(source: str) -> list[tuple[str, str, tuple[str, ...], bool]]:
@@ -63,22 +67,37 @@ def test_a_request_base_supplies_the_verb_an_init_omits() -> None:
 @pytest.mark.parametrize(
     "source",
     [
-        # `method` itself is unresolved.
-        'export function up(m,fd){return fetch("/api/upload",{method:m,body:fd})}',
         # A later spread may replace the verb.
         'export function up(o){return fetch("/api/upload",{method:"POST",...o})}',
         # This file's own code may rewrite the verb while the init converts.
         'export function up(){const o={method:"POST",get body(){o.method="GET";return "x"}};return fetch("/api/getter",o)}',
         'export function up(){const o={method:"POST"};o.body={toString(){o.method="GET";return "x"}};return fetch("/api/hook",o)}',
         'export function up(){return fetch("/api/inline",{method:"POST",body:{toString(){return "x"}}})}',
-        # Not a standard verb.
-        'export function up(fd){return fetch("/api/purge",{method:"PURGE",body:fd})}',
     ],
 )
 def test_an_unresolved_or_in_file_rewritable_verb_stays_unknown(source: str) -> None:
     rows = _requests(source)
     assert len(rows) == 1
     assert rows[0][1] == "UNKNOWN" and _ASSUMPTION not in rows[0][2]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # `method` itself is unresolved.
+        'export function up(m,fd){return fetch("/api/upload",{method:m,body:fd})}',
+        # Not a standard verb.
+        'export function up(fd){return fetch("/api/purge",{method:"PURGE",body:fd})}',
+    ],
+)
+def test_an_unresolved_verb_stays_unknown_while_the_other_members_are_kept(source: str) -> None:
+    # F02-7 §12.2.1: the init's other members (its body) survive the conversion under the
+    # member-preservation assumption even when the verb itself stays unresolved.
+    results, _ = analyze(source)
+    (row,) = [result for result in results if result.value_type == "api_endpoint"]
+    assert method_of(row) == "UNKNOWN"
+    assert (row.metadata or {}).get("projection_assumptions") == [_ASSUMPTION]
+    assert row.metadata["request_contract"]["body"]["kind"] == "unknown"
 
 
 def test_an_inert_init_needs_no_assumption() -> None:

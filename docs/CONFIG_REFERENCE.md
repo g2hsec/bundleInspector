@@ -1,6 +1,6 @@
 # Config Reference
 
-> Reviewed against current source on 2026-12-01 (per-work-item deadlines and source-map source items, unstorable checkpoints and the analysis record limit, frontier resolution bounds, the source-map redirect policy, the scan-browser traffic policy, text decoding, the hinted-parse fallback and the confidence-threshold note; on 2026-11-30: collection options `crawler.route_param_placeholder`, `crawler.probe_chunk_directories`, `parser.probe_sourcemaps`; the legacy-masking warning; `--fail-on-tier`). In this document, legacy names such as `sanitize` and `redaction revision` refer to structural projection and compatibility identifiers, not value masking.
+> Reviewed against current source on 2026-12-10 (first-party collection without limits: `crawler.first_party_unbounded`, `parser.first_party_analysis_timeout_ceiling`, the first-party redirect, size, pacing and `Retry-After` behaviour and chunked JavaScript artifacts; the base64 rescan of every analyzed script; the `auth` block of a targets file); on 2026-12-01 (per-work-item deadlines and source-map source items, unstorable checkpoints and the analysis record limit, frontier resolution bounds, the source-map redirect policy, the scan-browser traffic policy, text decoding, the hinted-parse fallback and the confidence-threshold note; on 2026-11-30: collection options `crawler.route_param_placeholder`, `crawler.probe_chunk_directories`, `parser.probe_sourcemaps`; the legacy-masking warning; `--fail-on-tier`). In this document, legacy names such as `sanitize` and `redaction revision` refer to structural projection and compatibility identifiers, not value masking.
 
 
 This document describes the shipped `Config` model in
@@ -961,15 +961,66 @@ every host a page references; use `allowed_domains` with `skip`, or
 | `headers` | `{}` | Additional request headers |
 | `bearer_token` | `null` | Emits `Authorization: Bearer ...` |
 | `basic_auth` | `null` | `(user, password)` tuple used for HTTP Basic auth |
+| `per_origin` | `{}` | Credentials bound to one origin each, keyed by `scheme://host[:port]`; at most 256 entries |
+| `share_across_targets` | `false` | Send the fields above to every target of a multi-target run |
 
 Cookie and header names must be non-empty. Cookie/header names and values,
 bearer tokens, and both basic-auth components reject CR, LF, and NUL. `Host`,
 `Content-Length`, and `Transfer-Encoding` are transport-controlled and cannot
 be configured as headers.
 
+### Credentials for several targets
+
+The fields above describe one site. A run that collects several authenticated
+sites keeps their credentials apart, because one session is normally valid for
+one site and sending it elsewhere hands each target the others' session.
+
+`per_origin` binds a credential set to one exact origin. The key is normalized,
+so `HTTPS://App.Example.test:443` and `https://app.example.test` are the same
+entry and a duplicate is rejected. A request is sent the entry for its own
+origin and nothing else: an entry is never merged with the fields above,
+because merging is how one site's header reaches another. A redirect to a
+different host, scheme or port is a different origin and receives no
+credentials.
+
+```yaml
+auth:
+  per_origin:
+    https://app.example.test:
+      cookies: {session: ...}
+    https://admin.other.test:
+      bearer_token: ...
+```
+
+A targets file (`scan --targets-file`) can give each target its own `auth`
+block (`headers`, `cookies`, `cookies_file`, `bearer_token`, `basic_auth`). In
+that target's sub-job the block becomes the `per_origin` entry of each of the
+target's entry origins and replaces a configured entry for the same origin. A
+`cookies_file` (relative to the targets file) contributes only the cookies
+recorded for that origin's host, and explicit `cookies` win over them. No other
+target receives the block.
+
+The fields above are used for a target origin only when the run has a single
+distinct seed origin, where they are unambiguous. `--cookies-file` and
+`--cookies-from` keep each cookie's recorded host, so a jar covering several
+sites is attributed automatically and each target is sent only its own cookies
+-- including when two sites use the same cookie name. Credentials given
+directly on the command line (`--cookie`, `--header`, `--bearer-token`,
+`--basic-auth`) carry no host; with several targets they cannot be attributed
+and the run is refused rather than broadcast. `share_across_targets`
+(`--share-credentials-across-targets`) is the explicit way to state that they
+do span every target, such as a single SSO cookie, and the run's resolved
+configuration records that it was used.
+
+### Validation and storage
+
 CLI cookie/header flags and imported credentials merge into this section.
-Serialized reports contain only the configured auth kinds, not live auth
-values. Construction and whole-field assignment validate immediately; the
+
+**A serialized report contains live credential values.** The `config` section of
+a JSON, SARIF or HTML report holds the cookies, bearer token, basic-auth pair
+and every `per_origin` entry exactly as configured, so a report is as sensitive
+as the session it was collected with; review one before sharing or uploading it.
+Construction and whole-field assignment validate immediately; the
 shared transport-preparation path revalidates mutable cookie/header maps for
 control-character injection. Origin-bound transport filtering separately
 removes `Host`, `Content-Length`, and `Transfer-Encoding` if an unsafe object or
@@ -977,33 +1028,65 @@ in-place mutation bypasses the normal assignment boundary.
 
 ## Crawler
 
-Manual HTTP redirects stop on a repeated destination or after 20 redirects. A lower configured limit still applies. When a download stops, `download_policy_skip` records the reason and a URL with user information, query and fragment removed. On HTTP 429 or 503, static, manifest, script and source-map requests use the server's `Retry-After` delay up to 60 seconds. An absent or invalid value uses exponential backoff starting at one second.
+Manual HTTP redirects stop on a repeated destination or after 20 redirects. A lower configured limit still applies, except that a hop between two first-party, in-scope URLs is not counted toward it while `first_party_unbounded` is `true`. When a download stops, `download_policy_skip` records the reason and a URL with user information, query and fragment removed. On HTTP 429 or 503, static, manifest, script and source-map requests use the server's `Retry-After` delay up to 60 seconds. An absent or invalid value uses exponential backoff starting at one second. A request still throttled after `max_retries` retries is reported with `details.reason` `server_throttled` (coverage loss).
 
 | Field | Default | Meaning and validation |
 |---|---|---|
 | `max_depth` | `3` | Recursive crawl depth, integer >= 0 |
-| `max_pages` | `100` | Recursive page cap, integer >= 0 |
-| `max_js_files` | `1000` | Downloaded-JS cap, integer >= 0 |
-| `rate_limit` | `1.0` | Seconds between requests, finite and >= 0 |
+| `max_pages` | `100` | Recursive page cap, integer >= 0, or `null` for no cap |
+| `max_js_files` | `1000` | Downloaded-JS cap, integer >= 0, or `null` for no cap |
+| `rate_limit` | `1.0` | Seconds between requests, finite and >= 0. Not applied to first-party, in-scope URLs while `first_party_unbounded` is `true` |
 | `max_concurrent` | `10` | Concurrent request cap, integer >= 1 |
 | `request_timeout` | `30.0` | HTTP timeout seconds, finite and >= 0 |
 | `page_timeout` | `60.0` | Browser navigation timeout seconds, finite and >= 0 |
 | `navigation_attempt_timeout` | `null` | Optional shared timeout seconds for each initial headless navigation attempt; finite number > 0 |
 | `cleanup_timeout_s` | `null` | Optional shared asynchronous cleanup budget; finite number > 0 and <= 10 seconds |
-| `max_redirects` | `10` | Redirect cap, integer >= 0 |
+| `max_redirects` | `10` | Redirect cap, integer >= 0. A hop between two first-party, in-scope URLs is not counted while `first_party_unbounded` is `true`; a loop or more than 20 hops still stops |
 | `follow_redirects` | `true` | Follow redirects within the policy limits |
 | `use_headless` | `true` | Enable the Playwright collector |
 | `headless_wait_time` | `2.0` | Post-load wait seconds, finite and >= 0 |
 | `explore_routes` | `true` | Explore the page's same-origin links and the client routes declared by its captured bundles to discover lazy assets |
-| `max_route_exploration` | `20` | Cap on route/click exploration actions per page (link clicks, in-app route changes, route document loads), integer >= 0 |
+| `max_route_exploration` | `20` | Cap on route/click exploration actions per page (link clicks, in-app route changes, route document loads), integer >= 0, or `null` for no cap. `0` disables exploration; it does not mean "no cap" |
 | `route_param_placeholder` | `null` | Route exploration skips parameterized client routes (`/reports/:id`, `/users/[id]`); set one path segment (1-64 characters of `[A-Za-z0-9._~-]`, not `.` or `..`) to substitute for every parameter |
 | `probe_chunk_directories` | `true` | Manifest phase also requests the conventional chunk directories (`/static/js/`, `/static/chunks/`, `/_next/static/chunks/`, `/assets/`, `/js/`, `/dist/`, `/build/static/js/`) hoping for a directory listing; `false` sends only the fixed build-manifest paths |
+| `excluded_page_hosts` | `[]` | Internal: set only by a multi-target scan, for each target's sub-job, to the other targets' page hosts (`host[:port]`, the port only when it is not the scheme's default). Static and headless link following does not enter them; script loading is unaffected. A configuration file that sets it is rejected, and it is serialized into `Config.to_dict()` only when non-empty, so a single-target run's configuration and resume signature are unchanged |
 | `interactive_clicking` | `false` | Click button/tab/role elements; highest-risk UI driving and off by default |
 | `block_state_changing_requests` | `true` | Once route/click exploration begins, record every induced request whose method is not `GET` or `HEAD` (a browser-generated CORS preflight passes) as blocked-attempt safety telemetry and block it for the remaining page lifetime unless a low-level confirmation handler approves; WebSockets are outside this guard |
 | `max_retries` | `3` | Retry count for retryable collection failures, integer >= 0 |
 | `retry_delay` | `1.0` | Retry delay seconds, finite and >= 0 |
 | `user_agent` | Chrome-compatible UA | Remote-scan User-Agent |
-| `max_file_size` | `10485760` | Maximum remote/local JavaScript body bytes; integer satisfying `0 <= max_file_size <= 67,108,864` (64 MiB) |
+| `max_file_size` | `10485760` | Maximum JavaScript body bytes of a third-party or out-of-scope URL, and of every URL and local input file while `first_party_unbounded` is `false`; integer satisfying `0 <= max_file_size <= 67,108,864` (64 MiB). CLI `--max-asset-size` sets it in MiB. Not liftable: such a body is read into memory whole, so this bound is raised explicitly rather than removed |
+| `first_party_unbounded` | `true` | Collect first-party, in-scope URLs (`ScopePolicy` allows the URL and it matches the allowed-domain patterns, which include each seed host and its subdomains) and local `analyze` input without the redirect-count, body-size and request-spacing limits; see below. `false` is CLI `--bounded-first-party` and applies every limit to every URL |
+
+**First-party collection without limits.** While `first_party_unbounded` is
+`true`, a first-party, in-scope URL is not spaced by `rate_limit`, a redirect
+hop between two such URLs is not counted toward `max_redirects` or the
+source-map hop limit, and its body is bounded by a 1 GiB (1,073,741,824-byte)
+storage ceiling instead of `max_file_size`; a first-party source map may be
+64 MiB instead of 10 MiB. A download body over 16 MiB is spooled to disk while
+it is received, at most two such downloads run at a time, and a JavaScript body
+over 67,108,864 bytes is stored as a chunked artifact (see the artifact
+boundary below). Redirect-loop detection, the 20-hop ceiling,
+`request_timeout`, `max_concurrent`, `max_js_files` (which keeps first-party
+references before third-party ones), the scope, the state-change guard and the
+`Retry-After` handling above still apply. An asset collected this way also
+gets larger analysis budgets: 4,096 source-map sources and 256 MiB instead of
+512 and 20 MiB (application sources first), the deadline ceiling
+`parser.first_party_analysis_timeout_ceiling`, and four times the
+`rules.base64_rescan` candidate and decoded-byte caps. A body above the storage
+ceiling is not collected and is reported as `first_party_asset_storage_ceiling`
+(coverage loss). What the policy let through is summarized in the
+informational note `first_party_limits_bypassed` (`assets_over_default_size`,
+`largest_bytes`, `redirect_hops_uncounted`, `unpaced_requests`,
+`server_throttle_retries`, up to 32 sorted `unbounded_hosts` and
+`unbounded_hosts_total`), which never makes a report partial. The option is
+serialized into `Config.to_dict()` only when it is `false`, and a run resumed
+with a different value starts a fresh analysis. Third-party and out-of-scope
+URLs keep every limit. The shipped `ultra-safe.yml` and `conservative.yml`
+profiles set `first_party_unbounded: false`, so their `rate_limit`, redirect and
+size limits cover the target's own requests too; `standard.yml`, `fast.yml` and
+`deep.yml` keep the default, so their `rate_limit` spaces only third-party and
+out-of-scope requests unless `--bounded-first-party` is given.
 
 With `navigation_attempt_timeout: null`, each navigation wait strategy retains
 its own `page_timeout`; `page_timeout: 0` retains Playwright's unlimited timeout.
@@ -1188,13 +1271,16 @@ nothing through a scan browser.
 | `beautify_max_bytes` | `1000000` | For a positive value, use identity normalization above this byte count; `0` disables the size cap; integer >= 0 |
 | `analysis_worker_timeout` | `30.0` | Base per-asset process-worker deadline in seconds; finite and in `[0.1, 600]` |
 | `analysis_worker_timeout_per_mib` | `90.0` | Size allowance in seconds per MiB of asset input added to the base deadline; finite and in `[0, 600]`; `0` keeps a flat deadline. Omitted from the resolved configuration at its default |
+| `first_party_analysis_timeout_ceiling` | `1800.0` | Upper bound in seconds of the deadline of a first-party asset collected under `crawler.first_party_unbounded`; finite and in `[30, 7200]`. Omitted from the resolved configuration at its default |
 
 **Per-asset work deadline.** Isolated execution and the legacy process pool analyze one asset
 inside a window: the effective deadline is
 `max(base, min(600, base + per_mib x size_in_MiB, 4 x base))` (base = `analysis_worker_timeout`,
 per_mib = `analysis_worker_timeout_per_mib`); it never exceeds 600 s or four times the base. The
 size counts the script. Each original source of its source map that analysis covers as a virtual
-source (its nonblank `sourcesContent`, within the 512-source / 20 MiB limit per map) is a work item
+source (its nonblank `sourcesContent`, within the 512-source / 20 MiB limit per asset, or 4,096 sources /
+256 MiB with application sources first for a first-party asset collected under
+`crawler.first_party_unbounded`) is a work item
 of its own, with the same rule applied to that source's size, run before the scripts on any
 worker; the script's item merges their results in the same order, so its findings do not change.
 At most 4096 sources (256 MiB) per analyze stage become their own items; the script's item
@@ -1213,7 +1299,9 @@ not complete is named in a non-retryable `rule_analysis_incomplete` issue (reaso
 repeat it. Only a worker that has not returned by the effective deadline is stopped
 (`asset_analysis_timeout`, retryable, nothing returned). To analyze such an asset completely,
 raise `analysis_worker_timeout` or `analysis_worker_timeout_per_mib` (a different configuration
-starts a fresh analysis). Local `analyze` without isolated execution has no deadline.
+starts a fresh analysis). For a first-party asset collected under `crawler.first_party_unbounded`
+the 600 s and `4 x base` terms do not apply: its deadline is
+`max(effective deadline, min(first_party_analysis_timeout_ceiling, base + per_mib x size_in_MiB))`. Local `analyze` without isolated execution has no deadline.
 
 All four IR extraction flags are active. Disabling one removes that data from
 the IR and can reduce detector/correlator coverage.
@@ -1243,7 +1331,8 @@ Probes and header-linked maps use the same scope, request-URL, redirect, size an
 rate-limit path as other downloads, and the map feeds the same bounded
 virtual-source analysis in legacy and isolated execution. Every map request
 (directive, header or probe) follows `crawler.follow_redirects` and
-`max_redirects`, never more than 5 hops, and checks every hop for scope and
+`max_redirects`, never more than 5 counted hops (a hop between two first-party, in-scope URLs is
+not counted while `crawler.first_party_unbounded` is `true`), and checks every hop for scope and
 request-URL validity; a redirect that is not followed or exceeds the limit is the source-map
 failure `redirect_not_followed` or `redirect_limit`. Map JSON is first
 decoded strictly; only if that fails, a leading BOM or the `)]}'` guard line
@@ -1251,7 +1340,8 @@ that the source-map specification tells consumers to skip is removed and raw
 control characters inside strings are accepted (`json.loads(strict=False)`).
 Anything else remains `malformed_sourcemap`.
 
-`route_param_placeholder`, `probe_chunk_directories` and `probe_sourcemaps` are
+`route_param_placeholder`, `probe_chunk_directories` and `probe_sourcemaps` (and likewise
+`crawler.first_party_unbounded` and `parser.first_party_analysis_timeout_ceiling`) are
 serialized into `Config.to_dict()` only when they differ from their defaults, so
 the default configuration document, resume and performance fingerprints and the
 parse-cache identity are unchanged by their introduction. Release-evidence
@@ -1278,7 +1368,7 @@ statements that did parse (tag `partial-parse`).
 
 ## Rules
 
-`rules.base64_rescan` controls static inspection of text carriers in local JavaScript files. The child finding's evidence coordinates identify the parent literal. Child credential diagnostics contain an occurrence identifier and the decoded content digest.
+`rules.base64_rescan` controls static inspection of base64 text carriers in the string literals of every analyzed script — remote or local, first- or third-party — after the script's own rules ran. A carrier that decodes to strict UTF-8 text is analyzed again by the same rules, custom rules included: a payload that parses as a JavaScript program as code, JSON and plain text as data. A literal that the code itself decodes with `atob`/`Buffer.from` is left to that static decoding, unless the decoded text reaches `eval`. The child finding's evidence coordinates identify the parent literal, and `metadata.decoded_payload` records the decoding. Child credential diagnostics contain an occurrence identifier and the decoded content digest. A cap or failure is a `rule_analysis_incomplete` issue of component `base64_rescan` (reasons `base64_rescan_candidate_cap`, `base64_rescan_decoded_bytes_cap`, `base64_rescan_literal_too_large`, `base64_rescan_code_payload_cap`, `base64_rescan_depth_limit`, `base64_rescan_deadline`, `base64_rescan_parse_failed`, `base64_rescan_failed`; coverage loss).
 
 | Option | Default | Meaning |
 |---|---:|---|
@@ -1287,14 +1377,14 @@ statements that did parse (tag `partial-parse`).
 | `max_depth` | 2 | Number of decode layers, from 0 to 3 |
 | `include_embedded_runs` | `true` | Inspect encoded segments within longer strings |
 | `include_svg_data_uri` | `false` | Admit SVG text data URIs |
-| `max_candidates_per_asset` | 20,000 | Candidate budget, multiplied by four for first-party source |
-| `max_decoded_bytes_per_asset` | 33,554,432 | Total byte budget, multiplied by four for first-party source |
+| `max_candidates_per_asset` | 20,000 | Candidate budget, multiplied by four for a first-party asset while `crawler.first_party_unbounded` is `true` |
+| `max_decoded_bytes_per_asset` | 33,554,432 | Total byte budget, multiplied by four for a first-party asset while `crawler.first_party_unbounded` is `true` |
 | `max_code_payloads_per_asset` | 64 | Maximum decoded programs analyzed per asset |
 | `max_literal_bytes` | 8,388,608 | Maximum size of an encoded input |
 
 | Field | Default | Meaning and validation |
 |---|---|---|
-| `base64_rescan` | Defaults above | Settings for static inspection of encoded text in local JavaScript files |
+| `base64_rescan` | Defaults above | Settings for static inspection of encoded text in every analyzed script |
 | `enabled_categories` | all 8 categories | `endpoint`, `secret`, `config`, `domain`, `flag`, `debug`, `sink`, `upload`; normalized, deduplicated, unknown values rejected |
 | `custom_rules_file` | `null` | JSON/YAML file, rule directory, or ruleset `meta.yml` path |
 | `min_confidence` | `low` | `low`, `medium`, or `high`; normalized and validated. Findings below it are not reported, but never silently: each file whose findings it removes records one analysis note (issue `rule_analysis_incomplete`, component `rule_engine`, reason `confidence_threshold_filtered`, not coverage loss) with `filtered_count` and the counts per rule, category and lane (`lane_a` requests, `lane_b` request-site candidates, `lane_c` literal clues including `graphql_document`, `other`). JSON completeness issues, the CLI summary (`Threshold` row) and the dashboard coverage section show it. The note is informational: no status counts it (`completeness.status`, `is_complete`, the public and privileged MCP completeness, SARIF `executionSuccessful`, per-asset statuses, `--resume` reuse of a stored report), so a run whose only issue is the note is `complete`. A finding the partial-parse replay recovers and the threshold removes is counted in the same note. Lane-B candidates are LOW, so `medium` and `high` hide them; a hidden candidate's path literal keeps its own `api_path` clue. `graphql_document` clues are LOW as well and are counted in `lane_c` when hidden |
@@ -1577,7 +1667,11 @@ Keep the entire artifact root inside the private local trust boundary.
 
 **Artifact recovery and lease boundary.** JS/canonical-AST/source-map plaintext writes and reads are
 symmetric at 67,108,864 bytes; sealed readers allow that exact size plus the 32-byte `BIC1` envelope
-overhead. The exact limit is accepted, while `+1` raises `ValueError` with no target. A missing key
+overhead. The exact limit is accepted, while `+1` raises `ValueError` with no target. A
+first-party JavaScript body collected under `crawler.first_party_unbounded` that exceeds this
+limit is stored instead as a chunked artifact of independently authenticated 8 MiB chunks, up to
+the 1,073,741,824-byte storage ceiling; its manifest binds every chunk to its index and the
+artifact name, so no chunk can be moved, dropped or reused. A missing key
 beside an empty cache or fully valid legacy plaintext may be created after bounded validation and
 then migrate those entries. An unverified sealed, invalid, oversized, or unsafe candidate raises
 `ArtifactKeyUnavailableError` with no key or payload mutation. When a key exists, invalid existing
@@ -1623,7 +1717,10 @@ artifact store and serializes only a closed `JSReferenceBodyRef v1` `body_ref` d
 Checkpoint schema v1 remains readable with raw `captured_content` or `inline_content`; v1 rejects a
 descriptor and v2 rejects either raw-body field. The body plaintext limit, complete authenticated
 checkpoint envelope limit, and complete serialized persisted report limit are three independent
-64 MiB (67,108,864-byte) admissions.
+64 MiB (67,108,864-byte) admissions. A first-party body collected under
+`crawler.first_party_unbounded` above the body plaintext limit is stored as a chunked artifact
+(see the artifact recovery boundary) and its `body_ref` records that size; the other two
+admissions are unchanged.
 
 Body externalization closes only body-driven checkpoint overflow. Findings, provenance, line maps,
 stage state, completeness, and the whole report remain materialized; parsed source maps are stored
@@ -1661,12 +1758,18 @@ existing field selection; this does not imply arbitrary cache or source access. 
 one self-contained `file://` artifact; 32 MiB is telemetry only and never starts a server.
 
 The maintained operational pipeline gate is repository-tested PASS for the same
-53 committed cases after the reviewed 2026-12-01 re-freeze of its frozen profile:
-2,815 adjudicated predictions
-plus 437 unadjudicated findings, 3,252 total findings, shard counts 991 / 917 / 588 / 756,
+53 committed cases after the reviewed 2026-12-14 re-freeze of its frozen profile:
+2,870 adjudicated predictions
+plus 437 unadjudicated findings, 3,307 total findings, shard counts 712 / 1,148 / 549 / 898,
 four shards x two discovery orders, and eight local plus eight real-loopback remote
-persisted reports. All 16 lanes completed in 515.59 seconds with direct/local/remote semantic
-SHA-256 `5f37c9d4060dda011be22e4c3740aec7d537fd409ef493df1d9c3a72c205524b` (canonicalizer 3).
+persisted reports. All 16 lanes completed in 562.54 seconds with direct/local/remote semantic
+SHA-256 `73e86bac80796ab46253bb7081829cffc9ddce1dea87d71e5a0dcc8309a48bca` (canonicalizer 4).
+The re-freeze follows the request reconstruction, the location-composed URL examples added to
+the endpoint cases, and the page-location model. A remote lane serves each shard as the
+scripts of one page, so five cases also carry the `member_path_budget_exhausted` note that a
+page's member-path summary adds for a global path written more than 8 times; the frozen
+profile lists these page-only notes separately. The 2026-12-01 re-freeze recorded 2,815
+adjudicated predictions, 3,252 total findings and shard counts 991 / 917 / 588 / 756.
 The historical run recorded 2,765 adjudicated predictions plus 383 unadjudicated findings,
 3,148 total findings, shard counts 1,228 / 780 / 537 / 603, and 16 lanes in 190.38 seconds with
 SHA-256 `e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717`.

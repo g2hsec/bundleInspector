@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from bundleInspector.core.url_utils import safe_urlparse
 from bundleInspector.storage.models import JSReference
 
 if TYPE_CHECKING:
@@ -41,6 +42,24 @@ class CollectorCapEvent(_CollectorCapEventRequired, total=False):
     """Cap telemetry with an optional stable unit for otherwise identical boundaries."""
 
     unit: str
+
+
+def resume_document_base_url(payload: dict[str, Any], max_length: int) -> str | None:
+    """The ``document_base_url`` of a resumed reference or provenance entry.
+
+    Absent (state written before the key existed) or empty means none: ``""``. A value that is
+    not a string, is longer than ``max_length`` or is not an absolute HTTP(S) URL is ``None``:
+    the caller rejects the entry like any other malformed field.
+    """
+    value = payload.get("document_base_url", "")
+    if not isinstance(value, str) or len(value) > max_length:
+        return None
+    if not value:
+        return ""
+    parsed = safe_urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return value
 
 
 class BaseCollector(ABC):

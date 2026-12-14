@@ -64,10 +64,57 @@ _GOLDEN = {
     # FIX-UD9: the embedded en / ko catalogs gain the `graphql_document` type label and its
     # why / impact / fix explanation (8 keys) with their derived sizes and binding revisions; no
     # byte outside the embedded JSON changed (wp/FIX-UD9_renderer_digest_evidence.md).
-    ("html-en", False): "49678dee3756be4686b9321e76b742bec75c7134752c4815baf42c365b732a2e",
-    ("html-en", True): "49678dee3756be4686b9321e76b742bec75c7134752c4815baf42c365b732a2e",
-    ("html-ko", False): "ac3555e5805155e1292e5f91098896e2472e42c828f5c8ca5b2c3bef35cc3ad4",
-    ("html-ko", True): "ac3555e5805155e1292e5f91098896e2472e42c828f5c8ca5b2c3bef35cc3ad4",
+    # Multi-target attribution, document-URL resolution and the decoded-base64 facet. The rendered
+    # page was diffed unit by unit against the previous revision: 9 blocks changed, every one of
+    # them accounted for below, and the report payload itself is byte-identical apart from the two
+    # derived revision digests.
+    #   - embedded catalogs gain 19 keys per locale: `target.*` (overview, groups, coverage, the
+    #     five status names, shared / unattributed), `drawer.document_url` + `field.definition`,
+    #     and `drawer.decoded_source` + `field.{encoding,encoding_depth,payload_mode}` +
+    #     `filter.decoded_base64`;
+    #   - the dashboard script gains the target overview, the target facet dimension, the
+    #     `targetStatus` labels, the attributed-model schema 2 check with its completeness guard,
+    #     the document-URL drawer section and the decoded-base64 filter label;
+    #   - selecting a target clears the first-party focus, as a demoted status already did;
+    #   - `access_scope` withholds three further fields — `target_ids` on a finding,
+    #     `target_ids` / `first_party_target_ids` on an asset and `snippet_column_offset` on nested
+    #     evidence — so the projection stays fail-closed; the remaining list entries only shift
+    #     position because the names are kept sorted;
+    #   - `dashboard_binding.*` and `size.*` are derived from the two changes above.
+    # The decoded-credential drawer block. The rendered page was diffed against the previous
+    # revision with the derived digests and byte counts normalized: exactly five regions changed,
+    # every one of them accounted for here, and no other byte of the page moved.
+    #   - the embedded `en` and `ko` catalogs each gain one key, `field.decoded_credential`;
+    #   - the dashboard drawer script gains the block that prints `metadata.decoded_credential`
+    #     after the value, for a finding whose credential was decoded statically;
+    #   - `size.i18n` and `view_model_json_bytes_estimate` each rise by the same 103 bytes the two
+    #     catalog entries add, and the two revision digests are derived from the above.
+    # The request section, the Targets page and base URL definitions (2026-12-14). Both pages were
+    # diffed against the previous revision block by block; the SARIF output is unchanged and every
+    # changed byte of the two HTML pages is accounted for here.
+    #   - the script block changes only by its asset files: `request.js` is new (the drawer's
+    #     request section, the four PoC formats, placeholder styles, copy and export), and
+    #     `app.js` (Targets page, scope selector, request and base URL tables), `components.js`
+    #     (copy button), `drawer.js` (the request section replaces the request-contract and
+    #     replayable-PoC blocks; targets row) and `vtable.js` change; with every asset replaced by a
+    #     marker, the rest of the block differs only where `request.js` is inserted;
+    #   - the style block changes only by `base.css`;
+    #   - the embedded `en` and `ko` catalogs each gain 165 keys (`request.*` 97, `targets.*` 30,
+    #     `aria.*` 20, `base_url.*` 10, `copy.*` 3, `decoded.*` 2, `field.*` 2, `nav.targets`) and
+    #     lose 16 that no script reads: `target.*` (11, now `targets.*`), `drawer.replayable_poc`,
+    #     `drawer.request_contract`, `field.body`, `field.content_type` and `field.method`;
+    #   - the model gains `catalogs.base_urls`, empty for this report;
+    #   - the report payload is byte-identical apart from the two derived revision digests, and
+    #     `size.*` and the revision digests of the model are derived from the above.
+    # The drawer's list rows (2026-12-14): 'Evidence limits' and 'Declared source context' render
+    # each label as its own translated element instead of joining message objects (which printed
+    # "[object Object]"). Both pages were rendered with the previous and the new `drawer.js`; with
+    # the embedded `drawer.js` text replaced by a marker the two renders are byte-identical, so the
+    # asset text is the only change.
+    ("html-en", False): "11984df504a1b311ad74c1f460ec6432176c89523363b6f98afe51e42b962898",
+    ("html-en", True): "11984df504a1b311ad74c1f460ec6432176c89523363b6f98afe51e42b962898",
+    ("html-ko", False): "e3af00b4fdff83ba1eabc022877bbfe95a9ac41ef8592653250fd96f4710e84f",
+    ("html-ko", True): "e3af00b4fdff83ba1eabc022877bbfe95a9ac41ef8592653250fd96f4710e84f",
 }
 
 

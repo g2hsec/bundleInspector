@@ -57,11 +57,13 @@ def test_runtime_decoded_aws_is_classified_without_plaintext_disclosure() -> Non
     assert aws[0].metadata["static_transform"] == "atob"
     assert aws[0].metadata["decoded_value_length"] == len(_AWS_DECODED)
     assert aws[0].metadata["decoded_value_sha256"]
-    assert _AWS_DECODED not in json.dumps(
+    assert aws[0].metadata["decoded_credential"] == _AWS_DECODED
+    assert _AWS_DECODED in json.dumps(
         aws[0].model_dump(mode="json"),
         sort_keys=True,
     )
-    assert _AWS_DECODED not in json.dumps(
+    # Sanitizing for a committed report keeps it, as it does for a literal credential.
+    assert _AWS_DECODED in json.dumps(
         sanitize_finding_copy(aws[0]).model_dump(mode="json"),
         sort_keys=True,
     )

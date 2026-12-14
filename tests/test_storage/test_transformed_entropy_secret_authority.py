@@ -34,6 +34,10 @@ def _raw_report(
     *,
     expected_decoded: str = _DECODED,
     expected_encoded: str = _ENCODED,
+    # The decoded payload can be wider than the credential inside it -- a query string, say --
+    # and `decoded_credential` reports only the credential. They coincide when the whole
+    # payload is the credential, which is why this defaults to `expected_decoded`.
+    expected_credential: str | None = None,
 ) -> Report:
     source = source_text.encode("utf-8")
     content_hash = hashlib.sha256(source).hexdigest()
@@ -57,8 +61,11 @@ def _raw_report(
         and finding.metadata.get("static_transform") == "atob"
     ]
     assert len(transformed) == 1
+    # The literal stays the reported value and the anchor; the credential is reported beside it.
     assert transformed[0].extracted_value == expected_encoded
-    assert expected_decoded not in transformed[0].model_dump_json()
+    credential = expected_decoded if expected_credential is None else expected_credential
+    assert transformed[0].metadata["decoded_credential"] == credential
+    assert credential in transformed[0].model_dump_json()
 
     report = Report(
         id="transformed-entropy-authority-report",
@@ -124,6 +131,7 @@ def test_transformed_query_credential_persists_original_material() -> None:
         f'fetch(atob("{encoded}"));',
         expected_decoded=decoded,
         expected_encoded=encoded,
+        expected_credential=token,
     )
     assert build_source_redaction_authority(raw, _KEY) is None
     committed = sanitize_report_copy(raw)

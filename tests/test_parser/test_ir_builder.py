@@ -602,3 +602,33 @@ def test_build_commonjs_reexport_bindings_for_identifier_backed_require_aliases(
         "is_reexport": True,
         "is_commonjs_reexport": True,
     } in bindings
+
+
+def test_property_names_are_a_separate_uncapped_table():
+    """F02 §6.3: 20,000 static property names + 2,000 variables keep the IR complete.
+
+    Non-computed member properties, object keys, class fields and method keys count into
+    ``ir.property_names`` (name -> occurrences); variables stay in ``ir.identifiers``. Neither
+    table has a unique-name cap, so neither size makes the IR partial.
+    """
+    source = (
+        "var " + ",".join(f"v{i}=0" for i in range(2_000)) + ";"
+        + "".join(f"o.p{i};" for i in range(10_000))
+        + "var obj={" + ",".join(f"k{i}:1" for i in range(5_000)) + "};"
+        + "class C{" + "".join(f"f{i}=1;" for i in range(2_500))
+        + "".join(f"m{i}(){{}}" for i in range(2_500)) + "}"
+        + "var o={},c='x';o.p0;o[c];"
+    )
+    result = parse_js(source)
+    assert result.success is True and result.partial is False and result.ast is not None
+
+    ir = build_ir(result.ast, "file:///bundle.js", "hash123")
+
+    assert ir.partial is False and ir.errors == []
+    assert len(ir.property_names) == 20_000
+    assert ir.property_names["p0"] == 2 and ir.property_names["p9999"] == 1
+    assert ir.property_names["k4999"] == ir.property_names["f0"] == ir.property_names["m2499"] == 1
+    # A computed member key is a variable read, never a property name.
+    assert "c" not in ir.property_names and "c" in ir.identifiers
+    assert set(ir.identifiers) == {f"v{i}" for i in range(2_000)} | {"C", "c", "o", "obj"}
+    assert not set(ir.identifiers) & set(ir.property_names)

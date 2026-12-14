@@ -18,9 +18,13 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from bs4 import BeautifulSoup
 
-from bundleInspector.collector.base import BaseCollector
+from bundleInspector.collector.base import BaseCollector, resume_document_base_url
 from bundleInspector.collector.scope import ScopePolicy, normalize_url
 from bundleInspector.config import AuthConfig, CrawlerConfig
+from bundleInspector.core.collection_limits import (
+    STATIC_SNAPSHOT_MAX_BYTES,
+    CollectionLimitPolicy,
+)
 from bundleInspector.core.dedup import DedupCache
 from bundleInspector.core.rate_limiter import RateLimiter, http_retry_delay
 from bundleInspector.core.safe_http import (
@@ -62,6 +66,15 @@ ReferenceBodySink = Callable[
     [bytes, str, ReferenceBodyKind],
     Awaitable[JSReferenceBodyRef],
 ]
+
+
+def _snapshot_fits(html: str) -> bool:
+    """Whether a page's HTML fits the in-flight checkpoint snapshot (UTF-8 bytes)."""
+    if len(html) * 4 <= STATIC_SNAPSHOT_MAX_BYTES:
+        return True
+    if len(html) > STATIC_SNAPSHOT_MAX_BYTES:
+        return False
+    return len(html.encode("utf-8", "surrogatepass")) <= STATIC_SNAPSHOT_MAX_BYTES
 
 
 def _session_ending_redirect(url: str) -> str | None:
@@ -107,12 +120,15 @@ def _reference_resume_identity(ref: JSReference) -> str:
 
 
 def _serialize_provenance(item: AssetProvenance) -> dict[str, str]:
-    return {
+    payload = {
         "url": item.url,
         "initiator": item.initiator,
         "load_context": item.load_context,
         "method": item.method.value,
     }
+    if item.document_base_url:
+        payload["document_base_url"] = item.document_base_url
+    return payload
 
 
 def _deserialize_provenance(payload: Any) -> AssetProvenance | None:
@@ -133,11 +149,13 @@ def _deserialize_provenance(payload: Any) -> AssetProvenance | None:
         return None
     initiator = payload.get("initiator", "")
     load_context = payload.get("load_context", "")
+    document_base_url = resume_document_base_url(payload, _MAX_RESUME_REFERENCE_FIELD_LENGTH)
     if (
         not isinstance(initiator, str)
         or not isinstance(load_context, str)
         or len(initiator) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
         or len(load_context) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
+        or document_base_url is None
     ):
         return None
     return AssetProvenance(
@@ -145,6 +163,7 @@ def _deserialize_provenance(payload: Any) -> AssetProvenance | None:
         initiator=initiator,
         load_context=load_context,
         method=method,
+        document_base_url=document_base_url,
     )
 
 # Inline <script> types that hold executable JS (DQ-I01/I05). Empty/absent type defaults to JS.
@@ -263,6 +282,11 @@ def _document_resolution_base(soup: BeautifulSoup, document_url: str) -> str:
         if resolved and can_form_request(resolved):
             return resolved
     return document_url
+
+
+def _recorded_document_base(resolution_base: str, document_url: str) -> str:
+    """The base URL a reference records for its document: empty when it is the document URL."""
+    return "" if resolution_base == document_url else resolution_base
 
 
 def _can_start_regex_literal(source: str, index: int, lexical_goal: LexicalGoal) -> bool:
@@ -491,6 +515,8 @@ def _serialize_reference(ref: JSReference) -> dict[str, Any]:
         payload["initiator"] = ref.initiator
     if ref.load_context:
         payload["load_context"] = ref.load_context
+    if ref.document_base_url:
+        payload["document_base_url"] = ref.document_base_url
     if ref.method != LoadMethod.SCRIPT_TAG:
         payload["method"] = ref.method.value
     if ref.headers:
@@ -559,6 +585,7 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
         url=url.strip(),
         initiator=payload.get("initiator", "") if isinstance(payload.get("initiator"), str) else "",
         load_context=payload.get("load_context", "") if isinstance(payload.get("load_context"), str) else "",
+        document_base_url=resume_document_base_url(payload, _MAX_RESUME_REFERENCE_FIELD_LENGTH) or "",
         method=method,
         headers=dict(headers) if isinstance(headers, dict) else {},
         script_encoding=(
@@ -603,16 +630,33 @@ class StaticCollector(BaseCollector):
         self,
         crawler_config: CrawlerConfig,
         auth_config: AuthConfig | None = None,
+        flat_credential_origins: frozenset[tuple[str, str, int]] | None = None,
         *,
         rate_limiter: RateLimiter | None = None,
         body_sink: ReferenceBodySink | None = None,
     ):
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
+        # Origins the run-wide flat credentials were established for. `None` keeps the legacy
+        # behaviour of applying them to whatever origin this collector visits; the orchestrator
+        # passes the run's scope so the crawl lanes withhold exactly what the request path does.
+        self._flat_credential_origins = flat_credential_origins
         self.rate_limiter = rate_limiter
         self._body_sink = body_sink
         self._client: httpx.AsyncClient | None = None
         self._auth_origins: set[tuple[str, str, int]] = set()
+        # F-05: the scan's limit policy (shared bypass ledger); without one the collector judges
+        # with a policy of its own crawler configuration and the scope it is given.
+        self._limit_policy: CollectionLimitPolicy | None = None
+
+    def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
+        """Use the scan's limit policy for every request of this collector."""
+        self._limit_policy = policy
+
+    def _limits_for(self, scope: ScopePolicy) -> CollectionLimitPolicy:
+        if self._limit_policy is not None:
+            return self._limit_policy.bind_scope(scope)
+        return CollectionLimitPolicy(self.config, scope)
 
     async def _seal_reference_body(self, ref: JSReference) -> JSReference:
         """Persist a raw inline body before any resumable cursor can publish it."""
@@ -666,13 +710,26 @@ class StaticCollector(BaseCollector):
     def _bind_auth_origin(self, url: str) -> None:
         origin = normalized_origin(url)
         self._auth_origins = {origin} if origin is not None else set()
+        # Resolved per origin for the same reason the headless lane does it: with
+        # `auth.per_origin` configured the flat fields are empty, and reading them crawled
+        # every site unauthenticated.
+        self._bound_credentials = (
+            None
+            if origin is None
+            else self.auth.collector_credentials_for(
+                origin, flat_origins=self._flat_credential_origins
+            )
+        )
 
     def _request_headers(self, url: str) -> dict[str, str]:
+        credentials = self._bound_credentials
+        if credentials is None:
+            return {}
         return origin_bound_auth_headers(
             url,
             self._auth_origins,
-            self.auth.get_auth_headers(),
-            self.auth.cookies,
+            credentials.get_auth_headers(),
+            credentials.cookies,
         )
 
     async def _request(self, url: str, scope: ScopePolicy) -> httpx.Response:
@@ -680,6 +737,7 @@ class StaticCollector(BaseCollector):
         if client is None:
             raise RuntimeError("StaticCollector must be set up before requesting a page")
         attempts = max(0, self.config.max_retries) + 1
+        limits = self._limits_for(scope)
         for attempt in range(attempts):
             try:
                 response = await get_with_safe_redirects(
@@ -692,6 +750,7 @@ class StaticCollector(BaseCollector):
                     before_request=self.rate_limiter.acquire if self.rate_limiter else None,
                     max_response_bytes=self.config.max_file_size,
                     redirect_refusal=_session_ending_redirect,
+                    limits=limits,
                 )
             except (UnsafeRequestTarget, ResponseTooLarge, httpx.TooManyRedirects):
                 raise
@@ -706,6 +765,8 @@ class StaticCollector(BaseCollector):
             if self._is_transient_http_status(response.status_code):
                 await self._record_rate_feedback("record_error", feedback_url, response.status_code)
                 if attempt + 1 < attempts:
+                    if response.status_code in {429, 503} and limits.unbounded(url):
+                        limits.record_bypass("throttle_retry", url, 1)
                     await response.aclose()
                     await asyncio.sleep(http_retry_delay(
                         response.status_code, response.headers.get("retry-after"), attempt,
@@ -851,6 +912,7 @@ class StaticCollector(BaseCollector):
         """
         document_url = base_url
         resolution_base = _document_resolution_base(soup, document_url)
+        document_base_url = _recorded_document_base(resolution_base, document_url)
         for i, script in enumerate(soup.find_all("script")):
             src = _tag_attr_text(script.get("src"))
 
@@ -865,6 +927,7 @@ class StaticCollector(BaseCollector):
                         url=full_url,
                         initiator=document_url,
                         load_context=document_url,
+                        document_base_url=document_base_url,
                         method=LoadMethod.SCRIPT_TAG,
                         script_encoding=(
                             None
@@ -886,6 +949,7 @@ class StaticCollector(BaseCollector):
                         # _extract_dynamic_imports may have set DYNAMIC_IMPORT
                         if ref.method == LoadMethod.SCRIPT_TAG:
                             ref.method = LoadMethod.INLINE
+                        ref.document_base_url = document_base_url
                         yield ref
 
                 # DQ-I01: capture the inline body as an analyzable asset so endpoints/secrets/sinks
@@ -899,6 +963,7 @@ class StaticCollector(BaseCollector):
                             url=self._inline_asset_url(document_url, i, body),
                             initiator=document_url,
                             load_context=document_url,
+                            document_base_url=document_base_url,
                             method=LoadMethod.INLINE,
                             inline_content=body,
                         )
@@ -934,6 +999,7 @@ class StaticCollector(BaseCollector):
         """
         document_url = base_url
         resolution_base = _document_resolution_base(soup, document_url)
+        document_base_url = _recorded_document_base(resolution_base, document_url)
         for link in soup.find_all("link"):
             raw_rel = link.get("rel")
             if isinstance(raw_rel, str):
@@ -962,6 +1028,7 @@ class StaticCollector(BaseCollector):
                         url=full_url,
                         initiator=document_url,
                         load_context=document_url,
+                        document_base_url=document_base_url,
                         method=LoadMethod.PRELOAD,
                         script_encoding=_element_script_encoding(None, document_encoding),
                     )
@@ -973,6 +1040,7 @@ class StaticCollector(BaseCollector):
                         url=full_url,
                         initiator=document_url,
                         load_context=document_url,
+                        document_base_url=document_base_url,
                         method=LoadMethod.MODULE_PRELOAD,
                     )
 
@@ -993,6 +1061,9 @@ class StaticCollector(BaseCollector):
                 url=manifest_url,
                 initiator=base_url,
                 load_context=base_url,
+                document_base_url=_recorded_document_base(
+                    _document_resolution_base(soup, base_url), base_url,
+                ),
                 method=LoadMethod.MANIFEST,
             )
 
@@ -1031,15 +1102,21 @@ class MultiPageStaticCollector(BaseCollector):
         self,
         crawler_config: CrawlerConfig,
         auth_config: AuthConfig | None = None,
+        flat_credential_origins: frozenset[tuple[str, str, int]] | None = None,
         *,
         rate_limiter: RateLimiter | None = None,
         body_sink: ReferenceBodySink | None = None,
     ):
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
+        # Origins the run-wide flat credentials were established for. `None` keeps the legacy
+        # behaviour of applying them to whatever origin this collector visits; the orchestrator
+        # passes the run's scope so the crawl lanes withhold exactly what the request path does.
+        self._flat_credential_origins = flat_credential_origins
         self._collector = StaticCollector(
             crawler_config,
             auth_config,
+            flat_credential_origins=flat_credential_origins,
             rate_limiter=rate_limiter,
             body_sink=body_sink,
         )
@@ -1064,6 +1141,10 @@ class MultiPageStaticCollector(BaseCollector):
         self._progress_event_count = 0
         self._progress_published_event_count = 0
         self.on_page_complete: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
+
+    def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
+        """Use the scan's limit policy for every page request."""
+        self._collector.bind_limit_policy(policy)
 
     async def setup(self) -> None:
         await self._collector.setup()
@@ -1110,7 +1191,7 @@ class MultiPageStaticCollector(BaseCollector):
         self._collector._bind_auth_origin(url)
 
         while self._pending_page_index < len(self._pending_pages):
-            if len(self._visited_urls) >= self.config.max_pages:
+            if not self.config.admits_page(len(self._visited_urls)):
                 pending_count = len(self._pending_pages) - self._pending_page_index
                 self._record_cap_event(
                     code="static_max_pages_reached",
@@ -1352,7 +1433,9 @@ class MultiPageStaticCollector(BaseCollector):
                 "url": self._inflight_page[0],
                 "depth": self._inflight_page[1],
             }
-            if self._inflight_html is not None:
+            if self._inflight_html is not None and _snapshot_fits(self._inflight_html):
+                # A page beyond the snapshot bound is fetched again on resume instead: its HTML
+                # would not fit the checkpoint envelope (F-05 §7.3).
                 inflight_state["html_snapshot"] = self._inflight_html
             if self._inflight_document_url:
                 inflight_state["document_url"] = self._inflight_document_url
@@ -1616,7 +1699,9 @@ class MultiPageStaticCollector(BaseCollector):
         """Extract page links from already-parsed HTML.
 
         A page whose load would end the scan's session (logout, revocation, account deletion)
-        is never crawled: the crawl sends the configured cookies and auth headers.
+        is never crawled: the crawl sends the configured cookies and auth headers. Nor is a page
+        on another target's host of a multi-target run (`crawler.excluded_page_hosts`); that
+        target collects its own pages.
         """
         links = []
         resolution_base = _document_resolution_base(soup, base_url)
@@ -1625,7 +1710,11 @@ class MultiPageStaticCollector(BaseCollector):
             href = _tag_attr_text(a.get("href"))
             full_url = normalize_url(href, resolution_base)
 
-            if scope.is_allowed(full_url) and not is_session_ending_target(full_url):
+            if (
+                scope.is_allowed(full_url)
+                and not is_session_ending_target(full_url)
+                and not self.config.page_host_excluded(full_url)
+            ):
                 # Only HTML pages
                 parsed_link = urlparse(full_url)
                 resource_exts = (".js", ".css", ".png", ".jpg", ".gif", ".svg", ".pdf", ".woff", ".woff2", ".ttf", ".ico")

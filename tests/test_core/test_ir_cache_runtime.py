@@ -166,7 +166,8 @@ def test_every_ir_producer_dimension_changes_the_cache_key(tmp_path, monkeypatch
 def test_partial_ir_never_writes_or_hides_larger_budget_work(tmp_path, monkeypatch):
     parsed, access, digest = _inputs(tmp_path)
     with monkeypatch.context() as limited:
-        limited.setattr(IRBuilder, "MAX_UNIQUE_IDENTIFIERS", 1)
+        # F02 §6.2: the unique-name cap is gone; the visit-depth cap is the IR's partial cause.
+        limited.setattr(IRBuilder, "MAX_VISIT_DEPTH", 2)
         first = runtime.build_cached_ir(IRBuilder(), parsed, "same.js", digest, cache_access=access)
         second = runtime.build_cached_ir(IRBuilder(), parsed, "same.js", digest, cache_access=access)
     assert first == second and first.partial and first.errors
@@ -176,9 +177,8 @@ def test_partial_ir_never_writes_or_hides_larger_budget_work(tmp_path, monkeypat
     assert len(list((tmp_path / "artifacts" / "ast").glob("*.pcache"))) == 1
 
 
-@pytest.mark.parametrize("budget", [
-    "MAX_UNIQUE_IDENTIFIERS", "MAX_OCCURRENCES_PER_IDENTIFIER", "MAX_VISIT_DEPTH",
-])
+# F02 §6.2: MAX_UNIQUE_IDENTIFIERS no longer exists; the remaining IR budgets are covered.
+@pytest.mark.parametrize("budget", ["MAX_OCCURRENCES_PER_IDENTIFIER", "MAX_VISIT_DEPTH"])
 @pytest.mark.parametrize("values", [(3.0, 1.0), (True, False)])
 def test_noninteger_ir_budgets_use_native_build_without_cache_reads(tmp_path, monkeypatch, budget, values):
     parsed, access, digest = _inputs(tmp_path, "value; value; value;")

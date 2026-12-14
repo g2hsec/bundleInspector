@@ -33,6 +33,9 @@ from bundleInspector.storage.models import (
 _UNVISITED_CHILD_KEYS = frozenset({"loc", "range", "raw", AST_SOURCE_COORDINATE_METADATA_KEY})
 # Handled-key set of a node whose handler visited no children itself.
 _NO_HANDLED_KEYS: frozenset[str] = frozenset()
+# Handled-key sets of a member expression / class field whose static name the handler counted.
+_PROPERTY_HANDLED_KEYS: frozenset[str] = frozenset({"property"})
+_KEY_HANDLED_KEYS: frozenset[str] = frozenset({"key"})
 
 
 class IRBuilder:
@@ -41,9 +44,15 @@ class IRBuilder:
 
     Extracts strings, function calls, imports, and other
     structures useful for security analysis.
+
+    Variable names (``Identifier`` references and bindings) and static property names are kept
+    apart: a non-computed ``MemberExpression.property`` and the non-computed identifier key of a
+    ``Property`` / ``MethodDefinition`` / ``PropertyDefinition`` only count into
+    ``ir.property_names``. Neither table has a unique-name cap -- both grow with the AST, which is
+    already larger -- and only the per-name occurrence sample of the variable table is bounded
+    (``MAX_OCCURRENCES_PER_IDENTIFIER``), a benign memory bound that never makes the IR partial.
     """
 
-    MAX_UNIQUE_IDENTIFIERS = 10_000
     MAX_OCCURRENCES_PER_IDENTIFIER = 100
     # Bound AST traversal depth so a pathologically deep (obfuscated) AST degrades to a
     # partial IR instead of raising RecursionError -- which would otherwise drop the whole
@@ -142,10 +151,11 @@ class IRBuilder:
         Marks the IR `partial` and appends a single deduped note so an INCOMPLETE analysis is no
         longer indistinguishable from a clean 0-finding result: `ir.partial` is honored by the
         taint detector (it abstains from `confirmed` on a partial IR) and is propagated to
-        `asset.parse_errors` by the analysis path. Only caps that drop DETECTION-relevant nodes
-        wholesale (AST visit depth, unique-identifier budget) call this -- the per-identifier
-        occurrence sample is a benign memory bound that legitimate minified bundles exceed
-        constantly, so it must NOT flip the whole IR to partial.
+        `asset.parse_errors` by the analysis path. Only a cap that loses whole AST subtrees calls
+        this: the AST visit depth here, and the export-scope node budget
+        (`parser.export_scopes`). The per-identifier occurrence sample is a benign memory bound
+        that legitimate minified bundles exceed constantly, so it must NOT flip the whole IR to
+        partial; the name tables themselves have no cap.
         """
         ir = self._current_ir
         if ir is None:
@@ -182,7 +192,7 @@ class IRBuilder:
             handler = getattr(self, f"_visit_{node_type}", None)
             if handler:
                 result = handler(node)
-                if isinstance(result, set):
+                if isinstance(result, (set, frozenset)):
                     handled_keys = result
 
             # Visit children (skip keys already handled by the specific visitor)
@@ -559,37 +569,47 @@ class IRBuilder:
                 ))
 
     def _visit_Identifier(self, node: dict) -> None:
-        """Handle identifiers."""
+        """Handle variable identifiers (static property names go to `_record_property_name`)."""
         name = node.get("name", "")
         if not name:
             return
 
-        # Cap unique identifier names to prevent unbounded memory growth. Reaching this budget
-        # drops NEW identifier names from the IR (losing their def-use visibility), so record it
-        # as a truncation (DQ-C04) rather than silently ignoring the name.
         identifiers = self._ir.identifiers
-        if (name not in identifiers
-                and len(identifiers) >= self.MAX_UNIQUE_IDENTIFIERS):
-            self._note_truncation(
-                f"IR truncated: unique-identifier cap ({self.MAX_UNIQUE_IDENTIFIERS}) reached"
-            )
+        occurrences = identifiers.get(name)
+        if occurrences is None:
+            occurrences = identifiers[name] = []
+        if len(occurrences) >= self.MAX_OCCURRENCES_PER_IDENTIFIER:
             return
-
-        loc = node.get("loc", {})
-        start = loc.get("start", {})
-
-        identifier = Identifier(
+        start = node.get("loc", {}).get("start", {})
+        occurrences.append(Identifier(
             name=name,
             scope=self._current_scope,
             line=start.get("line", 0),
             column=start.get("column", 0),
-        )
+        ))
 
-        if name not in identifiers:
-            identifiers[name] = []
-        occurrences = identifiers[name]
-        if len(occurrences) < self.MAX_OCCURRENCES_PER_IDENTIFIER:
-            occurrences.append(identifier)
+    def _record_property_name(self, node: Any) -> bool:
+        """Count a static property name; False when `node` is not one (the walk visits it then)."""
+        if not isinstance(node, dict) or node.get("type") != "Identifier":
+            return False
+        name = node.get("name")
+        if not isinstance(name, str) or not name:
+            return False
+        property_names = self._ir.property_names
+        property_names[name] = property_names.get(name, 0) + 1
+        return True
+
+    def _visit_MemberExpression(self, node: dict) -> frozenset[str]:
+        """`obj.name` names a property, not a variable: only `obj` is walked further."""
+        if not node.get("computed") and self._record_property_name(node.get("property")):
+            return _PROPERTY_HANDLED_KEYS
+        return _NO_HANDLED_KEYS
+
+    def _visit_PropertyDefinition(self, node: dict) -> frozenset[str]:
+        """A class field's static key is a property name; its value is walked as usual."""
+        if not node.get("computed") and self._record_property_name(node.get("key")):
+            return _KEY_HANDLED_KEYS
+        return _NO_HANDLED_KEYS
 
     def _visit_FunctionDeclaration(self, node: dict) -> set:
         """Handle function declarations. Returns handled keys to prevent double-visit."""
@@ -645,16 +665,19 @@ class IRBuilder:
         return {"body", "params"}
 
     def _visit_Property(self, node: dict) -> set:
-        """Handle object-literal methods and function-valued properties."""
+        """Count a static key; handle object-literal methods and function-valued properties."""
+        handled: set[str] = set()
+        if not node.get("computed") and self._record_property_name(node.get("key")):
+            handled.add("key")
         value = node.get("value")
         if not isinstance(value, dict):
-            return set()
+            return handled
         if value.get("type") not in {"FunctionExpression", "ArrowFunctionExpression"}:
-            return set()
+            return handled
 
         func_name = self._derive_member_name(node)
         if not func_name:
-            return set()
+            return handled
 
         old_scope = self._current_scope
         self._record_function_def(value, func_name)
@@ -668,17 +691,20 @@ class IRBuilder:
             self._visit(body)
 
         self._current_scope = old_scope
-        return {"value", "params"}
+        return handled | {"value", "params"}
 
     def _visit_MethodDefinition(self, node: dict) -> set:
-        """Handle class methods with stable method-name scopes."""
+        """Count a static key; handle class methods with stable method-name scopes."""
+        handled: set[str] = set()
+        if not node.get("computed") and self._record_property_name(node.get("key")):
+            handled.add("key")
         value = node.get("value")
         if not isinstance(value, dict):
-            return set()
+            return handled
 
         func_name = self._derive_member_name(node)
         if not func_name:
-            return set()
+            return handled
 
         old_scope = self._current_scope
         self._record_function_def(value, func_name)
@@ -692,7 +718,7 @@ class IRBuilder:
             self._visit(body)
 
         self._current_scope = old_scope
-        return {"value", "params"}
+        return handled | {"value", "params"}
 
     def _get_callee_name(self, callee: dict, _depth: int = 0) -> str:
         """Get full callee name from call expression."""

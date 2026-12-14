@@ -24,13 +24,13 @@
 
 ## ✨ 핵심 기능
 
-- **두 가지 모드** — 라이브 사이트를 `scan`(크롤 → 렌더 → 다운로드 → 분석)하거나, 로컬 번들을 **네트워크 트래픽 없이** `analyze`.
-- **깊이 있는 정적 추출** — 숨겨진 REST / GraphQL / WebSocket 엔드포인트(서버사이드 `.do`/`.jsp`/`.php`/`.aspx` 경로 포함), ~100종의 시크릿, 자격증명과 별도 분류되는 클라이언트 공개 provider 설정, 내부·스테이징 도메인, 피처 플래그, 디버그 엔드포인트, 최신 **DOM-XSS/코드인젝션 sink**, 도달 가능성을 구분하는 **confirmed/probable 데이터플로우**(상대경로로 import한 ES 모듈 사이 포함), 근거 기반 **파일 업로드 표면**을 템플릿 리터럴·문자열 결합·분기·상수·alias·typed receiver·실용적 호출 흐름까지 따라가며 해석.
-- **production 번들 대응** — webpack/JSONP chunk wrapper와 AMD factory 안의 요청, Angular·Vue·AngularJS·jQuery·ky·RTK Query·socket.io·`EventSource` client, webpack interop을 거친 axios, 컴파일된 React/Vue HTML sink, Next.js build manifest route와 webpack runtime chunk URL을 찾습니다. 모든 요청 위치는 evidence lane 하나에 들어갑니다: 증명된 요청, 파일 밖 코드에 대한 명시적 가정 아래 보고한 요청(`provenance-assumed`), method를 담은 미확인 request-site candidate, literal clue입니다. 분석의 불확실성은 호출 위치를 지우지 않고 더 약한 lane으로 옮기며, 여전히 위치를 버릴 수 있는 cap은 coverage loss로 보고합니다.
+- **두 가지 모드** — 하나 이상의 라이브 사이트를 `scan`(크롤 → 렌더 → 다운로드 → 분석. target이 여러 개면 각각 따로 스캔한 뒤 리포트 하나로 병합)하거나, 로컬 번들을 **네트워크 트래픽 없이** `analyze`.
+- **깊이 있는 정적 추출** — 숨겨진 REST / GraphQL / WebSocket 엔드포인트(서버사이드 `.do`/`.jsp`/`.php`/`.aspx` 경로 포함), ~100종의 시크릿, 자격증명과 별도 분류되는 클라이언트 공개 provider 설정, 내부·스테이징 도메인, 피처 플래그, 디버그 엔드포인트, 최신 **DOM-XSS/코드인젝션 sink**, 도달 가능성을 구분하는 **confirmed/probable 데이터플로우**(상대경로로 import한 ES 모듈 사이 포함), 근거 기반 **파일 업로드 표면**을 템플릿 리터럴·문자열 결합·분기·상수·alias·typed receiver·chunk 사이에서 공유하는 module export·페이지 `location`·실용적 호출 흐름까지 따라가며 해석. 모든 문자열 literal의 base64 인코딩 텍스트는 디코딩해 다시 분석.
+- **production 번들 대응** — webpack/JSONP chunk wrapper와 AMD factory 안의 요청, Angular·Vue·AngularJS·jQuery·ky·ofetch/Nuxt `$fetch`·RTK Query·socket.io·`EventSource` client, webpack interop을 거친 axios, 컴파일된 React/Vue HTML sink, Next.js build manifest route와 webpack runtime chunk URL을 찾습니다. 모든 요청 위치는 evidence lane 하나에 들어갑니다: 증명된 요청, 파일 밖 코드나 Nuxt `$fetch`·import한 ky 같은 확립된 client의 정체에 대한 명시적 가정 아래 보고한 요청(`provenance-assumed`), method를 담은 미확인 request-site candidate, literal clue입니다. 분석의 불확실성은 호출 위치를 지우지 않고 더 약한 lane으로 옮기며, 여전히 위치를 버릴 수 있는 cap은 coverage loss로 보고합니다.
 - **번들을 따라가는 수집** — `scan`은 수집한 스크립트가 런타임에 불러오는 chunk·worker·manifest도 요청하고, `SourceMap` response header를 따르며, 소스맵을 선언하지 않은 first-party 스크립트마다 `<script>.map`을 한 번 탐색하고(`ultra-safe`/`conservative`에서는 off), headless가 켜져 있으면 번들이 선언한 client route를 같은 상태변경 guard 아래에서 엽니다.
 - **표시보다 먼저 정밀도 확보** — 문맥·역할 기반 시크릿 판정, 근거가 있는 플래그, endpoint가 소유하는 config 경로를 통해 구조적 신호와 공개 literal 노이즈를 탐지 단계에서 억제합니다. finding 하나는 관측된 **occurrence** 하나이지 취약점 수가 아니며, raw detector severity는 감사용으로 보존하고 effective severity를 트리아지에 사용합니다.
-- **공격 정찰 기능 내장** — 7가지 고도화: 클라이언트 사이드 접근제어 게이팅, **휴면/은닉 엔드포인트**, 재현 가능한 curl/fetch PoC, IDOR + HTTP 메서드-플립 힌트, SPA 라우트 맵 복원, GraphQL/WebSocket 표면, 그리고 정적 분석은 놓쳤지만 크롤 중 response가 관측된 **런타임 엔드포인트**.
-- **기본이 안전** — route/click 탐색이 활성화된 동안 유발된 상태변경 요청은 기본적으로 가로채어 blocked attempt로 기록하고 차단하며, 차단된 시도는 response-observed runtime evidence로 취급하지 않습니다. 도메인별 레이트리밋·적응형 백오프, 스코프 가드를 적용합니다. 보고서와 MCP는 자격증명을 포함한 원본 값을 보존하므로 SARIF/JSON/HTML을 공유 시스템에 올리기 전에 검토하세요.
+- **공격 정찰 기능 내장** — 7가지 고도화: 클라이언트 사이드 접근제어 게이팅, **휴면/은닉 엔드포인트**, 풀리지 않은 값을 이름 있는 placeholder로 남긴 채 HTTP/curl/fetch/PowerShell로 복사할 수 있는 요청 재구성, IDOR + HTTP 메서드-플립 힌트, SPA 라우트 맵 복원, GraphQL/WebSocket 표면, 그리고 정적 분석은 놓쳤지만 크롤 중 response가 관측된 **런타임 엔드포인트**.
+- **기본이 안전** — route/click 탐색이 활성화된 동안 유발된 상태변경 요청은 기본적으로 가로채어 blocked attempt로 기록하고 차단하며, 차단된 시도는 response-observed runtime evidence로 취급하지 않습니다. third-party와 스코프 밖 host에 대한 도메인별 레이트리밋·적응형 백오프, 스코프 가드를 적용하며, 대상 자신의 first-party 요청은 대신 동시성으로 제한합니다(`--bounded-first-party`를 쓰면 이 요청에도 간격을 둠). 보고서와 MCP는 자격증명을 포함한 원본 값을 보존하므로 SARIF/JSON/HTML을 공유 시스템에 올리기 전에 검토하세요.
 - **자원 경계와 회귀 gate** — 필수 Tree-sitter JS/TS/TSX 백엔드, 선택적 Acorn,
   콘텐츠 해시 중복 제거, 재개 가능한 체크포인트, 원격 `scan` 자산 분석의 opt-in
   멀티프로세싱을 제공합니다. 기본값과 로컬 `analyze` 경로는 serial입니다. terminal 수집 손실,
@@ -139,7 +139,7 @@ workflow를 추가합니다. 설정, 전체 도구 계약, wire limit, 보안 �
 | 영역 | 상태 |
 |---|---|
 | **Runtime** | Python 3.10–3.13 (source). 최신 전체 테스트 실행, Ruff·mypy 결과, wheel/sdist 빌드·배포 검사와 검증하지 않은 범위는 날짜와 방법과 함께 검증 기록에 있습니다. 현재 소스를 새 환경에 설치한 wheel로 검증하지는 않았습니다. |
-| **탐지** | public corpus 53 case / 2,815 label, visible frozen governance 13 case / 2,772 label의 기록된 baseline이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
+| **탐지** | public corpus 53 case / 2,870 label, visible frozen governance 13 case / 2,772 label의 기록된 baseline이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
 | **MCP** | public schema **6**, privileged **`mcp-ai-analysis-9` / `passive-privileged.v9`**. public three-tool 표면과 기본 비활성 privileged projection은 contract-tested입니다. 실제 Claude Desktop, 설치된 Burp MCP, 라이브 타겟은 **평가되지 않았습니다(not assessed)**. |
 | **성능** | deterministic p95 / RSS / semantic 회귀 gate를 재현성 baseline으로 고정합니다 — 전후 속도 개선률 주장이 **아닙니다**. |
 
@@ -154,14 +154,14 @@ BundleInspector는 DoS 도구가 아니라 정찰 도구이며, 기본값이 이
 
 - **인터랙티브 클릭 기본 OFF.** 폼 제출·삭제를 유발할 수 있는 버튼/탭을 크롤러가 클릭하지 않습니다.
 - **탐색 유발 상태변경 기본 차단.** route/click 탐색이 활성화된 동안 method가 `GET`·`HEAD`가 아닌 모든 요청(브라우저의 CORS preflight는 통과)을 가로채어 **blocked attempt**로 기록한 뒤 **전송하지 않습니다**. 명시적으로 설정한 저수준 collector callback이 승인하면 예외입니다. 차단된 시도는 dispatched 또는 response-observed runtime request가 아닙니다. 세션을 끝내는 대상(logout, 세션·계정 삭제)은 열지 않습니다.
-- **속도 제한 + 스코프.** 도메인별 레이트리밋(기본 `1 req/s`) + `429`/`5xx` 백오프, 엄격한 스코프 패턴. 목적지를 IP 주소로 거르지 않으므로 스코프가 허용하면 루프백·내부망·클라우드 메타데이터 호스트도 요청합니다. 내부망에 접근할 수 있는 머신에서 스캔할 때는 스코프를 좁히세요.
+- **속도 제한 + 스코프.** 도메인별 레이트리밋(기본 `1 req/s`) + `429`/`5xx` 백오프, 엄격한 스코프 패턴. 간격은 third-party와 스코프 밖 host에 적용합니다. 대상 자신의 first-party·스코프 안 페이지·스크립트·소스맵은 요청 간격·리다이렉트 횟수·크기 제한 없이 수집하고 `max_concurrent`(기본 `10`)로 제한하며, `--bounded-first-party`를 쓰면 이들에도 모든 제한을 적용합니다. 목적지를 IP 주소로 거르지 않으므로 스코프가 허용하면 루프백·내부망·클라우드 메타데이터 호스트도 요청합니다. 내부망에 접근할 수 있는 머신에서 스캔할 때는 스코프를 좁히세요.
 
 초기 page-load 요청은 탐색 guard 대상이 아니며 method 기반 차단은 의미상 상태를 바꾸는 `GET`을
 판별하지 못합니다. 설정으로 guard를 끄거나 저수준 callback으로 승인할 수도 있습니다. 가장 좁은
 traffic surface가 필요하면 interactive clicking을 끄고 headless 수집을 비활성화한 profile을
 사용하세요.
 
-> **타겟이 처음이라면** **`ultra-safe`** 또는 **`conservative`** 프로파일로 시작하세요.
+> **타겟이 처음이라면** **`ultra-safe`** 또는 **`conservative`** 프로파일로 시작하세요. 두 프로파일은 요청 간격, 리다이렉트 상한, 크기 제한을 대상 자신의 페이지와 스크립트에도 적용합니다(`first_party_unbounded: false`). 다른 프로파일에서 같은 효과를 원하면 `--bounded-first-party`를 추가하세요.
 > 자세한 내용은 [트래픽 & 안전 가이드 »](docs/USER_GUIDE.ko.md#-트래픽--안전)
 
 ## 🎚️ 스캔 프로파일
@@ -176,7 +176,7 @@ traffic surface가 필요하면 interactive clicking을 끄고 headless 수집�
 | `deep` | 넓게 | on + 라우트 | 높음 | SPA 위주 타겟 |
 | `fast` | 얕게 | off | 낮음 | 로컬 normalization/source-map 작업 축소 |
 
-`ultra-safe`와 `conservative`는 chunk 디렉터리 탐색과 `<script>.map` 탐색도 끕니다.
+`ultra-safe`와 `conservative`는 chunk 디렉터리 탐색과 `<script>.map` 탐색도 끄고, 요청 간격·리다이렉트 상한·크기 제한을 대상 자신의 first-party 요청에도 유지합니다.
 
 ```bash
 bundleInspector scan https://target.example.com --config examples/scan-profiles/conservative.yml
@@ -186,18 +186,22 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 
 | 명령 | 설명 |
 |---|---|
-| `scan <urls…>` | **라이브** 타겟 크롤 + 분석 |
+| `scan <urls…>` | 하나 이상의 **라이브** 타겟 크롤 + 분석(`--targets-file`로도 지정). target이 여러 개면 리포트 하나로 병합 |
 | `analyze <paths…>` | 로컬 파일/디렉터리/글롭 분석 — **네트워크 없음** |
 | `render` | 인증된 저장 보고서를 JSON / HTML / SARIF로 출력 |
 | `publish` | 인증된 분석 체크포인트에서 보고서 저장·출력을 복구 |
+| `replay` | 저장된 리포트에서 일괄 재실행 자료 생성 — target별 파일 하나씩, 자격증명 값 미기록, 전송 없음 |
 | `bounded` | 명시적인 OS 프로세스 트리 메모리 경계 안에서 `scan` / `analyze` 실행 |
 | `convert <report>` | 리포트를 JSON ⇄ HTML 로 변환 |
 | `version` | 버전 출력 |
 
 자주 쓰는 플래그: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`,
 `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `-w/--wordlist`,
-`--locale {en,ko,auto}`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {심각도}`,
+`--locale {en,ko,auto}`, `--api-map`, `--no-headless`, `--targets-file`, `--bounded-first-party`,
+`--job-id` / `--resume`, `--fail-on {심각도}`,
 `--fail-on-tier {P0,P1,P2}`, `--chains`, `--first-party-only`.
+
+인증된 여러 사이트를 한 번에 스캔할 때는 세션을 분리해 유지합니다. 각 target origin에는 jar가 그 host에 대해 기록한 cookie만 전송됩니다. 그러므로 그 때는 `--cookies-file`이나 `--cookies-from`을 사용하세요 — cookie별 host를 가지기 때문입니다. `-c/--cookie`, `-H/--header`, `--bearer-token`, `--basic-auth`는 host가 없으므로 모든 target에 보내면 각 사이트에 다른 사이트의 세션을 넘기게 됩니다. 다중 target run에서 이들을 지정하면 broadcast 대신 거부됩니다. 단일 SSO cookie처럼 실제로 모든 target에 걸치는 경우 `--share-credentials-across-targets`를 전달하고, 사이트마다 다르면 `--targets-file`에서 target마다 `auth` 블록을 주거나 config file의 `auth.per_origin`에 origin별로 bind하세요.
 대시보드 locale 기본값은 `en`입니다. `scan`/`analyze` 우선순위는 명시적 CLI > `output.locale` > `en`이고, `convert`는 명시적 CLI > embedded report locale > `en`입니다. HTML을 연 뒤에도 offline selector로 언어를 바꿀 수 있습니다.
 전체 레퍼런스 → [사용설명서 CLI 섹션 »](docs/USER_GUIDE.ko.md#-cli-레퍼런스)
 
@@ -205,8 +209,8 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 
 | 카테고리 | 예시 |
 |---|---|
-| **엔드포인트** | webpack chunk wrapper 안을 포함한 provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` 호출, method를 담은 미확인 candidate로 보고하는 Angular/Vue/AngularJS/jQuery/ky/RTK Query/socket.io 요청 위치, REST · `/graphql` · WebSocket URL, 템플릿·문자열 결합·URL object·상수에서 해석; 보고된 operation이 다루지 않는 실행 가능한 GraphQL 문서(예: code-split chunk 안)는 LOW `graphql_document` 단서 |
-| **시크릿** | ~100종 자격증명(AWS, GCP, GitHub, Slack, JWT, 개인키) + 엔트로피 분석; AWS 문서 예제는 noise로 강등, AWS secret access key 분류와 key ID 짝 판정, `atob`/`Buffer` base64 literal 속 provider token |
+| **엔드포인트** | webpack chunk wrapper 안을 포함한 provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` 호출, 이름 붙은 가정 아래 보고하는 ofetch(Nuxt `$fetch`, import한 `ofetch`/`useFetch`)와 import한 ky 호출, 그리고 기본값을 병합한 이들 instance의 호출, method를 담은 미확인 candidate로 보고하는 Angular/Vue/AngularJS/jQuery/RTK Query/socket.io와 이름만 있는 ky·ofetch 요청 위치, REST · `/graphql` · WebSocket URL, 템플릿·문자열 결합·URL object·상수·페이지 `location`(`base_url` 정의, Ext.Direct provider)에서 해석; 모든 request의 method·URL·header·body 재구성; 보고된 operation이 다루지 않는 실행 가능한 GraphQL 문서(예: code-split chunk 안)는 LOW `graphql_document` 단서 |
+| **시크릿** | ~100종 자격증명(AWS, GCP, GitHub, Slack, JWT, 개인키) + 엔트로피 분석; AWS 문서 예제는 noise로 강등, AWS secret access key 분류와 key ID 짝 판정, `atob`/`Buffer` base64 literal 속 provider token, base64로 인코딩된 모든 문자열 literal에서 찾은 자격증명 |
 | **공개 설정** | OAuth client ID, publishable provider key/SID, Firebase/Auth0 host, Sentry DSN, browser monitoring ID — INFO이며 authenticator가 아님 |
 | **도메인** | 내부/스테이징 호스트, `.internal`/`.local`, `corp`·`-internal` host label, 상수 배열로 넘긴 host, 사설 IP, S3/GCS/Azure 버킷 |
 | **피처 플래그** | LaunchDarkly/Optimizely/Split 키워드와 LaunchDarkly `variation()` 읽기, `featureFlags.*` 조건, `isFeatureEnabled`, admin/debug 토글, 클라이언트 측 role 검사 |

@@ -34,7 +34,8 @@ def _scan_config(source):
         ("const config={method:'PUT'};fetch('/api/config',{method:'POST',...config});", "PUT"),
         # Other unresolved RequestInit fields can require observable conversion.
         # FIX-R3A (R3-05): the literal after the spread is the init's own verb; only the
-        # conversion of the spread-in members is unresolved (`init_member_conversion_preserves_method`).
+        # conversion of the spread-in members is unresolved (`init_member_conversion_preserves_members`,
+        # F02-7 §12.2.1).
         ("fetch('/api/config',{...runtimeConfig,method:'PATCH'});", "PATCH"),
         (
             "const config={method:'POST'};config.method='DELETE';fetch('/api/config',config);",

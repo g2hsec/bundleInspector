@@ -1,11 +1,11 @@
 """DQ-C04: hard analysis caps must not truncate the IR silently.
 
-A cap that drops detection-relevant nodes (AST visit depth, unique-identifier budget) must mark
-`ir.partial` and record a note, so an INCOMPLETE analysis is distinguishable from a clean
-0-finding result. The per-identifier occurrence sample is a benign memory bound and must NOT flip
-the whole IR to partial -- real minified bundles exceed it constantly (common short names like
-`e`/`t`/`n` appear thousands of times), and doing so would make the taint engine abstain from
-`confirmed` on nearly every real bundle.
+A cap that drops detection-relevant nodes (the AST visit depth) must mark `ir.partial` and record
+a note, so an INCOMPLETE analysis is distinguishable from a clean 0-finding result. The name
+tables have no unique-name cap (F02 §6.2), and the per-identifier occurrence sample is a benign
+memory bound that must NOT flip the whole IR to partial -- real minified bundles exceed it
+constantly (common short names like `e`/`t`/`n` appear thousands of times), and doing so would
+make the taint engine abstain from `confirmed` on nearly every real bundle.
 """
 
 from bundleInspector.parser.ir_builder import IRBuilder
@@ -51,9 +51,9 @@ def test_shallow_ast_is_not_marked_partial():
     assert len(ir.function_calls) == 1
 
 
-def test_unique_identifier_cap_marks_partial():
-    """Exceeding the unique-identifier budget drops NEW names (losing their def-use), which is a
-    detection-relevant truncation -> partial + note."""
+def test_unique_identifier_count_is_uncapped_and_not_partial():
+    """Many unique variable names keep every name and never make the IR partial."""
+    # F02 §6.2: the former 10,000 unique-name cap is gone; only a lost AST subtree is partial.
     body = [
         {
             "type": "VariableDeclaration", "kind": "var", "loc": _loc(),
@@ -62,12 +62,12 @@ def test_unique_identifier_cap_marks_partial():
                 "id": {"type": "Identifier", "name": f"v{i}", "loc": _loc()}, "init": None,
             }],
         }
-        for i in range(IRBuilder.MAX_UNIQUE_IDENTIFIERS + 100)
+        for i in range(10_100)
     ]
     ir = IRBuilder().build({"type": "Program", "loc": _loc(), "body": body}, "f.js", "h")
-    assert ir.partial is True
-    assert any("identifier" in e for e in ir.errors)
-    assert len(ir.identifiers) == IRBuilder.MAX_UNIQUE_IDENTIFIERS
+    assert ir.partial is False
+    assert ir.errors == []
+    assert len(ir.identifiers) == 10_100
 
 
 def test_occurrence_cap_does_not_mark_partial():

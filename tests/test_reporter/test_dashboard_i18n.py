@@ -183,3 +183,28 @@ def test_validator_does_not_mutate_supplied_documents() -> None:
     )
 
     assert documents == before
+
+
+def test_request_view_messages_are_bilingual_and_registered() -> None:
+    """F02 §15.6: the request, base URL, decoded-source and copy messages exist in both locales."""
+    from importlib.resources import files
+
+    catalogs = load_dashboard_catalogs()
+    source = (files("bundleInspector.reporter.dashboard") / "assets" / "js" / "request.js").read_text(
+        encoding="utf-8"
+    )
+    used = set(re.findall(r'msg\("([^"]+)"', source))
+    assert {"request.heading", "request.copy", "base_url.heading"} <= used
+    assert {"copy.done", "copy.failed", "copy.manual"} <= dashboard_js_message_keys()
+    for key in used:
+        assert key in catalogs["en"] and key in catalogs["ko"], key
+        assert catalogs["en"][key] != catalogs["ko"][key] or key in {
+            "request.confidence_axis", "request.axis.url", "request.url_option", "request.body_kind.json",
+            "request.col.url", "request.query", "aria.request_rpc_action",
+        }, key
+    english = list(catalogs["en"])
+    block = [key for key in english if key.startswith(("request.", "base_url.", "copy.", "decoded."))]
+    start = english.index(block[0])
+    assert english[start:start + len(block)] == block
+    assert catalogs["en"]["request.count"] == {"one": "{count} request", "other": "{count} requests"}
+    assert "drawer.replayable_poc" not in catalogs["en"]

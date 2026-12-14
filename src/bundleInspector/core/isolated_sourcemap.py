@@ -19,7 +19,7 @@ from bundleInspector.core.asset_executor import (
     WorkerFailure,
     run_configured_asset_slots,
 )
-from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
+from bundleInspector.core.source_limits import CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.normalizer.sourcemap import SourceMapResolver
 from bundleInspector.storage.artifact_store import ArtifactStore
@@ -44,7 +44,7 @@ _STORE_HOOKS = {
 _DIAGNOSTICS = {"vlq_unterminated_value", "vlq_invalid_character", "vlq_value_too_long"}
 _PARSE_FAILURES = {
     "invalid_map_encoding", "local_external_map_unavailable", "local_map_artifact_unavailable",
-    "inline_decode_or_parse_error", "malformed_sourcemap",
+    "inline_decode_or_parse_error", "malformed_sourcemap", "response_too_large",
 }
 _INPUT_FAILURES = {"asset_source_unavailable", "asset_sourcemap_unavailable"}
 
@@ -67,6 +67,9 @@ class LocalSourceMapRequest:
     asset: JSAsset = field(repr=False)
     source: SourceReference | None = None
     raw_map: SourceMapReference | None = None
+    # The map size limit the controller decided (F-05: lifted for local first-party input); None
+    # keeps the resolver's own bound. The resolver's class limits are never changed for a worker.
+    max_sourcemap_bytes: int | None = None
 
     @property
     def referenced_bytes(self) -> int:
@@ -112,7 +115,8 @@ def prepare_local_sourcemap_task(request: LocalSourceMapRequest) -> LocalSourceM
             body = asyncio.run(request.source.load(_artifacts, asset))
         if (
             type(body) is not bytes or len(body) != asset.size
-            or len(body) > SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
+            # A script body may be a chunked artifact (F-05 §8).
+            or len(body) > CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
             or hashlib.sha256(body).hexdigest() != (asset.normalized_hash or asset.content_hash)
         ):
             raise SourceUnavailable()
@@ -126,7 +130,7 @@ def prepare_local_sourcemap_task(request: LocalSourceMapRequest) -> LocalSourceM
     except (SourceUnavailable, SourceMapUnavailable) as exc:
         return result("input_failed", reason=str(exc))
 
-    resolver = SourceMapResolver()
+    resolver = SourceMapResolver(max_sourcemap_bytes=request.max_sourcemap_bytes)
     info = None
     reason = None
     if raw is not None:
@@ -229,6 +233,7 @@ async def run_local_sourcemap_preparation(
     source_references: dict[str, SourceReference],
     sourcemap_references: dict[str, SourceMapReference],
     on_result: Callable[[SlotOutcome], Awaitable[bool | None]],
+    max_sourcemap_bytes: int | None = None,
 ) -> None:
     delivered: set[int] = set()
 
@@ -251,7 +256,7 @@ async def run_local_sourcemap_preparation(
         prepare_local_sourcemap_task,
         (LocalSourceMapRequest(
             index, asset.model_copy(), source_references.get(asset.id),
-            sourcemap_references.get(asset.id),
+            sourcemap_references.get(asset.id), max_sourcemap_bytes,
         ) for index, asset in enumerate(assets)),
         config=config, initializer=initialize_sourcemap_worker, initargs=(artifact_path,),
         on_result=receive, retain_values=False,

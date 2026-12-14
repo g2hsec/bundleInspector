@@ -32,6 +32,7 @@ from bundleInspector.core.asset_executor import (
     run_configured_asset_slots,
 )
 from bundleInspector.core.checkpoint_schedule import DurableCheckpointSchedule
+from bundleInspector.core.collection_limits import analysis_unbounded
 from bundleInspector.core.completeness_semantics import (
     ANALYSIS_NOTE,
     COVERAGE_PRESERVED_KEY,
@@ -150,7 +151,11 @@ def analyze_local_virtual_source(
             if _virtual_map is None or _virtual_map[0] != reference:
                 _virtual_map = None
                 _virtual_map = (
-                    reference, admitted_by_key(asyncio.run(reference.load(_artifacts, request.asset))),
+                    reference, admitted_by_key(
+                        asyncio.run(reference.load(_artifacts, request.asset)),
+                        # Local input is first-party (the planner decides the same way).
+                        unbounded=_analyzer is not None and _analyzer.analysis_unbounded(True),
+                    ),
                 )
         except (AtomicCommitError, UnsafePathError):
             return LocalVirtualSourceStorageFailure(item.asset_index)
@@ -492,7 +497,7 @@ async def journal_local_checkpoint_findings(
 
 
 async def _local_virtual_sources_of(
-    asset: JSAsset, sourcemap: object, store: ArtifactStore | None,
+    asset: JSAsset, sourcemap: object, store: ArtifactStore | None, *, unbounded: bool = False,
 ) -> list[tuple[str, str | None, tuple[str, str], int]]:
     """The original sources the script's item would analyze; a map held as an artifact is loaded
     here once to plan them, and each item's worker loads it itself."""
@@ -510,7 +515,9 @@ async def _local_virtual_sources_of(
         except Exception:
             # The script's own item reports its unavailable map.
             return []
-    admitted = await settled_io(admitted_sources, cast("SourceMapInfo", sourcemap))
+    admitted = await settled_io(
+        admitted_sources, cast("SourceMapInfo", sourcemap), unbounded=unbounded,
+    )
     return [
         (path, content if keep_content else None, key, size)
         for path, content, key, size in admitted
@@ -537,6 +544,7 @@ async def run_local_isolated_analysis(
     finding_journal: AnalysisFindingJournal | None = None,
     restored_findings: Sequence[Finding] | None = None,
     record_cross_module_summary: Callable[[object], object] | None = None,
+    record_module_export_summary: Callable[[object], object] | None = None,
 ) -> list[Finding] | JournalFindings:
     groups, completed = _restore_groups(assets, checkpoint, restored_findings, finding_journal)
     if finding_journal is not None:
@@ -565,7 +573,11 @@ async def run_local_isolated_analysis(
     source_items: list[VirtualSourceItem] = []
     source_plans: dict[int, tuple[dict[tuple[str, str], VirtualSourceOutcome], int]] = {}
     for index, asset in enumerate(pending):
-        admitted = await _local_virtual_sources_of(asset, sourcemaps.get(asset.id), planning_store)
+        admitted = await _local_virtual_sources_of(
+            asset, sourcemaps.get(asset.id), planning_store,
+            # Local input is first-party: the F-05 budgets apply unless --bounded-first-party.
+            unbounded=analysis_unbounded(config.crawler, True),
+        )
         if admitted:
             planned, reused, inline_bytes = plan_items(
                 index, admitted, known.get(asset.content_hash, {}), budget,
@@ -683,6 +695,11 @@ async def run_local_isolated_analysis(
                 record_cross_module_summary(
                     getattr(result.findings, "cross_module_summary", None)
                 )
+            if record_module_export_summary is not None:
+                # F02-5: likewise the asset's module-export summary (resolved across chunks).
+                record_module_export_summary(
+                    getattr(result.findings, "module_export_summary", None)
+                )
         if result.fatal_storage_error:
             raise WorkerFailure("local_asset_storage_integrity_failed")
         if result.analyzed:
@@ -788,8 +805,13 @@ async def run_local_isolated_analysis(
     def work_bytes(payload: _LocalAssetPayload) -> int:
         base, outcomes = _payload_parts(payload)
         return (base[4].size if len(base) == 5 else len(base[1].content)) + (
-            outcomes.inline_bytes if outcomes is not None else virtual_source_work_bytes(base[3])
+            outcomes.inline_bytes if outcomes is not None
+            else virtual_source_work_bytes(base[3], unbounded=local_unbounded)
         )
+
+    # Local input is first-party (F-05 §10): its windows, admission and budgets are the
+    # first-party ones unless `--bounded-first-party`.
+    local_unbounded = analysis_unbounded(config.crawler, True)
 
     if source_items:
         await run_configured_asset_slots(
@@ -809,6 +831,7 @@ async def run_local_isolated_analysis(
             referenced_input_bytes=lambda request: request.referenced_bytes,
             input_dimensions=lambda _request: AdmissionDimensions(virtual_sources=1),
             work_bytes=lambda request: request.item.size,
+            unbounded=lambda _request: local_unbounded,
         )
         if len(received_sources) != len(source_items):
             raise WorkerFailure("virtual_source_result_missing")
@@ -826,6 +849,7 @@ async def run_local_isolated_analysis(
             virtual_sources=known_virtual_source_count(payload[3], asset=payload[1]),
         ),
         work_bytes=work_bytes,
+        unbounded=lambda _payload: local_unbounded,
     )
     await publish(force=True)
     return flattened()

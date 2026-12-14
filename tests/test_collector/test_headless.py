@@ -1261,7 +1261,8 @@ async def test_context_close_cancels_waiting_routes_and_keeps_late_requests_bloc
             await super().close()
 
     context = ClosingContext(_FakePage())
-    collector = HeadlessCollector(CrawlerConfig(), rate_limiter=Limiter())
+    # F-05 §9.2: first-party requests skip the spacing by default; this pins the shared limiter.
+    collector = HeadlessCollector(CrawlerConfig(first_party_unbounded=False), rate_limiter=Limiter())
     collector._browser = _FakeBrowser(context)
     await collector._create_context("https://example.com", _scope())
     route = _FakeRoute()
@@ -1299,7 +1300,8 @@ async def test_closed_context_releases_ownership_after_late_route_settlement(
 
     context = _FakeContext(_FakePage())
     collector = HeadlessCollector(
-        CrawlerConfig(cleanup_timeout_s=0.02), rate_limiter=Limiter(),
+        # F-05 §9.2: first-party requests skip the spacing by default; this pins the shared limiter.
+        CrawlerConfig(cleanup_timeout_s=0.02, first_party_unbounded=False), rate_limiter=Limiter(),
     )
     collector._browser = _FakeBrowser(context)
     await collector._create_context("https://example.com", _scope())
@@ -1501,6 +1503,8 @@ async def test_redirect_policy_is_enforced_for_every_hop(_enable_headless):
             block_state_changing_requests=False,
             follow_redirects=True,
             max_redirects=1,
+            # F-05 §6.2: first-party navigation hops are uncounted by default; this pins the count.
+            first_party_unbounded=False,
         ),
         scope=open_scope,
     )
@@ -1524,7 +1528,8 @@ async def test_safe_network_requests_share_existing_rate_limiter(_enable_headles
 
     limiter = Limiter()
     _, handler = await _route_handler_for(
-        CrawlerConfig(block_state_changing_requests=False),
+        # F-05 §9.2: first-party requests skip the spacing by default; this pins the shared limiter.
+        CrawlerConfig(block_state_changing_requests=False, first_party_unbounded=False),
         rate_limiter=limiter,
     )
     route = _FakeRoute()
@@ -1863,6 +1868,8 @@ async def test_headless_wait_observations_count_fallback_dispatch_and_late_captu
         collector = HeadlessCollector(CrawlerConfig(
             navigation_attempt_timeout=1, max_retries=0, headless_wait_time=0,
             explore_routes=False,
+            # F-05 §9.2: first-party requests skip the spacing by default; this pins the shared limiter.
+            first_party_unbounded=False,
         ), rate_limiter=Limiter())
         collector._browser = _FakeBrowser(context)
         drain = collector._drain_response_bodies
@@ -4122,3 +4129,92 @@ async def test_headless_multipage_resume_does_not_suppress_pending_body_variant(
     assert [(ref.url, ref.captured_content) for ref in yielded] == [
         (shared_url, refs[1].captured_content)
     ]
+
+
+@pytest.mark.asyncio
+async def test_create_context_applies_the_target_origins_own_session(_enable_headless):
+    """A run configured with `auth.per_origin` must authenticate each site in the browser lane.
+
+    The lane used to read the flat `auth.cookies`, which a per-origin configuration leaves empty,
+    so every page was crawled unauthenticated while the request path resolved correctly.
+    """
+    from bundleInspector.config import CredentialSet, origin_key
+
+    auth = AuthConfig(
+        per_origin={
+            origin_key(("https", "app.example.com", 443)): CredentialSet(
+                cookies={"sessA": "AAA"}, headers={"X-Site": "A"}
+            ),
+            origin_key(("https", "portal.example.com", 443)): CredentialSet(
+                cookies={"sessB": "BBB"}, headers={"X-Site": "B"}
+            ),
+        }
+    )
+
+    for host, cookie_name, cookie_value, site in (
+        ("app.example.com", "sessA", "AAA", "A"),
+        ("portal.example.com", "sessB", "BBB", "B"),
+    ):
+        context = _FakeContext(_FakePage())
+        collector = HeadlessCollector(CrawlerConfig(), auth)
+        collector._browser = _FakeBrowser(context)
+
+        await collector._create_context(f"https://{host}/app", _scope())
+
+        assert context.cookies_added == [{
+            "name": cookie_name,
+            "value": cookie_value,
+            "url": f"https://{host}/",
+            "secure": True,
+        }]
+        # This site's own header is injected for a same-origin request.
+        route = _FakeRoute()
+        await context.routes[0][1](route, _FakeRequest(
+            frame_url=f"https://{host}/app",
+            headers={"Accept": "*/*"},
+            url=f"https://{host}/api",
+        ))
+        assert route.continued_headers.get("X-Site") == site
+
+        # A request to the other site gets neither site's header: credentials are origin-bound,
+        # so the per-origin resolution above cannot become a cross-site leak.
+        other = (
+            "portal.example.com" if host == "app.example.com" else "app.example.com"
+        )
+        cross = _FakeRoute()
+        await context.routes[0][1](cross, _FakeRequest(
+            frame_url=f"https://{host}/app",
+            headers={"Accept": "*/*"},
+            url=f"https://{other}/api",
+        ))
+        assert "X-Site" not in cross.continued_headers
+
+
+@pytest.mark.asyncio
+async def test_create_context_withholds_unscoped_flat_credentials(_enable_headless):
+    """Flat credentials reach only the origins they were established for.
+
+    `flat_credential_origins=None` keeps the legacy behaviour of applying them wherever the
+    collector goes; the orchestrator passes the run's scope so the browser lane withholds exactly
+    what the request path withholds.
+    """
+    auth = AuthConfig(cookies={"shared": "S"})
+    scoped = frozenset({("https", "app.example.com", 443)})
+
+    for host, expected in (("app.example.com", [{
+        "name": "shared", "value": "S", "url": "https://app.example.com/", "secure": True,
+    }]), ("portal.example.com", [])):
+        context = _FakeContext(_FakePage())
+        collector = HeadlessCollector(CrawlerConfig(), auth, flat_credential_origins=scoped)
+        collector._browser = _FakeBrowser(context)
+
+        await collector._create_context(f"https://{host}/app", _scope())
+
+        assert context.cookies_added == expected
+
+    # Without a scope the run-wide credentials still apply, as they always have.
+    context = _FakeContext(_FakePage())
+    legacy = HeadlessCollector(CrawlerConfig(), auth)
+    legacy._browser = _FakeBrowser(context)
+    await legacy._create_context("https://portal.example.com/app", _scope())
+    assert [cookie["name"] for cookie in context.cookies_added] == ["shared"]

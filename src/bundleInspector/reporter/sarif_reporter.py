@@ -14,6 +14,7 @@ from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, TypeGuard
 
 from bundleInspector import __version__
+from bundleInspector.core.finding_identity import stable_finding_fingerprint
 from bundleInspector.core.finding_semantics import is_route_inventory_finding
 from bundleInspector.core.report_finalizer import (
     normalize_report_completeness,
@@ -192,7 +193,7 @@ class SARIFReporter(BaseReporter):
             self.TOOL_INFO_URI, __version__, normalize_report_completeness, iter_json_chunks,
             sanitize_report_copy,
             Report.model_copy, finding_effective_severity, finding_effective_risk_tier,
-            finding_effective_risk_score, is_route_inventory_finding,
+            finding_effective_risk_score, is_route_inventory_finding, stable_finding_fingerprint,
             tuple(getattr(SARIFReporter, name) for name in (
                 "_prepare_report", "_iter_sarif", "_build_artifact_index", "_fingerprints",
                 "_generate_tool", "_generate_invocation", "_generate_rules", "_generate_taxonomies",
@@ -475,19 +476,11 @@ class SARIFReporter(BaseReporter):
 
     @staticmethod
     def _stable_fingerprint(finding: Any, rule_id: str) -> str:
-        """Deterministic per-finding fingerprint from stable content (DQ-O16)."""
-        import hashlib
-        ev = getattr(finding, "evidence", None)
-        key = "|".join(str(x) for x in (
-            rule_id,
-            getattr(ev, "file_url", "") or "",
-            getattr(ev, "file_hash", "") or "",
-            getattr(ev, "line", 0) or 0,
-            getattr(ev, "column", 0) or 0,
-            getattr(finding, "value_type", "") or "",
-            getattr(finding, "extracted_value", "") or "",
-        ))
-        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+        """Deterministic per-finding fingerprint from stable content (DQ-O16).
+
+        The definition is shared with the multi-target report merge (`core.finding_identity`).
+        """
+        return stable_finding_fingerprint(finding, rule_id)
 
     def _generate_invocation(self, report: Report) -> dict[str, Any]:
         """Generate invocation information."""

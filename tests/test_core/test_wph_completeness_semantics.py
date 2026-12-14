@@ -109,6 +109,8 @@ def test_detector_coverage_preserved_flag_makes_any_reason_an_analysis_note(
         ("finding_enrichment_failed", "asset_enrichment", "failed"),
         ("virtual_source_analysis_incomplete", "virtual_source_enrichment", "failed"),
         ("virtual_source_analysis_incomplete", "virtual_source_provenance", "occurrence_cap"),
+        # F02-7/F02-9 (modify_plan README §5.2): the finding is kept; reconstruction values stay placeholders.
+        ("rule_analysis_incomplete", "endpoint_detector", "request_reconstruction_budget_exhausted"),
     ],
 )
 def test_verified_precision_only_reasons_are_analysis_notes(
@@ -125,6 +127,8 @@ def test_allowlist_is_exactly_the_verified_entries_with_justifications() -> None
         ("virtual_source_provenance", "occurrence_cap"),
         # FIX-R3A (R3-06): the rule engine's record of what `rules.min_confidence` removed.
         ("rule_engine", "confidence_threshold_filtered"),
+        # F02-7/F02-9 (modify_plan README §5.2): request reconstruction allowance, precision only.
+        ("endpoint_detector", "request_reconstruction_budget_exhausted"),
     }
     assert all(len(text) > 40 for text in PRECISION_NOTE_REASONS.values())
 

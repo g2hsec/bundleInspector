@@ -195,3 +195,21 @@ def test_facet_string_identity_handles_nul_and_surrogate_code_points():
         _assert_owned_sections(actual, expected)
         assert list(actual["facets"]["value_type"]) == ["opaque\x00\ud800"]
         assert json.loads(_encoded(actual["finding_groups"])) == json.loads(_encoded(expected["finding_groups"]))
+
+
+@pytest.mark.parametrize("locale", ["en", "ko"])
+def test_indexed_request_fragments_and_base_url_catalog_match_native_bytes(locale):
+    from tests.test_reporter.test_dashboard_reporter import request_surface_report
+
+    report = request_surface_report()
+    expected = _expected(report, locale)
+    with HTMLIndex() as index:
+        actual = _build(index, report, locale=locale)
+        index.finish()
+        _assert_owned_sections(actual, expected)
+        assert _encoded(actual["fragments"]["0"]["request"]) == _encoded(
+            expected["fragments"]["0"]["request"]
+        )
+        assert actual["fragments"]["2"]["request"]["formats_omitted"] is True
+        assert _encoded(actual["catalogs"]["base_urls"]) == _encoded(expected["catalogs"]["base_urls"])
+        assert len(actual["catalogs"]["base_urls"]) == 1

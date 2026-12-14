@@ -402,11 +402,17 @@ def test_shared_atob_origin_has_exact_endpoint_and_secret_semantics(
 
     if not form.proven:
         assert payload.expected_target not in [finding.extracted_value for finding in targets]
-        assert len(secrets) == 1
-        assert secrets[0].value_type == "potential_secret"
-        assert secrets[0].extracted_value == payload.encoded
-        assert "static-transform-atob" not in secrets[0].tags
-        assert _findings(findings, "aws_access_key") == []
+        # F04 §8: the static lane owns a literal passed to an unproven `atob` alias; only a
+        # literal passed to an unknown decoder is decoded, by the base64 rescan.
+        rescanned = bool(payload.provider_type) and form.name == "unknown_optional_helper"
+        raw = [finding for finding in secrets if "decoded_payload" not in finding.metadata]
+        assert len(raw) == 1
+        assert raw[0].value_type == "potential_secret"
+        assert raw[0].extracted_value == payload.encoded
+        assert not any("static-transform-atob" in finding.tags for finding in secrets)
+        assert [
+            finding.metadata["static_transform"] for finding in _findings(findings, "aws_access_key")
+        ] == (["base64_literal"] if rescanned else [])
         return
 
     assert [finding.extracted_value for finding in targets] == [payload.expected_target]
@@ -599,7 +605,9 @@ def test_local_body_and_immutable_decoder_keep_distinct_helper_results() -> None
     findings, metadata = _analyze(source)
     reversed_findings, reversed_metadata = _analyze(source, reverse_rule_order=True)
     assert _canonical_snapshot(findings) == _canonical_snapshot(reversed_findings)
-    assert metadata == reversed_metadata == _engine_metadata(_http_events("ambient_property_read_unresolved"))
+    # F03 §5: `location.hash` and `location.search` are known page-location values, so the
+    # endpoint walk records no unresolved ambient read for them.
+    assert metadata == reversed_metadata == _engine_metadata(())
     assert _secret_findings(findings) == []
 
 

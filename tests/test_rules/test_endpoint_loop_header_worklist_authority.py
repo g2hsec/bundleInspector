@@ -36,7 +36,11 @@ _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
 _DECODED = "/api/admin-export"
 _DEAD = "/api/dead"
 _SOURCE_DIGEST = "B93D443030919465B5B0B983D017D512084DB611BFAC20EED231BEEFF5EB978E"
-_EXPECTED_SEMANTIC_DIGEST = "364A4930A26BE520734862948A665A80EFC58CEDEBB3215CF46D256AB4A17D97"
+# Re-frozen 2026-12-14: the expected rows gain the additive `request_reconstruction` of
+# `fetch(endpoint)` (modify_plan F02 §14.2, `_RECONSTRUCTION`). In 32 of the 40 cases only that
+# metadata changes; work counts and body activations are unchanged, and all 40 engine snapshots
+# still equal their expected rows (previous digest 364A4930...7D97).
+_EXPECTED_SEMANTIC_DIGEST = "CF1566B526E588CB46B09CC8FFD8D5C72A70EFF27B73374FC05842D755A18D74"
 _CURRENT_SEMANTIC_DIGEST = "D1660150E0D6435A7F10F597B49793B915B2C224A590279499A4F09E13C55441"
 _NODE_TRACE_DIGEST = "A9FA42AC2462DA33F4D7FA127A85E50F955E11416942D01993095CBAA462F6BD"
 _NODE_CASE_DIGEST = "F4AA32DF4994FAD03A4115FFBE6DFCDE539A499290D8ABE081DD80A19D368C53"
@@ -929,6 +933,28 @@ _CONTRACT: dict[str, Any] = {
     "confidence": "high",
     "notes": [],
 }
+# modify_plan F02 §14.2 (README §4.2): the additive request reconstruction of `fetch(endpoint)`.
+_RECONSTRUCTION: dict[str, Any] = {
+    "version": 1,
+    "method": {"value": "GET", "source": "default"},
+    "url": {
+        "template": "{{endpoint}}",
+        "parts": [{"kind": "placeholder", "token": "{{endpoint}}", "expr": "endpoint"}],
+        "resolution": "page_relative",
+        "variants": [],
+        "variants_truncated": False,
+        "absolute": [],
+        "absolute_total": 0,
+    },
+    "query": [],
+    "headers": [],
+    "body": {"kind": "none", "text": None, "source": "literal", "variants": [], "truncated": False},
+    "placeholders": [],
+    "options": {"credentials": None, "mode": None, "cache": None, "redirect": None},
+    "confidence": {"method": "high", "url": "high", "headers": "high", "body": "high"},
+    "analysis_assumptions": [],
+    "limits": {"query_truncated": False, "headers_truncated": False, "placeholders_truncated": False},
+}
 
 
 def _expected_row(
@@ -966,6 +992,7 @@ def _expected_row(
             "url_argument_sources": argument_sources,
             "method_flip": ["POST", "PUT", "PATCH", "DELETE"],
             "methods_observed": ["GET"],
+            "request_reconstruction": _RECONSTRUCTION,
         },
         "snippet_line": None,
     }

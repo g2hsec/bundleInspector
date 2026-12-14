@@ -282,8 +282,8 @@ _MODEL_LITERAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyTy
 _MODEL_URI_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
         ScanTarget: frozenset({"entry_urls", "final_urls", "origin"}),
-        JSReference: frozenset({"url", "initiator", "load_context"}),
-        AssetProvenance: frozenset({"url", "initiator", "load_context"}),
+        JSReference: frozenset({"url", "initiator", "load_context", "document_base_url"}),
+        AssetProvenance: frozenset({"url", "initiator", "load_context", "document_base_url"}),
         JSAsset: frozenset({"url", "sourcemap_url", "initiator", "load_context"}),
         Evidence: frozenset({"file_url", "original_file_url"}),
         Report: frozenset({"seed_urls"}),
@@ -406,9 +406,9 @@ _STORAGE_SAFE_VALUE_TYPES: tuple[type[Any], ...] = (
 )
 _CONDITIONAL_URI_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
-        AssetProvenance: frozenset({"initiator", "load_context"}),
+        AssetProvenance: frozenset({"initiator", "load_context", "document_base_url"}),
         JSAsset: frozenset({"initiator", "load_context"}),
-        JSReference: frozenset({"initiator", "load_context"}),
+        JSReference: frozenset({"initiator", "load_context", "document_base_url"}),
     }
 )
 _SUMMARY_CANONICAL_KEYS: Mapping[str, frozenset[str]] = MappingProxyType(
@@ -2524,8 +2524,13 @@ def _mask_for_exact(
     return raw
 
 
+# `request_reconstruction` (F02-9) describes the same request as `request_contract` and is
+# sanitized under the same policy.
+_REQUEST_METADATA_SEGMENTS = frozenset({"request_contract", "request_reconstruction"})
+
+
 def _in_request_contract(key_path: tuple[str, ...]) -> bool:
-    return any(segment.casefold() == "request_contract" for segment in key_path)
+    return any(segment.casefold() in _REQUEST_METADATA_SEGMENTS for segment in key_path)
 
 
 def _sanitize_request_auth_projection(
@@ -4716,6 +4721,7 @@ def sanitize_finding_copy(
     source_finding = _sanitizer_finding_snapshot(finding)
     if replayable_http_request_contract(source_finding) is None:
         source_finding.metadata.pop("request_contract", None)
+        source_finding.metadata.pop("request_reconstruction", None)
     replacements = _secret_replacements(
         [source_finding],
         visible_chars,
@@ -5125,6 +5131,7 @@ def _project_report_snapshot(
     for source_finding in source_report.findings:
         if replayable_http_request_contract(source_finding) is None:
             source_finding.metadata.pop("request_contract", None)
+            source_finding.metadata.pop("request_reconstruction", None)
     replacements = _secret_replacements(
         source_report.findings,
         visible_chars,

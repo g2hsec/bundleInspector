@@ -244,7 +244,8 @@ async def test_manifest_manual_redirect_strips_auth_and_uses_shared_limiter() ->
             limited.append(url)
 
     collector = ManifestCollector(
-        CrawlerConfig(),
+        # F-05 §9.2: first-party requests skip the spacing by default; this pins the shared limiter.
+        CrawlerConfig(first_party_unbounded=False),
         AuthConfig(headers={"X-Scan": "secret"}, bearer_token="token"),
         rate_limiter=Limiter(),
     )

@@ -482,9 +482,16 @@ _RESOLVED_SECTIONS = {
 # supplied default is still rejected by `_validate_resolved_configuration`, because the native
 # canonical dump omits it.
 _OPTIONAL_RESOLVED_KEYS = {
+    "auth": frozenset({"per_origin", "share_across_targets"}),
     "rules": frozenset({"base64_rescan"}),
-    "crawler": frozenset({"probe_chunk_directories", "route_param_placeholder"}),
-    "parser": frozenset({"probe_sourcemaps", "analysis_worker_timeout_per_mib", "local_base_url"}),
+    "crawler": frozenset({
+        "probe_chunk_directories", "route_param_placeholder", "excluded_page_hosts",
+        "first_party_unbounded",
+    }),
+    "parser": frozenset({
+        "probe_sourcemaps", "analysis_worker_timeout_per_mib", "local_base_url",
+        "first_party_analysis_timeout_ceiling",
+    }),
 }
 _FEATURE_FLAGS = {
     "parse_cache": "parse_cache_enabled", "ir_cache": "ir_cache_enabled",

@@ -220,10 +220,15 @@ def build_local_resume_signature(
         input_payload["inventory"] = _local_input_inventory(
             input_paths, recursive=recursive, include_json=include_json
         )
+    local_crawler: dict[str, object] = {
+        "max_file_size": config_dict.get("crawler", {}).get("max_file_size"),
+    }
+    if not config.crawler.first_party_unbounded:
+        # The local size bound applies only when the first-party policy is off (F-05); the key is
+        # sparse so a default run keeps its former signature payload.
+        local_crawler["first_party_unbounded"] = False
     resume_config: dict[str, object] = {
-        "crawler": {
-            "max_file_size": config_dict.get("crawler", {}).get("max_file_size"),
-        },
+        "crawler": local_crawler,
         "parser": config_dict.get("parser", {}),
         "rules": config_dict.get("rules", {}),
     }

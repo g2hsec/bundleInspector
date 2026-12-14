@@ -482,6 +482,92 @@ def test_origin_bound_headers_strip_host_case_insensitively(tmp_path) -> None:
     assert headers == {"X-Allowed": "value"}
 
 
+def _two_seed_orchestrator(tmp_path, job_id: str, auth: AuthConfig) -> Orchestrator:
+    config = _config(tmp_path, job_id)
+    config.auth = auth
+    orchestrator = Orchestrator(config)
+    orchestrator._seed_urls = ["https://a.example/app", "https://b.example/app"]
+    return orchestrator
+
+
+def test_flat_credentials_are_withheld_from_every_origin_of_a_multi_target_run(tmp_path) -> None:
+    """One cookie jar cannot be attributed to two sites, so it is sent to neither.
+
+    This is the case the single-seed tests above cannot see: the credential allow-set used to be
+    the union of the run's seed origins, so scanning two sites together handed each one the
+    other's session cookie and bearer token.
+    """
+    orchestrator = _two_seed_orchestrator(tmp_path, "flat-multi", AuthConfig(
+        cookies={"session": "a-secret"}, bearer_token="a-token", headers={"X-Tenant": "a"},
+    ))
+    assert orchestrator._origin_bound_auth_headers("https://a.example/app.js") == {}
+    assert orchestrator._origin_bound_auth_headers("https://b.example/app.js") == {}
+
+
+def test_flat_credentials_still_reach_a_single_seed_origin(tmp_path) -> None:
+    """The unambiguous single-site case keeps working exactly as before."""
+    config = _config(tmp_path, "flat-single")
+    config.auth = AuthConfig(cookies={"session": "secret"}, bearer_token="token")
+    orchestrator = Orchestrator(config)
+    orchestrator._seed_urls = ["https://a.example/app", "https://a.example/other"]
+    headers = orchestrator._origin_bound_auth_headers("https://a.example/app.js")
+    assert headers == {"Authorization": "Bearer token", "Cookie": "session=secret"}
+    # A different origin in the same run is still refused.
+    assert orchestrator._origin_bound_auth_headers("https://b.example/app.js") == {}
+
+
+def test_per_origin_credentials_reach_only_their_own_origin(tmp_path) -> None:
+    orchestrator = _two_seed_orchestrator(tmp_path, "per-origin", AuthConfig(per_origin={
+        "https://a.example": {"cookies": {"sid": "a-only"}, "bearer_token": "token-a"},
+        "https://b.example": {"cookies": {"sid": "b-only"}},
+    }))
+    assert orchestrator._origin_bound_auth_headers("https://a.example/app.js") == {
+        "Authorization": "Bearer token-a", "Cookie": "sid=a-only",
+    }
+    assert orchestrator._origin_bound_auth_headers("https://b.example/app.js") == {
+        "Cookie": "sid=b-only",
+    }
+    # A third-party asset host that was never configured receives nothing.
+    assert orchestrator._origin_bound_auth_headers("https://cdn.example/app.js") == {}
+    # Neither does a different scheme or port on a configured host.
+    assert orchestrator._origin_bound_auth_headers("http://a.example/app.js") == {}
+    assert orchestrator._origin_bound_auth_headers("https://a.example:8443/app.js") == {}
+
+
+def test_per_origin_entry_is_not_merged_with_the_flat_credentials(tmp_path) -> None:
+    """An explicit entry wins outright; merging is how one site's header reaches another."""
+    orchestrator = _two_seed_orchestrator(tmp_path, "no-merge", AuthConfig(
+        headers={"X-Shared": "leaked"}, cookies={"flat": "value"},
+        per_origin={"https://a.example": {"cookies": {"sid": "a-only"}}},
+    ))
+    assert orchestrator._origin_bound_auth_headers("https://a.example/app.js") == {
+        "Cookie": "sid=a-only",
+    }
+
+
+def test_sharing_credentials_across_targets_is_available_but_opt_in(tmp_path) -> None:
+    """A credential that genuinely spans the targets, such as one SSO cookie, stays usable."""
+    orchestrator = _two_seed_orchestrator(tmp_path, "shared-optin", AuthConfig(
+        cookies={"sso": "value"}, share_across_targets=True,
+    ))
+    for host in ("a.example", "b.example"):
+        assert orchestrator._origin_bound_auth_headers(f"https://{host}/app.js") == {
+            "Cookie": "sso=value",
+        }
+    # Opting in widens the flat credentials to the seed origins, not to everything.
+    assert orchestrator._origin_bound_auth_headers("https://cdn.example/app.js") == {}
+
+
+def test_credential_origins_follow_a_reassigned_seed_list(tmp_path) -> None:
+    """The resolution is memoised; the memo must not outlive the seed list it was built from."""
+    orchestrator = _two_seed_orchestrator(tmp_path, "reseed", AuthConfig(cookies={"sid": "v"}))
+    assert orchestrator._origin_bound_auth_headers("https://a.example/app.js") == {}
+    orchestrator._seed_urls = ["https://a.example/app"]
+    assert orchestrator._origin_bound_auth_headers("https://a.example/app.js") == {
+        "Cookie": "sid=v",
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("parallel", [False, True])
 async def test_custom_rule_incomplete_events_promote_in_serial_and_parallel(

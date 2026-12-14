@@ -59,6 +59,9 @@ def capture_terminal_analysis(report: Report) -> TerminalAnalysisPublicationSnap
         "report_completed_at": data["completed_at"],
         "duration_seconds": data["duration_seconds"],
         "seed_urls": data["seed_urls"],
+        # `Report._serialize_attribution` drops an empty target list, so this key is absent for a
+        # local analysis or any run without targets.
+        "targets": data.get("targets", []),
         "report_config": data["config"],
         "assets": data["assets"],
         "findings": data["findings"],
@@ -159,6 +162,7 @@ def reconstruct_terminal_report(snapshot: TerminalAnalysisPublicationSnapshotV1)
         "completed_at": data["report_completed_at"],
         "duration_seconds": data["duration_seconds"],
         "seed_urls": data["seed_urls"],
+        "targets": data["targets"],
         "config": data["report_config"],
         "assets": data["assets"],
         "findings": data["findings"],

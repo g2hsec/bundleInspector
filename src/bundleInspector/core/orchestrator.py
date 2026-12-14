@@ -8,10 +8,11 @@ import asyncio
 import hashlib
 import json
 import re
+import tempfile
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import AbstractContextManager, asynccontextmanager
+from contextlib import AbstractContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cache
@@ -19,6 +20,7 @@ from heapq import heappush, heapreplace
 from inspect import isawaitable
 from itertools import islice
 from time import perf_counter
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar, cast
 from urllib.parse import urljoin, urlparse
 
@@ -66,6 +68,15 @@ from bundleInspector.core.checkpoint_schedule import (
     DurableCheckpointSchedule,
     closed_adaptive_resume_execution,
     completed_adaptive_resume_execution,
+)
+from bundleInspector.core.collection_limits import (
+    BYPASS_NOTE_CODE,
+    LARGE_BODY_CONCURRENCY,
+    LARGE_BODY_SPOOL_BYTES,
+    STORAGE_CEILING_CODE,
+    BypassLedger,
+    CollectionLimitPolicy,
+    analysis_unbounded,
 )
 from bundleInspector.core.completeness_limits import (
     HEADLESS_RUNTIME_OBSERVATION_LIMIT_CODE,
@@ -164,7 +175,6 @@ from bundleInspector.core.runtime_observation import (
     runtime_observation_marker,
 )
 from bundleInspector.core.safe_http import (
-    RedirectChain,
     build_pinned_transport,
     can_form_request,
     normalized_origin,
@@ -185,6 +195,19 @@ from bundleInspector.correlator.cross_module_taint import (
     new_cross_module_flows,
 )
 from bundleInspector.correlator.graph import CorrelationGraph, Correlator
+from bundleInspector.correlator.member_path_linker import (
+    MemberPathApplier,
+    plan_member_path_links,
+)
+from bundleInspector.correlator.module_export_linker import (
+    COMPONENT as MODULE_EXPORT_COMPONENT,
+)
+from bundleInspector.correlator.module_export_linker import (
+    MODULE_EXPORT_STATE_KEY,
+    LinkApplier,
+    ModuleExportSummaries,
+    plan_module_export_links,
+)
 from bundleInspector.normalizer.beautify import Beautifier, NormalizationResult
 from bundleInspector.normalizer.line_mapping import LineMapper
 from bundleInspector.normalizer.sourcemap import (
@@ -195,6 +218,9 @@ from bundleInspector.normalizer.sourcemap import (
 from bundleInspector.parser.bundle_runtime import (
     EMPTY_FACTS,
     KIND_NEXT_PAGE_CHUNK,
+    KIND_SERVICE_WORKER,
+    KIND_SHARED_WORKER,
+    KIND_WORKER,
     MAX_CHUNK_FILENAMES,
     MAX_CHUNK_IDS,
     MAX_REFERENCES,
@@ -237,6 +263,7 @@ from bundleInspector.storage.models import (
     Report,
     TerminalAnalysisPublicationSnapshotV1,
     TerminalAnalysisPublicationSnapshotV2,
+    merge_provenance,
 )
 from bundleInspector.storage.persisted_body_fallback import PersistedBodyFallback
 from bundleInspector.storage.source_reference import SourceReference, SourceUnavailable
@@ -260,6 +287,7 @@ class _ReportSourceOptions(TypedDict, total=False):
 logger = structlog.get_logger()
 
 _T = TypeVar("_T")
+_CollectorT = TypeVar("_CollectorT")
 _ReferenceBodyKind = Literal["captured_bytes", "inline_utf8"]
 
 
@@ -302,6 +330,16 @@ def _supports_journal_collaborators(correlator: object, classifier: object | Non
 
 class _ReferenceBodyUnavailable(Exception):
     """A valid descriptor names no readable authenticated body in this job store."""
+
+
+class _CapturedBodyRejected(Exception):
+    """A captured response body exceeds the body limit of its URL (never an integrity failure)."""
+
+    def __init__(self, url: str, reason: str, size: int) -> None:
+        super().__init__(f"captured JavaScript body refused ({reason})")
+        self.url = url
+        self.reason = reason
+        self.size = size
 
 
 class _ReferenceBodyIntegrityFailure(Exception):
@@ -398,15 +436,58 @@ _FRONTIER_LEADING_NOISE = b"\xef\xbb\xbf \t\r\n\f\v"
 
 
 class _FrontierLargestFirst:
-    """A URL ordered in reverse, so heapq's min-heap keeps the largest selected URL on top."""
+    """A URL ordered in reverse, so heapq's min-heap keeps the largest selected URL on top.
 
-    __slots__ = ("url",)
+    A preferred URL (F-05 §11: first-party, in-scope) orders before every other URL.
+    """
 
-    def __init__(self, url: str) -> None:
+    __slots__ = ("url", "key")
+
+    def __init__(self, url: str, preferred: bool = False) -> None:
         self.url = url
+        self.key = (not preferred, url)
 
     def __lt__(self, other: _FrontierLargestFirst) -> bool:
-        return self.url > other.url
+        return self.key > other.key
+
+
+# Bounds that used to be spelled as `crawler.max_js_files` but are not work limits, so they must
+# survive that cap being lifted. `_FRONTIER_ROUND_URLS` caps one expansion round because
+# `_FrontierSelection` is O(limit) in memory; what a round leaves out is rediscovered next round,
+# so bounded rounds still reach every dependency. `_FRONTIER_MAX_ROUNDS` is the runaway guard on
+# the expansion loop itself. Both equal the cap's own default, so a scan that does not lift the cap
+# behaves exactly as before.
+_FRONTIER_ROUND_URLS = 1000
+_FRONTIER_MAX_ROUNDS = 1000
+# How a bundle runtime reference kind loads its script. A worker script (dedicated, shared or
+# service) runs in its own global scope, whose relative URLs resolve against the script itself
+# (F02-8 basis `worker_relative`); every other runtime reference is a module/chunk import.
+_FRONTIER_KIND_LOAD_METHODS: Mapping[str, LoadMethod] = MappingProxyType({
+    KIND_NEXT_PAGE_CHUNK: LoadMethod.MANIFEST,
+    KIND_WORKER: LoadMethod.WORKER,
+    KIND_SHARED_WORKER: LoadMethod.WORKER,
+    KIND_SERVICE_WORKER: LoadMethod.WORKER,
+})
+
+
+def _asset_document_base(asset: JSAsset) -> str:
+    """The base URL of the document an asset's primary path runs in, when recorded.
+
+    A chunk or module the asset loads runs in that same document, so it inherits the base; a
+    worker script does not (it resolves against itself). Empty when no path of the asset's
+    primary document recorded a base distinct from the document URL.
+    """
+    if asset.load_method is LoadMethod.WORKER:
+        return ""
+    return min(
+        (
+            item.document_base_url
+            for item in asset.provenance
+            if item.document_base_url and item.load_context == asset.load_context
+            and item.method is not LoadMethod.WORKER
+        ),
+        default="",
+    )
 
 
 class _FrontierSelection:
@@ -415,50 +496,67 @@ class _FrontierSelection:
     Memory is O(limit): a candidate beyond the limit is only counted (exactly, by URL), never
     turned into a reference. Selecting by URL order keeps the deterministic contract of the
     global JavaScript cap (``max_js_files``): the same URLs survive as when every candidate is
-    materialised and sorted.
+    materialised and sorted. ``preferred`` URLs (F-05 §11: first-party, in-scope) are selected
+    before all others, each group in URL order.
     """
 
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, preferred: Callable[[str], bool] | None = None) -> None:
         self.limit = max(0, limit)
         self.discovered: set[str] = set()
         self._heap: list[_FrontierLargestFirst] = []
-        self._paths: dict[str, set[tuple[str, str, str, str]]] = {}
+        # Each selected URL's paths, with the base URL of the document each path runs in when it
+        # is not the document URL itself (`AssetProvenance.document_base_url`).
+        self._paths: dict[str, dict[tuple[str, str, str, str], str]] = {}
+        self._preferred = preferred
 
-    def offer(self, url: str, initiator: str, load_context: str, method: LoadMethod) -> None:
+    def offer(
+        self, url: str, initiator: str, load_context: str, method: LoadMethod,
+        document_base_url: str = "",
+    ) -> None:
         self.discovered.add(url)
         key = (url, initiator, load_context, method.value)
         paths = self._paths.get(url)
         if paths is not None:
-            paths.add(key)
+            known = paths.get(key)
+            if known is None or (
+                document_base_url and (not known or document_base_url < known)
+            ):
+                paths[key] = document_base_url
             return
         if self.limit == 0:
             return
+        candidate = _FrontierLargestFirst(
+            url, self._preferred is not None and self._preferred(url),
+        )
         if len(self._heap) < self.limit:
-            heappush(self._heap, _FrontierLargestFirst(url))
-        elif url < self._heap[0].url:
-            del self._paths[heapreplace(self._heap, _FrontierLargestFirst(url)).url]
+            heappush(self._heap, candidate)
+        elif candidate.key < self._heap[0].key:
+            del self._paths[heapreplace(self._heap, candidate).url]
         else:
             return
-        self._paths[url] = {key}
+        self._paths[url] = {key: document_base_url}
 
     def references(self) -> list[JSReference]:
         """Selected candidates as references in URL order, each with all of its paths."""
         ordered: list[JSReference] = []
         for url in sorted(self._paths):
+            paths = self._paths[url]
             provenance = [
                 AssetProvenance(
                     url=path_url,
                     initiator=initiator,
                     load_context=load_context,
                     method=LoadMethod(method),
+                    document_base_url=paths[(path_url, initiator, load_context, method)],
                 )
-                for path_url, initiator, load_context, method in sorted(self._paths[url])
+                for path_url, initiator, load_context, method in sorted(paths)
             ]
             primary = provenance[0]
             ordered.append(JSReference(
                 url=url,
                 initiator=primary.initiator,
                 load_context=primary.load_context,
+                document_base_url=primary.document_base_url,
                 method=primary.method,
                 provenance=provenance,
             ))
@@ -882,24 +980,29 @@ async def _run_bounded_process_batches(
 
 def _asset_work_timeout(
     config: Config, content: object, sourcemap: object = None, virtual_bytes: int | None = None,
+    *, is_first_party: object = False,
 ) -> float:
     """Window of one asset's parse/analysis work: base + size allowance (bounded).
 
     Analysis also covers the original sources of the asset's parsed map that the same work item
     analyzes as virtual sources (R4-04): ``virtual_bytes`` when given (the sources left to it by
     their own work items, `core.virtual_source_work`), else all of them; parsing passes no map.
+    The work of a first-party asset collected without the default limits is held to
+    ``parser.first_party_analysis_timeout_ceiling`` instead (F-05 §10).
     """
     from bundleInspector.core.analysis_deadline import effective_work_timeout
 
+    unbounded = analysis_unbounded(config.crawler, is_first_party)
     size = len(content) if isinstance(content, (bytes, bytearray, str)) else None
     if virtual_bytes is None:
-        virtual_bytes = virtual_source_work_bytes(sourcemap)
+        virtual_bytes = virtual_source_work_bytes(sourcemap, unbounded=unbounded)
     if virtual_bytes:
         size = (size or 0) + virtual_bytes
     return effective_work_timeout(
         config.parser.analysis_worker_timeout,
         config.parser.analysis_worker_timeout_per_mib,
         size,
+        config.parser.first_party_analysis_timeout_ceiling if unbounded else None,
     )
 
 
@@ -1056,6 +1159,8 @@ _STAGE_ORDER = [
 ]
 _MAX_SOURCEMAP_PROVENANCE_BASES = 64
 _MAX_SUPPLEMENTAL_SOURCE_BYTES = 20 * 1024 * 1024
+# F-05 §10: the supplemental source budget of a first-party, in-scope asset.
+_MAX_FIRST_PARTY_SUPPLEMENTAL_SOURCE_BYTES = 256 * 1024 * 1024
 _CHECKPOINT_PERSISTENCE_FAILED_MESSAGE = (
     "A pipeline checkpoint could not be stored; a resume repeats the work done since the last "
     "stored checkpoint"
@@ -1125,6 +1230,7 @@ _LEGACY_COLLECTOR_CAP_PHASES = {
 }
 _BUILTIN_COLLECTOR_CAP_CODES = frozenset({
     *_LEGACY_COLLECTOR_CAP_PHASES,
+    "headless_response_body_admission_cap",
     "crawl_cap_reached",
     "collector_cap_invalid",
 })
@@ -1206,11 +1312,15 @@ class Orchestrator:
         # Light per-asset analyzer (parse->IR->rules->annotate->map). Same 4 collaborators;
         # workers import it directly (asset_analysis) to avoid the playwright/httpx stack.
         self._analyzer = AssetAnalyzer(
-            self.parser, self.ir_builder, self.rule_engine, self.dedup
+            self.parser, self.ir_builder, self.rule_engine, self.dedup,
+            first_party_unbounded=config.crawler.first_party_unbounded,
         )
         # Cross-module DOM flows (TNT-08): the summary each analyzed asset returns with its
         # findings, kept across a resume in the checkpoint and linked before correlation.
         self._cross_module_summaries = CrossModuleSummaries()
+        # Bundler module exports (F02-5): the summary each analyzed asset returns with its
+        # findings, kept across a resume in the checkpoint and linked before correlation.
+        self._module_export_summaries = ModuleExportSummaries()
 
         # Initialize rate limiter
         self.rate_limiter = AdaptiveRateLimiter(
@@ -1218,6 +1328,12 @@ class Orchestrator:
             max_concurrent=config.crawler.max_concurrent,
             per_domain=True,
         )
+        # F-05: what the first-party unbounded policy let through, for the summary note. Every
+        # policy view of this scan (`_limits`, the collectors', the source map resolver's) shares it.
+        self._bypass_ledger = BypassLedger()
+        # At most `LARGE_BODY_CONCURRENCY` downloads above `LARGE_BODY_SPOOL_BYTES` at once; made
+        # for the event loop of the download stage that uses it.
+        self._large_download_semaphore: asyncio.Semaphore | None = None
 
         # Runtime storage
         self.job_id = config.job_id or str(uuid.uuid4())
@@ -1229,6 +1345,9 @@ class Orchestrator:
 
         # State
         self._seed_urls: list[str] = []
+        # (seeds, origins) memo for `_flat_credential_origins`; the seed list is assigned
+        # after construction, so the memo is keyed by it rather than computed once.
+        self._flat_credential_origin_cache: tuple[tuple[str, ...], frozenset[tuple[str, str, int]]] | None = None
         self._assets: list[JSAsset] = []
         self._findings: list[Finding] | JournalFindings = []
         self._parse_results: dict[str, Any] = {}  # content_hash -> parse result
@@ -1847,11 +1966,17 @@ class Orchestrator:
             self._restore_runtime_checkpoint_state(checkpoint.stage_state)
             self._restore_cap_loss_ledger(checkpoint.stage_state)
             self._cross_module_summaries.restore(checkpoint.stage_state.get(SUMMARY_STATE_KEY))
+            self._module_export_summaries.restore(checkpoint.stage_state.get(MODULE_EXPORT_STATE_KEY))
             frontier_by_phase: dict[str | None, bool] = {}
             restored_issues = normalize_collector_terminal_issues(
                 self._checkpoint_completeness_issues(checkpoint)
             )
             for issue in restored_issues:
+                if issue.code == BYPASS_NOTE_CODE:
+                    # The note is rebuilt from the ledger (`_build_completeness`); its stored
+                    # counters become the ledger's baseline instead of a second note.
+                    self._bypass_ledger.restore(issue.details)
+                    continue
                 restored_details = dict(issue.details)
                 restored_retryable = issue.retryable
                 restored_code = issue.code
@@ -2170,6 +2295,10 @@ class Orchestrator:
             merged_state[SUMMARY_STATE_KEY] = self._cross_module_summaries.to_state()
         else:
             merged_state.pop(SUMMARY_STATE_KEY, None)
+        if len(self._module_export_summaries):
+            merged_state[MODULE_EXPORT_STATE_KEY] = self._module_export_summaries.to_state()
+        else:
+            merged_state.pop(MODULE_EXPORT_STATE_KEY, None)
         if (
             self._permanent_cap_loss_ledger
             or self._permanent_cap_loss_floor
@@ -4475,6 +4604,18 @@ class Orchestrator:
     def _build_completeness(self) -> AnalysisCompleteness:
         self._fold_journal_degradation()
         issues = list(self._completeness_issues)
+        # F-05 §12.2: what the first-party policy let through, summed with the counters a resumed
+        # checkpoint stored (the ledger holds them as its baseline, never added twice).
+        bypass_details = self._bypass_ledger.note_details()
+        if bypass_details is not None:
+            issues.append(CompletenessIssue(
+                code=BYPASS_NOTE_CODE,
+                stage=PipelineStage.CRAWL.value,
+                message="First-party assets were collected beyond the default limits",
+                retryable=False,
+                affected_count=1,
+                details=bypass_details,
+            ))
         return AnalysisCompleteness(
             # The confidence-threshold note informs; it makes no analysis partial (R3-06).
             status=(CompletenessStatus.PARTIAL if status_issues(issues) else CompletenessStatus.COMPLETE),
@@ -5191,6 +5332,71 @@ class Orchestrator:
         if self._artifact_store is None:
             return {}
         return {"body_sink": self._store_reference_body}
+
+    @property
+    def _limits(self) -> CollectionLimitPolicy:
+        """The F-05 limit policy of this scan, judged against its live scope and crawler config.
+
+        Built on each use: the seed domains join the scope during `run`, and the shared ledger keeps
+        the bypass counts of every view.
+        """
+        return CollectionLimitPolicy(
+            self.config.crawler, self.scope, ledger=self._bypass_ledger,
+        )
+
+    def _body_limit_refusal(self, url: str, size: int) -> str | None:
+        """Why a JavaScript body of ``size`` bytes at ``url`` is not collected, or None.
+
+        The one decision every collection path makes (download, captured and spooled browser
+        bodies): ``size`` above ``crawler.max_file_size`` for a bounded URL, ``storage_ceiling``
+        above the storage ceiling for an unbounded one.
+        """
+        limits = self._limits
+        if size <= limits.max_body_bytes(url):
+            return None
+        return "storage_ceiling" if limits.unbounded(url) else "size"
+
+    def _accept_body_size(self, url: str, size: int) -> None:
+        """Record an admitted unbounded body above the bounded limit for the summary note."""
+        self._limits.record_body_size(url, size)
+
+    async def _await_pacing(self, url: str) -> None:
+        """The request spacing of ``url``: skipped (and counted) for an unbounded URL."""
+        limits = self._limits
+        if limits.paced(url):
+            await self.rate_limiter.acquire(url)
+        else:
+            limits.record_bypass("unpaced", url, 1)
+
+    def _bind_collector_limits(self, collector: _CollectorT) -> _CollectorT:
+        """Give a collector this scan's limit policy (a collector double without the hook keeps
+        its own behaviour)."""
+        bind = getattr(collector, "bind_limit_policy", None)
+        if callable(bind):
+            bind(self._limits)
+        return collector
+
+    def _large_download_slot(self) -> asyncio.Semaphore:
+        semaphore = self._large_download_semaphore
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(LARGE_BODY_CONCURRENCY)
+            self._large_download_semaphore = semaphore
+        return semaphore
+
+    def first_party_unbounded(self, url: str) -> bool:
+        """Whether the asset at ``url`` is collected and analyzed without the policy limits.
+
+        True for a first-party, in-scope http(s) URL while ``crawler.first_party_unbounded`` is
+        on (F-05). The analysis layer asks this in the controller and carries the answer to its
+        workers, which have no scope of their own.
+        """
+        return self._limits.unbounded(url)
+
+    def _supplemental_source_limit(self, asset: JSAsset) -> int:
+        """The supplemental source-map content budget of ``asset`` (F-05 §10)."""
+        if self.first_party_unbounded(asset.url):
+            return _MAX_FIRST_PARTY_SUPPLEMENTAL_SOURCE_BYTES
+        return _MAX_SUPPLEMENTAL_SOURCE_BYTES
 
     @staticmethod
     def _is_legacy_bodyless_headless_ref(ref: JSReference) -> bool:
@@ -6077,7 +6283,12 @@ class Orchestrator:
                         ),
                         retryable=True,
                         affected_count=1,
-                        details={"phase": phase_name, "status": status or 0},
+                        details={
+                            "phase": phase_name,
+                            "status": status or 0,
+                            # F-05 §9.2: the server kept throttling after every directed retry.
+                            **({"reason": "server_throttled"} if status in {429, 503} else {}),
+                        },
                     )
                 await _force_ref_checkpoint(phase_name)
                 return
@@ -6127,24 +6338,26 @@ class Orchestrator:
 
         await _run_contained_phase(
             "static",
-            lambda: static_cls(
+            lambda: self._bind_collector_limits(static_cls(
                 self.config.crawler,
                 self.config.auth,
+                flat_credential_origins=self._flat_credential_origins(),
                 rate_limiter=self.rate_limiter,
                 **self._collector_body_sink_kwargs(),
-            ),
+            )),
         )
 
         if self.config.crawler.use_headless:
             try:
                 await _run_phase(
                     "headless",
-                    lambda: headless_cls(
+                    lambda: self._bind_collector_limits(headless_cls(
                         self.config.crawler,
                         self.config.auth,
+                        flat_credential_origins=self._flat_credential_origins(),
                         rate_limiter=self.rate_limiter,
                         **self._collector_body_sink_kwargs(),
-                    ),
+                    )),
                 )
             except Exception as e:
                 if phase_callback_failure is not None:
@@ -6192,11 +6405,11 @@ class Orchestrator:
 
         await _run_contained_phase(
             "manifest",
-            lambda: ManifestCollector(
+            lambda: self._bind_collector_limits(ManifestCollector(
                 self.config.crawler,
                 self.config.auth,
                 rate_limiter=self.rate_limiter,
-            ),
+            )),
         )
 
         return list(raw_refs) if defer_coalescing else _snapshot_refs()
@@ -6213,14 +6426,18 @@ class Orchestrator:
         js_refs[:] = self._coalesce_js_refs(js_refs)
         # Enforce max_js_files limit
         max_files = self.config.crawler.max_js_files
-        if len(js_refs) > max_files:
+        if max_files is not None and len(js_refs) > max_files:
             # DQ-I01: when the cap truncates, keep every fetched external/network ref ahead of the
             # extra in-page inline (#__bi_inline) refs, so inline capture can never DISPLACE a
             # previously-kept external asset (INV-01). Stable sort preserves order within each group.
+            # F-05 §11: within each group, first-party in-scope refs are kept first (with
+            # crawler.first_party_unbounded off every ref ranks the same, as before).
+            limits = self._limits
             ordered_refs = sorted(
                 js_refs,
                 key=lambda r: (
                     self._ref_variant_identity(r)[0] == "inline",
+                    limits.enabled and not limits.unbounded(r.url),
                     r.url,
                     r.initiator,
                     r.load_context,
@@ -6380,6 +6597,10 @@ class Orchestrator:
                             asset = await self._build_spooled_asset(ref)
                             self.progress.update(1)
                             return ref, asset, True
+                        except _CapturedBodyRejected as rejected:
+                            self.progress.update(0, failed=1)
+                            self._skip_download(rejected.url, rejected.reason, size=rejected.size)
+                            return ref, None, True
                         except _ReferenceBodyUnavailable:
                             self.progress.update(0, failed=1)
                             await invalidate_body_failure(ref, None)
@@ -6403,6 +6624,10 @@ class Orchestrator:
                         asset = await self._build_captured_asset(ref)
                         self.progress.update(1)
                         return ref, asset, True
+                    except _CapturedBodyRejected as rejected:
+                        self.progress.update(0, failed=1)
+                        self._skip_download(rejected.url, rejected.reason, size=rejected.size)
+                        return ref, None, True
                     except Exception as exc:
                         logger.warning("captured_asset_build_failed", url=ref.url[:100], error=str(exc))
                         self.progress.update(0, failed=1)
@@ -6411,7 +6636,7 @@ class Orchestrator:
                     attempts = max(0, self.config.crawler.max_retries) + 1
                     for attempt in range(attempts):
                         try:
-                            await self.rate_limiter.acquire(ref.url)
+                            await self._await_pacing(ref.url)
                             downloaded_asset = await self._download_js(ref)
                             if downloaded_asset:
                                 await self.rate_limiter.record_success(ref.url)
@@ -6434,6 +6659,8 @@ class Orchestrator:
                                 )
                                 return ref, None, True
                             if attempt + 1 < attempts:
+                                if status in {429, 503} and self._limits.unbounded(ref.url):
+                                    self._limits.record_bypass("throttle_retry", ref.url, 1)
                                 await asyncio.sleep(http_retry_delay(
                                     status, exc.response.headers.get("retry-after"), attempt,
                                     self.config.crawler.retry_delay,
@@ -6747,8 +6974,12 @@ class Orchestrator:
         """Build an asset from the browser response body without credential-unsafe refetching."""
         if content is None:
             content = ref.captured_content or b""
-        if len(content) > self.config.crawler.max_file_size:
-            raise ValueError("captured JavaScript body exceeds max_file_size")
+        # The same decision, on the same URL, as a download of this script (F-05 §7.1): which
+        # collection path delivered the body must not change whether it is analyzed.
+        refusal = self._body_limit_refusal(ref.url, len(content))
+        if refusal is not None:
+            raise _CapturedBodyRejected(ref.url, refusal, len(content))
+        self._accept_body_size(ref.url, len(content))
         safe_headers = self._persisted_response_headers(ref.headers)
         body, rewritten = await asyncio.to_thread(
             self._sanitized_received_body,
@@ -6799,7 +7030,8 @@ class Orchestrator:
             headers.get("content-type"),
             element_encoding=ref.script_encoding,
             module=ref.module_script
-            or ref.method in (LoadMethod.DYNAMIC_IMPORT, LoadMethod.MODULE_PRELOAD),
+            # Worker scripts (classic or module) and their imports are always UTF-8 decoded.
+            or ref.method in (LoadMethod.DYNAMIC_IMPORT, LoadMethod.MODULE_PRELOAD, LoadMethod.WORKER),
         )
 
     @staticmethod
@@ -6827,15 +7059,11 @@ class Orchestrator:
             initiator=ref.initiator,
             load_context=ref.load_context,
             method=ref.method,
+            document_base_url=ref.document_base_url,
         )
 
     def _provenance_entries_from_ref(self, ref: JSReference) -> list[AssetProvenance]:
-        entries = list(ref.provenance) + [self._provenance_from_ref(ref)]
-        unique = {
-            (item.url, item.initiator, item.load_context, item.method.value): item
-            for item in entries
-        }
-        return [unique[key] for key in sorted(unique)]
+        return merge_provenance([*ref.provenance, self._provenance_from_ref(ref)])
 
     @staticmethod
     def _ref_variant_identity(ref: JSReference) -> tuple[str, str]:
@@ -6969,16 +7197,7 @@ class Orchestrator:
                 paths: list[AssetProvenance] = []
                 for ref in group:
                     paths.extend(self._provenance_entries_from_ref(ref))
-                unique = {
-                    (
-                        item.url,
-                        item.initiator,
-                        item.load_context,
-                        item.method.value,
-                    ): item
-                    for item in paths
-                }
-                canonical.provenance = [unique[key] for key in sorted(unique)]
+                canonical.provenance = merge_provenance(paths)
                 primary = canonical.provenance[0]
                 canonical.initiator = primary.initiator
                 canonical.load_context = primary.load_context
@@ -7001,11 +7220,7 @@ class Orchestrator:
             load_context=incoming.load_context,
             method=incoming.load_method,
         ))
-        unique = {
-            (item.url, item.initiator, item.load_context, item.method.value): item
-            for item in provenance
-        }
-        existing.provenance = [unique[key] for key in sorted(unique)]
+        existing.provenance = merge_provenance(provenance)
         # Both asset URLs are post-redirect response URLs. Keep a deterministic final URL as the
         # parsing base; discovery aliases remain provenance and must never overwrite it.
         existing.url = min(existing.url, incoming.url)
@@ -7102,18 +7317,117 @@ class Orchestrator:
         else:
             await context.__aexit__(None, None, None)
 
-    def _skip_download(self, url: str, reason: str) -> None:
+    def _skip_download(self, url: str, reason: str, *, size: int | None = None) -> None:
+        """Report a JavaScript asset a collection policy refused, with its reason and URL.
+
+        An unbounded (first-party) asset above the storage ceiling is reported as
+        ``first_party_asset_storage_ceiling`` with its size; every other refusal is a
+        ``download_policy_skip`` whose ``details.reason`` names the policy.
+        """
         try:
             parsed = urlparse(url)
             location = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1],
                                        params="", query="", fragment="").geturl()[:2048]
         except ValueError:
             location = "[invalid URL]"
+        if reason == "storage_ceiling":
+            self._add_completeness_issue(
+                code=STORAGE_CEILING_CODE, stage=PipelineStage.DOWNLOAD.value,
+                message=f"First-party JavaScript exceeds the storage ceiling: {location}",
+                affected_count=1,
+                details={
+                    "url": location, "reason": reason, "bytes": max(0, size or 0),
+                    "limit": self._limits.storage_ceiling,
+                },
+            )
+            return
         self._add_completeness_issue(
             code="download_policy_skip", stage=PipelineStage.DOWNLOAD.value,
             message=f"JavaScript download skipped ({reason}): {location}",
             affected_count=1, details={"url": location, "reason": reason},
         )
+
+    def _refuse_download_body(self, url: str, size: int) -> None:
+        """Report a received body that exceeds the body limit of its URL."""
+        reason = self._body_limit_refusal(url, size) or "size"
+        if reason == "size":
+            logger.warning(
+                "file_too_large",
+                url=url[:100],
+                limit_bytes=self.config.crawler.max_file_size,
+                hint="raise crawler.max_file_size in --config to scan this asset",
+            )
+        else:
+            logger.warning(
+                "first_party_asset_storage_ceiling",
+                url=url[:100],
+                limit_bytes=self._limits.storage_ceiling,
+            )
+        self._skip_download(url, reason, size=size)
+
+    async def _read_download_body(self, response: Any, url: str) -> bytes | None:
+        """The decoded body of a final JavaScript response under its URL's body limit, or None.
+
+        A bounded URL reads as it always has: ``crawler.max_file_size`` against the declared
+        length, the streamed total and the whole-body fallback. An unbounded (first-party) URL is
+        limited by the storage ceiling; its body is spooled to disk beyond
+        ``LARGE_BODY_SPOOL_BYTES`` so the received bytes are held once, and at most
+        ``LARGE_BODY_CONCURRENCY`` such large bodies are received at the same time.
+        """
+        limits = self._limits
+        limit = limits.max_body_bytes(url)
+        declared: int | None = None
+        content_length = response.headers.get("content-length")
+        if content_length:
+            try:
+                declared = int(content_length)
+            except ValueError:
+                declared = None
+        if declared is not None and declared > limit:
+            self._refuse_download_body(url, declared)
+            return None
+        if not hasattr(response, "aiter_bytes"):
+            whole = await response.aread()
+            if len(whole) > limit:
+                self._refuse_download_body(url, len(whole))
+                return None
+            self._accept_body_size(url, len(whole))
+            return bytes(whole)
+        if not limits.unbounded(url):
+            chunks: list[bytes] = []
+            downloaded = 0
+            async for chunk in response.aiter_bytes():
+                downloaded += len(chunk)
+                if downloaded > limit:
+                    self._refuse_download_body(url, downloaded)
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks)
+        async with AsyncExitStack() as stack:
+            large = False
+            if declared is not None and declared > LARGE_BODY_SPOOL_BYTES:
+                await stack.enter_async_context(self._large_download_slot())
+                large = True
+            spool = stack.enter_context(
+                tempfile.SpooledTemporaryFile(
+                    max_size=LARGE_BODY_SPOOL_BYTES,
+                    dir=str(self.config.temp_dir) if self.config.temp_dir else None,
+                )
+            )
+            downloaded = 0
+            async for chunk in response.aiter_bytes():
+                downloaded += len(chunk)
+                if downloaded > limit:
+                    self._refuse_download_body(url, downloaded)
+                    return None
+                if not large and downloaded > LARGE_BODY_SPOOL_BYTES:
+                    await stack.enter_async_context(self._large_download_slot())
+                    large = True
+                spool.write(chunk)
+            spool.seek(0)
+            content = spool.read()
+        self._accept_body_size(url, len(content))
+        return content
 
     async def _download_js(self, ref: JSReference) -> JSAsset | None:
         """Download a JS file with per-hop scope / request-URL checks and origin-bound credentials."""
@@ -7122,7 +7436,7 @@ class Orchestrator:
             if not client:
                 raise RuntimeError("Download client not initialized")
             current_url = ref.url
-            chain = RedirectChain(self.config.crawler.max_redirects)
+            chain = self._limits.redirect_chain(self.config.crawler.max_redirects)
             redirect_count = 0
             response_headers: dict[str, str] = {}
             response_status = 0
@@ -7152,7 +7466,7 @@ class Orchestrator:
                     return None
 
                 if redirect_count:
-                    await self.rate_limiter.acquire(current_url)
+                    await self._await_pacing(current_url)
                 request_headers = self._origin_bound_auth_headers(current_url)
                 stream_context = (
                     client.stream("GET", current_url, headers=request_headers)
@@ -7187,43 +7501,10 @@ class Orchestrator:
                         continue
 
                     response.raise_for_status()
-                    content_length = response.headers.get("content-length")
-                    if content_length:
-                        try:
-                            if int(content_length) > self.config.crawler.max_file_size:
-                                logger.warning(
-                                    "file_too_large",
-                                    url=current_url[:100],
-                                    limit_bytes=self.config.crawler.max_file_size,
-                                    hint="raise crawler.max_file_size in --config to scan this asset",
-                                )
-                                self._skip_download(current_url, "size")
-                                return None
-                        except ValueError:
-                            pass
-
-                    chunks: list[bytes] = []
-                    downloaded = 0
-                    if hasattr(response, "aiter_bytes"):
-                        async for chunk in response.aiter_bytes():
-                            downloaded += len(chunk)
-                            if downloaded > self.config.crawler.max_file_size:
-                                logger.warning(
-                                    "file_too_large",
-                                    url=current_url[:100],
-                                    limit_bytes=self.config.crawler.max_file_size,
-                                    hint="raise crawler.max_file_size in --config to scan this asset",
-                                )
-                                self._skip_download(current_url, "size")
-                                return None
-                            chunks.append(chunk)
-                    else:
-                        chunk = await response.aread()
-                        if len(chunk) > self.config.crawler.max_file_size:
-                            self._skip_download(current_url, "size")
-                            return None
-                        chunks.append(chunk)
-                    content = b"".join(chunks)
+                    received = await self._read_download_body(response, current_url)
+                    if received is None:
+                        return None
+                    content = received
                     response_status = response.status_code
                     # Persist only analysis-relevant, non-credential response headers.
                     response_headers = self._persisted_response_headers(response.headers)
@@ -7277,18 +7558,52 @@ class Orchestrator:
         return normalized_origin(url)
 
     def _origin_bound_auth_headers(self, request_url: str) -> dict[str, str]:
-        """Return credentials only for an exact configured seed origin.
+        """Return the credentials configured for this request's exact origin, and nothing else.
 
-        Every custom auth header is treated as sensitive. A redirect to another host, scheme, or
-        port therefore receives neither custom headers nor the configured cookie jar.
+        Every custom auth header is treated as sensitive. A redirect to another host, scheme or
+        port therefore receives neither custom headers nor a cookie jar.
+
+        The credentials are resolved **per origin**, not against the union of the run's seed
+        origins: when a run collects several authenticated sites, site B must never be sent
+        site A's session. ``auth.per_origin`` supplies one credential set per origin, and the
+        run-wide flat credentials apply only to the origins recorded in
+        ``_flat_credential_origins`` (see :meth:`AuthConfig.credentials_for`).
         """
-        allowed_origins = {item for item in (self._origin(url) for url in self._seed_urls) if item}
+        origin = self._origin(request_url)
+        if origin is None:
+            return {}
+        credentials = self.config.auth.credentials_for(
+            origin, fallback_origins=self._flat_credential_origins()
+        )
+        if credentials is None:
+            return {}
         return origin_bound_auth_headers(
             request_url,
-            allowed_origins,
-            self.config.auth.get_auth_headers(),
-            self.config.auth.cookies,
+            {origin},
+            credentials.get_auth_headers(),
+            credentials.cookies,
         )
+
+    def _flat_credential_origins(self) -> frozenset[tuple[str, str, int]]:
+        """Origins the run-wide flat credentials may be sent to.
+
+        One distinct seed origin means the flat credentials unambiguously belong to it. With
+        several distinct seed origins they cannot be attributed, so they are withheld unless the
+        operator opted in by sharing them deliberately; the CLI refuses the ambiguous combination
+        up front, and this is the matching enforcement on the request path.
+        """
+        seeds = tuple(self._seed_urls)
+        cached = self._flat_credential_origin_cache
+        if cached is not None and cached[0] == seeds:
+            return cached[1]
+        origins = {item for item in (self._origin(url) for url in seeds) if item}
+        resolved = (
+            frozenset(origins)
+            if len(origins) <= 1 or self.config.auth.share_across_targets
+            else frozenset()
+        )
+        self._flat_credential_origin_cache = (seeds, resolved)
+        return resolved
 
     def _sourcemap_probe_policy(self) -> UndeclaredSourceMapPolicy:
         """The job's source-map probe budget, created by the run's first normalize call.
@@ -7365,6 +7680,7 @@ class Orchestrator:
             retry_delay=self.config.crawler.retry_delay,
             follow_redirects=self.config.crawler.follow_redirects,
             max_redirects=self.config.crawler.max_redirects,
+            limits=self._limits,
         )
         await sourcemap_resolver.setup()
         # A resolver double that only implements the directive contract simply does not take
@@ -7485,6 +7801,7 @@ class Orchestrator:
                             resolver=sourcemap_resolver, base_cap=_MAX_SOURCEMAP_PROVENANCE_BASES,
                             supplemental_limit=_MAX_SUPPLEMENTAL_SOURCE_BYTES, acquire=acquire_map,
                             on_result=receive_map, undeclared=undeclared_maps,
+                            supplemental_limit_for=self._supplemental_source_limit,
                         ),
                         stage=PipelineStage.NORMALIZE, detail="isolated source-map preparation",
                         heartbeat_event="normalize_heartbeat",
@@ -7618,7 +7935,7 @@ class Orchestrator:
                     applied_retryable_failure = apply_remote_sourcemap_preparation(
                         self, asset, prepared_map,
                         base_cap=_MAX_SOURCEMAP_PROVENANCE_BASES,
-                        supplemental_limit=_MAX_SUPPLEMENTAL_SOURCE_BYTES,
+                        supplemental_limit=self._supplemental_source_limit(asset),
                     )
                     assert applied_retryable_failure is not None
                     retryable_normalization_failure = applied_retryable_failure
@@ -7714,6 +8031,7 @@ class Orchestrator:
                         supplemental: dict[str, str] = {}
                         supplemental_bytes = 0
                         supplemental_skipped = 0
+                        supplemental_limit = self._supplemental_source_limit(asset)
                         for candidate_map in resolved_maps:
                             if candidate_map is sourcemap:
                                 continue
@@ -7730,10 +8048,7 @@ class Orchestrator:
                                 if supplemental.get(key) == source_content:
                                     continue
                                 source_bytes = len(source_content.encode("utf-8", "surrogatepass"))
-                                if (
-                                    supplemental_bytes + source_bytes
-                                    > _MAX_SUPPLEMENTAL_SOURCE_BYTES
-                                ):
+                                if supplemental_bytes + source_bytes > supplemental_limit:
                                     supplemental_skipped += 1
                                     continue
                                 supplemental[key] = source_content
@@ -7746,7 +8061,7 @@ class Orchestrator:
                                 message="Supplemental source-map content exceeded its byte budget",
                                 affected_count=supplemental_skipped,
                                 details={
-                                    "byte_cap": _MAX_SUPPLEMENTAL_SOURCE_BYTES,
+                                    "byte_cap": supplemental_limit,
                                     "retained_bytes": supplemental_bytes,
                                 },
                             )
@@ -8094,7 +8409,9 @@ class Orchestrator:
                 timeout=self.config.parser.analysis_worker_timeout,
                 initializer=_init_parse_worker,
                 initargs=(self.config,),
-                timeout_for=lambda payload: _asset_work_timeout(self.config, payload[1]),
+                timeout_for=lambda payload: _asset_work_timeout(
+                    self.config, payload[1], is_first_party=assets[payload[0]].is_first_party,
+                ),
                 startup_timeout=self.config.performance.worker_start_timeout_s,
             )
         outcome_by_index = {
@@ -8735,10 +9052,16 @@ class Orchestrator:
             singles = self._frontier_single_identity_assets(assets)
             new_singles = set(singles).difference(state.single_identities)
             state.single_identities.update(new_singles)
-            selection = _FrontierSelection(max_files - len(known_urls))
+            selection = _FrontierSelection(
+                _FRONTIER_ROUND_URLS
+                if max_files is None
+                else max_files - len(known_urls),
+                preferred=self.first_party_unbounded if self._limits.enabled else None,
+            )
             unresolvable: dict[str, str] = {}
             for asset, facts in evidence:
                 load_context = asset.load_context
+                document_base = _asset_document_base(asset)
                 bases = self._frontier_resolution_bases(
                     asset, facts, chunk_ids.get(asset.content_hash, ()),
                 )
@@ -8750,7 +9073,8 @@ class Orchestrator:
                     for target in imports.targets:
                         if target not in known_urls:
                             selection.offer(
-                                target, base_url, load_context or base_url, LoadMethod.DYNAMIC_IMPORT
+                                target, base_url, load_context or base_url, LoadMethod.DYNAMIC_IMPORT,
+                                document_base,
                             )
                             offered = True
                     imports.dirty = offered
@@ -8792,11 +9116,13 @@ class Orchestrator:
                         unresolvable[asset.content_hash] = type(exc).__name__
                         runtime_offers = []
                 for url, base_url, kind in runtime_offers:
+                    method = _FRONTIER_KIND_LOAD_METHODS.get(kind, LoadMethod.DYNAMIC_IMPORT)
                     selection.offer(
                         url,
                         base_url,
                         load_context or base_url,
-                        LoadMethod.MANIFEST if kind == KIND_NEXT_PAGE_CHUNK else LoadMethod.DYNAMIC_IMPORT,
+                        method,
+                        "" if method is LoadMethod.WORKER else document_base,
                     )
                 # One asset's resolution may be large; heartbeats and cancellation run between.
                 await asyncio.sleep(0)
@@ -8813,7 +9139,10 @@ class Orchestrator:
             discovered = len(selection.discovered)
             if not discovered:
                 break
-            if discovered > selection.limit:
+            # Only the configured cap truncates. With the cap lifted the round size is just a
+            # memory bound: whatever this round leaves out is still new next round, so the
+            # expansion converges and nothing is dropped -- claiming truncation would be false.
+            if max_files is not None and discovered > selection.limit:
                 self._add_completeness_issue(
                     code="dependency_frontier_truncated",
                     stage=PipelineStage.DOWNLOAD.value,
@@ -8859,7 +9188,7 @@ class Orchestrator:
                 },
             )
             iterations += 1
-            if iterations > max_files:
+            if iterations > (_FRONTIER_MAX_ROUNDS if max_files is None else max_files):
                 self._add_completeness_issue(
                     code="dependency_frontier_guard",
                     stage=PipelineStage.PARSE.value,
@@ -8937,7 +9266,10 @@ class Orchestrator:
             except Exception:
                 # The script's own item discloses its unavailable map.
                 return []
-        admitted = await settled_io(admitted_sources, sourcemap)
+        admitted = await settled_io(
+            admitted_sources, sourcemap,
+            unbounded=analysis_unbounded(self.config.crawler, asset.is_first_party),
+        )
         return [
             (path, content if keep_content else None, key, size)
             for path, content, key, size in admitted
@@ -9045,7 +9377,9 @@ class Orchestrator:
                 timeout=self.config.parser.analysis_worker_timeout,
                 initializer=init_worker,
                 initargs=(self.config,),
-                timeout_for=lambda payload: _asset_work_timeout(self.config, None, virtual_bytes=payload[0].size),
+                timeout_for=lambda payload: _asset_work_timeout(
+                    self.config, None, virtual_bytes=payload[0].size, is_first_party=payload[1],
+                ),
                 startup_timeout=self.config.performance.worker_start_timeout_s,
                 on_batch=batch_done,
             )
@@ -9082,6 +9416,9 @@ class Orchestrator:
                 referenced_input_bytes=lambda request: request.referenced_bytes,
                 input_dimensions=lambda _request: AdmissionDimensions(virtual_sources=1),
                 work_bytes=lambda request: request.item.size,
+                unbounded=lambda request: analysis_unbounded(
+                    self.config.crawler, request.is_first_party,
+                ),
             )
         if len(received) != len(items):
             raise WorkerFailure("virtual_source_result_missing")
@@ -9331,6 +9668,9 @@ class Orchestrator:
                 self._cross_module_summaries.add(
                     getattr(worker_findings, "cross_module_summary", None)
                 )
+                self._module_export_summaries.add(
+                    getattr(worker_findings, "module_export_summary", None)
+                )
                 if finding_groups is not None:
                     await settled_io(finding_groups.store, asset, worker_findings)
                 elif type(findings) is JournalFindings:
@@ -9459,7 +9799,15 @@ class Orchestrator:
                     ) + (
                         request.virtual_source_outcomes.inline_bytes
                         if request.virtual_source_outcomes is not None
-                        else virtual_source_work_bytes(request.payload[3])
+                        else virtual_source_work_bytes(
+                            request.payload[3],
+                            unbounded=analysis_unbounded(
+                                self.config.crawler, request.payload[1].is_first_party,
+                            ),
+                        )
+                    ),
+                    unbounded=lambda request: analysis_unbounded(
+                        self.config.crawler, request.payload[1].is_first_party,
                     ),
                 )
                 if next_index != len(payloads):
@@ -9480,6 +9828,7 @@ class Orchestrator:
                     timeout_for=lambda payload: _asset_work_timeout(
                         self.config, payload[1].content, payload[3],
                         payload[5].inline_bytes if len(payload) == 6 else None,
+                        is_first_party=payload[1].is_first_party,
                     ),
                     startup_timeout=self.config.performance.worker_start_timeout_s,
                 )
@@ -9637,6 +9986,18 @@ class Orchestrator:
                     retryable=True,
                     affected_count=1,
                 )
+            # Request URLs resolve in the pages the asset ran in (F02-8), before the findings
+            # are stored like every other analysis path.
+            pages = self._analyzer.execution_pages(asset, asset.url)
+            url_events: list[dict[str, Any]] = []
+            self._analyzer._absolutize_request_urls(asset_findings, pages, asset.url, url_events)
+            if url_events:
+                enrichment_events.extend(url_events)
+                self._promote_analysis_events(url_events)
+                for event in url_events:
+                    summary = _virtual_event_summary(event)
+                    if summary and summary not in asset.parse_errors:
+                        asset.parse_errors.append(summary)
             # Secure findings BEFORE enrichment (matches the parallel/local paths): an
             # annotate/line-map failure must degrade metadata, never discard the findings
             # already produced for this asset.
@@ -9670,11 +10031,23 @@ class Orchestrator:
                             enrichment_events,
                         )
                     )
+                    link_event_start = len(enrichment_events)
+                    self._module_export_summaries.add(
+                        self._analyzer.module_export_summary(
+                            asset, ir, context, enrichment_events, asset_findings,
+                        )
+                    )
                     self._promote_analysis_events(
                         [
                             event
                             for event in enrichment_events
-                            if event.get("component") == CROSS_MODULE_COMPONENT
+                            if event.get("component") in (CROSS_MODULE_COMPONENT, MODULE_EXPORT_COMPONENT)
+                        ]
+                        # The member-path summary's notes (its budget, its syntax allowance).
+                        + [
+                            event
+                            for event in enrichment_events[link_event_start:]
+                            if event.get("component") not in (CROSS_MODULE_COMPONENT, MODULE_EXPORT_COMPONENT)
                         ]
                     )
             if ir is not None and getattr(ir, "partial", False):
@@ -9706,6 +10079,9 @@ class Orchestrator:
             )
             for materialization in virtual_sarg_materializations:
                 self._retain_semantic_sarg(materialization)
+            self._analyzer._absolutize_request_urls(
+                virtual_findings, pages, asset.url, virtual_events,
+            )
             self._promote_analysis_events(virtual_events)
             for event in virtual_events:
                 summary = _virtual_event_summary(event)
@@ -9818,6 +10194,8 @@ class Orchestrator:
         )
         if type(findings) is JournalFindings and not journal_backed:
             findings = await settled_io(list, findings)
+        findings = self._link_module_exports(findings)
+        findings = self._link_member_paths(findings)
 
         # enh2: flag endpoints declared in JS but never called during the crawl (hidden
         # AJAX-reachable surface). Runs before classify so severity bumps are scored. No-op
@@ -9934,6 +10312,65 @@ class Orchestrator:
         )
 
         return graph
+
+    def _link_module_exports(
+        self, findings: list[Finding] | JournalFindings,
+    ) -> list[Finding] | JournalFindings:
+        """Resolve module-export references across the files of one bundle family (F02-5).
+
+        Runs first in correlation (before any cross-file deduplication or dormant matching): a
+        journal is transformed into its next generation, a list in place. Only the summaries the
+        analysis of each file produced (this run's and the checkpointed ones) are read; linking
+        a resumed job's findings again changes nothing.
+        """
+        summaries = self._module_export_summaries
+        if not len(summaries):
+            return findings
+        plan = plan_module_export_links(
+            summaries, asset_urls=[asset.url for asset in self._assets],
+        )
+        if plan.rewrites:
+            applier = LinkApplier(plan)
+            if type(findings) is JournalFindings:
+                from bundleInspector.correlator.journal import transform_journal
+
+                findings = transform_journal(findings, applier)
+            else:
+                for finding in findings:
+                    applier(finding)
+            if applier.linked:
+                logger.info("module_exports_linked", count=applier.linked)
+        self._promote_analysis_events(list(plan.events))
+        return findings
+
+    def _link_member_paths(
+        self, findings: list[Finding] | JournalFindings,
+    ) -> list[Finding] | JournalFindings:
+        """Resolve global member paths across the scripts of each page (F-03 §9.1 item 4).
+
+        Runs right after module-export linking, from the member-path summaries the link summaries
+        of the files carry (this run's and the checkpointed ones): a request one script makes
+        with a path another script of the same page writes is re-templated with that value. A
+        journal is transformed into its next generation, a list in place; linking a resumed
+        job's findings again changes nothing.
+        """
+        summaries = self._module_export_summaries
+        if not len(summaries):
+            return findings
+        plan = plan_member_path_links(summaries.to_state())
+        if plan.rewrites or plan.readers:
+            applier = MemberPathApplier(plan)
+            if type(findings) is JournalFindings:
+                from bundleInspector.correlator.journal import transform_journal
+
+                findings = transform_journal(findings, applier)
+            else:
+                for finding in findings:
+                    applier(finding)
+            if applier.linked:
+                logger.info("member_paths_linked", count=applier.linked)
+        self._promote_analysis_events(list(plan.events))
+        return findings
 
     async def _link_cross_module_flows(self, findings: list[Finding] | JournalFindings) -> None:
         """Append the DOM flows that connect two analyzed ES modules (TNT-08).
@@ -10481,7 +10918,11 @@ class BundleInspector:
 
     @observe_remote_run
     async def scan(
-        self, urls: list[str], *, retain_asset_bodies: bool = True,
+        self,
+        urls: list[str],
+        *,
+        retain_asset_bodies: bool = True,
+        rate_limiter: AdaptiveRateLimiter | None = None,
     ) -> Report | JournalCommandReport:
         """
         Scan URLs for JS security findings.
@@ -10490,12 +10931,18 @@ class BundleInspector:
             urls: URLs to scan
             retain_asset_bodies: Keep source bytes in newly generated Reports. Defaults
                 to True; False permits stock isolated raw-off consumers to avoid hydration.
+            rate_limiter: A limiter to use instead of the run's own. A multi-target run passes
+                one process-wide limiter to every sub-job so concurrent sub-jobs that reach the
+                same host (a shared CDN) still respect ``crawler.rate_limit`` together. ``None``
+                keeps the per-run limiter built from the configuration.
 
         Returns:
             Report with findings
         """
         if type(retain_asset_bodies) is not bool:
             raise ValueError("retain_asset_bodies must be boolean")
+        if rate_limiter is not None and not isinstance(rate_limiter, AdaptiveRateLimiter):
+            raise TypeError("rate_limiter must be an AdaptiveRateLimiter")
         # Ensure directories exist
         self.config.ensure_dirs()
 
@@ -10509,6 +10956,9 @@ class BundleInspector:
 
         # Run orchestrator
         orchestrator = Orchestrator(self.config)
+        if rate_limiter is not None:
+            # Collectors read `orchestrator.rate_limiter` when they are built during the run.
+            orchestrator.rate_limiter = rate_limiter
 
         # Attach progress callbacks
         if self._on_stage_start:

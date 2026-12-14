@@ -23,6 +23,7 @@ from bundleInspector.rules.detectors.public_config import (
     public_static_analysis,
     source_bound_ir_view,
 )
+from bundleInspector.rules.string_ops import js_array_index
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -3615,12 +3616,7 @@ class RouteDetector(BaseRule):
 
     @staticmethod
     def _javascript_array_index(name: str) -> int | None:
-        if not name or not name.isascii() or not name.isdigit():
-            return None
-        value = int(name)
-        if value >= 4_294_967_295 or str(value) != name:
-            return None
-        return value
+        return js_array_index(name)
 
     def _catalog_static_collection_key(
         self,

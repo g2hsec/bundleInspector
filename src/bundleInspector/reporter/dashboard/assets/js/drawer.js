@@ -76,7 +76,44 @@
     cell.appendChild(el("div", "v", value == null || value === "" ? "-" : value));
     return cell;
   }
+  // A list of labels: each item is its own element, so a translated label is re-rendered when the
+  // locale changes (a joined string of message objects would read "[object Object]").
+  function metaList(label, items, separator) {
+    var cell = el("div", "bi-dr-meta");
+    cell.appendChild(el("div", "k", label));
+    var value = el("div", "v");
+    items.forEach(function (item, index) {
+      if (index) { value.appendChild(document.createTextNode(separator)); }
+      value.appendChild(el("span", null, item));
+    });
+    cell.appendChild(value);
+    return cell;
+  }
   function badge(text, cls) { return el("span", "bi-badge " + cls, text); }
+
+  // F01-6: labels of the recorded targets a record belongs to. Only a report with two or more
+  // targets shows them, as the single-target dashboard of a legacy report shows none.
+  function recordTargets(record) {
+    var targets = BI.model && Array.isArray(BI.model.targets) ? BI.model.targets : [];
+    if (targets.length < 2 || !Array.isArray(record.target_ids)) { return null; }
+    var labels = new Map(targets.map(function (target) {
+      return [target.id, target.label || target.origin || target.id];
+    }));
+    return record.target_ids.filter(function (id) { return labels.has(id); })
+      .map(function (id) { return labels.get(id); });
+  }
+
+  function targetsMeta(labels) {
+    var cell = el("div", "bi-dr-meta bi-dr-targets");
+    cell.setAttribute("data-testid", "drawer-targets");
+    cell.appendChild(el("div", "k", msg("field.targets", "Targets")));
+    var value = el("div", "v");
+    (labels.length ? labels : [msg("targets.unattributed", "Unattributed")]).forEach(function (text) {
+      value.appendChild(BI.ui.tag(text, "bi-target-chip"));
+    });
+    cell.appendChild(value);
+    return cell;
+  }
 
   D.open = function (finding, fragment) {
     finding = finding || {};
@@ -116,6 +153,12 @@
 
     // badges
     var badges = el("div", "bi-dr-badges");
+    var targetLabels = recordTargets(finding);
+    if (targetLabels && targetLabels.length > 1) {
+      var shared = badge(msg("field.shared", "Shared ({count})", null, targetLabels.length), "bi-b-shared");
+      shared.setAttribute("data-testid", "drawer-shared-badge");
+      badges.appendChild(shared);
+    }
     if (fragment.confirmed) {
       badges.appendChild(badge(msg("status.confirmed_signal", "Static flow"), "bi-b-confirmed"));
     }
@@ -144,6 +187,7 @@
     var grid = el("div", "bi-dr-grid");
     grid.appendChild(meta(msg("field.category", "Category"), label("category", finding.category)));
     grid.appendChild(meta(msg("field.type", "Type"), finding.value_type));
+    if (targetLabels) { grid.appendChild(targetsMeta(targetLabels)); }
     var meaning = fragment.meaning || finding.meaning;
     if (meaning) {
       grid.appendChild(meta(msg("field.evidence_kind", "Evidence kind"),
@@ -153,12 +197,12 @@
       grid.appendChild(meta(msg("field.security_impact", "Security impact"),
         label("meaning.impact", meaning.security_impact)));
       if (meaning.source_context_roles && meaning.source_context_roles.length) {
-        grid.appendChild(meta(msg("field.source_context", "Declared source context"),
-          meaning.source_context_roles.map(function (role) { return label("meaning.context", role); }).join(", ")));
+        grid.appendChild(metaList(msg("field.source_context", "Declared source context"),
+          meaning.source_context_roles.map(function (role) { return label("meaning.context", role); }), ", "));
       }
       if (meaning.limitations && meaning.limitations.length) {
-        grid.appendChild(meta(msg("field.evidence_limits", "Evidence limits"),
-          meaning.limitations.map(function (limit) { return label("meaning.limit", limit); }).join("; ")));
+        grid.appendChild(metaList(msg("field.evidence_limits", "Evidence limits"),
+          meaning.limitations.map(function (limit) { return label("meaning.limit", limit); }), "; "));
       }
     }
     grid.appendChild(meta(msg("field.confidence", "Confidence"),
@@ -204,7 +248,23 @@
       bodyWrap.appendChild(vsec);
     }
 
-    if (md.url_resolution && typeof md.url_resolution === "object") {
+    // A statically decoded credential. `extracted_value` above stays the encoded literal, because
+    // it anchors this finding's identity and its source provenance, so the credential an operator
+    // has to read is reported here instead of replacing it.
+    if (typeof md.decoded_credential === "string" && md.decoded_credential) {
+      var csec = el("div", "bi-dr-sec");
+      csec.appendChild(el("div", "bi-dr-h",
+        msg("field.decoded_credential", "Decoded credential")));
+      csec.appendChild(el("div", "bi-dr-value", md.decoded_credential));
+      bodyWrap.appendChild(csec);
+    }
+
+    // A base URL definition (F03 §12) and a reconstructed request (F02 §15.2) render their own URL
+    // views; any other finding with a URL resolution keeps the generic one.
+    var request = fragment.request && typeof fragment.request === "object" ? fragment.request : null;
+    if (finding.value_type === "base_url") {
+      bodyWrap.appendChild(BI.request.baseUrlSection(finding));
+    } else if (!request && md.url_resolution && typeof md.url_resolution === "object") {
       var urls = md.url_resolution, section = el("section", "bi-dr-sec");
       section.appendChild(el("div", "bi-dr-h", msg("drawer.document_url", "Document URL resolution")));
       if (md.definition_target) {
@@ -218,60 +278,12 @@
       });
       bodyWrap.appendChild(section);
     }
-    if (md.decoded_payload) {
-      var decoded = md.decoded_payload;
-      var dsec = el("section", "bi-dr-sec");
-      dsec.appendChild(el("div", "bi-dr-h", msg("drawer.decoded_source", "Base64 source")));
-      dsec.appendChild(meta(msg("field.location", "Location"),
-        String(decoded.literal_line) + ":" + String(decoded.literal_column)));
-      dsec.appendChild(meta(msg("field.encoding", "Encoding"), decoded.encoding));
-      dsec.appendChild(meta(msg("field.payload_mode", "Payload type"), decoded.mode));
-      dsec.appendChild(meta(msg("field.encoding_depth", "Encoding depth"), String(decoded.depth)));
-      if (finding.category !== "secret" && typeof decoded.decoded_snippet === "string") {
-        var preview = el("pre", "bi-code");
-        var left = decoded.match_start - decoded.snippet_start;
-        var right = decoded.match_end - decoded.snippet_start;
-        var sample = decoded.decoded_snippet;
-        if (left >= 0 && right > left) {
-          var chars = Array.from(sample);
-          preview.appendChild(document.createTextNode(chars.slice(0, left).join("")));
-          preview.appendChild(el("mark", "", chars.slice(left, right).join("")));
-          preview.appendChild(document.createTextNode(chars.slice(right).join("")));
-        } else { preview.textContent = sample; }
-        dsec.appendChild(preview);
-      }
-      bodyWrap.appendChild(dsec);
-    }
-    // endpoint request contract (enh3)
-    if (md.request_contract) {
-      var contract = md.request_contract;
-      var csec = el("div", "bi-dr-sec");
-      csec.appendChild(el("div", "bi-dr-h", msg("drawer.request_contract", "Request contract")));
-      var cgrid = el("div", "bi-dr-grid");
-      cgrid.appendChild(meta(msg("field.method", "Method"), contract.method || "GET"));
-      cgrid.appendChild(meta(msg("field.content_type", "Content-Type"), contract.content_type || "-"));
-      if (contract.body && contract.body.kind) {
-        cgrid.appendChild(meta(msg("field.body", "Body"), contract.body.kind));
-      }
-      if (contract.confidence) {
-        cgrid.appendChild(meta(msg("field.confidence", "Confidence"),
-          label("confidence", contract.confidence)));
-      }
-      csec.appendChild(cgrid);
-      bodyWrap.appendChild(csec);
-    }
-    // replayable PoC (enh3) - curl + fetch with placeholders, never live credentials
-    if (fragment.poc) {
-      var psec = el("div", "bi-dr-sec");
-      psec.appendChild(el("div", "bi-dr-h", msg("drawer.replayable_poc", "Replayable PoC")));
-      ["curl", "fetch"].forEach(function (k) {
-        if (!fragment.poc[k]) { return; }
-        psec.appendChild(el("div", "bi-dr-poc-label", k));
-        var pre = el("pre", "bi-code"); pre.textContent = fragment.poc[k];
-        psec.appendChild(pre);
-      });
-      bodyWrap.appendChild(psec);
-    }
+    // Where a decoded-base64 finding was decoded from (F04 §11).
+    if (md.decoded_payload) { bodyWrap.appendChild(BI.request.decodedSection(finding)); }
+    // The reconstructed request with its pre-rendered texts (F02 §15.2). It replaces the request
+    // contract and replayable PoC sections; placeholders stand for unresolved values, never
+    // credentials.
+    if (request) { bodyWrap.appendChild(BI.request.section(finding, request)); }
     // IDOR parameters (enh4)
     if (md.idor_params && md.idor_params.length) {
       var isec = el("div", "bi-dr-sec");
@@ -421,6 +433,7 @@
       confidence: "high",
       value_type: asset.language_hint || "javascript",
       extracted_value: asset.url || "",
+      target_ids: asset.target_ids,
       evidence: {
         file_url: asset.url || "",
         file_hash: asset.content_hash || "",

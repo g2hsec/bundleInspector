@@ -18,6 +18,7 @@ _JS_MANIFEST: tuple[str, ...] = (
     "i18n.js",  # BI.i18n (runtime locale, catalogs, Intl, persistence)
     "charts.js",  # BI.charts
     "components.js",  # BI.ui
+    "request.js",  # BI.request (reconstructed requests, base URLs, decoded sources)
     "vtable.js",  # BI.vtable (virtualized table)
     "facets.js",  # BI.facets (bitset engine + facet bar)
     "drawer.js",  # BI.drawer (drill-down)

@@ -1,6 +1,6 @@
 # Custom Rules
 
-> Current source: 2026-12-01 (custom rules under the per-asset work deadline and the confidence-threshold note). Examples preserve original extracted values. Historical mask fields remain accepted but have no effect.
+> Current source: 2026-12-10 (custom rules also run on base64-decoded text); 2026-12-01 (custom rules under the per-asset work deadline and the confidence-threshold note). Examples preserve original extracted values. Historical mask fields remain accepted but have no effect.
 
 
 BundleInspector ships a bounded custom rule loader for project-specific misses.
@@ -404,6 +404,33 @@ exact source/generation binding, and disclosure reservations. Custom metadata ca
 or widen that authority. Original source text remains subject to UTF-8 coordinate checks
 and byte budgets. Request, flow, provenance, and correlation DTOs retain their declared
 field selection and limits.
+
+## Custom rules on decoded base64 text
+
+The base64 rescan (`rules.base64_rescan`, see the
+[User Guide](USER_GUIDE.md#base64-encoded-payloads)) analyzes the text that the string literals of
+every analyzed script encode in base64 with the same rule set, so a loaded custom rule also runs on
+that decoded text. A payload that parses as a JavaScript program is analyzed as that program; a
+JSON object or array is analyzed as the expression `(<json>);`; any other text is analyzed as one
+JSON-escaped string literal (`"<text>";`), so a `scope: "source"` regex sees quotes, line
+breaks and non-ASCII characters of plain text in their escaped form, while
+`scope: "string_literal"` matching sees the decoded value.
+
+A custom finding produced there is reshaped like every finding from decoded text:
+
+- its evidence points at the encoded literal in the script, and `metadata.decoded_payload` records
+  the decoding (encoding, mode, container, depth, literal position, decoded length and digest,
+  match offsets);
+- its title becomes `Encoded <value type>`, its tags become `decoded-base64`, and the rule's own
+  description, tags and metadata are not kept (an HTTP `method` in the metadata is);
+- its confidence is at most `medium` unless the code provably executes the payload, and
+  `rules.min_confidence` applies after that cap;
+- a finding of category `secret` keeps its matched value as `extracted_value` and carries no source
+  snippet; any other finding reports the decoded value with up to 120 decoded characters on each
+  side in `decoded_snippet`, and is dropped when it contains a credential found in the same payload.
+
+The same matchers, `scope` values and resource limits apply as for script text. Set
+`rules.base64_rescan.enabled: false` to keep custom rules to the script text alone.
 
 ## FP/FN guidance
 

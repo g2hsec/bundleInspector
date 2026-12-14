@@ -177,11 +177,21 @@ def deadline_seconds() -> float | None:
     return None if deadline is None else deadline.timeout_s
 
 
-def effective_work_timeout(base_s: float, per_mib_s: float, size_bytes: int | None) -> float:
+def effective_work_timeout(
+    base_s: float,
+    per_mib_s: float,
+    size_bytes: int | None,
+    first_party_ceiling_s: float | None = None,
+) -> float:
     """Window of one work item: the base plus the size allowance, bounded.
 
     ``min(600, base + per_mib x size_in_MiB, 4 x base)`` -- never shorter than ``base`` (the
     validator keeps ``base`` within ``[0.1, 600]``) and never longer than 600 s.
+
+    ``first_party_ceiling_s`` (``parser.first_party_analysis_timeout_ceiling``) is given for the
+    work of a first-party, in-scope asset collected without the default limits (F-05 §10): its
+    allowance is not held to ``4 x base`` and 600 s but to that ceiling,
+    ``min(ceiling, base + per_mib x size_in_MiB)``, and it is never shorter than the window above.
     """
     if not math.isfinite(base_s) or base_s <= 0:
         raise ValueError("base work timeout must be finite and positive")
@@ -194,7 +204,10 @@ def effective_work_timeout(base_s: float, per_mib_s: float, size_bytes: int | No
     ):
         return float(base_s)
     allowance = per_mib_s * (size_bytes / _MIB)
-    return float(max(base_s, min(MAX_EFFECTIVE_TIMEOUT_S, base_s + allowance, MAX_SIZE_ALLOWANCE_FACTOR * base_s)))
+    bounded = max(base_s, min(MAX_EFFECTIVE_TIMEOUT_S, base_s + allowance, MAX_SIZE_ALLOWANCE_FACTOR * base_s))
+    if first_party_ceiling_s is None or not math.isfinite(first_party_ceiling_s):
+        return float(bounded)
+    return float(max(bounded, min(first_party_ceiling_s, base_s + allowance)))
 
 
 def run_with_work_deadline(

@@ -141,7 +141,8 @@ def test_tsx_sources_content_preserves_endpoint_sink_and_confirmed_taint() -> No
             "virtual_source": True,
             "coverage_preserved": True,
         }
-        for reason in ("ambient_property_read_unresolved", "member_update_semantics_unresolved")
+        # F03 §5: `location.hash` is a known page-location value, not an unresolved ambient read.
+        for reason in ("member_update_semantics_unresolved",)
     ]
     assert any(f.extracted_value == "/api/tsx-source" for f in findings)
     assert any(f.value_type == "dom_html_sink" and f.extracted_value == "innerHTML=" for f in findings)

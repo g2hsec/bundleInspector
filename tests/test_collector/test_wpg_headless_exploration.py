@@ -1349,7 +1349,8 @@ async def test_links_are_not_read_for_a_page_at_the_depth_limit(monkeypatch) -> 
 
     await _drain(crawler.collect(f"{ORIGIN}/", _scope()))
 
-    assert evaluated == []
+    # Only the document base is read, for the page's request URLs (F02 §13.2); never its links.
+    assert evaluated == [headless_module._DOCUMENT_BASE_SCRIPT]
     assert crawler._collector.capture_page_links is False
     assert site.count("/") == 1 and len(browser.contexts) == 1
 

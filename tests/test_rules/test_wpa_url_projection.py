@@ -71,7 +71,9 @@ def test_built_in_operation_is_named_as_an_assumption() -> None:
     row = _endpoint('function u(e){return fetch("".concat("/api/q/",e,"/items"))}u(x)')
 
     assert row.extracted_value == "/api/q/${...}/items"
-    assert row.metadata["projection_assumptions"] == ["builtin_operations_unmodified"]
+    # F02 §7.2/§8.2: the walk runs an intact `.concat` itself, as it runs `+`; only a syntax
+    # projection names the built-in it relies on (see the `.concat` candidate test below).
+    assert "projection_assumptions" not in row.metadata
     # Plain concatenation involves no replaceable built-in.
     plain = _endpoint('function u(e){return fetch("/api/q/"+e+"/items")}u(x)')
     assert "projection_assumptions" not in plain.metadata
@@ -251,10 +253,10 @@ _REGENERATOR = (
 def test_regenerator_state_machine_requests_keep_method_and_base() -> None:
     results, _ = analyze(_REGENERATOR)
 
-    assert assumed(results) == [
-        ("https://backend.acme-corp.com/v1/admin/reports?from=${...}", "POST"),
-        ("https://backend.acme-corp.com/v1/invoices/${...}/pdf", "GET"),
-    ]
+    # F02 §7.2: the name-only resolver computes `.concat` as it computes `+`, so the request
+    # inside the generator body the walk never entered is that lane's, as a `+` target is.
+    assert strict(results) == [("https://backend.acme-corp.com/v1/admin/reports?from=${...}", "POST")]
+    assert assumed(results) == [("https://backend.acme-corp.com/v1/invoices/${...}/pdf", "GET")]
     assert candidates(results) == []
     report = next(item for item in results if item.metadata.get("method") == "POST")
     contract = report.metadata["request_contract"]

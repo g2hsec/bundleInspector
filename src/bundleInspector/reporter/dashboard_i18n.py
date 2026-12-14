@@ -11,7 +11,7 @@ from importlib.resources import files
 from typing import Any, get_args
 
 from bundleInspector.reporter.explain import BUILTIN_EXPLANATION_IDS, BUILTIN_FLOW_SOURCE_KINDS
-from bundleInspector.storage.models import FindingMeaning
+from bundleInspector.storage.models import FindingMeaning, ScanTarget
 
 CATALOG_SCHEMA = 1
 SUPPORTED_LOCALES = ("en", "ko")
@@ -24,6 +24,7 @@ _JS_MESSAGE_KEY_RE = re.compile(r'(?:msg|message)\("([^"]+)"')
 _DYNAMIC_MESSAGE_KEYS = frozenset(
     {
         "app.title",
+        "nav.targets",
         "nav.overview",
         "nav.findings",
         "nav.attack_surface",
@@ -77,6 +78,10 @@ _DYNAMIC_MESSAGE_KEYS = frozenset(
         },
         "sensitivity.hidden",
         "sensitivity.visible",
+        *{
+            f"targets.status.{value}"
+            for value in get_args(ScanTarget.model_fields["status"].annotation)
+        },
     }
 )
 _PYTHON_MESSAGE_KEYS = frozenset(

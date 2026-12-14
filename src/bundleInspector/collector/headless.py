@@ -24,9 +24,10 @@ from urllib.parse import urlunsplit
 
 from bs4 import BeautifulSoup
 
-from bundleInspector.collector.base import BaseCollector
+from bundleInspector.collector.base import BaseCollector, resume_document_base_url
 from bundleInspector.collector.scope import ScopePolicy, is_js_url, normalize_url
 from bundleInspector.config import AuthConfig, CrawlerConfig
+from bundleInspector.core.collection_limits import CollectionLimitPolicy
 from bundleInspector.core.completeness_limits import (
     MAX_HEADLESS_RUNTIME_REQUEST_OBSERVATIONS,
     MAX_HEADLESS_RUNTIME_WEBSOCKET_OBSERVATIONS,
@@ -78,6 +79,19 @@ _MAX_ROUTE_SCRIPTS = 256
 # multi-megabyte bundle does not stall request interception.
 _ROUTE_SCAN_INLINE_BYTES = 128 * 1024
 _MAX_UNSETTLED_SCRIPTS = 4096
+# Depth of the captured-response-body queue. The queue is backpressure, not a container:
+# `_handle_script_response` drops a body when it is full, so the bound is what keeps bodies from
+# accumulating in memory. It used to be `max_js_files`, which conflated a work limit with a memory
+# limit; lifting the asset cap must not lift this. 1000 is the asset cap's own default, so every
+# configuration expressible before this split keeps its exact queue depth.
+_CAPTURED_BODY_QUEUE_DEPTH = 1000
+
+
+def _captured_body_queue_depth(config: CrawlerConfig) -> int:
+    """Bound the body queue whether or not the asset cap is lifted."""
+    if config.max_js_files is None:
+        return _CAPTURED_BODY_QUEUE_DEPTH
+    return max(1, min(config.max_js_files, _CAPTURED_BODY_QUEUE_DEPTH))
 _ROUTE_REACTION_DELAY = 0.5
 _ROUTE_SETTLE_TIMEOUT = 5.0
 _ROUTE_SETTLE_POLL = 0.1
@@ -589,12 +603,15 @@ def _reference_resume_identity(ref: JSReference) -> str:
 
 
 def _serialize_provenance(item: AssetProvenance) -> dict[str, str]:
-    return {
+    payload = {
         "url": item.url,
         "initiator": item.initiator,
         "load_context": item.load_context,
         "method": item.method.value,
     }
+    if item.document_base_url:
+        payload["document_base_url"] = item.document_base_url
+    return payload
 
 
 def _deserialize_provenance(payload: Any) -> AssetProvenance | None:
@@ -615,11 +632,13 @@ def _deserialize_provenance(payload: Any) -> AssetProvenance | None:
         return None
     initiator = payload.get("initiator", "")
     load_context = payload.get("load_context", "")
+    document_base_url = resume_document_base_url(payload, _MAX_RESUME_REFERENCE_FIELD_LENGTH)
     if (
         not isinstance(initiator, str)
         or not isinstance(load_context, str)
         or len(initiator) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
         or len(load_context) > _MAX_RESUME_REFERENCE_FIELD_LENGTH
+        or document_base_url is None
     ):
         return None
     return AssetProvenance(
@@ -627,6 +646,7 @@ def _deserialize_provenance(payload: Any) -> AssetProvenance | None:
         initiator=initiator,
         load_context=load_context,
         method=method,
+        document_base_url=document_base_url,
     )
 
 
@@ -636,35 +656,35 @@ def _primary_provenance(ref: JSReference) -> AssetProvenance:
         initiator=ref.initiator,
         load_context=ref.load_context,
         method=ref.method,
+        document_base_url=ref.document_base_url,
     )
 
 
 def _merge_reference_provenance(target: JSReference, source: JSReference) -> bool:
-    existing = {
-        (
-            item.url,
-            item.initiator,
-            item.load_context,
-            item.method.value,
-        )
-        for item in [_primary_provenance(target), *target.provenance]
-    }
+    """Add the source's discovery paths to the target; true when the target changed.
+
+    A path the target already has gains the document base URL only the source recorded.
+    """
+    primary = _primary_provenance(target).identity()
+    known = {item.identity(): index for index, item in enumerate(target.provenance)}
     changed = False
     for item in [_primary_provenance(source), *source.provenance]:
-        key = (item.url, item.initiator, item.load_context, item.method.value)
-        if key in existing:
-            continue
-        target.provenance.append(item)
-        existing.add(key)
-        changed = True
-    target.provenance.sort(
-        key=lambda item: (
-            item.url,
-            item.initiator,
-            item.load_context,
-            item.method.value,
-        )
-    )
+        key = item.identity()
+        if key == primary:
+            if item.document_base_url and not target.document_base_url:
+                target.document_base_url = item.document_base_url
+                changed = True
+            if key not in known:
+                continue
+        index = known.get(key)
+        if index is None:
+            known[key] = len(target.provenance)
+            target.provenance.append(item)
+            changed = True
+        elif item.document_base_url and not target.provenance[index].document_base_url:
+            target.provenance[index] = item
+            changed = True
+    target.provenance.sort(key=AssetProvenance.identity)
     return changed
 
 
@@ -978,6 +998,8 @@ def _serialize_reference(ref: JSReference) -> dict[str, Any]:
         payload["initiator"] = ref.initiator
     if ref.load_context:
         payload["load_context"] = ref.load_context
+    if ref.document_base_url:
+        payload["document_base_url"] = ref.document_base_url
     if ref.method != LoadMethod.SCRIPT_TAG:
         payload["method"] = ref.method.value
     if ref.headers:
@@ -1051,6 +1073,7 @@ def _deserialize_reference(payload: Any) -> JSReference | None:
         url=url.strip(),
         initiator=payload.get("initiator", "") if isinstance(payload.get("initiator"), str) else "",
         load_context=payload.get("load_context", "") if isinstance(payload.get("load_context"), str) else "",
+        document_base_url=resume_document_base_url(payload, _MAX_RESUME_REFERENCE_FIELD_LENGTH) or "",
         method=method,
         headers=dict(headers) if isinstance(headers, dict) else {},
         captured_content=captured_content,
@@ -1246,6 +1269,7 @@ class HeadlessCollector(BaseCollector):
         self,
         crawler_config: CrawlerConfig,
         auth_config: AuthConfig | None = None,
+        flat_credential_origins: frozenset[tuple[str, str, int]] | None = None,
         *,
         rate_limiter: RateLimiter | None = None,
         body_sink: ReferenceBodySink | None = None,
@@ -1258,8 +1282,18 @@ class HeadlessCollector(BaseCollector):
 
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
+        # Origins the run-wide flat credentials were established for. `None` keeps the legacy
+        # behaviour of applying them to whatever origin this collector visits; the orchestrator
+        # passes the run's scope so the crawl lanes withhold exactly what the request path does.
+        self._flat_credential_origins = flat_credential_origins
         self.rate_limiter = rate_limiter
         self._body_sink = body_sink
+        # F-05: the scan's limit policy (shared bypass ledger) and the scope of the context being
+        # crawled. Without a bound policy the collector judges with its own crawler configuration;
+        # without a scope (a body captured outside `collect`) every URL keeps its limits.
+        self._limit_policy: CollectionLimitPolicy | None = None
+        self._limit_scope: ScopePolicy | None = None
+        self._unbounded_body_capture_admitted = 0
         self._playwright: Playwright | None = None
         self._playwright_startup: _PlaywrightStartup | None = None
         self._browser: Browser | None = None
@@ -1269,7 +1303,7 @@ class HeadlessCollector(BaseCollector):
         self._body_capture_semaphore = asyncio.Semaphore(max(1, self.config.max_concurrent))
         self._response_body_queue: asyncio.Queue[
             tuple[Response, JSReference]
-        ] = asyncio.Queue(maxsize=max(1, self.config.max_js_files))
+        ] = asyncio.Queue(maxsize=_captured_body_queue_depth(self.config))
         self._response_body_capture_discovered = 0
         self._response_body_capture_admitted = 0
         self._response_body_capture_dropped = 0
@@ -1357,6 +1391,9 @@ class HeadlessCollector(BaseCollector):
         self._opened_route_keys: set[str] = set()
         # Per-page route-exploration bookkeeping (reset together with the resume cursor).
         self._route_document_base: str | None = None
+        # Loaded document URL -> its `<base href>` when that differs from the document URL;
+        # scripts captured in that document record it (`JSReference.document_base_url`).
+        self._document_base_urls: dict[str, str] = {}
         self._route_exploration_started = False
         self._script_request_count = 0
         self._unsettled_scripts: dict[Any, int] = {}
@@ -1666,6 +1703,7 @@ class HeadlessCollector(BaseCollector):
                 return
 
             self._current_page_url = str(getattr(page, "url", "") or resume_url)
+            await self._note_document_base(page)
 
             # Wait a bit for late-loading scripts
             with observed_span("wait", component="headless_postload_wait"):
@@ -1967,6 +2005,7 @@ class HeadlessCollector(BaseCollector):
         self._browser_storage_state = None
         self._current_page_url = ""
         self._route_document_base = None
+        self._document_base_urls = {}
         self._route_exploration_started = False
         self._unsettled_scripts = {}
         self._progress_failure = None
@@ -1975,10 +2014,11 @@ class HeadlessCollector(BaseCollector):
         self._ref_progress_dirty = False
         self._ref_progress_scheduled = False
         self._response_body_queue = asyncio.Queue(
-            maxsize=max(1, self.config.max_js_files)
+            maxsize=_captured_body_queue_depth(self.config)
         )
         self._response_body_capture_discovered = 0
         self._response_body_capture_admitted = 0
+        self._unbounded_body_capture_admitted = 0
         self._response_body_capture_dropped = 0
         self._response_body_cap_reported_discovered = 0
         self._response_body_cap_reported_admitted = 0
@@ -2451,10 +2491,7 @@ class HeadlessCollector(BaseCollector):
         except (TypeError, ValueError):
             explored_count = self._route_index + int(self._route_return_pending)
         explored_count = max(explored_count, int(self._route_return_pending))
-        self._route_explored_count = min(
-            explored_count,
-            max(0, self.config.max_route_exploration),
-        )
+        self._route_explored_count = self.config.clamp_route_count(explored_count)
         try:
             self._interactive_selector_index = max(0, int(state.get("interactive_selector_index", 0)))
         except (TypeError, ValueError):
@@ -2818,6 +2855,45 @@ class HeadlessCollector(BaseCollector):
             return None
         return urlunsplit((mapped_scheme, parsed.netloc, parsed.path, parsed.query, ""))
 
+    def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
+        """Use the scan's limit policy for every request decision of this collector."""
+        self._limit_policy = policy
+
+    def _limits_for(self, scope: ScopePolicy | None) -> CollectionLimitPolicy:
+        if self._limit_policy is not None:
+            return self._limit_policy.bind_scope(scope)
+        return CollectionLimitPolicy(self.config, scope)
+
+    def _counted_redirect_hops(self, request: Request, limits: CollectionLimitPolicy) -> int:
+        """The hops of ``request``'s redirect chain that count toward ``max_redirects``.
+
+        A hop between two unbounded (first-party) URLs does not count (F-05 §6.2); the walk has
+        the same cycle and traversal bounds as ``_redirect_hops``.
+        """
+        current: Any = request
+        seen: set[int] = set()
+        counted = 0
+        traversed = 0
+        while True:
+            source = getattr(current, "redirected_from", None)
+            if source is None:
+                return counted
+            marker = id(source)
+            if marker in seen:
+                raise ValueError("cyclic redirect chain")
+            seen.add(marker)
+            traversed += 1
+            if traversed > REDIRECT_CEILING + 1:
+                return counted
+            source_url = str(getattr(source, "url", "") or "")
+            target_url = str(getattr(current, "url", "") or "")
+            if limits.hop_counts(
+                self._mapped_network_url(source_url) or source_url,
+                self._mapped_network_url(target_url) or target_url,
+            ):
+                counted += 1
+            current = source
+
     @staticmethod
     def _redirect_hops(request: Request, limit: int) -> int:
         """Count a Playwright redirect chain with cycle and traversal bounds."""
@@ -2952,8 +3028,17 @@ class HeadlessCollector(BaseCollector):
 
         lifecycle = self._context_lifecycle(context)
         lifecycle.scope = scope
+        self._limit_scope = scope
+        limits = self._limits_for(scope)
 
-        configured_auth_headers = self.auth.get_auth_headers()
+        # Per-origin resolution, not the flat fields: a run configured with `auth.per_origin`
+        # has empty flat credentials, so reading those crawled every site unauthenticated.
+        target_credentials = self.auth.collector_credentials_for(
+            target_origin, flat_origins=self._flat_credential_origins
+        )
+        configured_auth_headers = (
+            {} if target_credentials is None else target_credentials.get_auth_headers()
+        )
         auth_by_lower: dict[str, tuple[str, str]] = {}
         for name, value in configured_auth_headers.items():
             lowered = name.lower()
@@ -3006,12 +3091,24 @@ class HeadlessCollector(BaseCollector):
                 await _abort_route(route)
                 return
             try:
-                redirect_hops = self._redirect_hops(request, self.config.max_redirects)
+                # Only a document navigation's hops between unbounded URLs go uncounted (F-05
+                # §6.2); Chromium never routes a script or XHR redirect hop, which keeps its
+                # former treatment here.
+                navigation_hops = limits.enabled and _is_navigation_request(request)
+                redirect_hops = self._redirect_hops(
+                    request,
+                    REDIRECT_CEILING if navigation_hops else self.config.max_redirects,
+                )
                 if redirect_hops and not self.config.follow_redirects:
                     raise _RequestPolicyBlock("redirects are disabled")
                 if redirect_hops > REDIRECT_CEILING:
                     raise _RequestPolicyBlock("redirect_ceiling")
-                if redirect_hops > self.config.max_redirects:
+                counted_hops = (
+                    self._counted_redirect_hops(request, limits)
+                    if navigation_hops and redirect_hops
+                    else redirect_hops
+                )
+                if counted_hops > self.config.max_redirects:
                     raise _RequestPolicyBlock("redirect limit exceeded")
                 is_safe, _ = is_url_safe(mapped_url)
                 if not is_safe:
@@ -3073,13 +3170,19 @@ class HeadlessCollector(BaseCollector):
                     request_headers[name] = value
             continued = False
             try:
-                async with self._request_semaphore:
-                    if not lifecycle.accepting:
-                        await _abort_route(route)
-                        return
-                    if self.rate_limiter is not None:
+                # The request spacing is awaited before a request slot is taken, so a request
+                # that waits for its host never holds a slot another host's request could use;
+                # an unbounded (first-party) request does not wait at all (F-05 §9.2).
+                if not lifecycle.accepting:
+                    await _abort_route(route)
+                    return
+                if self.rate_limiter is not None:
+                    if limits.paced(mapped_url):
                         with observed_span("wait", component="headless_rate_limit_wait"):
                             await self.rate_limiter.acquire(mapped_url)
+                    else:
+                        limits.record_bypass("unpaced", mapped_url, 1)
+                async with self._request_semaphore:
                     if not lifecycle.accepting:
                         await _abort_route(route)
                         return
@@ -3170,7 +3273,8 @@ class HeadlessCollector(BaseCollector):
         try:
             # Before any page exists: the policy script runs in every frame of the context.
             await context.add_init_script(script=_SCAN_CONTEXT_POLICY_SCRIPT)
-            if self.auth.cookies:
+            target_cookies = {} if target_credentials is None else target_credentials.cookies
+            if target_cookies:
                 cookie_url = self._origin_url(target_origin)
                 cookies: list[SetCookieParam] = [
                     {
@@ -3179,7 +3283,7 @@ class HeadlessCollector(BaseCollector):
                         "url": cookie_url,
                         "secure": target_origin[0] == "https",
                     }
-                    for name, value in self.auth.cookies.items()
+                    for name, value in target_cookies.items()
                 ]
                 await context.add_cookies(cookies)
             await context.route("**/*", _route_handler)
@@ -3200,18 +3304,22 @@ class HeadlessCollector(BaseCollector):
             raise
         return context
 
-    def _navigation_hop_block(self, url: str, hop: int, scope: ScopePolicy) -> str | None:
+    def _navigation_hop_block(
+        self, url: str, hop: int, scope: ScopePolicy, counted: int | None = None,
+    ) -> str | None:
         """Why a redirect hop of a document navigation must not be followed, or None.
 
         The route's own decision for a request that continues a redirect (`_dispatch_route`),
         which Playwright never hands to the route for a hop: the redirect policy, the request-URL
-        check, the scope and the session filter.
+        check, the scope and the session filter. ``hop`` is the hop's position in its chain (held
+        to the 20-hop ceiling); ``counted`` - by default ``hop`` - the hops so far that count
+        toward ``max_redirects`` (a hop between two unbounded URLs does not, F-05 §6.2).
         """
         if not self.config.follow_redirects:
             return "redirects are disabled"
         if hop > REDIRECT_CEILING:
             return "redirect_ceiling"
-        if hop > self.config.max_redirects:
+        if (hop if counted is None else counted) > self.config.max_redirects:
             return "redirect limit exceeded"
         reason = self._request_policy_block(url, scope)
         if reason is not None:
@@ -3241,7 +3349,9 @@ class HeadlessCollector(BaseCollector):
         target = await session.send("Target.getTargetInfo")
         # A page target's id is the id of its main frame.
         main_frame_id = str(((target or {}).get("targetInfo") or {}).get("targetId") or "")
-        chains: dict[str, tuple[int, RedirectChain]] = {}
+        limits = self._limits_for(scope)
+        # Per navigation: (hops, counted hops, chain, URL of the latest request).
+        chains: dict[str, tuple[int, int, RedirectChain, str]] = {}
 
         async def _on_paused(event: dict[str, Any]) -> None:
             task = asyncio.current_task()
@@ -3260,15 +3370,19 @@ class HeadlessCollector(BaseCollector):
                     parent = event.get("redirectedRequestId")
                     key = str(event.get("networkId") or request_id)
                     previous = chains.pop(str(event.get("networkId") or parent), None) if parent else None
-                    hops, chain = previous or (0, RedirectChain(self.config.max_redirects))
+                    hops, counted, chain, previous_url = previous or (
+                        0, 0, limits.redirect_chain(self.config.max_redirects), "",
+                    )
                     if parent:
                         hops += 1
-                        reason = self._navigation_hop_block(url, hops, scope)
+                        if not previous_url or limits.hop_counts(previous_url, url):
+                            counted += 1
+                        reason = self._navigation_hop_block(url, hops, scope, counted)
                     reason = reason or chain.admit(url)
                     if reason is None:
                         if key not in chains and len(chains) >= _MAX_GUARDED_NAVIGATIONS:
                             chains.pop(next(iter(chains)))
-                        chains[key] = (hops, chain)
+                        chains[key] = (hops, counted, chain, url)
                 elif event.get("redirectedRequestId"):
                     reason = self._navigation_hop_block(url, 1, scope)
                 if reason is None:
@@ -3517,9 +3631,18 @@ class HeadlessCollector(BaseCollector):
         body_method = getattr(response, "body", None)
         if replayed is not None or callable(body_method):
             self._response_body_capture_discovered += 1
+            # F-05 §11: unbounded (first-party) bodies are admitted first. A third-party body is
+            # admitted while the bodies of every kind stay below `max_js_files`, as before; a
+            # first-party body while the first-party bodies do, so third-party bodies admitted
+            # earlier never displace it.
+            unbounded = self._limits_for(scope).unbounded(ref.url)
+            admitted_so_far = (
+                self._unbounded_body_capture_admitted
+                if unbounded
+                else self._response_body_capture_admitted
+            )
             if (
-                self._response_body_capture_admitted
-                >= self.config.max_js_files
+                not self.config.admits_asset(admitted_so_far)
                 or (replayed is None and self._response_body_queue.full())
             ):
                 self._response_body_capture_dropped += 1
@@ -3527,6 +3650,8 @@ class HeadlessCollector(BaseCollector):
                     self._response_body_first_dropped_url = ref.url
                 return
             self._response_body_capture_admitted += 1
+            if unbounded:
+                self._unbounded_body_capture_admitted += 1
             if replayed is not None:
                 # These exact bytes were captured and sealed when the target served them.
                 self._register_discovered_ref(
@@ -3609,7 +3734,7 @@ class HeadlessCollector(BaseCollector):
         if (
             not body
             or not self.config.explore_routes
-            or self.config.max_route_exploration <= 0
+            or not self.config.admits_route(0)
             or script_url in self._script_routes
         ):
             return
@@ -3685,10 +3810,16 @@ class HeadlessCollector(BaseCollector):
         response: Response,
         ref: JSReference,
     ) -> bool:
-        """Reuse the browser-authenticated JS body without persisting browser credentials."""
+        """Reuse the browser-authenticated JS body without persisting browser credentials.
+
+        The body limit is the URL's (F-05 §7.1): ``crawler.max_file_size`` for a bounded URL,
+        the storage ceiling for an unbounded (first-party) one.
+        """
         try:
+            limits = self._limits_for(self._limit_scope)
+            body_limit = limits.max_body_bytes(ref.url)
             content_length = response.headers.get("content-length")
-            if content_length and int(content_length) > self.config.max_file_size:
+            if content_length and int(content_length) > body_limit:
                 self._record_terminal_failure(
                     ref.url,
                     "browser response exceeded body limit",
@@ -3697,7 +3828,8 @@ class HeadlessCollector(BaseCollector):
                 return False
             async with self._body_capture_semaphore:
                 body = await response.body()
-            if len(body) <= self.config.max_file_size:
+            if len(body) <= body_limit:
+                limits.record_body_size(ref.url, len(body))
                 ref.captured_content = body
                 ref.captured_status_code = int(getattr(response, "status", 200) or 200)
                 return True
@@ -3725,9 +3857,9 @@ class HeadlessCollector(BaseCollector):
     ) -> AsyncIterator[JSReference]:
         """Yield newly discovered refs that have not yet been replayed."""
         while self._discovered_ref_index < len(self._discovered_refs):
-            ref = await self._seal_reference_body(
+            ref = self._with_document_base(await self._seal_reference_body(
                 self._discovered_refs[self._discovered_ref_index]
-            )
+            ))
             self._discovered_refs[self._discovered_ref_index] = ref
             ref_key = _reference_resume_identity(ref)
             if ref_key in seen_refs or not scope.is_allowed(ref.url):
@@ -3884,6 +4016,36 @@ class HeadlessCollector(BaseCollector):
         # their way; closing the page now would abandon them.
         await self._settle_scripts(0, self._response_body_capture_timeout())
 
+    async def _note_document_base(self, page: Page) -> None:
+        """Remember the loaded document's base URL when it is not the document URL (F02-8)."""
+        document_url = self._current_page_url
+        base = await self._document_base(page)
+        if (
+            base
+            and base != document_url
+            and len(base) <= _MAX_RESUME_REFERENCE_FIELD_LENGTH
+            and urlparse(base).scheme in {"http", "https"}
+        ):
+            self._document_base_urls[document_url] = base
+
+    def _with_document_base(self, ref: JSReference) -> JSReference:
+        """The reference with the base URL of each loaded document it was captured in."""
+        bases = self._document_base_urls
+        if not bases:
+            return ref
+        document_base_url = ref.document_base_url or bases.get(ref.load_context, "")
+        provenance = [
+            item
+            if item.document_base_url or item.load_context not in bases
+            else item.model_copy(update={"document_base_url": bases[item.load_context]})
+            for item in ref.provenance
+        ]
+        if document_base_url == ref.document_base_url and provenance == ref.provenance:
+            return ref
+        return ref.model_copy(
+            update={"document_base_url": document_base_url, "provenance": provenance}
+        )
+
     async def _document_base(self, page: Page) -> str:
         """The page's ``<base href>`` as resolved by the browser, or an empty string."""
         if self._route_document_base is None:
@@ -3972,6 +4134,7 @@ class HeadlessCollector(BaseCollector):
             if (
                 urlparse(full_url).netloc.lower() != base_netloc
                 or not scope.is_allowed(full_url)
+                or self.config.page_host_excluded(full_url)
             ):
                 continue
             known.add(full_url.rstrip("/"))
@@ -4106,7 +4269,7 @@ class HeadlessCollector(BaseCollector):
             budget_exhausted = False
             while self._route_index < len(self._route_links):
                 link = self._route_links[self._route_index]
-                if self._route_explored_count >= self.config.max_route_exploration:
+                if not self.config.admits_route(self._route_explored_count):
                     budget_exhausted = True
                     break
 
@@ -4119,8 +4282,13 @@ class HeadlessCollector(BaseCollector):
                     await self._notify_progress()
                     continue
 
-                if not scope.is_allowed(full_url) or is_session_ending_target(full_url):
-                    # A session-ending target can still be queued by a resumed state.
+                if (
+                    not scope.is_allowed(full_url)
+                    or is_session_ending_target(full_url)
+                    or self.config.page_host_excluded(full_url)
+                ):
+                    # A session-ending target can still be queued by a resumed state; another
+                    # target's page host (multi-target run) belongs to that target's own crawl.
                     self._route_index += 1
                     await self._notify_progress()
                     continue
@@ -4391,15 +4559,21 @@ class HeadlessMultiPageCollector(BaseCollector):
         self,
         crawler_config: CrawlerConfig,
         auth_config: AuthConfig | None = None,
+        flat_credential_origins: frozenset[tuple[str, str, int]] | None = None,
         *,
         rate_limiter: RateLimiter | None = None,
         body_sink: ReferenceBodySink | None = None,
     ) -> None:
         self.config = crawler_config
         self.auth = auth_config or AuthConfig()
+        # Origins the run-wide flat credentials were established for. `None` keeps the legacy
+        # behaviour of applying them to whatever origin this collector visits; the orchestrator
+        # passes the run's scope so the crawl lanes withhold exactly what the request path does.
+        self._flat_credential_origins = flat_credential_origins
         self._collector = HeadlessCollector(
             crawler_config,
             auth_config,
+            flat_credential_origins=flat_credential_origins,
             rate_limiter=rate_limiter,
             body_sink=body_sink,
         )
@@ -4422,6 +4596,10 @@ class HeadlessMultiPageCollector(BaseCollector):
         self._progress_event_count = 0
         self._progress_published_event_count = 0
         self.on_page_complete: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
+
+    def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
+        """Use the scan's limit policy for every page of the crawl."""
+        self._collector.bind_limit_policy(policy)
 
     @property
     def observed_requests(self) -> set[tuple[str, str]]:
@@ -4547,7 +4725,7 @@ class HeadlessMultiPageCollector(BaseCollector):
 
         try:
             while self._pending_page_index < len(self._pending_pages):
-                if len(self._visited_urls) >= self.config.max_pages:
+                if not self.config.admits_page(len(self._visited_urls)):
                     pending_count = (
                         len(self._pending_pages) - self._pending_page_index
                     )
@@ -5145,7 +5323,8 @@ class HeadlessMultiPageCollector(BaseCollector):
         """Filter discovered links down to in-scope HTML pages the crawl may open.
 
         A page whose load would end the scan's session (logout, revocation, account deletion)
-        is never crawled.
+        is never crawled, and neither is a page on another target's host of a multi-target run
+        (`crawler.excluded_page_hosts`).
         """
         base_parsed = urlparse(base_url)
         result = []
@@ -5156,6 +5335,8 @@ class HeadlessMultiPageCollector(BaseCollector):
             if link_parsed.netloc.lower() != base_parsed.netloc.lower():
                 continue
             if not scope.is_allowed(link) or is_session_ending_target(link):
+                continue
+            if self.config.page_host_excluded(link):
                 continue
             resource_exts = (".js", ".css", ".png", ".jpg", ".gif", ".svg", ".pdf", ".woff", ".woff2", ".ttf", ".ico")
             if any(link_parsed.path.endswith(ext) for ext in resource_exts):

@@ -387,7 +387,8 @@ async def test_the_redirect_policy_applies_to_navigation_hops(_enable_headless) 
     await session.handlers["Fetch.requestPaused"](_paused("https://example.com/home", hop=True))
     assert disabled.blocked_requests[-1]["reason"] == "redirects are disabled"
 
-    limited = HeadlessCollector(CrawlerConfig(max_redirects=2))
+    # F-05 §6.2: first-party navigation hops are uncounted by default; this pins the bounded count.
+    limited = HeadlessCollector(CrawlerConfig(max_redirects=2, first_party_unbounded=False))
     _context, _page, session = await _guarded_page(limited)
     for index in range(3):
         await session.handlers["Fetch.requestPaused"](_paused(f"https://example.com/hop{index}", hop=True))

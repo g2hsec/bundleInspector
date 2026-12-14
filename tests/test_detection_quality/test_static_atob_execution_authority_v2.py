@@ -1692,7 +1692,10 @@ def test_public_authority_loss_abstains_all_fields_and_consuming_detectors() -> 
         for event in context.metadata.get("analysis_incomplete", [])
         if isinstance(event, dict)
     ]
-    assert [event.get("reason") for event in events] == ["coordinate_source_mismatch"]
+    # The consuming endpoint detector's syntax index records why it has no root (F02 §6.2).
+    assert [event.get("reason") for event in events] == [
+        "coordinate_source_mismatch", "syntax_index_unavailable:source_binding_invalid",
+    ]
     projected = json.dumps(events, allow_nan=False, sort_keys=True) + repr(analysis)
     for protected in (public_value, flag_value, secret_value, endpoint_value, _ENCODED, _DECODED):
         assert protected not in projected

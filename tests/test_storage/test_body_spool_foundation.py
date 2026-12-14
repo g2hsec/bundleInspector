@@ -12,7 +12,10 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import ValidationError
 
 from bundleInspector.config import CrawlerConfig
-from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
+from bundleInspector.core.source_limits import (
+    CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX,
+    SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX,
+)
 from bundleInspector.storage import models
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.atomic import AtomicReadLimitError
@@ -38,7 +41,8 @@ def _body_ref(**updates: Any) -> models.JSReferenceBodyRef:
         ("sha256", "A" * 64),
         ("plaintext_size", -1),
         ("plaintext_size", True),
-        ("plaintext_size", SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX + 1),
+        # F-05 §8.2: a body above 64 MiB is a chunked artifact; the chunked limit bounds the ref.
+        ("plaintext_size", CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX + 1),
         ("extra_field", "not-allowed"),
     ),
 )
@@ -258,13 +262,28 @@ async def test_store_js_checks_64_mib_boundary_before_hashing_or_sealing(
         await store.store_js(at_limit, "https://example.test/limit.js")
     assert seal_calls == 1
 
+    # F-05 §8.2: above 64 MiB the body goes to the chunked writer, never the single envelope, and
+    # the chunked storage limit is checked before hashing or sealing.
+    chunked_calls = 0
+
+    def stop_at_chunked(_path: Path, _content: bytes) -> bool:
+        nonlocal chunked_calls
+        chunked_calls += 1
+        raise _BoundaryReached
+
+    monkeypatch.setattr(store, "_store_chunked_js_sync", stop_at_chunked)
+    above_single = _ReportedLengthBytes(b"x", SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX + 1)
+    with pytest.raises(_BoundaryReached):
+        await store.store_js(above_single, "https://example.test/chunked.js")
+    assert (seal_calls, chunked_calls) == (1, 1)
+
     above_limit = _ReportedLengthBytes(
         b"x",
-        SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX + 1,
+        CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX + 1,
     )
-    with pytest.raises(ValueError, match="64 MiB"):
+    with pytest.raises(ValueError, match="1 GiB"):
         await store.store_js(above_limit, "https://example.test/too-large.js")
-    assert seal_calls == 1
+    assert (seal_calls, chunked_calls) == (1, 1)
 
 
 def test_crawler_max_file_size_matches_artifact_plaintext_boundary() -> None:

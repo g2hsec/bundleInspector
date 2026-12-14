@@ -312,12 +312,14 @@ def test_flag_is_revoked_when_the_syntax_inventory_cannot_complete(monkeypatch) 
     source = 'fetch("/api/proven");' + _WEBPACK5.replace("BODY", _REFUND)
     results, context = analyze(source)
 
-    # The bound never reaches the caller. Without an inventory there is no assumed or
-    # candidate lane: the authenticated request and the literal clue remain, the shortfall
-    # is recorded, and no provenance event claims preserved coverage.
+    # The bound never reaches the caller. Without an inventory the authenticated request
+    # remains and the call the walk left unvisited is recovered from its own arguments
+    # under the named assumption (F02 §9.2 item 1); the shortfall is recorded, and no
+    # provenance event claims preserved coverage.
     assert strict(results) == [("/api/proven", "GET")]
-    assert assumed(results) == [] and candidates(results) == []
-    assert ("api_path", "/api/v1/billing/refund") in literals(results)
+    assert assumed(results) == [("/api/v1/billing/refund", "POST")] and candidates(results) == []
+    (recovered,) = [item for item in results if ASSUMED_TAG in item.tags]
+    assert recovered.metadata["analysis_assumptions"] == ["request_site_unverified"]
     recorded = events(context)
     assert [event["reason"] for event in recorded if event["component"] == "source_syntax"] == [
         "syntax_relation_work",

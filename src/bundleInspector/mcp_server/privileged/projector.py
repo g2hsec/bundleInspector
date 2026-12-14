@@ -588,6 +588,7 @@ class PrivilegedAnalysisProjector:
             metadata["request_contract"] = bounded_contract
         else:
             metadata.pop("request_contract", None)
+            metadata.pop("request_reconstruction", None)
         material["metadata"] = metadata
         return material
 
@@ -2796,7 +2797,10 @@ class PrivilegedAnalysisProjector:
         body_kind = redact(raw_body.get("kind", "unknown"), max_length=40) or "unknown"
         literal_body = raw_body.get("raw_preview")
         raw_preview = literal_body[:2048] if isinstance(literal_body, str) else None
-        raw_preview_truncated = isinstance(literal_body, str) and len(literal_body) > 2048
+        # The detector stores at most 2,048 restored characters and flags the rest (F02-7).
+        raw_preview_truncated = isinstance(literal_body, str) and (
+            len(literal_body) > 2048 or raw_body.get("raw_preview_truncated") is True
+        )
         raw_content_type = raw.get("content_type")
         content_type = (
             redact(raw_content_type, max_length=100) or None

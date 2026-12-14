@@ -671,8 +671,15 @@ def test_public_completeness_preserves_typed_collection_resume_and_graph_loss() 
         "headless_max_pages_reached",
         "headless_page_link_limit",
         "headless_browser_link_limit",
+        # F-05 §11/§12.2: the response-body admission cap, the storage ceiling and the bypass note.
+        "headless_response_body_admission_cap",
+        "first_party_asset_storage_ceiling",
+        "first_party_limits_bypassed",
         "resume_parse_source_missing",
         "resume_cap_loss_ledger_invalid",
+        # F01 §9.5: a multi-target merge's per-target coverage loss is a closed public code too.
+        "multi_target_target_failed",
+        "multi_target_target_blocked",
     )
     report = _report()
     report.completeness = AnalysisCompleteness(

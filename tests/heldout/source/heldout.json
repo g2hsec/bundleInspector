@@ -84,7 +84,7 @@
   "held_out_case_count": 13,
   "public_case_count": 53,
   "public_partition_sha256": "945e7a70038f967dda851cb46d69a86daf53a7cd56fd31dc8eafa27ac27b8836",
-  "public_snapshot_sha256": "44684f73809054ff7cffbb66de08d4cad6ce1a99879b41f468b278c595e65ba2",
+  "public_snapshot_sha256": "d08b7eef3cb4bc2887450aa2d5dc9fd90d95dc78f7f63ef0fb742791afb12200",
   "schema_version": 2,
   "source_clone_policy_version": 1,
   "split": "held-out",

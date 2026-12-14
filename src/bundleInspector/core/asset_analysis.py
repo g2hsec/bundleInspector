@@ -89,7 +89,10 @@ def _build_analyzer(config: Config, artifacts: ArtifactStore | None = None) -> A
     ir_builder = IRBuilder.from_parser_config(config.parser)
     rule_engine = RuleEngine(config.rules)
     rule_engine.register_defaults()
-    return AssetAnalyzer(parser, ir_builder, rule_engine, DedupCache(), config.parser.local_base_url)
+    return AssetAnalyzer(
+        parser, ir_builder, rule_engine, DedupCache(), config.parser.local_base_url,
+        first_party_unbounded=config.crawler.first_party_unbounded,
+    )
 
 
 def init_worker(config: Config, artifacts: ArtifactStore | None = None) -> None:
@@ -115,8 +118,9 @@ def _analyze_asset_task_with_telemetry(payload: WorkerPayload) -> TelemetryWorke
         semantic_sarg_materializations,
     )
 
-    `findings` is a list in every shape. For an asset with cross-module facts it is an
-    `AssetFindings`, whose `cross_module_summary` crosses the process boundary with it.
+    `findings` is a list in every shape. For an asset with cross-module facts or bundler module
+    exports it is an `AssetFindings`, whose `cross_module_summary` and `module_export_summary`
+    cross the process boundary with it.
     """
     global _ANALYZER
     virtual_source_outcomes = None

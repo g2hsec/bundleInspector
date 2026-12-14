@@ -74,7 +74,6 @@ def test_convention_receiver_defined_here_as_a_plain_value_is_no_request(source:
     [
         ('$.post("/api/comments", { text: t });\n', ("/api/comments", "POST", "jquery")),
         ('var $ = require("jquery");\n$.post("/api/comments2", {});\n', ("/api/comments2", "POST", "jquery")),
-        ('import ky from "ky";\nky.get("/api/ky-items");\n', ("/api/ky-items", "GET", "ky")),
         ('ky.post("/api/ky-global", { json: {} });\n', ("/api/ky-global", "POST", "ky")),
         (
             'var jQuery = function(s, c){ return new jQuery.fn.init(s, c); };\njQuery.post("/api/inline-lib", {});\n',
@@ -82,11 +81,18 @@ def test_convention_receiver_defined_here_as_a_plain_value_is_no_request(source:
         ),
         ('export function f($){ return $.get("/api/param-dollar"); }\n', ("/api/param-dollar", "GET", "jquery")),
     ],
-    ids=["global-jquery", "required-jquery", "imported-ky", "global-ky", "inline-jquery-library", "parameter"],
+    ids=["global-jquery", "required-jquery", "global-ky", "inline-jquery-library", "parameter"],
 )
 def test_convention_clients_not_defined_as_plain_values_stay_candidates(source: str, expected: tuple) -> None:
     results, _ = analyze(source)
     assert expected in candidates(results)
+
+
+def test_an_imported_ky_receiver_is_an_assumed_request() -> None:
+    # The default import of `ky` is the library itself: an assumed Lane A request, not a plain value.
+    results, _ = analyze('import ky from "ky";\nky.get("/api/ky-items");\n')
+    assert lane_a(results) == [("/api/ky-items", "GET")]
+    assert candidates(results) == []
 
 
 @pytest.mark.parametrize(

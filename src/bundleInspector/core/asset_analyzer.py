@@ -34,6 +34,13 @@ from bundleInspector.core.informational_events import is_informational_event, st
 from bundleInspector.core.ir_cache_runtime import build_cached_ir
 from bundleInspector.core.parse_cache_runtime import ir_cache_access
 from bundleInspector.core.performance_metrics import current_collector, measured_span
+from bundleInspector.core.request_urls import (
+    ExecutionPage,
+    absolutize_findings,
+    execution_page_json,
+    execution_pages,
+    user_base_pages,
+)
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.normalizer.sourcemap import SourceMapResolver
 from bundleInspector.parser.export_scopes import (
@@ -80,6 +87,11 @@ _MAX_SOURCE_OCCURRENCES = 256
 _MAX_EVENT_DETAILS = 32
 _MAX_VIRTUAL_SOURCES = 512
 _MAX_VIRTUAL_SOURCE_BYTES = 20 * 1024 * 1024
+# F-05 §10: the budget of a first-party asset collected without the default limits
+# (`collection_limits.analysis_unbounded`), whose application sources go before its dependencies.
+_MAX_FIRST_PARTY_VIRTUAL_SOURCES = 4096
+_MAX_FIRST_PARTY_VIRTUAL_SOURCE_BYTES = 256 * 1024 * 1024
+_DEPENDENCY_SOURCE_MARKERS = ("node_modules/", "webpack/runtime", "webpack/bootstrap")
 _virtual_source_partial_observation: ContextVar[list[bool] | None] = ContextVar(
     "virtual_source_partial_observation", default=None
 )
@@ -103,7 +115,23 @@ _FILE_METADATA_KEYS = (
 )
 
 
-def virtual_source_work_bytes(sourcemap: object) -> int:
+def virtual_source_limits(unbounded: bool = False) -> tuple[int, int]:
+    """``(sources, bytes)`` one asset's item analyzes as virtual sources at most.
+
+    ``unbounded``: the asset is first-party and collected without the default limits (F-05 §10).
+    """
+    if unbounded:
+        return _MAX_FIRST_PARTY_VIRTUAL_SOURCES, _MAX_FIRST_PARTY_VIRTUAL_SOURCE_BYTES
+    return _MAX_VIRTUAL_SOURCES, _MAX_VIRTUAL_SOURCE_BYTES
+
+
+def _is_dependency_source(source_path: str) -> bool:
+    """A bundled dependency or bundler runtime source (analyzed after the application's own)."""
+    normalized = source_path.replace("\\", "/").lower()
+    return any(marker in normalized for marker in _DEPENDENCY_SOURCE_MARKERS)
+
+
+def virtual_source_work_bytes(sourcemap: object, *, unbounded: bool = False) -> int:
     """Bytes of original sources one work item analyzes as virtual sources (an upper bound).
 
     The work item that analyzes a script also analyzes its map's ``sourcesContent`` entries
@@ -114,6 +142,7 @@ def virtual_source_work_bytes(sourcemap: object) -> int:
     artifact's size, which contains every source it holds. Either is a deterministic function of
     the input and is bounded by the admission limit, so the walk stops there.
     """
+    byte_cap = virtual_source_limits(unbounded)[1]
     from bundleInspector.core.remote_asset_lifetime import SourceMapSnapshotReference
     from bundleInspector.normalizer.sourcemap import SourceMapInfo
     from bundleInspector.storage.sourcemap_reference import ParsedSourceMapReference
@@ -125,19 +154,19 @@ def virtual_source_work_bytes(sourcemap: object) -> int:
     elif isinstance(sourcemap, SourceMapInfo):
         size = 0
         pending: list[tuple[SourceMapInfo, int]] = [(sourcemap, 0)]
-        while pending and size < _MAX_VIRTUAL_SOURCE_BYTES:
+        while pending and size < byte_cap:
             current, depth = pending.pop()
             contents = [*current.supplemental_sources.values(), *current.sources_content]
             for content in contents:
                 if isinstance(content, str) and content and not content.isspace():
                     size += len(content) if content.isascii() else len(content.encode("utf-8", "surrogatepass"))
-                    if size >= _MAX_VIRTUAL_SOURCE_BYTES:
+                    if size >= byte_cap:
                         break
             if depth < 4:
                 pending.extend((section.sourcemap, depth + 1) for section in current.sections)
     else:
         return 0
-    return min(max(0, size), _MAX_VIRTUAL_SOURCE_BYTES) if type(size) is int else 0
+    return min(max(0, size), byte_cap) if type(size) is int else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,20 +191,31 @@ def virtual_source_key(source_path: str, content: str) -> tuple[str, str]:
     return source_path, hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _eligible_virtual_sources(sources: Mapping[Any, Any]) -> list[tuple[str, str, tuple[str, str]]]:
-    """The nonblank original sources of a map, as (path, content, key), in analysis order."""
+def _eligible_virtual_sources(
+    sources: Mapping[Any, Any], *, unbounded: bool = False,
+) -> list[tuple[str, str, tuple[str, str]]]:
+    """The nonblank original sources of a map, as (path, content, key), in analysis order.
+
+    ``unbounded`` (F-05 §10) puts the application's sources before bundled dependencies and the
+    bundler runtime, each group in the same key order.
+    """
     eligible = []
     for source_path, content in sources.items():
         if isinstance(content, str) and content.strip():
             path = str(source_path)
             eligible.append((path, content, virtual_source_key(path, content)))
     eligible.sort(key=lambda item: item[2])
+    if unbounded:
+        eligible.sort(key=lambda item: _is_dependency_source(item[0]))
     return eligible
 
 
-def admitted_virtual_sources(sourcemap: SourceMapInfo | None) -> list[tuple[str, str, tuple[str, str]]]:
+def admitted_virtual_sources(
+    sourcemap: SourceMapInfo | None, *, unbounded: bool = False,
+) -> list[tuple[str, str, tuple[str, str]]]:
     """The original sources `AssetAnalyzer._analyze_virtual_sources` analyzes when no deadline stops
-    it: the eligible ones, in order, within the per-asset source and byte limits."""
+    it: the eligible ones, in order, within the per-asset source and byte limits (the first-party
+    limits when ``unbounded``, F-05 §10)."""
     if not sourcemap:
         return []
     try:
@@ -183,11 +223,12 @@ def admitted_virtual_sources(sourcemap: SourceMapInfo | None) -> list[tuple[str,
     except Exception:
         # The asset's own work item discloses the extraction failure.
         return []
+    source_cap, byte_cap = virtual_source_limits(unbounded)
     admitted = []
     count = size = 0
-    for path, content, key in _eligible_virtual_sources(sources or {}):
+    for path, content, key in _eligible_virtual_sources(sources or {}, unbounded=unbounded):
         content_bytes = len(content.encode("utf-8", "surrogatepass"))
-        if count >= _MAX_VIRTUAL_SOURCES or size + content_bytes > _MAX_VIRTUAL_SOURCE_BYTES:
+        if count >= source_cap or size + content_bytes > byte_cap:
             continue
         count += 1
         size += content_bytes
@@ -305,21 +346,42 @@ def _innermost_enclosing_scopes(defs: Sequence[FunctionDef]) -> list[str | None]
 
 
 class AssetFindings(list[Finding]):
-    """Findings of one analyzed asset that also carry the asset's cross-module summary.
+    """Findings of one analyzed asset that also carry the asset's cross-module summaries.
 
     It is an ordinary list of findings for every existing consumer (worker tuples, pickling,
     extending an aggregate); `cross_module_summary` rides along for the callers that connect DOM
-    flows across ES modules (`correlator.cross_module_taint`). Only an asset that has such a
-    summary is returned as this type.
+    flows across ES modules (`correlator.cross_module_taint`), `module_export_summary` for the
+    callers that resolve bundler module exports across chunks (`correlator.module_export_linker`).
+    Only an asset that has such a summary is returned as this type.
     """
 
     cross_module_summary: dict[str, Any] | None = None
+    module_export_summary: dict[str, Any] | None = None
 
 
 def _cross_module_summary_event() -> dict[str, Any]:
     """The asset's own findings are complete; its links to other modules could not be recorded."""
     return {
         "component": "cross_module_taint",
+        "reason": "summary_failed",
+        "partial_results": True,
+    }
+
+
+def _module_export_summary_event() -> dict[str, Any]:
+    """The asset's own findings are complete; its module exports could not be recorded."""
+    return {
+        "component": "module_export_linker",
+        "reason": "summary_failed",
+        "partial_results": True,
+    }
+
+
+def _member_path_summary_event() -> dict[str, Any]:
+    """The asset's own findings are complete; its global member paths could not be recorded."""
+    return {
+        "component": "location_urls",
+        "phase": "member_paths",
         "reason": "summary_failed",
         "partial_results": True,
     }
@@ -528,12 +590,60 @@ class AssetAnalyzer:
         rule_engine: RuleEngine,
         dedup: DedupCache,
         local_base_url: str | None = None,
+        *,
+        first_party_unbounded: bool = False,
     ) -> None:
         self.parser = parser
         self.ir_builder = ir_builder
         self.rule_engine = rule_engine
         self.dedup = dedup
         self.local_base_url = local_base_url
+        # `crawler.first_party_unbounded`: a first-party asset's analysis uses the F-05 budgets.
+        self.first_party_unbounded = bool(first_party_unbounded)
+        # The same policy decides the first-party base64 rescan caps (F04 §10.2).
+        rule_engine.first_party_unbounded = self.first_party_unbounded
+
+    def analysis_unbounded(self, is_first_party: object) -> bool:
+        """Whether an asset's analysis uses the first-party budgets (F-05 §10).
+
+        ``is_first_party`` is the asset's ``JSAsset.is_first_party``, which every analysis payload
+        carries; see `collection_limits.analysis_unbounded`.
+        """
+        return is_first_party is True and self.first_party_unbounded
+
+    def execution_pages(self, asset: JSAsset | None, file_url: str) -> tuple[ExecutionPage, ...]:
+        """The pages a file's findings resolve their request URLs in (F02-8).
+
+        A collected asset ran in the pages its discovery paths name (`execution_pages`). A local
+        file ran in none; ``analyze --base-url`` analyzes it as loaded by that page (basis
+        ``user_base_url``). Without a page, no URL is concretized.
+        """
+        pages = execution_pages(asset) if asset is not None else ()
+        if not pages and self.local_base_url and file_url.startswith("file:"):
+            return user_base_pages(self.local_base_url)
+        return pages
+
+    def _absolutize_request_urls(
+        self,
+        findings: list[Finding],
+        pages: Sequence[ExecutionPage],
+        file_url: str,
+        events: list[dict[str, Any]],
+    ) -> None:
+        """`absolutize_findings`, degrading to an enrichment note instead of losing findings.
+
+        Like the cross-module summary, it runs outside the per-asset phase spans: each asset
+        records exactly one ``annotate`` span, and this pass also covers virtual-source findings.
+        """
+        try:
+            absolutize_findings(findings, pages)
+        except Exception as e:
+            logger.warning(
+                "finding_enrichment_error",
+                url=file_url[:120],
+                exception_type=type(e).__name__,
+            )
+            _append_unique_analysis_event(events, _asset_enrichment_event())
 
     def _apply_mappings(
         self,
@@ -810,7 +920,9 @@ class AssetAnalyzer:
         for f in parent_findings or []:
             canonical_by_key.setdefault(_key(f), f)
         out: list[Finding] = []
-        eligible = _eligible_virtual_sources(sources)
+        unbounded = self.analysis_unbounded(is_first_party)
+        source_cap, byte_cap = virtual_source_limits(unbounded)
+        eligible = _eligible_virtual_sources(sources, unbounded=unbounded)
         analyzed_count = 0
         analyzed_bytes = 0
         skipped_count = 0
@@ -823,8 +935,8 @@ class AssetAnalyzer:
             if collector is not None:
                 collector.work("virtual_source", "admitted", bytes_count=content_bytes)
             if (
-                analyzed_count >= _MAX_VIRTUAL_SOURCES
-                or analyzed_bytes + content_bytes > _MAX_VIRTUAL_SOURCE_BYTES
+                analyzed_count >= source_cap
+                or analyzed_bytes + content_bytes > byte_cap
             ):
                 skipped_count += 1
                 if collector is not None:
@@ -973,8 +1085,8 @@ class AssetAnalyzer:
                     "source_count": len(eligible),
                     "analyzed_count": analyzed_count,
                     "skipped_count": skipped_count,
-                    "source_cap": _MAX_VIRTUAL_SOURCES,
-                    "byte_cap": _MAX_VIRTUAL_SOURCE_BYTES,
+                    "source_cap": source_cap,
+                    "byte_cap": byte_cap,
                     "analyzed_bytes": analyzed_bytes,
                 },
             )
@@ -1033,6 +1145,9 @@ class AssetAnalyzer:
                 asset.is_first_party,
                 incomplete_events=virtual_events,
                 **virtual_kwargs,
+            )
+            self._absolutize_request_urls(
+                findings, self.execution_pages(asset, asset.url), asset.url, virtual_events,
             )
             for event in virtual_events[initial_event_count:]:
                 summary = _virtual_event_summary(event)
@@ -1104,6 +1219,7 @@ class AssetAnalyzer:
         cross_module = self._recorded_cross_module_summary(
             asset, ir, context, findings, line_mapper, sourcemap, virtual_events
         )
+        module_exports = self.module_export_summary(asset, ir, context, virtual_events, findings)
         # DQ-P08: also analyze the sourcemap's sourcesContent as virtual sources (appended AFTER
         # mapping the real findings, since these are already in original coords). Deduped vs the
         # bundle findings above so shared string literals are not double-reported.
@@ -1121,6 +1237,9 @@ class AssetAnalyzer:
                 **virtual_kwargs,
             )
         )
+        self._absolutize_request_urls(
+            findings, self.execution_pages(asset, asset.url), asset.url, virtual_events,
+        )
         if getattr(ir, "partial", False):
             _append_unique_analysis_event(virtual_events, _ir_incomplete_event())
         for event in virtual_events[initial_event_count:]:
@@ -1130,7 +1249,7 @@ class AssetAnalyzer:
         for error in getattr(ir, "errors", ()) or ():
             if error not in asset.parse_errors:
                 asset.parse_errors.append(error)
-        return self._with_cross_module_summary(findings, cross_module)
+        return self._with_cross_module_summary(findings, cross_module, module_exports)
 
     def analyze_prebuilt_ir(
         self,
@@ -1150,17 +1269,10 @@ class AssetAnalyzer:
         """
         with measured_span("rules"):
             findings = self.rule_engine.analyze(ir, context)
-            if (context.file_url.startswith("file:") and ir.string_literals
-                    and self.rule_engine.config.base64_rescan.enabled):
-                from bundleInspector.rules.base64_rescan import Base64Rescanner
-
-                Base64Rescanner(self.rule_engine, context).run(ir, findings)
         try:
             with measured_span("annotate"):
-                if context.file_url.startswith("file:") and "endpoint" in self.rule_engine.config.enabled_categories:
-                    from bundleInspector.rules.location_urls import annotate_local_urls
-
-                    annotate_local_urls(ir, context, findings, self.local_base_url, self.rule_engine)
+                # Location URLs (F-03) are described by the rule engine's location lane; their
+                # absolute URLs in the `--base-url` page come from `_absolutize_request_urls`.
                 self._annotate_finding_metadata(None, ir, findings)
             with measured_span("map"):
                 self._apply_mappings(findings, line_mapper, sourcemap)
@@ -1186,6 +1298,7 @@ class AssetAnalyzer:
         cross_module = self._recorded_cross_module_summary(
             None, ir, context, findings, line_mapper, sourcemap, summary_events
         )
+        module_exports = self.module_export_summary(None, ir, context, summary_events, findings)
         if summary_events:
             events = context.metadata.setdefault("analysis_incomplete", [])
             if isinstance(events, list):
@@ -1203,6 +1316,9 @@ class AssetAnalyzer:
                 outcomes=virtual_source_outcomes,
             )
         )
+        self._absolutize_request_urls(
+            findings, self.execution_pages(None, context.file_url), context.file_url, virtual_events,
+        )
         if virtual_events:
             events = context.metadata.setdefault("analysis_incomplete", [])
             if isinstance(events, list):
@@ -1214,7 +1330,7 @@ class AssetAnalyzer:
                 events = []
                 context.metadata["analysis_incomplete"] = events
             _append_unique_analysis_event(events, _ir_incomplete_event())
-        return self._with_cross_module_summary(findings, cross_module)
+        return self._with_cross_module_summary(findings, cross_module, module_exports)
 
     # ------------------------------------------------------------ cross-module summary
 
@@ -1222,12 +1338,107 @@ class AssetAnalyzer:
     def _with_cross_module_summary(
         findings: list[Finding],
         summary: dict[str, Any] | None,
+        module_exports: dict[str, Any] | None = None,
     ) -> list[Finding]:
-        if summary is None:
+        if summary is None and module_exports is None:
             return findings
         carried = AssetFindings(findings)
         carried.cross_module_summary = summary
+        carried.module_export_summary = module_exports
         return carried
+
+    def module_export_summary(
+        self,
+        asset: JSAsset | None,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+        incomplete_events: list[dict[str, Any]],
+        findings: Sequence[Finding] = (),
+    ) -> dict[str, Any] | None:
+        """The file's link summary: bundler module exports and unresolved references (F02-5).
+
+        The file's member-path summary (F-03 §9.1 item 4, ``location_urls.member_path_summary``)
+        rides along under ``MEMBER_PATH_SUMMARY_KEY`` when the file ran as a script in a page
+        (``member_path_pages``); ``findings`` are the file's own findings, whose unresolved
+        requests it records. The same summary carries both through workers and checkpoints.
+
+        None when endpoint detection is off or the file has nothing to link. A failure never
+        touches the findings: it is disclosed as an event.
+        """
+        # The rule engine's category normalization: " Endpoint " enables the endpoint detector.
+        if not any(
+            isinstance(category, str) and category.strip().lower() == "endpoint"
+            for category in self.rule_engine.config.enabled_categories
+        ):
+            return None
+        from bundleInspector.rules.location_urls import MEMBER_PATH_SUMMARY_KEY
+        from bundleInspector.rules.module_exports import SUMMARY_VERSION, module_export_summary
+
+        initiators = (
+            [asset.initiator, *(item.initiator for item in asset.provenance)] if asset is not None else []
+        )
+        summary: dict[str, Any] | None
+        try:
+            summary = module_export_summary(ir, context, initiators=initiators)
+        except (Exception, AnalysisDeadlineReached) as error:
+            logger.warning(
+                "module_export_summary_error",
+                url=context.file_url[:120],
+                exception_type=type(error).__name__,
+            )
+            _append_unique_analysis_event(incomplete_events, _module_export_summary_event())
+            summary = None
+        member_paths = self._member_path_summary(asset, ir, context, findings, incomplete_events)
+        if member_paths is None:
+            return summary
+        if summary is None:
+            summary = {"version": SUMMARY_VERSION, "file_url": context.file_url, "file_hash": context.file_hash}
+        summary[MEMBER_PATH_SUMMARY_KEY] = member_paths
+        return summary
+
+    def member_path_pages(self, asset: JSAsset | None, file_url: str) -> tuple[ExecutionPage, ...]:
+        """The pages whose global namespace the file shares (F-03 §9.1 item 4).
+
+        A collected script shares the namespace of each document that loaded it (its
+        ``load_context``, basis ``page_relative`` with ``high`` confidence); a page known only as
+        an initiator, or a worker's own scope, is not one. A local file shares the one page
+        ``analyze --base-url`` names; without it a local file has none.
+        """
+        return tuple(
+            page for page in self.execution_pages(asset, file_url)
+            if page.basis == "user_base_url" or (page.basis == "page_relative" and page.confidence == "high")
+        )
+
+    def _member_path_summary(
+        self,
+        asset: JSAsset | None,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+        findings: Sequence[Finding],
+        incomplete_events: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        pages = [execution_page_json(page) for page in self.member_path_pages(asset, context.file_url)]
+        if not pages:
+            return None
+        from bundleInspector.rules.location_urls import (
+            MEMBER_PATH_SUMMARY_VERSION,
+            member_path_summary,
+        )
+
+        try:
+            summary, events = member_path_summary(ir, context, self.rule_engine, findings, pages=pages)
+        except (Exception, AnalysisDeadlineReached) as error:
+            logger.warning(
+                "member_path_summary_error",
+                url=context.file_url[:120],
+                exception_type=type(error).__name__,
+            )
+            _append_unique_analysis_event(incomplete_events, _member_path_summary_event())
+            # What the file writes is unknown: no read on its pages resolves.
+            return {"version": MEMBER_PATH_SUMMARY_VERSION, "pages": pages, "truncated": True}
+        for event in events:
+            _append_unique_analysis_event(incomplete_events, event)
+        return summary
 
     def _recorded_cross_module_summary(
         self,

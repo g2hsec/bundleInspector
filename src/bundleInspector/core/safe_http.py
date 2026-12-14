@@ -8,7 +8,7 @@ import socket
 import weakref
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlsplit
 
 import httpcore
@@ -17,6 +17,9 @@ import httpx
 from bundleInspector.core.security import is_url_safe
 from bundleInspector.core.text_decode import usv_text
 from bundleInspector.core.web_encoding import decode_html_document, decode_web_document
+
+if TYPE_CHECKING:
+    from bundleInspector.core.collection_limits import CollectionLimitPolicy
 
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 REDIRECT_CEILING = 20
@@ -155,11 +158,28 @@ class RedirectPolicyError(httpx.TooManyRedirects):
 
 
 class RedirectChain:
-    """Identify the actual HTTP destinations in one chain, before issuing each GET."""
+    """Identify the actual HTTP destinations in one chain, before issuing each GET.
 
-    def __init__(self, max_redirects: int):
+    Every chain stops at a repeated destination (``redirect_loop``) and beyond
+    :data:`REDIRECT_CEILING` hops (``redirect_ceiling``, where a browser fails too). Only the hops
+    ``hop_counts(source, target)`` counts are held to ``max_redirects`` (``redirect_limit``);
+    without the callback every hop counts. ``on_uncounted_hop`` is told the target of each admitted
+    hop that did not count.
+    """
+
+    def __init__(
+        self,
+        max_redirects: int,
+        *,
+        hop_counts: Callable[[str, str], bool] | None = None,
+        on_uncounted_hop: Callable[[str], None] | None = None,
+    ):
         self.limit = max(0, max_redirects)
         self.seen: set[tuple[bytes, bytes, int | None, bytes]] = set()
+        self.counted = 0
+        self._hop_counts = hop_counts
+        self._on_uncounted_hop = on_uncounted_hop
+        self._previous_url: str | None = None
 
     def admit(self, url: str) -> str | None:
         request = _request_or_none(url)
@@ -171,9 +191,18 @@ class RedirectChain:
             return "redirect_loop"
         if len(self.seen) > REDIRECT_CEILING:
             return "redirect_ceiling"
-        if len(self.seen) > self.limit:
+        previous = self._previous_url
+        counts = previous is not None and (
+            self._hop_counts is None or self._hop_counts(previous, url)
+        )
+        if previous is not None and counts and self.counted + 1 > self.limit:
             return "redirect_limit"
         self.seen.add(key)
+        self._previous_url = url
+        if counts:
+            self.counted += 1
+        elif previous is not None and self._on_uncounted_hop is not None:
+            self._on_uncounted_hop(url)
         return None
 
 
@@ -224,6 +253,7 @@ async def get_with_safe_redirects(
     before_request: Callable[[str], Awaitable[None]] | None = None,
     max_response_bytes: int | None = None,
     redirect_refusal: Callable[[str], str | None] | None = None,
+    limits: CollectionLimitPolicy | None = None,
 ) -> httpx.Response:
     """GET one URL with validated manual redirect hops and per-origin credentials.
 
@@ -232,10 +262,14 @@ async def get_with_safe_redirects(
     host is resolved once, by ``PinnedNetworkBackend`` at connect time.
     ``redirect_refusal`` judges every redirect hop (not ``url`` itself) before it is requested: a
     returned reason refuses the hop with ``UnsafeRequestTarget``.
+
+    ``limits`` decides per URL (F-05): a hop between two unbounded URLs does not count toward
+    ``max_redirects``, an unbounded URL's body may reach the storage ceiling instead of
+    ``max_response_bytes``, and ``before_request`` (the request spacing) is skipped for it.
     """
     current_url = url
     redirect_count = 0
-    chain = RedirectChain(max_redirects)
+    chain = limits.redirect_chain(max_redirects) if limits is not None else RedirectChain(max_redirects)
     while True:
         failure = chain.admit(current_url)
         if failure == "url_invalid":
@@ -252,7 +286,10 @@ async def get_with_safe_redirects(
             if refusal:
                 raise UnsafeRequestTarget(current_url, refusal)
         if before_request is not None:
-            await before_request(current_url)
+            if limits is None or limits.paced(current_url):
+                await before_request(current_url)
+            else:
+                limits.record_bypass("unpaced", current_url, 1)
 
         request_headers = dict(headers_for_url(current_url)) if headers_for_url else {}
         try:
@@ -260,7 +297,13 @@ async def get_with_safe_redirects(
                 client,
                 current_url,
                 request_headers,
-                max_response_bytes=max_response_bytes,
+                max_response_bytes=(
+                    max(max_response_bytes, limits.max_body_bytes(current_url))
+                    if limits is not None
+                    and max_response_bytes is not None
+                    and limits.unbounded(current_url)
+                    else max_response_bytes
+                ),
             )
         except (httpx.InvalidURL, UnicodeError):
             if _request_or_none(current_url, request_headers) is None:

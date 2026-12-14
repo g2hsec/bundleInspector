@@ -46,7 +46,8 @@ async def test_normalized_reference_keeps_original_identity(tmp_path):
 
 @pytest.mark.parametrize("changes", [
     {"asset_id": ""}, {"size": -1}, {"size": True}, {"size": 1.5},
-    {"size": 64 * 1024 * 1024 + 1}, {"content_hash": "../source"},
+    # F-05 §8.2: a body above 64 MiB is a chunked artifact; the chunked limit bounds the reference.
+    {"size": (1 << 30) + 1}, {"content_hash": "../source"},
     {"content_hash": "A" * 64}, {"normalized_hash": ""},
     {"normalized_hash": "../source"},
 ])

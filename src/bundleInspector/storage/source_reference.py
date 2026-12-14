@@ -11,6 +11,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
+from bundleInspector.core.source_limits import CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.atomic import AtomicCommitError, UnsafePathError
 from bundleInspector.storage.models import JSAsset
@@ -33,7 +34,8 @@ class SourceReference:
             type(self.asset_id) is not str
             or not self.asset_id
             or type(self.size) is not int
-            or not 0 <= self.size <= 64 * 1024 * 1024
+            # A body above 64 MiB is a chunked artifact (F-05 §8).
+            or not 0 <= self.size <= CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
             or any(
                 type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None
                 for value in (self.content_hash, self.source_hash)

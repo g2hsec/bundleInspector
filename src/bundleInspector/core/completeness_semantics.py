@@ -100,6 +100,12 @@ PRECISION_NOTE_REASONS: Final[Mapping[tuple[str, str], str]] = {
         "the finding is kept; only its displayed source_occurrences sample is bounded while "
         "source_occurrences_total keeps the exact occurrence count"
     ),
+    ("endpoint_detector", "request_reconstruction_budget_exhausted"): (
+        "rules.detectors.endpoints.EndpointDetector._attach_request_reconstruction records it for "
+        "a finding that is still published with its request_contract method, URL, headers and "
+        "body kind and shape; only restored values beyond the per-request allowance (the "
+        "request_reconstruction values and the body raw_preview) stay named placeholders or absent"
+    ),
     (CONFIDENCE_THRESHOLD_COMPONENT, CONFIDENCE_THRESHOLD_REASON): (
         "rules.engine.RuleEngine._apply_confidence_threshold removes only findings below the "
         "user's configured rules.min_confidence, on purpose; the event counts every removed "
@@ -118,6 +124,11 @@ OUTPUT_INDEX_LIMIT_CODE: Final = "report_output_index_limit"
 # Report-level issue code -> why every finding is still reported.
 NOTE_CODES: Final[Mapping[str, str]] = {
     "ast_persistence_skipped_large": "The parsed AST is available for analysis and is rebuilt on resume.",
+    "first_party_limits_bypassed": (
+        "core.collection_limits: first-party, in-scope assets were collected beyond the default "
+        "size, redirect and pacing limits (crawler.first_party_unbounded); the note counts what "
+        "those limits would otherwise have left out, and nothing was lost"
+    ),
     "report_file_metadata_elided": (
         "core.report_budget keeps every finding; the file-level metadata of a file is kept on its "
         "first finding and the other findings of that file reference it (file_metadata_ref). "
@@ -182,6 +193,7 @@ def finding_lane(finding: object) -> str:
         GRAPHQL_DOCUMENT_VALUE_TYPES,
         HTTP_LOCATION_CLUE_VALUE_TYPES,
         NETWORK_REQUEST_VALUE_TYPES,
+        is_decoded_string_clue,
     )
 
     category = getattr(_field(finding, "category"), "value", _field(finding, "category"))
@@ -189,7 +201,8 @@ def finding_lane(finding: object) -> str:
     if category != "endpoint" or not isinstance(value_type, str):
         return "other"
     metadata = _field(finding, "metadata")
-    if value_type == "base_url" or (isinstance(metadata, Mapping) and "decoded_payload" in metadata):
+    if value_type == "base_url" or is_decoded_string_clue(metadata):
+        # A decoded `code` payload's request keeps its own lane (F04 §9.2).
         return "lane_c"
     if value_type in NETWORK_REQUEST_VALUE_TYPES:
         return "lane_a"

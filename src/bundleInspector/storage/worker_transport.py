@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from typing_extensions import Buffer
 
 from bundleInspector.storage.atomic import (
+    STAGING_FILE_PREFIX,
+    STAGING_FILE_SUFFIX,
     AtomicCommitError,
     _read_existing_regular_bytes_bounded,
     atomic_publish_bytes,
@@ -38,8 +40,11 @@ from bundleInspector.storage.atomic import (
 
 _TOKEN = re.compile(r"[0-9a-f]{32}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-_OWNED_FILE = re.compile(
-    r"[0-9a-f]{32}\.(?:input|output|bootstrap)\.[0-9]{4}\.chunk(?:\.[\w-]+\.tmp)?\Z"
+_OWNED_FILE = re.compile(r"[0-9a-f]{32}\.(?:input|output|bootstrap)\.[0-9]{4}\.chunk\Z")
+# The staging sibling of a chunk write in flight (or one a killed worker left behind). Its name
+# carries no owner: see `Transport.cleanup`.
+_STAGING_FILE = re.compile(
+    re.escape(STAGING_FILE_PREFIX) + r"[A-Za-z0-9_]{1,64}" + re.escape(STAGING_FILE_SUFFIX) + r"\Z"
 )
 _OVERHEAD = 28  # nonce + AEAD tag
 _ENVELOPE_RESERVE = 16 * 1024
@@ -344,7 +349,7 @@ class Transport:
         total = 0
         with os.scandir(self.root) as entries:
             for entry in entries:
-                if re.fullmatch(r"[0-9a-f]{32}\.(?:input|output|bootstrap)\.[0-9]{4}\.chunk", entry.name) is None:
+                if _OWNED_FILE.fullmatch(entry.name) is None:
                     continue
                 try:
                     metadata = entry.stat(follow_symlinks=False)
@@ -503,15 +508,23 @@ class Transport:
             raise WorkerResourceError("asset_transport_integrity_failed") from None
 
     def cleanup(self, owner: str | None = None) -> None:
-        """Remove only this run's known temporary files; never recurse into a path."""
+        """Remove only this run's known temporary files; never recurse into a path.
+
+        A staging sibling names no owner. While slots run it belongs to another write in flight,
+        which publishes or removes it, so an owner's cleanup leaves it. The whole-transport cleanup
+        runs after every slot settled and removes one a killed worker left behind.
+        """
         if owner is not None and (type(owner) is not str or not _TOKEN.fullmatch(owner)):
             raise TransportCleanupError()
         try:
             self._validate_root()
             for path in self.root.iterdir():
-                if not _OWNED_FILE.fullmatch(path.name):
+                if _STAGING_FILE.fullmatch(path.name):
+                    if owner is not None:
+                        continue
+                elif not _OWNED_FILE.fullmatch(path.name):
                     raise TransportCleanupError()
-                if owner is not None and not path.name.startswith(owner + "."):
+                elif owner is not None and not path.name.startswith(owner + "."):
                     continue
                 self._validate_root()
                 safe_regular_file_stat(path)

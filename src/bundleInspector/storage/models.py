@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Literal
@@ -29,7 +30,7 @@ from pydantic import (
 from bundleInspector.core.evidence_meaning import FindingMeaning as FindingMeaning
 from bundleInspector.core.informational_events import is_informational_issue
 from bundleInspector.core.security import mask_sensitive_value
-from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
+from bundleInspector.core.source_limits import CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 
 
 class Severity(str, Enum):
@@ -426,6 +427,10 @@ class LoadMethod(str, Enum):
     NETWORK_CAPTURE = "network_capture"
     MANIFEST = "manifest"
     LOCAL_FILE = "local_file"
+    # A dedicated or shared worker or a service worker script (`new Worker(url)`,
+    # `navigator.serviceWorker.register(url)`): its relative URLs resolve against the worker
+    # script URL, not a document (F02-8 basis `worker_relative`).
+    WORKER = "worker"
 
 
 class AssetSource(str, Enum):
@@ -467,9 +472,12 @@ class JSReferenceBodyRef(BaseModel):
         max_length=64,
         pattern=r"^[0-9a-f]{64}$",
     )
+    # A body above SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX is stored as a chunked artifact (F-05 §8),
+    # up to the chunked storage limit. The artifact store chooses the format from the size alone,
+    # so the reference carries no separate flag that could disagree with it.
     plaintext_size: int = Field(
         ge=0,
-        le=SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX,
+        le=CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX,
         strict=True,
     )
 
@@ -499,6 +507,9 @@ class JSReference(BaseModel):
     body_ref: JSReferenceBodyRef | None = None
     provenance: list[AssetProvenance] = Field(default_factory=list)
     discovered_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # The referring document's base URL (`<base href>`) when it differs from the document URL;
+    # copied into the reference's provenance (F02-8). Empty: none, and not serialized.
+    document_base_url: str = Field(default="", exclude_if=lambda value: not value)
 
     @field_serializer("captured_content", when_used="json")
     def _serialize_captured_content(self, value: bytes | None) -> str | None:
@@ -535,6 +546,34 @@ class AssetProvenance(BaseModel):
     initiator: str = ""
     load_context: str = ""
     method: LoadMethod = LoadMethod.SCRIPT_TAG
+    # The executing document's base URL (`<base href>`, browser `document.baseURI`) when it
+    # differs from the document URL (`load_context`): relative request URLs of the asset resolve
+    # against it (F02-8). Empty: the document URL is the base, and the key is not serialized.
+    document_base_url: str = Field(default="", exclude_if=lambda value: not value)
+
+    def identity(self) -> tuple[str, str, str, str]:
+        """The discovery path this entry records; entries with one identity are one path."""
+        return (self.url, self.initiator, self.load_context, self.method.value)
+
+
+def merge_provenance(entries: Iterable[AssetProvenance]) -> list[AssetProvenance]:
+    """Unique discovery paths in identity order, keeping a recorded document base URL.
+
+    Two entries of one path (same URL, initiator, document and method) are one path; when only
+    some of them recorded the document's base URL, the merged entry keeps it (the smallest one,
+    deterministically, should two disagree).
+    """
+    unique: dict[tuple[str, str, str, str], AssetProvenance] = {}
+    for item in entries:
+        key = item.identity()
+        current = unique.get(key)
+        if current is None:
+            unique[key] = item
+        elif item.document_base_url and (
+            not current.document_base_url or item.document_base_url < current.document_base_url
+        ):
+            unique[key] = item
+    return [unique[key] for key in sorted(unique)]
 
 
 # Resolve the forward provenance type before producer contracts are captured.
@@ -1083,14 +1122,18 @@ class IntermediateRepresentation(BaseModel):
     function_defs: list[FunctionDef] = Field(default_factory=list)
     imports: list[ImportDecl] = Field(default_factory=list)
     exports: list[ExportDecl] = Field(default_factory=list)
+    # Variable names (references and bindings) with a bounded sample of their occurrences.
     identifiers: dict[str, list[Identifier]] = Field(default_factory=dict)
+    # Static property names (non-computed member properties and object / class keys) -> count.
+    property_names: dict[str, int] = Field(default_factory=dict)
     call_graph: dict[str, list[str]] = Field(default_factory=dict)
     guard_conditions: list[GuardCondition] = Field(default_factory=list)
 
     # Raw AST (optional, for advanced analysis)
     raw_ast: dict[str, Any] | None = None
 
-    # Parsing metadata
+    # Parsing metadata. `partial` means a whole AST subtree is missing from these facts (a partial
+    # parse, the IR visit-depth cap, the export-scope node budget); `errors` names the cause.
     partial: bool = False
     errors: list[str] = Field(default_factory=list)
 
@@ -1123,6 +1166,10 @@ class TerminalAnalysisPublicationSnapshotV1(BaseModel):
     report_completed_at: datetime
     duration_seconds: float = Field(ge=0.0, allow_inf_nan=False)
     seed_urls: tuple[str, ...] = ()
+    # Attribution has to survive a checkpoint: a report rebuilt from a terminal snapshot that
+    # dropped its targets would silently lose which site each result came from, and a resumed
+    # multi-site scan would publish an unattributed pile.
+    targets: tuple[ScanTarget, ...] = ()
     report_config: dict[str, Any] = Field(default_factory=dict)
     assets: tuple[JSAsset, ...] = ()
     findings: tuple[Finding, ...] = ()
@@ -1307,6 +1354,8 @@ class TerminalAnalysisPublicationSnapshotV2(BaseModel):
     report_completed_at: datetime
     duration_seconds: float = Field(ge=0.0, allow_inf_nan=False)
     seed_urls: tuple[str, ...] = ()
+    # Carried for the same reason as in V1; the journal format reaches it through that dump.
+    targets: tuple[ScanTarget, ...] = ()
     report_config: dict[str, Any] = Field(default_factory=dict)
     assets: tuple[JSAsset, ...] = ()
     finding_blocks: tuple[AnalysisFindingBlock, ...] = Field(

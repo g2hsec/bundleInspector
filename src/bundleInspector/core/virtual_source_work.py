@@ -83,11 +83,17 @@ class VirtualSourceBudget:
         return True
 
 
-def admitted_sources(sourcemap: SourceMapInfo | None) -> list[tuple[str, str, SourceKey, int]]:
-    """``(path, content, key, UTF-8 bytes)`` of the sources a script's item would analyze."""
+def admitted_sources(
+    sourcemap: SourceMapInfo | None, *, unbounded: bool = False,
+) -> list[tuple[str, str, SourceKey, int]]:
+    """``(path, content, key, UTF-8 bytes)`` of the sources a script's item would analyze.
+
+    ``unbounded``: the script is a first-party asset with the F-05 budgets
+    (`collection_limits.analysis_unbounded`); planner and worker pass the same value.
+    """
     return [
         (path, content, key, len(content.encode("utf-8", "surrogatepass")))
-        for path, content, key in admitted_virtual_sources(sourcemap)
+        for path, content, key in admitted_virtual_sources(sourcemap, unbounded=unbounded)
     ]
 
 
@@ -134,15 +140,22 @@ def run_virtual_source(
     return VirtualSourceOutcome("completed", tuple(findings), tuple(events), tuple(sarg))
 
 
-def select_source(sourcemap: SourceMapInfo | None, key: SourceKey) -> str | None:
+def select_source(
+    sourcemap: SourceMapInfo | None, key: SourceKey, *, unbounded: bool = False,
+) -> str | None:
     """The content of one admitted source of a loaded map, by key."""
-    return admitted_by_key(sourcemap).get(key)
+    return admitted_by_key(sourcemap, unbounded=unbounded).get(key)
 
 
-def admitted_by_key(sourcemap: SourceMapInfo | None) -> dict[SourceKey, str]:
+def admitted_by_key(
+    sourcemap: SourceMapInfo | None, *, unbounded: bool = False,
+) -> dict[SourceKey, str]:
     """The admitted sources of a loaded map by key: a worker keeps this for the map it loaded last,
     so each of that script's source items finds its text without planning the map again."""
-    return {key: content for _path, content, key in admitted_virtual_sources(sourcemap)}
+    return {
+        key: content
+        for _path, content, key in admitted_virtual_sources(sourcemap, unbounded=unbounded)
+    }
 
 
 def outcome_of(result: object) -> VirtualSourceOutcome:

@@ -240,3 +240,101 @@ def test_dashboard_report_islands_preserve_http_contracts_in_every_mask_mode(
     assert finding["metadata"]["request_contract"]["method"] == "POST"
     assert dashboard["fragments"]["0"]["poc"]["curl"].startswith("curl -X POST")
     assert _FORGED_REPLAY_CANARY in html
+
+
+# --- modify_plan F02 §14.1: `request_reconstruction` follows the `request_contract` policy ------
+
+_FORGED_RECONSTRUCTION_CANARY = "FORGED_NON_HTTP_RECONSTRUCTION_CANARY"
+
+
+def _reconstruction() -> dict[str, object]:
+    return {
+        "version": 1,
+        "method": {"value": "POST", "source": "literal"},
+        "url": {
+            "template": "/api/items",
+            "parts": [{"kind": "literal", "text": "/api/items"}],
+            "resolution": "page_relative",
+            "variants": [],
+            "variants_truncated": False,
+            "absolute": [],
+            "absolute_total": 0,
+        },
+        "query": [],
+        "headers": [
+            {"name": "X-Recon", "value": _FORGED_RECONSTRUCTION_CANARY, "source": "literal"},
+        ],
+        "body": {"kind": "none", "text": None, "source": "literal", "variants": [], "truncated": False},
+        "placeholders": [],
+        "options": {"credentials": None, "mode": None, "cache": None, "redirect": None},
+        "confidence": {"method": "high", "url": "high", "headers": "high", "body": "high"},
+        "analysis_assumptions": [],
+        "limits": {
+            "query_truncated": False, "headers_truncated": False, "placeholders_truncated": False,
+        },
+    }
+
+
+def _reconstructed_report(value_type: str) -> Report:
+    report = _report(value_type)
+    report.findings[0].metadata["request_reconstruction"] = _reconstruction()
+    return report
+
+
+def test_reconstruction_helper_requires_replayable_http_and_version_one() -> None:
+    helper = finding_semantics.replayable_http_request_reconstruction
+
+    http = _reconstructed_report("api_endpoint").findings[0]
+    assert helper(http) is http.metadata["request_reconstruction"]
+    for value_type in ("client_route", "websocket_url"):
+        assert helper(_reconstructed_report(value_type).findings[0]) is None
+
+    http.metadata["request_reconstruction"] = {**_reconstruction(), "version": 2}
+    assert helper(http) is None
+    http.metadata["request_reconstruction"] = ["not", "a", "dict"]
+    assert helper(http) is None
+    http.metadata["request_reconstruction"] = _reconstruction()
+    http.metadata["request_contract"] = ["not", "a", "dict"]
+    assert helper(http) is None
+
+
+@pytest.mark.parametrize("value_type", ("client_route", "websocket_url"))
+def test_sanitized_non_http_findings_remove_forged_request_reconstruction(
+    value_type: str,
+) -> None:
+    report = _reconstructed_report(value_type)
+    finding = report.findings[0]
+
+    sanitized_finding = sanitize_finding_copy(finding)
+    sanitized_report = sanitize_report_copy(report)
+
+    assert "request_reconstruction" not in sanitized_finding.metadata
+    assert "request_reconstruction" not in sanitized_report.findings[0].metadata
+    assert "request_reconstruction" in finding.metadata
+
+
+def test_sanitized_http_findings_keep_request_reconstruction_values() -> None:
+    report = _reconstructed_report("api_endpoint")
+
+    sanitized_finding = sanitize_finding_copy(report.findings[0])
+    sanitized_report = sanitize_report_copy(report)
+
+    for metadata in (sanitized_finding.metadata, sanitized_report.findings[0].metadata):
+        assert metadata["request_reconstruction"] == _reconstruction()
+
+
+@pytest.mark.parametrize("mask_secrets", (True, False))
+def test_dashboard_report_islands_follow_the_contract_policy_for_reconstruction(
+    mask_secrets: bool,
+) -> None:
+    excluded = _reconstructed_report("client_route")
+    before = excluded.model_dump()
+    html = DashboardReporter(mask_secrets=mask_secrets).generate(excluded)
+    assert "request_reconstruction" not in _island(html, _REPORT_ISLAND_MARKER)["findings"][0]["metadata"]
+    assert _FORGED_RECONSTRUCTION_CANARY not in html
+    assert excluded.model_dump() == before
+
+    kept = _reconstructed_report("api_endpoint")
+    html = DashboardReporter(mask_secrets=mask_secrets).generate(kept)
+    metadata = _island(html, _REPORT_ISLAND_MARKER)["findings"][0]["metadata"]
+    assert metadata["request_reconstruction"]["headers"][0]["value"] == _FORGED_RECONSTRUCTION_CANARY

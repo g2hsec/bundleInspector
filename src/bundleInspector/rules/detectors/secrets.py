@@ -1425,6 +1425,10 @@ class SecretDetector(BaseRule):
                     provider_metadata.update(
                         {
                             "static_transform": "atob",
+                            # The credential as it reads once decoded. `extracted_value` stays
+                            # the encoded literal because it anchors this finding's identity
+                            # and its source provenance; this field is what an operator reads.
+                            "decoded_credential": provider.value,
                             "decoded_value_length": len(analysis_value),
                             "decoded_value_sha256": hashlib.sha256(
                                 analysis_value.encode("latin-1")
@@ -2023,7 +2027,9 @@ class SecretDetector(BaseRule):
                     and value == entropy_candidate.value
                     and not entropy_candidate.composed
                     and len(entropy_candidate.literal_keys) == 1
-                    and self._names_program_code(value, source_view.identifiers)
+                    and self._names_program_code(
+                        value, source_view.identifiers, source_view.property_names,
+                    )
                 ):
                     # R1-12: a program name (`"$ZodCheckMaxSize"` for `var $ZodCheckMaxSize`,
                     # `"writeBigUInt64BE"` for `Buffer.prototype.writeBigUInt64BE`).
@@ -2043,6 +2049,10 @@ class SecretDetector(BaseRule):
                 entropy_metadata.update(
                     {
                         "static_transform": "atob",
+                        # The credential as it reads once decoded. `extracted_value` stays
+                        # the encoded literal because it anchors this finding's identity
+                        # and its source provenance; this field is what an operator reads.
+                        "decoded_credential": value,
                         "decoded_value_length": len(decoded_value),
                         "decoded_value_sha256": hashlib.sha256(
                             decoded_value.encode("latin-1")
@@ -3767,6 +3777,10 @@ class SecretDetector(BaseRule):
                     "resolved_match_start": 0,
                     "resolved_match_end": len(encoded),
                     "static_transform": transform,
+                    # The credential as it reads once decoded. `extracted_value` stays
+                    # the encoded literal because it anchors this finding's identity
+                    # and its source provenance; this field is what an operator reads.
+                    "decoded_credential": provider.value,
                     "static_transform_authority": "assumed",
                     "provenance_assumptions": ["external_code_preserves_decoder_globals"],
                     "decoded_value_length": len(decoded),
@@ -4321,14 +4335,17 @@ class SecretDetector(BaseRule):
                 keys.add((line, column, value))
         return frozenset(keys)
 
-    def _names_program_code(self, value: str, identifier_names: Mapping[str, object]) -> bool:
+    def _names_program_code(self, value: str, *name_tables: Mapping[str, object]) -> bool:
         """A whole direct literal equal to an identifier of this file names code (R1-12).
 
-        Variables, functions, classes, parameters and static property / member names
-        (``"$ZodCheckMaxSize"``, ``"writeBigUInt64BE"``) are code names; a generated credential
-        is never also used as an identifier. Only the context-less entropy lane consults this.
+        Variables, functions, classes, parameters (the IR variable table) and static property /
+        member names (its property-name table) -- ``"$ZodCheckMaxSize"``, ``"writeBigUInt64BE"``
+        -- are code names; a generated credential is never also used as an identifier. Only the
+        context-less entropy lane consults this.
         """
-        return self._IDENTIFIER_SHAPE.fullmatch(value) is not None and value in identifier_names
+        return self._IDENTIFIER_SHAPE.fullmatch(value) is not None and any(
+            value in names for names in name_tables
+        )
 
     @classmethod
     def _candidate_safe_string_role(

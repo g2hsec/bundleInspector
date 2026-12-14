@@ -802,3 +802,69 @@ async def test_served_request_contract_preserves_embedded_structural_secrets() -
     assert EMBEDDED_BODY_NAME in payload
     assert "X-Api-Key" in payload
     assert "X-Custom" in payload
+
+
+async def test_request_reconstruction_is_never_projected_to_privileged_mcp() -> None:
+    """modify_plan F02 §14.1 (C1): the additive ``request_reconstruction`` stays report-only.
+
+    No privileged view, served tool, or finding context carries any of its values.
+    """
+    memory = pytest.importorskip("mcp.shared.memory")
+    from bundleInspector.mcp_server.privileged.server import create_privileged_server
+
+    canary = "BI_RECONSTRUCTION_ONLY_CANARY_4c1e9b"
+    report = _report()
+    endpoint = report.findings[0]
+    endpoint.metadata["request_reconstruction"] = {
+        "version": 1,
+        "method": {"value": "POST", "source": "literal"},
+        "url": {
+            "template": f"https://{canary}.example/v1",
+            "parts": [{"kind": "literal", "text": f"https://{canary}.example/v1"}],
+            "resolution": "exact",
+            "variants": [],
+            "variants_truncated": False,
+            "absolute": [],
+            "absolute_total": 0,
+        },
+        "query": [{"name": "q", "value": canary, "source": "literal"}],
+        "headers": [{"name": "X-Recon", "value": canary, "source": "literal"}],
+        "body": {
+            "kind": "text", "text": canary, "source": "literal", "variants": [], "truncated": False,
+        },
+        "placeholders": [
+            {"token": "{{e}}", "expr": "e", "reason": f"parameter_of:{canary}#0", "candidates": []},
+        ],
+        "options": {"credentials": None, "mode": None, "cache": None, "redirect": None},
+        "confidence": {"method": "high", "url": "high", "headers": "high", "body": "high"},
+        "analysis_assumptions": [],
+        "limits": {
+            "query_truncated": False, "headers_truncated": False, "placeholders_truncated": False,
+        },
+    }
+    projector = _pj()
+    contract_view = projector.request_contract(report, endpoint, raw_analysis_key=RAW_KEY)
+    context_view = projector.finding_context(
+        report, endpoint, analysis_kind=AnalysisKind.LOCAL, raw_analysis_key=RAW_KEY,
+    )
+    for view in (contract_view, context_view):
+        assert view is not None
+        encoded = json.dumps(view.model_dump(mode="json"))
+        assert canary not in encoded
+        assert "request_reconstruction" not in encoded
+    # The contract projection itself is unchanged by the additive key.
+    assert contract_view is not None
+    assert RAW_BODY_LEAK in json.dumps(contract_view.model_dump(mode="json"))
+
+    server = create_privileged_server(_service(report))
+    async with memory.create_connected_server_and_client_session(server) as client:
+        served = await client.call_tool(
+            "get_request_contract",
+            {
+                "analysis_id": projector.analysis_id(RAW_KEY),
+                "finding_id": projector.finding_id("finding-ep", RAW_KEY),
+            },
+        )
+    payload = json.dumps(success_data(served))
+    assert canary not in payload
+    assert "request_reconstruction" not in payload

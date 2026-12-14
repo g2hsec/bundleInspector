@@ -15,12 +15,15 @@ import re
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from types import TracebackType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote_to_bytes, urljoin, urlsplit, urlunsplit
 
 from bundleInspector.core.rate_limiter import AdaptiveRateLimiter, RateLimiter, http_retry_delay
 from bundleInspector.core.text_decode import loads_json_text, usv_text
 from bundleInspector.parser.lexical_context import code_context_offsets, line_comment_end
+
+if TYPE_CHECKING:
+    from bundleInspector.core.collection_limits import CollectionLimitPolicy
 
 # NOTE: httpx is imported lazily inside the two async methods that need it (setup /
 # _fetch_sourcemap). This keeps `import bundleInspector.normalizer.sourcemap` httpx-free so
@@ -265,10 +268,19 @@ class SourceMapResolver:
         *,
         follow_redirects: bool = True,
         max_redirects: int | None = None,
+        limits: CollectionLimitPolicy | None = None,
+        max_sourcemap_bytes: int | None = None,
     ):
         """``follow_redirects`` / ``max_redirects`` carry the crawler's redirect policy
         (``crawler.follow_redirects`` / ``crawler.max_redirects``) to every map request; the
-        resolver never follows more than :attr:`MAX_REDIRECTS` hops whatever the policy allows.
+        resolver never counts more than :attr:`MAX_REDIRECTS` hops whatever the policy allows.
+
+        ``limits`` (F-05) lifts the redirect count, the body size and the request spacing for a
+        first-party, in-scope map URL (and the size for an inline map of such a script): a hop
+        between two unbounded URLs is not counted, and such a map may reach
+        ``collection_limits.FIRST_PARTY_SOURCEMAP_BYTES``. ``max_sourcemap_bytes`` replaces
+        :attr:`MAX_SOURCEMAP_BYTES` for this resolver (a worker request carries the limit its
+        controller decided).
         """
         self.timeout = timeout
         self.rate_limiter = rate_limiter
@@ -278,6 +290,10 @@ class SourceMapResolver:
         self.retry_delay = max(0.0, float(retry_delay))
         self.follow_redirects = bool(follow_redirects)
         self.max_redirects = self._redirect_bound(max_redirects)
+        self.limits = limits
+        self.max_sourcemap_bytes = (
+            None if max_sourcemap_bytes is None else max(0, int(max_sourcemap_bytes))
+        )
         self._client: Any | None = None
         self.last_diagnostic = SourceMapDiagnostic(
             status="not_found",
@@ -290,6 +306,17 @@ class SourceMapResolver:
         if max_redirects is None:
             return cls.MAX_REDIRECTS
         return min(cls.MAX_REDIRECTS, max(0, int(max_redirects)))
+
+    def map_byte_limit(self, url: str | None) -> int:
+        """The body limit of a map at ``url`` - or inline in the script at ``url``."""
+        bounded = (
+            self.MAX_SOURCEMAP_BYTES
+            if self.max_sourcemap_bytes is None
+            else self.max_sourcemap_bytes
+        )
+        if self.limits is None:
+            return bounded
+        return self.limits.max_sourcemap_bytes(url, bounded)
 
     @staticmethod
     def _diagnostic_reference(reference: str, *, inline: bool = False) -> str:
@@ -449,7 +476,9 @@ class SourceMapResolver:
         if acquired is None:
             return None
         content, final_url = acquired
-        result = self._parse_sourcemap_json(content, is_inline=False, url=final_url)
+        result = self._parse_sourcemap_json(
+            content, is_inline=False, url=final_url, max_bytes=self.map_byte_limit(final_url),
+        )
         if result is None:
             self.last_diagnostic = SourceMapDiagnostic(status="not_found", discovered=False)
             return None
@@ -472,6 +501,7 @@ class SourceMapResolver:
             result = self._parse_inline_sourcemap(
                 inline_match.group("payload"),
                 base64_encoded=bool(inline_match.group("base64")),
+                max_bytes=self.map_byte_limit(js_url),
             )
             if result is None:
                 self._record_failure(
@@ -501,14 +531,19 @@ class SourceMapResolver:
         *,
         url: str | None = None,
         is_inline: bool = False,
+        asset_url: str | None = None,
     ) -> SourceMapInfo | None:
-        """Parse already-available map content without performing network I/O."""
+        """Parse already-available map content without performing network I/O.
+
+        The size limit is the map URL's, or for an inline map that of its script (``asset_url``).
+        """
         reference = url or "embedded-source-map"
-        if (len(content) > self.MAX_SOURCEMAP_BYTES
-                or len(content.encode("utf-8", "surrogatepass")) > self.MAX_SOURCEMAP_BYTES):
+        limit = self.map_byte_limit(asset_url if is_inline or url is None else url)
+        if (len(content) > limit
+                or len(content.encode("utf-8", "surrogatepass")) > limit):
             self._record_failure("response_too_large", reference, inline=is_inline)
             return None
-        result = self._parse_sourcemap_json(content, is_inline=is_inline, url=url)
+        result = self._parse_sourcemap_json(content, is_inline=is_inline, url=url, max_bytes=limit)
         if result is None:
             self._record_failure(
                 "malformed_sourcemap",
@@ -528,12 +563,17 @@ class SourceMapResolver:
         encoded_content: str,
         *,
         base64_encoded: bool,
+        max_bytes: int | None = None,
     ) -> SourceMapInfo | None:
-        """Parse a bounded base64 or percent-encoded RFC 2397 source map."""
+        """Parse a bounded base64 or percent-encoded RFC 2397 source map.
+
+        ``max_bytes`` is the decoded limit (by default the resolver's bounded limit).
+        """
+        limit = self.map_byte_limit(None) if max_bytes is None else max_bytes
         encoded_limit = (
-            (self.MAX_SOURCEMAP_BYTES * 4 // 3) + 4
+            (limit * 4 // 3) + 4
             if base64_encoded
-            else self.MAX_SOURCEMAP_BYTES * 3
+            else limit * 3
         )
         if len(encoded_content) > encoded_limit:
             return None
@@ -543,10 +583,10 @@ class SourceMapResolver:
                 if base64_encoded
                 else unquote_to_bytes(encoded_content)
             )
-            if len(raw) > self.MAX_SOURCEMAP_BYTES:
+            if len(raw) > limit:
                 return None
             decoded = raw.decode("utf-8")
-            return self._parse_sourcemap_json(decoded, is_inline=True)
+            return self._parse_sourcemap_json(decoded, is_inline=True, max_bytes=limit)
         except (ValueError, UnicodeError):
             return None
 
@@ -554,11 +594,13 @@ class SourceMapResolver:
         self,
         url: str,
         headers: Mapping[str, str],
+        max_bytes: int | None = None,
     ) -> tuple[int, dict[str, str], str | None, bool]:
         """Return status/headers/bounded UTF-8 body without buffering oversized responses."""
         client = self._client
         if client is None:
             raise RuntimeError("source map HTTP client is unavailable")
+        limit = self.map_byte_limit(url) if max_bytes is None else max_bytes
         stream = getattr(client, "stream", None)
         if callable(stream):
             kwargs = {"headers": dict(headers)} if headers else {}
@@ -571,7 +613,7 @@ class SourceMapResolver:
                     return status, response_headers, None, False
                 content_length = response_headers.get("content-length")
                 try:
-                    if content_length is not None and int(content_length) > self.MAX_SOURCEMAP_BYTES:
+                    if content_length is not None and int(content_length) > limit:
                         return status, response_headers, None, True
                 except ValueError:
                     pass
@@ -579,7 +621,7 @@ class SourceMapResolver:
                 chunks = response.aiter_bytes()
                 try:
                     async for chunk in chunks:
-                        if len(body) + len(chunk) > self.MAX_SOURCEMAP_BYTES:
+                        if len(body) + len(chunk) > limit:
                             return status, response_headers, None, True
                         body.extend(chunk)
                 finally:
@@ -604,7 +646,7 @@ class SourceMapResolver:
         if status != 200:
             return status, response_headers, None, False
         content = str(getattr(response, "text", "") or "")
-        too_large = len(content.encode("utf-8", errors="replace")) > self.MAX_SOURCEMAP_BYTES
+        too_large = len(content.encode("utf-8", errors="replace")) > limit
         return status, response_headers, None if too_large else content, too_large
 
     async def _fetch_sourcemap(self, url: str) -> SourceMapInfo | None:
@@ -614,7 +656,10 @@ class SourceMapResolver:
             return None
         content, final_url = acquired
         try:
-            result = self._parse_sourcemap_json(content, is_inline=False, url=final_url)
+            result = self._parse_sourcemap_json(
+                content, is_inline=False, url=final_url,
+                max_bytes=self.map_byte_limit(final_url),
+            )
             if result is None:
                 self._record_failure("malformed_sourcemap", final_url)
             else:
@@ -640,8 +685,11 @@ class SourceMapResolver:
         ``max_attempts`` overrides the configured retry budget (a speculative probe is
         sent once). ``follow_redirects`` / ``max_redirects`` tighten, never loosen, the
         resolver's redirect policy for this request; every hop is scope- and request-URL-checked.
+        With ``limits`` a hop between two first-party, in-scope URLs is not counted toward that
+        limit (the loop check and the 20-hop ceiling still apply), and such a URL is requested
+        without waiting for the request spacing.
         """
-        from bundleInspector.core.safe_http import RedirectChain
+        from bundleInspector.core.safe_http import REDIRECT_CEILING, RedirectChain
         from bundleInspector.core.security import is_url_safe
 
         diagnostic_url = url
@@ -658,11 +706,17 @@ class SourceMapResolver:
             else min(self.max_redirects, self._redirect_bound(max_redirects))
         )
         current_url = url
-        chain = RedirectChain(redirect_limit)
+        limits = self.limits
+        chain = (
+            RedirectChain(redirect_limit)
+            if limits is None
+            else limits.redirect_chain(redirect_limit)
+        )
         redirect_statuses = {301, 302, 303, 307, 308}
         try:
-            # The last visit only records the refusal if the previous response redirected.
-            for hop in range(redirect_limit + 2):
+            # The last visit only records the refusal if the previous response redirected; the
+            # chain refuses a visit beyond its limit or the 20-hop ceiling before this ends.
+            for hop in range(REDIRECT_CEILING + 2):
                 # Validate immediately before every network egress (scope, then an http/https URL
                 # with a host). With automatic redirects disabled, no redirect can bypass this check
                 # or carry implicit auth / custom headers to another origin (this resolver
@@ -689,7 +743,10 @@ class SourceMapResolver:
                 )
                 for attempt in range(attempts):
                     if self.rate_limiter is not None:
-                        await self.rate_limiter.acquire(current_url)
+                        if limits is None or limits.paced(current_url):
+                            await self.rate_limiter.acquire(current_url)
+                        else:
+                            limits.record_bypass("unpaced", current_url, 1)
                         await self.rate_limiter.acquire_slot()
                     try:
                         request_headers = (
@@ -719,6 +776,12 @@ class SourceMapResolver:
                         if self.rate_limiter is not None:
                             self.rate_limiter.release_slot()
                     if (status_code == 429 or status_code >= 500) and attempt + 1 < attempts:
+                        if (
+                            limits is not None
+                            and status_code in {429, 503}
+                            and limits.unbounded(current_url)
+                        ):
+                            limits.record_bypass("throttle_retry", current_url, 1)
                         await asyncio.sleep(http_retry_delay(
                             status_code, response_headers.get("retry-after"), attempt, self.retry_delay,
                         ))
@@ -771,6 +834,7 @@ class SourceMapResolver:
         content: str,
         is_inline: bool,
         url: str | None = None,
+        max_bytes: int | None = None,
     ) -> SourceMapInfo | None:
         """Parse source map JSON.
 
@@ -778,7 +842,7 @@ class SourceMapResolver:
         deeply-nested JSON (RecursionError from json.loads), and `null` sources/sourcesContent
         -- each of which would otherwise raise and abort the entire scan.
         """
-        if len(content) > self.MAX_SOURCEMAP_BYTES:
+        if len(content) > (self.map_byte_limit(url) if max_bytes is None else max_bytes):
             return None
         try:
             # `loads_json_text`: one number with more digits than Python converts (in any field)

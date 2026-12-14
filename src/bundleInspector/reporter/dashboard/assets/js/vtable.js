@@ -102,6 +102,8 @@
     function applySort() {
       if (sortCol < 0 || !columns[sortCol] || !columns[sortCol].sort) { return; }
       var keyOf = columns[sortCol].sort;
+      // A grid with structural rows (for example group headers) orders its own rows.
+      if (opts.sortRows) { rows = opts.sortRows(rows.slice(), keyOf, sortDir); return; }
       rows.sort(function (a, b) {
         var ka = keyOf(a), kb = keyOf(b);
         if (ka < kb) { return -sortDir; }
@@ -139,6 +141,7 @@
         else { cell.textContent = value == null ? "" : String(value); }
         row.appendChild(cell);
       });
+      if (opts.decorateRow) { opts.decorateRow(row, dataIdx); }
       if (opts.onRowClick) {
         row.tabIndex = 0;
         row.addEventListener("click", function () { opts.onRowClick(dataIdx); });
@@ -163,6 +166,12 @@
       return row;
     }
 
+    // Every row is rendered when printing, and for a grid that asks to virtualize only above a
+    // row count (`virtualizeAbove`) while it is at or below that count.
+    function renderAll() {
+      return printing || (typeof opts.virtualizeAbove === "number" && rows.length <= opts.virtualizeAbove);
+    }
+
     function render() {
       var total = rows.length, rh = rowHeight();
       var activeRow = win.contains(document.activeElement)
@@ -170,13 +179,17 @@
       wrap.setAttribute("aria-rowcount", String(total + 1));
       empty.hidden = total > 0;
       xscroll.hidden = total === 0;
-      if (printing) {
+      if (renderAll()) {
         scroll.style.height = "auto";
         body.style.height = "auto";
         win.style.transform = "none";
         win.style.position = "static";
         win.innerHTML = "";
         rows.forEach(function (dataIdx, position) { win.appendChild(buildRow(dataIdx, position)); });
+        if (activeRow != null && !printing) {
+          var kept = win.querySelector('[data-row-position="' + activeRow + '"]');
+          if (kept) { kept.focus({ preventScroll: true }); }
+        }
         return;
       }
       scroll.style.height = height + "px";
@@ -195,7 +208,7 @@
     }
 
     function onScroll() {
-      if (scheduled || printing) { return; }
+      if (scheduled || renderAll()) { return; }
       scheduled = true;
       window.requestAnimationFrame(function () { scheduled = false; render(); });
     }
@@ -209,10 +222,10 @@
 
     return {
       element: wrap,
-      setRows: function (indexArray) {
+      setRows: function (indexArray, keepScroll) {
         rows = (indexArray || []).slice();
         applySort();
-        scroll.scrollTop = 0;
+        if (!keepScroll) { scroll.scrollTop = 0; }
         render();
       },
       count: function () { return rows.length; },

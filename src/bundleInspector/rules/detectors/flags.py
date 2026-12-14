@@ -12,6 +12,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from bundleInspector.parser.ir_builder import IRBuilder
 from bundleInspector.rules.access_control import (
     RoleCheckAtom,
     RoleCheckCondition,
@@ -307,6 +308,62 @@ def _structural_flag_index(root: Any) -> _StructuralFlagIndex | None:
                 children.extend(item for item in value if isinstance(item, dict) and "type" in item)
         stack.extend((child, node) for child in reversed(children))
     return index
+
+
+_PROPERTY_NAME_KEY_NODES = frozenset({"Property", "MethodDefinition", "PropertyDefinition"})
+
+
+def _property_name_occurrences(root: Any, names: frozenset[str]) -> dict[str, list[Identifier]]:
+    """Source positions of the static property names in ``names`` (F02 §6.2).
+
+    The IR counts non-computed member properties and object / class keys without locating
+    them. This walk locates the requested names, at most ``MAX_OCCURRENCES_PER_IDENTIFIER``
+    each (the IR's own per-name sample), in source order.
+    """
+    located: dict[str, list[Identifier]] = {}
+    if not names or not isinstance(root, dict):
+        return located
+    limit = IRBuilder.MAX_OCCURRENCES_PER_IDENTIFIER
+    seen: set[int] = set()
+    stack: list[Any] = [root]
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        kind = node.get("type")
+        named = (
+            node.get("property") if kind == "MemberExpression"
+            else node.get("key") if kind in _PROPERTY_NAME_KEY_NODES
+            else None
+        )
+        if (
+            isinstance(named, dict)
+            and not node.get("computed")
+            and named.get("type") == "Identifier"
+            and named.get("name") in names
+        ):
+            position = _node_start(named)
+            occurrences = located.setdefault(named["name"], [])
+            if position is not None and len(occurrences) < limit:
+                occurrences.append(Identifier(
+                    name=named["name"], scope="property", line=position[0], column=position[1],
+                ))
+        children: list[Any] = []
+        for key, value in node.items():
+            if key in {"loc", "range", "raw"}:
+                continue
+            if isinstance(value, dict):
+                children.append(value)
+            elif isinstance(value, list):
+                children.extend(item for item in value if isinstance(item, dict))
+        # Reversed onto the stack, so the walk visits the tree in source order.
+        stack.extend(reversed(children))
+    return {
+        name: sorted(occurrences, key=lambda identifier: (identifier.line, identifier.column))
+        for name, occurrences in located.items()
+        if occurrences
+    }
 
 
 def _unwrapped(node: Any) -> Any:
@@ -609,7 +666,10 @@ class FlagDetector(BaseRule):
             else ()
         )
         property_names = frozenset(
-            name for name in source_view.identifiers if match_feature_flag_key(name) is not None
+            name
+            for names in (source_view.identifiers, source_view.property_names)
+            for name in names
+            if match_feature_flag_key(name) is not None
         )
         lexical_call_names = frozenset(
             call.name.lower()
@@ -763,8 +823,28 @@ class FlagDetector(BaseRule):
                 (flag_evidence.lexically_bound_calls if flag_evidence is not None else frozenset()),
             )
 
-        for name, identifiers in source_view.identifiers.items():
-            yield from self._check_identifier(name, list(identifiers), conditional_guards)
+        occurrences: dict[str, list[Identifier]] = {
+            name: list(identifiers) for name, identifiers in source_view.identifiers.items()
+        }
+        if conditional_guards:
+            # Static property names (`u.isAdmin`, `{adminMode: 1}`) are counted, not located, by
+            # the IR: the few guard-referenced admin-shaped ones are located in the bound AST.
+            located = _property_name_occurrences(
+                ir.raw_ast,
+                frozenset(
+                    name
+                    for name in source_view.property_names
+                    if self._is_admin_flag_name(name)
+                    and any(self._guard_references_name(guard, name) for guard in conditional_guards)
+                ),
+            )
+            for name, property_occurrences in located.items():
+                occurrences[name] = sorted(
+                    [*occurrences.get(name, ()), *property_occurrences],
+                    key=lambda identifier: (identifier.line, identifier.column),
+                )[:IRBuilder.MAX_OCCURRENCES_PER_IDENTIFIER]
+        for name, identifiers in occurrences.items():
+            yield from self._check_identifier(name, identifiers, conditional_guards)
 
     def _check_literal(
         self,
@@ -919,6 +999,31 @@ class FlagDetector(BaseRule):
             return None
         return raw_range[0], raw_range[1]
 
+    _ADMIN_FLAG_TOKEN_SEQUENCES = (
+        ("is", "admin"),
+        ("admin", "mode"),
+        ("admin", "only"),
+        ("internal", "only"),
+        ("dev", "mode"),
+        ("debug", "mode"),
+    )
+
+    @classmethod
+    def _admin_flag_pattern(cls, name: str) -> tuple[str, ...] | None:
+        """The admin/internal token sequence a name of five or more characters contains."""
+        if len(name) < 5:
+            return None
+        tokens = cls._tokens(name)
+        for pattern in cls._ADMIN_FLAG_TOKEN_SEQUENCES:
+            width = len(pattern)
+            if any(tuple(tokens[i : i + width]) == pattern for i in range(len(tokens) - width + 1)):
+                return pattern
+        return None
+
+    @classmethod
+    def _is_admin_flag_name(cls, name: str) -> bool:
+        return cls._admin_flag_pattern(name) is not None
+
     def _check_identifier(
         self,
         name: str,
@@ -926,56 +1031,41 @@ class FlagDetector(BaseRule):
         conditional_guards: tuple[GuardCondition, ...],
     ) -> Iterator[RuleResult]:
         """Check identifier names for flag patterns."""
-        # Skip common names
-        if len(name) < 5:
+        # Skip common names; check for admin/internal patterns.
+        if self._admin_flag_pattern(name) is None:
             return
-
-        # Check for admin/internal patterns
-        token_sequences = {
-            ("is", "admin"),
-            ("admin", "mode"),
-            ("admin", "only"),
-            ("internal", "only"),
-            ("dev", "mode"),
-            ("debug", "mode"),
-        }
-        tokens = self._tokens(name)
-        for pattern in token_sequences:
-            width = len(pattern)
-            if any(tuple(tokens[i : i + width]) == pattern for i in range(len(tokens) - width + 1)):
-                witness = next(
-                    (
-                        (guard, identifier)
-                        for guard in conditional_guards
-                        if self._guard_references_name(guard, name)
-                        for identifier in identifiers
-                        if guard.test_start <= identifier.line <= guard.test_end
-                    ),
-                    None,
-                )
-                if witness is None:
-                    return
-                guard, identifier = witness
-                yield RuleResult(
-                    rule_id=self.id,
-                    category=self.category,
-                    severity=Severity.MEDIUM,
-                    confidence=Confidence.MEDIUM,
-                    title=f"Admin/Debug Flag: {name}",
-                    description=f"Found potential admin/debug flag: {name}",
-                    extracted_value=name,
-                    value_type="admin_flag",
-                    line=identifier.line,
-                    column=identifier.column,
-                    ast_node_type="Identifier",
-                    tags=["flag", "admin"],
-                    metadata={
-                        "gating_witness": True,
-                        "guard_source": guard.node_kind,
-                        "guard_polarity": guard.polarity,
-                    },
-                )
-                break
+        witness = next(
+            (
+                (guard, identifier)
+                for guard in conditional_guards
+                if self._guard_references_name(guard, name)
+                for identifier in identifiers
+                if guard.test_start <= identifier.line <= guard.test_end
+            ),
+            None,
+        )
+        if witness is None:
+            return
+        guard, identifier = witness
+        yield RuleResult(
+            rule_id=self.id,
+            category=self.category,
+            severity=Severity.MEDIUM,
+            confidence=Confidence.MEDIUM,
+            title=f"Admin/Debug Flag: {name}",
+            description=f"Found potential admin/debug flag: {name}",
+            extracted_value=name,
+            value_type="admin_flag",
+            line=identifier.line,
+            column=identifier.column,
+            ast_node_type="Identifier",
+            tags=["flag", "admin"],
+            metadata={
+                "gating_witness": True,
+                "guard_source": guard.node_kind,
+                "guard_polarity": guard.polarity,
+            },
+        )
 
     def _extract_flag_from_args(self, arguments: list) -> str:
         """Extract flag name from function arguments."""

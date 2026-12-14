@@ -4,7 +4,9 @@ from __future__ import annotations
 
 __all__ = [
     "AstStorageLimit",
+    "CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX",
     "NORMALIZED_SOURCE_LINES_MAX",
+    "SOURCE_ARTIFACT_CHUNK_BYTES",
     "SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX",
     "SOURCE_AUTHORITY_AGGREGATE_SCAN_BYTES_MAX",
     "SOURCE_DISCLOSURE_CANDIDATES_MAX",
@@ -20,6 +22,11 @@ __all__ = [
 ]
 
 SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX = 64 * 1024 * 1024
+# F-05 §8 (F05-4): a JavaScript artifact above SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX is stored as
+# authenticated chunks of SOURCE_ARTIFACT_CHUNK_BYTES, up to this size (the first-party storage
+# ceiling, `core.collection_limits.FIRST_PARTY_STORAGE_CEILING_BYTES`).
+CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX = 1 << 30
+SOURCE_ARTIFACT_CHUNK_BYTES = 8 * 1024 * 1024
 
 
 class AstStorageLimit(ValueError):

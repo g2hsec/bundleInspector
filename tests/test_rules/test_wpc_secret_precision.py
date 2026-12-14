@@ -446,7 +446,8 @@ def test_sec06_direct_literal_atob_behind_external_call_is_decoded_and_typed(cal
         [f.model_dump(mode="json") for f in _secrets(findings)],
         sort_keys=True,
     )
-    assert _GITHUB_PAT not in serialized
+    assert finding.metadata["decoded_credential"] == _GITHUB_PAT
+    assert _GITHUB_PAT in serialized
     assert not [f for f in _secrets(findings) if f.extracted_value == encoded and f.value_type == "potential_secret"]
 
 
@@ -529,7 +530,8 @@ def test_sec06_buffer_from_base64_provider_credential_is_typed(encoding: str) ->
     assert typed[0].extracted_value == encoded
     assert typed[0].metadata["static_transform"] == "buffer_base64"
     assert "static-transform-base64" in typed[0].tags
-    assert _GITHUB_PAT not in json.dumps(typed[0].model_dump(mode="json"))
+    assert typed[0].metadata["decoded_credential"] == _GITHUB_PAT
+    assert _GITHUB_PAT in json.dumps(typed[0].model_dump(mode="json"))
 
 
 @pytest.mark.parametrize(

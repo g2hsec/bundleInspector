@@ -18,7 +18,10 @@ redaction layer's own count) and, only for a report that would otherwise fail, s
   ``metadata["file_metadata_ref"]`` (the id of that finding) instead -- an analysis note;
 * stage 2, only if still over the target: the lowest-value findings are dropped (effective risk
   tier, effective severity, confidence, category, then the later finding first); the canonical
-  order of the kept findings is unchanged -- coverage loss.
+  order of the kept findings is unchanged -- coverage loss. In a multi-target report each target
+  first keeps its own top ``TARGET_PROTECTED_FINDINGS`` findings (same order): a protected
+  finding is dropped only once every unprotected one is gone (F01 §9.6), and the drop issue
+  counts the dropped findings per target.
 
 A report below the threshold is returned untouched. The redaction budget and its fail-closed
 backstop are unchanged: nothing here bypasses redaction.
@@ -66,6 +69,9 @@ FIT_TARGET_RATIO: Final = 0.8
 # A report is fitted only when its estimate exceeds the limit minus this headroom (later header
 # additions such as presentation markers and the fit issue itself), i.e. when it would fail.
 FIT_TRIGGER_HEADROOM: Final = 32_768
+# Stage 2 of a multi-target report: the findings of each target protected from dropping until
+# every unprotected finding is gone (its highest-value ones, at most this many).
+TARGET_PROTECTED_FINDINGS: Final = 200
 
 _TIER_VALUE: Final = {RiskTier.P0.value: 4, RiskTier.P1.value: 3, RiskTier.P2.value: 2, RiskTier.P3.value: 1}
 _SEVERITY_VALUE: Final = {
@@ -194,6 +200,8 @@ class ReportFit:
     dropped: int = 0
     dropped_by_category: dict[str, int] = field(default_factory=dict)
     dropped_by_effective_tier: dict[str, int] = field(default_factory=dict)
+    # Stage 2 of a multi-target report: target id -> dropped findings attributed to it.
+    dropped_by_target: dict[str, int] = field(default_factory=dict)
     # Stage 0: header list name -> (entries before, entries left out).
     header_dropped: dict[str, tuple[int, int]] = field(default_factory=dict)
 
@@ -232,19 +240,22 @@ class ReportFit:
                 },
             })
         if self.dropped:
+            details: dict[str, Any] = {
+                "findings_total": self.findings_total,
+                "findings_kept": self.findings_total - self.dropped,
+                "findings_dropped": self.dropped,
+                "dropped_by_category": dict(sorted(self.dropped_by_category.items())),
+                "dropped_by_effective_tier": dict(sorted(self.dropped_by_effective_tier.items())),
+                "projection_limit": self.projection_limit,
+                "estimated_units": self.units_after,
+            }
+            if self.dropped_by_target:
+                details["dropped_by_target"] = dict(sorted(self.dropped_by_target.items()))
             issues.append({
                 "code": FINDINGS_DROPPED_CODE,
                 "message": "The lowest-value findings were left out to fit the report",
                 "affected_count": self.dropped,
-                "details": {
-                    "findings_total": self.findings_total,
-                    "findings_kept": self.findings_total - self.dropped,
-                    "findings_dropped": self.dropped,
-                    "dropped_by_category": dict(sorted(self.dropped_by_category.items())),
-                    "dropped_by_effective_tier": dict(sorted(self.dropped_by_effective_tier.items())),
-                    "projection_limit": self.projection_limit,
-                    "estimated_units": self.units_after,
-                },
+                "details": details,
             })
         return issues
 
@@ -259,6 +270,7 @@ class _Row:
     value: tuple[int, int, int, int, int]
     category: str
     tier: str
+    targets: tuple[str, ...] = ()
 
 
 def _row(estimator: _Estimator, index: int, finding: Finding, keys: tuple[str, ...]) -> _Row:
@@ -285,7 +297,21 @@ def _row(estimator: _Estimator, index: int, finding: Finding, keys: tuple[str, .
         ),
         category=category,
         tier=tier or "none",
+        targets=tuple(finding.target_ids),
     )
+
+
+def _protected_rows(rows: list[_Row]) -> set[int]:
+    """Indexes of each target's top ``TARGET_PROTECTED_FINDINGS`` rows (empty without targets)."""
+    by_target: dict[str, list[_Row]] = {}
+    for row in rows:
+        for target in row.targets:
+            by_target.setdefault(target, []).append(row)
+    protected: set[int] = set()
+    for members in by_target.values():
+        members.sort(key=lambda item: item.value, reverse=True)
+        protected.update(row.index for row in members[:TARGET_PROTECTED_FINDINGS])
+    return protected
 
 
 def _fit_header(
@@ -380,7 +406,8 @@ def _plan(header_units: int, rows: list[_Row], ids: dict[int, str]) -> _Plan | N
         for row in rows:
             if row.has_metadata:
                 members[row.group] = members.get(row.group, 0) + 1
-        for row in sorted(rows, key=lambda item: item.value):
+        protected = _protected_rows(rows)
+        for row in sorted(rows, key=lambda item: (item.index in protected, item.value)):
             if elided <= target:
                 break
             kept.discard(row.index)
@@ -392,6 +419,8 @@ def _plan(header_units: int, rows: list[_Row], ids: dict[int, str]) -> _Plan | N
             fit.dropped += 1
             fit.dropped_by_category[row.category] = fit.dropped_by_category.get(row.category, 0) + 1
             fit.dropped_by_effective_tier[row.tier] = fit.dropped_by_effective_tier.get(row.tier, 0) + 1
+            for target_id in row.targets:
+                fit.dropped_by_target[target_id] = fit.dropped_by_target.get(target_id, 0) + 1
     carriers: dict[tuple[str, str], int] = {}
     groups_with_others: set[tuple[str, str]] = set()
     for row in rows:

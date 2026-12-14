@@ -295,6 +295,20 @@ def test_candidate_title_and_shape_reconstruct_the_request() -> None:
     assert "dup" not in str(row.metadata["request_shape"])
 
 
+def test_candidate_shape_keeps_sixty_four_names_per_list() -> None:
+    # modify_plan F02 §12.2.5: the request_shape name lists hold 64 names (was 32).
+    params = ",".join(f"q{index:02d}:1" for index in range(70))
+    headers = ",".join(f'"X-H{index:02d}":t' for index in range(70))
+    row = _candidate(
+        'class S{constructor(h){this.http=h}a(){return this.http.get("/accounts/list",'
+        f"{{params:{{{params}}},headers:{{{headers}}}}})}}}}"
+    )
+
+    shape = row.metadata["request_shape"]
+    assert shape["query_params"] == [f"q{index:02d}" for index in range(64)]
+    assert shape["headers"] == [f"X-H{index:02d}" for index in range(64)]
+
+
 def test_candidate_title_omits_an_unknown_method() -> None:
     row = _candidate('const r=$resource("/api/ng1/users/:id")')
     assert row.title == "Unverified request site: angularjs_resource /api/ng1/users/:id"

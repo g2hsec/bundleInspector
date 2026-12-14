@@ -20,6 +20,7 @@ import httpx
 from bundleInspector.collector.base import BaseCollector
 from bundleInspector.collector.scope import ScopePolicy, is_js_url, normalize_url
 from bundleInspector.config import AuthConfig, CrawlerConfig
+from bundleInspector.core.collection_limits import CollectionLimitPolicy
 from bundleInspector.core.rate_limiter import RateLimiter, http_retry_delay
 from bundleInspector.core.safe_http import (
     RedirectPolicyError,
@@ -90,6 +91,18 @@ class ManifestCollector(BaseCollector):
         self.rate_limiter = rate_limiter
         self._client: httpx.AsyncClient | None = None
         self._auth_origins: set[tuple[str, str, int]] = set()
+        # F-05: the scan's limit policy (shared bypass ledger); without one the collector judges
+        # with a policy of its own crawler configuration and the scope it is given.
+        self._limit_policy: CollectionLimitPolicy | None = None
+
+    def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
+        """Use the scan's limit policy for every request of this collector."""
+        self._limit_policy = policy
+
+    def _limits_for(self, scope: ScopePolicy) -> CollectionLimitPolicy:
+        if self._limit_policy is not None:
+            return self._limit_policy.bind_scope(scope)
+        return CollectionLimitPolicy(self.config, scope)
 
     async def setup(self) -> None:
         """Initialize HTTP client."""
@@ -130,6 +143,7 @@ class ManifestCollector(BaseCollector):
         if client is None:
             raise RuntimeError("ManifestCollector must be set up before requesting a URL")
         attempts = max(0, self.config.max_retries) + 1
+        limits = self._limits_for(scope)
         for attempt in range(attempts):
             try:
                 response = await get_with_safe_redirects(
@@ -141,6 +155,7 @@ class ManifestCollector(BaseCollector):
                     headers_for_url=self._request_headers,
                     before_request=self.rate_limiter.acquire if self.rate_limiter else None,
                     max_response_bytes=self.config.max_file_size,
+                    limits=limits,
                 )
             except (UnsafeRequestTarget, ResponseTooLarge, httpx.TooManyRedirects):
                 raise
@@ -155,6 +170,8 @@ class ManifestCollector(BaseCollector):
             if self._is_transient_http_status(response.status_code):
                 await self._record_rate_feedback("record_error", feedback_url, response.status_code)
                 if attempt + 1 < attempts:
+                    if response.status_code in {429, 503} and limits.unbounded(url):
+                        limits.record_bypass("throttle_retry", url, 1)
                     await response.aclose()
                     await asyncio.sleep(http_retry_delay(
                         response.status_code, response.headers.get("retry-after"), attempt,

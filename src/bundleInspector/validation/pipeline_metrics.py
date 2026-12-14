@@ -58,30 +58,30 @@ from bundleInspector.validation.metrics import (
 
 PIPELINE_PROFILE = "bundleinspector-operational-pipeline-v1"
 PIPELINE_RESULT_SCHEMA_VERSION = 1
-PIPELINE_CANONICALIZER_VERSION = 3
+PIPELINE_CANONICALIZER_VERSION = 4
 
-EXPECTED_CORPUS_FINGERPRINT = "8baa048881f8cab030a9380030c3007ac8accd7c23e76fe713523e88d213495e"
+EXPECTED_CORPUS_FINGERPRINT = "5e55aa9b3d462d375c1920cbe59a9cc7765debdbd3467b1195191d337dec34fa"
 EXPECTED_CASE_COUNT = 53
-EXPECTED_LABEL_COUNT = 2_815
-EXPECTED_ALL_FINDING_COUNT = 3_252
+EXPECTED_LABEL_COUNT = 2_870
+EXPECTED_ALL_FINDING_COUNT = 3_307
 EXPECTED_UNADJUDICATED_COUNT = 437
-EXPECTED_SHARD_BYTES = (119468, 119169, 119299, 119200)
-EXPECTED_SHARD_FINDINGS = (991, 917, 588, 756)
-EXPECTED_SHARD_ADJUDICATED = (966, 834, 334, 681)
-EXPECTED_SHARD_UNADJUDICATED = (25, 83, 254, 75)
+EXPECTED_SHARD_BYTES = (124836, 124731, 125073, 124706)
+EXPECTED_SHARD_FINDINGS = (712, 1_148, 549, 898)
+EXPECTED_SHARD_ADJUDICATED = (708, 1_123, 166, 873)
+EXPECTED_SHARD_UNADJUDICATED = (4, 25, 383, 25)
 # Correlation caps as the completeness projection reports them. Every shard also caps the
 # same-file clique pass, which is implied by file grouping and therefore not projected
 # (CMP-02: `report_finalizer.correlation_graph_completeness_issue`, and the correlation-quality
 # marker follows it): the local lane reports no cap issue, the remote lane only its runtime pass
 # cap, whose truncation is an unknown lower bound.
 EXPECTED_REMOTE_RUNTIME_CAP_PASSES = (1, 1, 1, 1)
-EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN = (2, 4, 2, 4)
+EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN = (2, 4, 4, 2)
 EXPECTED_REMOTE_REQUEST_COUNT = 326
 EXPECTED_SUPPORT_MODULE_REQUEST_COUNT = 100
 EXPECTED_STATIC_DISCOVERY_COUNT = 98
 EXPECTED_MANIFEST_DISCOVERY_COUNT = 16
 EXPECTED_MANIFEST_ONLY_DISCOVERY_COUNT = 8
-EXPECTED_DIRECT_SEMANTIC_SHA256 = "5f37c9d4060dda011be22e4c3740aec7d537fd409ef493df1d9c3a72c205524b"
+EXPECTED_DIRECT_SEMANTIC_SHA256 = "73e86bac80796ab46253bb7081829cffc9ddce1dea87d71e5a0dcc8309a48bca"
 EXPECTED_GATE_PROFILE_FINGERPRINT = (
     "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a"
 )
@@ -98,6 +98,12 @@ EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
                                  'rule_id': 'endpoint-detector',
                                  'phase': 'http_provenance',
                                  'reason': 'implicit_coercion_unresolved',
+                                 'partial_results': True,
+                                 'limit': 0, 'coverage_preserved': True},
+                                {'component': 'endpoint_detector',
+                                 'rule_id': 'endpoint-detector',
+                                 'phase': 'http_provenance',
+                                 'reason': 'ambient_property_read_unresolved',
                                  'partial_results': True,
                                  'limit': 0, 'coverage_preserved': True}),
  'route-category-negative': ({'component': 'endpoint_detector',
@@ -157,15 +163,9 @@ EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
  'modern-tsx-multidetector-positive': ({'component': 'endpoint_detector',
                                         'rule_id': 'endpoint-detector',
                                         'phase': 'http_provenance',
-                                        'reason': 'ambient_property_read_unresolved',
-                                        'partial_results': True,
-                                        'limit': 0, 'coverage_preserved': True},
-                                       {'component': 'endpoint_detector',
-                                        'rule_id': 'endpoint-detector',
-                                        'phase': 'http_provenance',
                                         'reason': 'member_update_semantics_unresolved',
                                         'partial_results': True,
-                                        'limit': 0, 'coverage_preserved': True}),
+                                        'limit': 0, 'coverage_preserved': True},),
  'minified-multidetector-positive': ({'component': 'endpoint_detector',
                                       'rule_id': 'endpoint-detector',
                                       'phase': 'http_provenance',
@@ -208,12 +208,32 @@ EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
                                      'reason': 'member_update_semantics_unresolved',
                                      'partial_results': True,
                                      'limit': 0, 'coverage_preserved': True},
-                                    {'component': 'endpoint_detector',
-                                     'rule_id': 'endpoint-detector',
-                                     'phase': 'http_provenance',
-                                     'reason': 'ambient_property_read_unresolved',
+                                    {'component': 'location_urls',
+                                     'phase': 'member_paths',
+                                     'reason': 'member_path_budget_exhausted',
                                      'partial_results': True,
-                                     'limit': 0, 'coverage_preserved': True})}
+                                     'limit': 8, 'coverage_preserved': True})}
+# Events a case's file adds only when a document page runs it as a script, as the remote lane
+# does: the page gives the file a member-path summary for cross-script linking (modify_plan F03
+# §9.1 item 4), which keeps at most 8 writes per global path and notes the budget for a path the
+# file writes more often (§9.1 item 5). The direct and local lanes run no page and build no
+# summary. Each of these files assigns `target.innerHTML` (an undeclared global) more than 8 times.
+_PAGE_MEMBER_PATH_BUDGET_EVENT: Mapping[str, object] = {
+    'component': 'location_urls',
+    'phase': 'member_paths',
+    'reason': 'member_path_budget_exhausted',
+    'partial_results': True,
+    'limit': 8, 'coverage_preserved': True,
+}
+EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE: Mapping[
+    str, tuple[Mapping[str, object], ...],
+] = {
+    'dom-sink-category-negative': (_PAGE_MEMBER_PATH_BUDGET_EVENT,),
+    'flow-category-negative': (_PAGE_MEMBER_PATH_BUDGET_EVENT,),
+    'flow-confirmed-positive': (_PAGE_MEMBER_PATH_BUDGET_EVENT,),
+    'flow-probable-positive': (_PAGE_MEMBER_PATH_BUDGET_EVENT,),
+    'typed-web-flow-positive': (_PAGE_MEMBER_PATH_BUDGET_EVENT,),
+}
 
 
 SHARD_COUNT = 4
@@ -278,9 +298,14 @@ _LANE_DERIVED_METADATA_KEYS = frozenset(
         "third_party_file",
         "triage_reasons",
         "triage_state",
+        "url_resolution",
         "virtual_source",
     }
 )
+# A request reconstruction's URL made absolute in the pages its asset ran in (F02 §13.2): only a
+# lane that knows those pages (the remote scan) has it, and the remote fixture's ephemeral origin
+# is part of every entry. Canonicalizer 4 compares the reconstruction without these fields.
+_LANE_DERIVED_REQUEST_URL_FIELDS = frozenset({"absolute", "absolute_total"})
 
 _LANGUAGE_HINTS: Mapping[str, LanguageHint] = {
     "javascript": "javascript",
@@ -468,6 +493,7 @@ def _profile_payload() -> dict[str, Any]:
         "direct_semantic_sha256": EXPECTED_DIRECT_SEMANTIC_SHA256,
         "gate_profile_fingerprint": EXPECTED_GATE_PROFILE_FINGERPRINT,
         "case_analysis_incomplete": EXPECTED_CASE_ANALYSIS_INCOMPLETE,
+        "case_page_analysis_incomplete": EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE,
         "support_stub_sha256": _SUPPORT_STUB_HASH,
         "shard_count": SHARD_COUNT,
         "repeat_count": REPEAT_COUNT,
@@ -491,6 +517,7 @@ def _profile_payload() -> dict[str, Any]:
         "max_ijson_integer": MAX_IJSON_INTEGER,
         "signature_projection": "detector-semantics-v2/strict-ijson",
         "signature_excluded_metadata_keys": sorted(_LANE_DERIVED_METADATA_KEYS),
+        "signature_excluded_request_url_fields": sorted(_LANE_DERIVED_REQUEST_URL_FIELDS),
         "remote_fixture": "real-threading-http-server/exact-ephemeral-loopback-origin",
         "remote_fixture_asset_prefix": _REMOTE_FIXTURE_ASSET_PREFIX,
         "analysis_issue_aggregation": _ANALYSIS_ISSUE_AGGREGATION,
@@ -502,7 +529,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "d014f5e0d532d4a82ac5a0d8572f321a9d625af72ec09b4f9ebdbfc6ad01888c"
+    "a2c129b37cb70c3c787adf06fe39ee81da16aecb3ca04744cbd3e0a4983bfb57"
 )
 
 
@@ -670,6 +697,14 @@ def _validate_frozen_profile(
             "corpus does not match the frozen operational profile "
             "(expected-incomplete tag case set changed)"
         )
+    unknown_page_ids = set(EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE) - {
+        case.case_id for case in cases
+    }
+    if unknown_page_ids:
+        raise PipelineCorpusError(
+            "corpus does not match the frozen operational profile "
+            f"({min(unknown_page_ids)}: page-script incompleteness names an unknown case)"
+        )
     return shards, label_count, total_source_bytes
 
 
@@ -785,8 +820,27 @@ def _detector_metadata(metadata: object) -> dict[str, object]:
         if len(projected) >= max_pairs:
             raise _strict_ijson_failure("node_limit")
         _ijson_ascii_string_size(key)
-        projected[key] = value
+        projected[key] = (
+            _without_page_derived_urls(value) if key == "request_reconstruction" else value
+        )
     return projected
+
+
+def _without_page_derived_urls(reconstruction: object) -> object:
+    """``reconstruction`` without its URL's page-derived absolute entries (canonicalizer 4)."""
+    if not isinstance(reconstruction, Mapping):
+        return reconstruction
+    url = reconstruction.get("url")
+    if not isinstance(url, Mapping) or not _LANE_DERIVED_REQUEST_URL_FIELDS & url.keys():
+        return reconstruction
+    return {
+        **reconstruction,
+        "url": {
+            field: value
+            for field, value in url.items()
+            if field not in _LANE_DERIVED_REQUEST_URL_FIELDS
+        },
+    }
 
 
 def _finding_signature(finding: Finding) -> tuple[object, ...]:
@@ -984,11 +1038,23 @@ def _expected_cap_issue(shard_index: int, *, remote: bool) -> dict[str, Any] | N
     }
 
 
-def _expected_analysis_issues(shard: PipelineShard) -> list[dict[str, Any]]:
+def _expected_analysis_issues(
+    shard: PipelineShard, *, remote: bool = False,
+) -> list[dict[str, Any]]:
+    """The frozen analysis-incompleteness issues of one shard lane, aggregated as reports do.
+
+    A remote lane serves the shard's cases as the scripts of one page, so each case also adds its
+    page-script events (``EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE``).
+    """
     issues: list[dict[str, Any]] = []
     issues_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
     for case in shard.cases:
         events = [dict(event) for event in EXPECTED_CASE_ANALYSIS_INCOMPLETE.get(case.case_id, ())]
+        if remote:
+            events.extend(
+                dict(event)
+                for event in EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE.get(case.case_id, ())
+            )
         events.sort(
             key=lambda event: json.dumps(
                 event,
@@ -1430,7 +1496,7 @@ async def _verify_report(
     issues = [issue.model_dump(mode="json") for issue in report.completeness.issues]
     expected_cap = _expected_cap_issue(shard.index, remote=remote)
     expected_issue = [
-        *_expected_analysis_issues(shard),
+        *_expected_analysis_issues(shard, remote=remote),
         *([expected_cap] if expected_cap is not None else []),
     ]
     # Isolated workers may complete in either order. Preserve every issue field

@@ -1,6 +1,6 @@
 # 📖 BundleInspector — User Guide
 
-> Updated 2026-12-01: cross-module DOM data flows, per-work-item analysis deadlines that return completed results, the checkpoint-failure and report-size contracts, partial-parse fragment replay, the hinted-parse fallback, browser-equivalent text decoding, the confidence-threshold note, the scan-browser traffic policy, refined taint/sink rules and the `graphql_document` clue for GraphQL documents no in-file transport sends. Earlier (2026-11-30): endpoint evidence lanes, runtime-reference collection, source-map headers and probing, route-driven headless exploration, semantic risk tiers, the coverage signal, `--fail-on-tier`, and the legacy-masking warning. Outputs preserve original values; public MCP uses schema 6 and privileged MCP uses analysis 9 / policy v9.
+> Updated 2026-12-10: multi-target scans merged into one report, request reconstruction with copyable request texts, URLs built from the page location (`base_url` findings), the base64 rescan of every analyzed script, and first-party collection without the size, redirect-count and request-spacing limits. Earlier (2026-12-01): cross-module DOM data flows, per-work-item analysis deadlines that return completed results, the checkpoint-failure and report-size contracts, partial-parse fragment replay, the hinted-parse fallback, browser-equivalent text decoding, the confidence-threshold note, the scan-browser traffic policy, refined taint/sink rules and the `graphql_document` clue for GraphQL documents no in-file transport sends. Earlier (2026-11-30): endpoint evidence lanes, runtime-reference collection, source-map headers and probing, route-driven headless exploration, semantic risk tiers, the coverage signal, `--fail-on-tier`, and the legacy-masking warning. Outputs preserve original values; public MCP uses schema 6 and privileged MCP uses analysis 9 / policy v9.
 
 
 Complete reference for installing, configuring, and running BundleInspector.
@@ -34,7 +34,7 @@ For a quick overview, see the [README](../README.md).
 
 BundleInspector is a Python security/recon scanner for JavaScript bundles. It works two ways:
 
-- **`scan`** — crawls a live site (static HTML collector + optional headless Playwright render with link and client-route exploration + build-manifest probing), downloads the discovered JavaScript together with the scripts it references at run time (webpack chunk maps, workers, service-worker registrations, `importScripts`, Vite preload lists, the Next.js build manifest), and analyzes it.
+- **`scan`** — crawls one or more live sites (static HTML collector + optional headless Playwright render with link and client-route exploration + build-manifest probing), downloads the discovered JavaScript together with the scripts it references at run time (webpack chunk maps, workers, service-worker registrations, `importScripts`, Vite preload lists, the Next.js build manifest), and analyzes it. Several targets are scanned one sub-job each and merged into one report.
 - **`analyze`** — runs the same analysis engine over local files, directories, or globs with **no network traffic**.
 
 Downloaded bytes are retained under their content hash. Eligible plain JavaScript may use a
@@ -233,12 +233,12 @@ in the [storage & MCP contract](CONFIG_REFERENCE.md#persistent-storage-and-mcp-c
 Invoke as the console command **`bundleInspector`** (or `python -m bundleInspector.cli`). Global options: `--version`, `--help`.
 
 ```
-bundleInspector [scan | analyze | render | publish | bounded | convert | version]
+bundleInspector [scan | analyze | render | publish | replay | bounded | convert | version]
 ```
 
 ### `scan <urls…>` — remote
 
-Crawl and analyze one or more live target URLs (at least one URL required).
+Crawl and analyze one or more live target URLs. Give at least one URL argument or a `--targets-file`; two or more targets run as a [multi-target scan](#multi-target-scans).
 
 | Flag | Default | Description |
 |---|---|---|
@@ -247,8 +247,10 @@ Crawl and analyze one or more live target URLs (at least one URL required).
 | `-c, --cookie name=value` | — | Session cookie (repeatable) |
 | `-H, --header name:value` | — | HTTP header (repeatable) |
 | `-d, --depth INT` | `3` | Crawl depth |
-| `-r, --rate-limit FLOAT` | `1.0` | Seconds between requests (per domain) |
+| `-r, --rate-limit FLOAT` | `1.0` | Seconds between requests (per domain). First-party, in-scope requests are not spaced unless `--bounded-first-party` is given |
 | `--no-headless` | headless on | Disable the headless browser collector |
+| `--max-asset-size MiB` | `10` | Largest third-party or out-of-scope asset to collect (ceiling `64`); sets `crawler.max_file_size`. First-party, in-scope assets are collected up to the 1 GiB storage ceiling unless `--bounded-first-party` is given |
+| `--bounded-first-party` | off | Apply the redirect-count, body-size and request-spacing limits to first-party, in-scope URLs too (`crawler.first_party_unbounded: false`); see [First-party collection without limits](#first-party-collection-without-limits) |
 | `-o, --output PATH` | `bundleInspector_report.<ext>` | Report output path |
 | `-f, --format {json,html,sarif}` | `html` | Report format; `html` renders the self-contained dashboard |
 | `--locale {en,ko,auto}` | `en` | Dashboard locale; `auto` resolves the browser language |
@@ -260,6 +262,11 @@ Crawl and analyze one or more live target URLs (at least one URL required).
 | `--user-agent STRING` | Chrome UA | Custom User-Agent |
 | `--cookies-file PATH` | — | Import cookies (JSON / Netscape / header string) |
 | `--cookies-from {chrome,firefox,edge,chromium}` | — | Import cookies from a local browser (mutually exclusive with `--cookies-file`) |
+| `--share-credentials-across-targets` | off | Send `-c`, `-H`, `--bearer-token` and `--basic-auth` to every target of a multi-target run, which otherwise refuses them; see [Several sites in one run](#several-sites-in-one-run-per-site-sessions) |
+| `--targets-file PATH` | — | Read targets from a text, YAML or JSON file (`-` reads standard input) and add them to the URL arguments |
+| `--target-mode {origin,url,single}` | `origin` | One target per origin, one per URL, or `single`: every URL in one job, without per-target attribution |
+| `--target-concurrency INT` | `1` | Targets scanned at the same time, `1`–`8`; each runs its own crawler, so memory grows with it |
+| `--target-group NAME` | — | Group name given to the targets passed as URL arguments |
 | `--rules-file PATH` | — | Load custom regex/AST/semantic rules |
 | `--job-id ID` | auto-uuid | Persistent job id for cache/resume |
 | `--resume` | off | Reuse the latest stored report/checkpoint for the job id |
@@ -268,6 +275,88 @@ Crawl and analyze one or more live target URLs (at least one URL required).
 | `--chains` | off | After the findings, print unified **ATTACK CHAINS** — the sink indicator + the CONFIRMED dataflow (`taint_flow`) + the upload↔sink correlation grouped per sink, so the reported `source → flow → sink` path (plus linked upload surface and same-file endpoints for replay) reads as one chain. Confirmed vs name-heuristic **candidate** chains are labelled; CONFIRMED is a scanner classification, not exploit proof. |
 | `--first-party-only` | off | **Noise reduction (non-destructive).** Vendor-file findings (`[3p:<lib>]`) **and** likely-false-positives (see [Noise reduction & triage](#noise-reduction--triage)) are always **labelled** and **sorted to the bottom**; this flag additionally **hides** them from the *console* for cleaner triage. Nothing is dropped from the saved report, and detection is unchanged. |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | Output verbosity controls |
+
+### Multi-target scans
+
+Give several sites in one run as URL arguments, in a targets file, or both:
+
+```bash
+bundleInspector scan https://app.example.com https://admin.example.net --job-id estate
+bundleInspector scan --targets-file targets.txt --target-concurrency 2 --job-id estate
+```
+
+**How URLs become targets.** With `--target-mode origin` (the default) each distinct origin
+(`scheme://host[:port]`) is one target, so two URLs of one site are two entry URLs of one target;
+`url` makes every URL a target of its own; `single` scans every URL as one job, without per-target
+records. Entries that share a label form one target whatever their origin. A target's `id` is `t-`
+plus 12 hex characters derived from its key (the label, otherwise the origin, or the URL in `url`
+mode), so a repeated or resumed run names it the same; its default label is `host[:port]`. An entry
+that is not an `http(s)` URL with a host becomes a target of its own with status `blocked`
+(`url_invalid`) while the others run. A run without any usable target is refused (exit code `2`),
+and more than 1,000 targets print a warning.
+
+**Targets file.** A text file has one URL per line, optionally followed by a TAB and a label and
+another TAB and a group; blank lines and lines starting with `#` are ignored:
+
+```text
+# url<TAB>label<TAB>group
+https://app.example.com	App	production
+https://staging.example.com	Staging	pre-production
+```
+
+A YAML or JSON file holds a single key, `targets`, whose items carry exactly one of `url` (a
+string) or `urls` (a list) and optionally `label`, `group` and `auth`:
+
+```yaml
+targets:
+  - urls: [https://app.example.com, https://app.example.com/admin]
+    label: App
+    group: production
+    auth:
+      cookies_file: cookies/app.txt   # relative to this file
+  - url: https://partner.example.org
+    auth:
+      bearer_token: "..."
+```
+
+`auth` accepts `headers`, `cookies`, `cookies_file`, `bearer_token` and `basic_auth`
+(`"user:password"` or `[user, password]`), and a target's credentials are sent to its own origins
+only; a text file carries no credentials. `.json`, `.yaml` and `.yml` files are read as structured
+files, `.txt`, `.tsv` and `.list` files as text, and any other name or standard input (`-`) by its
+first meaningful line. A file over 16 MiB, a line over 8 KiB, text that is not UTF-8, a label or
+group over 200 characters, and one target given two different groups or two different `auth`
+blocks are rejected. `--target-group` sets the group of the URL arguments.
+
+**How it runs.** Each target is scanned as its own sub-job, `<job id>--<target id>`, through the
+ordinary pipeline, with your `--scope` patterns plus its own seed domains. Its link crawl does not
+follow links into another target's page hosts (scripts still load from anywhere), and all sub-jobs
+share one rate limiter. `--target-concurrency` sub-jobs run at a time. A target that fails is
+recorded as `failed` (`status_reason` `sub_job_failed:<error type>`, or `collection_failed` when its
+collection failed and no script was collected) and the others continue. An interrupt (`Ctrl+C`)
+writes no merged report; each sub-job keeps its own checkpoint for `--resume`. The job id of a
+multi-target run is at most 112 characters, so every sub-job id stays within the 128-character
+limit.
+
+**One merged report.** The sub-jobs' reports are merged into one report stored under the parent job
+id, so `render`, `publish` and `replay` take that id. Assets merge on URL and content hash, and
+findings on their identity: a finding two targets share appears once, lists both in `target_ids`,
+keeps the highest severity, confidence and risk tier, and records what differs per target in
+`metadata.target_contexts` (at most 64 entries) and, when the scores differ,
+`metadata.target_scores`. Correlation and cluster ids are prefixed with the target id. Every
+completeness issue of a sub-job carries `details.target_id`, and a failed or blocked target adds
+`multi_target_target_failed` (retryable) or `multi_target_target_blocked`. When the report must be
+fitted into the report budget, the 200 highest-ranked findings of every target are kept until all
+other findings are gone, and `report_findings_dropped` reports `dropped_by_target`. The merged
+report depends only on the order of the targets, never on which sub-job finished first.
+
+**Resume.** `--resume` with the same `--job-id` resumes the sub-job of every target whose
+configuration and entry URLs are unchanged (a complete sub-job reuses its stored report) and starts
+the others afresh. A target's configuration includes the page hosts of the other targets, so adding
+or removing a target usually starts the remaining ones afresh too. The parent job keeps the status
+of every target in `multi_target_manifest.json`.
+
+See [Per-target attribution](#per-target-attribution) for the report fields and the dashboard, and
+[Several sites in one run](#several-sites-in-one-run-per-site-sessions) for credentials.
 
 ### `analyze <paths…>` — local, no network
 
@@ -279,6 +368,7 @@ Analyze local files, directories, or glob patterns (at least one path required).
 | `-r, --recursive / --no-recursive` | recursive | Recurse into directories |
 | `--include-json` | off | Also analyze `.json` files |
 | `--base-url URL` | unset | Supply the HTTP(S) document URL for relative paths and supported JavaScript Location expressions |
+| `--bounded-first-party` | off | Apply `crawler.max_file_size` to the input files too; by default local input, which you named and is therefore first-party, is analyzed up to the 1 GiB storage ceiling |
 | `-o, --output PATH` | `bundleInspector_local_report.<ext>` | Report output path |
 | `-f, --format {json,html,sarif}` | `html` | Report format; `html` renders the self-contained dashboard |
 | `--locale {en,ko,auto}` | `en` | Dashboard locale; `auto` resolves the browser language |
@@ -294,11 +384,11 @@ Analyze local files, directories, or glob patterns (at least one path required).
 
 For `scan` and `analyze`, dashboard-locale precedence is explicit CLI > `output.locale` > `en`.
 
-Local analysis can show how a URL depends on the page path. For example, `bundleInspector analyze dist/app.js --base-url https://example.test/guide/` resolves `fetch("./notes")` to `https://example.test/guide/notes`. The report records both the document and the resolved URL. Local Base64 findings point back to the encoded literal's line and column.
+Local analysis can show how a URL depends on the page path. For example, `bundleInspector analyze dist/app.js --base-url https://example.test/guide/` resolves `fetch("./notes")` to `https://example.test/guide/notes`. The report records both the document and the resolved URL (basis `user_base_url`, medium confidence), and the same page completes URLs the code builds from `location` (see [URLs built from the page location](#urls-built-from-the-page-location)). Findings in base64-encoded text point back to the encoded literal's line and column (see [Base64-encoded payloads](#base64-encoded-payloads)).
 
 ### `render` — saved report output
 
-Saved reports with explicit target membership show target and group totals in the dashboard overview. Select a row to filter findings. A shared finding counts once within its group. The unattributed row contains records without a recognized target.
+The dashboard of a saved [multi-target](#multi-target-scans) report shows target and group totals on its **Targets** page. Select a target row to view the run scoped to that target. A shared finding counts once within its group. The unattributed row contains records without a recognized target.
 
 Render an authenticated stored report without collecting or analyzing again:
 
@@ -310,6 +400,56 @@ bundleInspector render --job-id my-job -f html -o recovered.html
 identify the original store. Formats are `json`, `html`, and `sarif`; `--locale` defaults to
 the stored report locale or `en`. Output must be outside the cache. Partial reports stay partial;
 missing or corrupt storage fails instead of starting a scan.
+
+### `replay` — bulk replay material
+
+Turn a stored report's reconstructed requests into shell material you run yourself, one file per
+target of a [multi-target scan](#multi-target-scans):
+
+```bash
+bundleInspector replay --job-id my-job -o ./material
+export BI_REPLAY_COOKIE='<your own session cookie header>'
+export BI_REPLAY_TOKEN='<your own bearer/API token>'
+sh ./material/replay-t-1a2b3c4d5e6f.sh
+```
+
+It reads the stored report the way `render` does — `--report-id` pins a commit, `--cache-dir` must
+identify the original store, and the output directory must be outside the cache. It starts no
+collection and sends no request.
+
+**The scanner has no bulk runner, by design.** Firing a report's requests back at a live site is a
+decision for an operator working against a target they are authorized to test, so generation and
+execution stay separate.
+
+**No credential value is written into the material.** A session is referenced through
+`BI_REPLAY_COOKIE` and `BI_REPLAY_TOKEN`, which you export before running anything. That holds for
+credential-class headers the scan did resolve too — `Authorization`, `Cookie`, `X-Api-Key` and
+their relatives are referenced the same way, and the report keeps the literal values. Reports have
+held raw values since the 2026-11-20 masking change; the point here is to stop a *new* file from
+widening that surface, since this one is a file you may share or commit.
+
+**A request is only emitted runnable when analysis established it.** The material is built from
+each finding's [request reconstruction](#request-reconstruction) (from its request contract in
+older reports). A request is runnable when its method is an established HTTP verb and its selected
+URL is an established absolute URL with no `{{name}}` placeholder left. Any other request — a verb
+that stayed `UNKNOWN`, a URL that is still relative or whose host was not established — is written
+**commented out**, every line, as an inventory entry for you to complete. A placeholder in a header
+or the body does not make a request inert: its comment lists every placeholder left in the request
+with the reason it was not resolved. Each target's file uses the first established URL attributed
+to that target; the other established URLs and the estimated base candidates are listed in the
+comment, the candidates marked as not established, and a candidate is never used. Every request
+carries its own `confidence` and `notes` so a `low` entry is not mistaken for a reconstructed
+call. One file holds at most 2,000 requests and states how many it left out.
+
+**RPC operations are listed, not claimed.** A GraphQL operation records that a transport was
+attributed to its document, never which URL receives it, so operations appear as a comment beside a
+request whose path looks like an RPC endpoint, stating that the scanner did not establish which
+request sends which. A document with no attributed transport is labelled as such.
+
+`replay-manifest.json` accompanies the material with per-group counts: requests, how many are
+runnable, the confidence breakdown, and how many carry RPC operations. Findings attributed to no
+target (in a single-target scan, which records no targets, that is every finding) go to
+`replay-unattributed.sh`; a request two sites share appears in both of their files.
 
 ### `publish` — checkpoint publication recovery
 
@@ -413,12 +553,12 @@ transport-controlled headers are rejected)
 | Field | Default | Purpose |
 |---|---|---|
 | `max_depth` | `3` | Recursive crawl depth |
-| `max_pages` | `100` | Max pages for recursive collectors |
-| `max_js_files` | `1000` | Cap on downloaded JS assets |
-| `rate_limit` | `1.0` | Seconds between requests (per domain) |
+| `max_pages` | `100` | Max pages for recursive collectors; `null` lifts the cap |
+| `max_js_files` | `1000` | Cap on downloaded JS assets; `null` lifts the cap |
+| `rate_limit` | `1.0` | Seconds between requests (per domain); not applied to first-party, in-scope URLs while `first_party_unbounded` is on |
 | `max_concurrent` | `10` | Concurrent request cap |
 | `request_timeout` / `page_timeout` | `30.0` / `60.0` | HTTP / browser-nav timeouts (s) |
-| `max_redirects` / `follow_redirects` | `10` / `true` | Redirect handling |
+| `max_redirects` / `follow_redirects` | `10` / `true` | Redirect handling; a hop between two first-party, in-scope URLs is not counted while `first_party_unbounded` is on (a loop or more than 20 hops still stops) |
 | `use_headless` | `true` | Headless browser collector |
 | `headless_wait_time` | `2.0` | Wait after page load (s) |
 | `explore_routes` | `true` | Route exploration: same-origin links, then client routes declared by the captured bundles |
@@ -428,7 +568,8 @@ transport-controlled headers are rejected)
 | **`interactive_clicking`** | **`false`** | Click buttons/tabs to trigger lazy JS — **off by default** (see Safety) |
 | **`block_state_changing_requests`** | **`true`** | Block state-changing requests the UI driving induces — **on by default** |
 | `max_retries` / `retry_delay` | `3` / `1.0` | Retry count / base delay |
-| `max_file_size` | `10 MB` | Max remote/local JS body size; `0..67,108,864` bytes (64 MiB) |
+| `max_file_size` | `10 MB` | Max JS body size of a third-party or out-of-scope URL, and of every URL and local file when `first_party_unbounded` is `false`; `0..67,108,864` bytes (64 MiB); CLI `--max-asset-size` (MiB) |
+| `first_party_unbounded` | `true` | Collect first-party, in-scope URLs and local input without the redirect-count, body-size and request-spacing limits; `false` is CLI `--bounded-first-party`. See [First-party collection without limits](#first-party-collection-without-limits) |
 | `user_agent` | Chrome UA | Remote-scan User-Agent |
 
 **`parser`**
@@ -444,6 +585,7 @@ transport-controlled headers are rejected)
 | `build_call_graph` | `true` | Build call edges used by analysis/correlation; `false` skips them |
 | `analysis_worker_timeout` | `30.0` | Base per-asset process-worker deadline in seconds (`0.1` through `600`) |
 | `analysis_worker_timeout_per_mib` | `90.0` | Seconds added per MiB of asset input (`0` through `600`; `0` = flat). Effective deadline: `max(base, min(600, base + per_mib x MiB, 4 x base))` |
+| `first_party_analysis_timeout_ceiling` | `1800.0` | Upper bound in seconds (`30` through `7200`) of the deadline of a first-party asset collected without limits: `max(effective deadline, min(ceiling, base + per_mib x MiB))`, so the `600` and `4 x base` terms do not cap it |
 
 In isolated execution and the process pool an asset that does not finish in its deadline is
 returned with what completed instead of being stopped: rules that did not run are listed as
@@ -451,8 +593,9 @@ returned with what completed instead of being stopped: rules that did not run ar
 asset, coverage loss) and the asset line in the console reads
 `analysis deadline reached (<seconds>s): rule analysis incomplete`. Raise
 `analysis_worker_timeout` or `analysis_worker_timeout_per_mib` to analyze such assets completely.
-Each original source of an asset's source map (up to 20 MiB per map) is analyzed as a work item
-of its own with a window sized for that source, and the window starts when the worker begins the
+Each original source of an asset's source map (up to 512 sources and 20 MiB per asset; 4,096
+sources and 256 MiB, application sources before bundled dependencies, for a first-party asset
+collected without limits) is analyzed as a work item of its own with a window sized for that source, and the window starts when the worker begins the
 item, not while a fresh worker pool starts up. A checkpoint that cannot be stored (larger than 64 MiB, or a storage
 error) does not stop the scan: it is reported as the analysis note `checkpoint_persistence_failed`
 and a later `--resume` repeats the work since the last stored checkpoint (if it is the final
@@ -460,7 +603,7 @@ checkpoint, the report is written but not published to the store: `report_persis
 A report too large for the report projection budget keeps file-level metadata once per file
 (`report_file_metadata_elided`) and, only if still too large, leaves out its lowest-value
 findings (`report_findings_dropped`). A single finding over the 8 MiB analysis record limit (a
-very dense file, for example with a raised `crawler.max_file_size`) is kept the same way, without
+very dense file, for example a large first-party bundle) is kept the same way, without
 its file's file-level metadata (`report_file_metadata_elided` when another finding of the file
 keeps it, otherwise the coverage loss `analysis_file_metadata_dropped`), and only if still too
 large left out (`report_findings_dropped`); the scan still ends with a report. A report whose
@@ -483,6 +626,7 @@ SARIF output whose native index exceeds its limit is written by the ordinary ren
 | `entropy_threshold` | `3.5` | Generic-secret entropy threshold |
 | `custom_rules_file` | `null` | Custom rules path |
 | `extract_headers` / `extract_parameters` | `true` | Endpoint request-contract extraction |
+| `base64_rescan` | enabled | Analyze again the text that string literals of every analyzed script encode in base64; see [Base64-encoded payloads](#base64-encoded-payloads) and [`rules.base64_rescan`](CONFIG_REFERENCE.md#rules) |
 | **`client_side_gating_enabled`** | **`true`** | enh1 — client-side access-control gating |
 | **`client_side_gating_severity`** | **`medium`** | enh1 — severity floor; high-confidence role/permission/entitlement guards rise to at least `high` |
 | **`dormant_endpoint_detection_enabled`** | **`true`** | enh2 — dormant/hidden endpoints, only from a complete response-observed runtime baseline |
@@ -507,8 +651,9 @@ while raw values remain in finding metadata;
 wordlists continue to see eligible replayable-HTTP and client-route path inventory independent of
 those output thresholds, while the `api_map.json` tree admits replayable HTTP findings only
 (request-site candidates go to the separate `api_map_unverified.json`).
-`route_param_placeholder`, `probe_chunk_directories` and `probe_sourcemaps` have no CLI flag;
-set them in a config file.
+`route_param_placeholder`, `probe_chunk_directories`, `probe_sourcemaps`,
+`parser.first_party_analysis_timeout_ceiling` and `rules.base64_rescan` have no CLI flag; set them
+in a config file.
 
 **Top-level:** `log_level` (`info`), `verbose`, `quiet`, `cache_dir`
 (`~/.bundleInspector/cache`, falls back to a workspace-local dir if unwritable), `temp_dir`
@@ -553,6 +698,8 @@ bundleInspector scan https://target.example.com \
 
 `ultra-safe` and `conservative` also set `probe_chunk_directories: false` and `probe_sourcemaps: false`, so they send no blind chunk-directory requests; with `resolve_sourcemaps: false` they request no source maps at all. `standard` and `deep` keep both probes on, so a scan with them requests one `<script>.map` per first-party script that declares no map (at most 8 misses per directory). Every profile follows the runtime references of collected scripts (webpack chunk maps, workers, Vite preload lists, the Next.js build manifest). Route-driven exploration needs headless collection and `explore_routes`; among the shipped profiles only `deep` enables both.
 
+`ultra-safe` and `conservative` also set `crawler.first_party_unbounded: false`, so their rate limit, redirect cap and size limit cover the target's own first-party, in-scope requests as well. In `standard`, `fast` and `deep` a profile's rate limit spaces third-party and out-of-scope requests only: the target's own requests are not spaced and are bounded by the profile's concurrency instead; add `--bounded-first-party` when the profile's spacing must cover them too (see [First-party collection without limits](#first-party-collection-without-limits)).
+
 ---
 
 ## 🛡️ Traffic & Safety
@@ -595,18 +742,63 @@ traffic surface.
 
 ### Throttling & scope
 
-- **Per-domain adaptive rate limiting** — `rate_limit` seconds between requests (default `1.0`), automatic backoff on `429`/`5xx` (×2, capped at 60s), recovery on success; concurrency capped by `max_concurrent`.
+- **Per-domain adaptive rate limiting** — `rate_limit` seconds between requests (default `1.0`), automatic backoff on `429`/`5xx` (×2, capped at 60s), recovery on success; concurrency capped by `max_concurrent`. The spacing applies to third-party and out-of-scope requests; first-party, in-scope requests are not spaced by default (see [First-party collection without limits](#first-party-collection-without-limits)).
 - **Scope guards** — every seed, download, redirect hop and source-map request is checked: `ScopePolicy` enforces allow/deny domains and paths, and only `http://` / `https://` URLs with a host are requested.
 - **No address-based blocking** — destinations are not filtered by IP address or host name. `localhost`, loopback, private (RFC1918/CGNAT/ULA), link-local and cloud-metadata hosts (`169.254.169.254`, …) are requested like any other host the scope admits, so internal dev/staging targets need no extra option. The default `third_party_policy: tag_only` admits every host a page references; when you scan a target you do not control from a machine that can reach an internal network or a cloud metadata service, narrow the scope (`allowed_domains` with `third_party_policy: skip`, or `denied_domains`).
 - **Original values** — findings, request contracts, stored reports, and all output formats preserve credentials, query/header values, and available body literals. Legacy mask options have no effect.
-- **Other hardening** — 10 MB download cap, 10-redirect cap, CR/LF/NUL validation on auth inputs, path-traversal protection for local analysis.
+- **Other hardening** — 10 MB download cap and 10-redirect cap for third-party and out-of-scope URLs (first-party, in-scope URLs: a 1 GiB storage ceiling and the 20-hop redirect ceiling), CR/LF/NUL validation on auth inputs, path-traversal protection for local analysis.
 
 **How much load is this?** The download limiter targets about one request/second per domain by
-default, while collector/navigation requests and target-generated browser traffic add workload that
+default for third-party and out-of-scope hosts. The target's own first-party, in-scope requests are
+not spaced by default and are bounded by `max_concurrent` (default `10`) instead; use
+`--bounded-first-party` to space them too. Collector/navigation requests and target-generated browser traffic add workload that
 cannot be reduced to a universal “one user” equivalent. Moving `rate_limit` toward `0` with high
 `max_concurrent` can burst; keep the defaults or a conservative profile.
 
 > **BundleInspector is not a DoS tool**, but a misconfigured aggressive scan can still be too noisy for some programs. Always follow the target's rules and rate limits.
+
+### First-party collection without limits
+
+By default (`crawler.first_party_unbounded: true`) a URL that is in scope and first-party — the
+target's own pages, scripts and source maps — is collected without the limits that only trade
+coverage for caution:
+
+- **No request spacing.** `rate_limit` does not delay these requests.
+- **No redirect count.** A hop between two first-party, in-scope URLs does not count toward
+  `max_redirects` or the 5-hop source-map limit; a hop to or from any other URL still counts.
+- **No size bound.** A script body may exceed `max_file_size`, up to a 1 GiB storage ceiling, and a
+  source map may reach 64 MiB instead of 10 MiB. Downloaded bodies over 16 MiB are spooled to disk
+  while they arrive, at most two at a time, and a body over 64 MiB is stored as authenticated 8 MiB chunks.
+- **Larger analysis budgets.** Such an asset analyzes up to 4,096 source-map sources (256 MiB)
+  instead of 512 (20 MiB), its application sources before bundled dependencies; its work deadline
+  grows with its size up to `parser.first_party_analysis_timeout_ceiling` (default 1,800 s); and its
+  [base64 rescan](#base64-encoded-payloads) caps are four times the configured ones. When
+  `max_js_files` is reached, first-party scripts are kept before third-party ones.
+- **Memory.** A first-party asset whose estimated analysis memory exceeds the worker budget is
+  analyzed alone instead of being refused with `asset_memory_admission_limit`. Its memory is then
+  bounded only by `performance.worker_memory_limit_mib` (no limit by default), which reports an
+  asset above the limit as `asset_os_memory_limit`. Analysis memory grows with the number of names
+  and syntax nodes rather than with the byte size alone, so a script of tens of MiB can need many
+  GiB. On a host with limited memory, set that limit or use `--bounded-first-party`.
+
+What stays: redirect-loop detection and the 20-hop ceiling browsers apply, `request_timeout`,
+`max_concurrent`, `max_js_files`, the scope, the state-change guard, and server-directed retries. A
+`429` or `503` is retried after its `Retry-After` delay (at most 60 s, exponential backoff without
+one) up to `max_retries` times; a server that keeps throttling leaves a `download_transient_failure`
+or `crawl_transient_failure` issue with `details.reason` `server_throttled`. A body above the
+storage ceiling is not collected and is reported as `first_party_asset_storage_ceiling` (coverage
+loss) with its size. Third-party and out-of-scope URLs keep every limit.
+
+The report records what the policy let through in one informational note,
+`first_party_limits_bypassed`, which never makes a report `partial`: `assets_over_default_size`,
+`largest_bytes`, `redirect_hops_uncounted`, `unpaced_requests`, `server_throttle_retries`, and up to
+32 `unbounded_hosts` (`unbounded_hosts_total` counts them all).
+
+`--bounded-first-party` (`crawler.first_party_unbounded: false`) applies every limit to every URL
+again. "First-party" follows your scope: a seed covers its own host and that host's subdomains, so
+add `--scope "*.example.com"` to collect a sibling host such as `static.example.com` the same way.
+For `analyze`, the input you name is first-party. A job resumed with a different setting starts a
+fresh analysis.
 
 ### Collection requests and route exploration
 
@@ -628,8 +820,9 @@ cannot be reduced to a universal “one user” equivalent. Moving `rate_limit` 
   sibling `<script>.map` is requested once for first-party scripts fetched over HTTP. A directory
   with 8 misses and no hit is not probed again for the rest of the job, including later collection
   rounds and `--resume`. A miss is not a completeness issue. Map requests follow
-  `crawler.follow_redirects` and `max_redirects` (at most 5 hops); a refused redirect is recorded as
-  the source-map failure `redirect_not_followed`.
+  `crawler.follow_redirects` and `max_redirects` (at most 5 counted hops; a hop between two
+  first-party, in-scope URLs is not counted); a refused redirect is recorded as the source-map
+  failure `redirect_not_followed`.
 - **Chunk-directory probes.** The manifest phase also requests conventional chunk directories
   (`/static/js/`, `/assets/`, ...) hoping for a directory listing. Turn this off with
   `crawler.probe_chunk_directories: false`.
@@ -670,7 +863,8 @@ the warning (and, when **0 JS files** were analyzed, a prominent remedy list at 
 |---|---|---|
 | `seed_url_blocked` / `download_url_blocked` — *"Unsupported scheme"* / *"No hostname in URL"* | The URL is not an `http(s)` URL with a host (`javascript:`/`data:`/`file:`, a typo) | Use an `http://` or `https://` URL |
 | `Request error fetching …` — *"unable to resolve connection host"* | The target name does not resolve from this machine (VPN, internal DNS, typo) | Fix DNS or use the IP address / a hosts-file entry; internal and loopback targets are scanned directly |
-| `file_too_large` | JS asset exceeds `crawler.max_file_size` (10 MB default) | Raise it in `--config`, up to 67,108,864 bytes (64 MiB) |
+| `file_too_large` | A third-party or out-of-scope JS asset (any asset with `--bounded-first-party`) exceeds `crawler.max_file_size` (10 MB default) | Raise it with `--max-asset-size` or in `--config`, up to 67,108,864 bytes (64 MiB) |
+| `first_party_asset_storage_ceiling` | A first-party JS asset exceeds the 1 GiB storage ceiling | None; the asset is not collected and the report records its size |
 | `headless_error` | Playwright/Chromium missing or a TLS-intercepting proxy | `playwright install chromium`, or re-run with `--no-headless` (conservative profiles) |
 | **0 JS files analyzed** | seed unreachable / out of scope / JS injected at runtime | See the printed remedy list: check the URL and network access, widen `--scope`, or use a headless profile |
 
@@ -682,7 +876,7 @@ the warning (and, when **0 JS files** were analyzed, a prominent remedy list at 
 
 | Category | Base severity | What it finds |
 |---|---|---|
-| **Endpoint** | INFO | Provenance-aware global `fetch`/`Request` clone-and-override calls, exact axios imports/`require`/instances/defaults, allocated `XMLHttpRequest` open/header/send sequences, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, and API/server-path literals, in three [evidence lanes](#endpoint-evidence-lanes): request rows (`api_endpoint`, `websocket_url`), request-site candidates (`request_site_candidate`) for request syntax whose implementation is unverified — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, ky, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, Nuxt `useFetch`/`$fetch`, socket.io, axios reached through webpack interop, HTTP verbs called on another module's export reached through webpack interop or a Rollup/Vite renamed import (`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery calls on a renamed `$` bound to the jQuery global (`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — and literal clues. Requests inside webpack/JSONP chunk wrappers, AMD factories and callbacks are reported. Lexical shadowing or an explicit in-file replacement kills a client provenance claim. Concatenated and templated URLs keep their static parts around an unresolved slot (`/api/v3/projects/${...}/members` in a request row, `${dynamic}` in a candidate); an unresolved segment carries resolver notes and bounded-resolution telemetry. |
+| **Endpoint** | INFO | Provenance-aware global `fetch`/`Request` clone-and-override calls, exact axios imports/`require`/instances/defaults, established ofetch and ky calls (Nuxt's `$fetch` global, imported `ofetch`/`$fetch`/`useFetch`/`useLazyFetch`, the default import of `ky`, and instances created from them), allocated `XMLHttpRequest` open/header/send sequences, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, and API/server-path literals, in three [evidence lanes](#endpoint-evidence-lanes): request rows (`api_endpoint`, `websocket_url`), request-site candidates (`request_site_candidate`) for request syntax whose implementation is unverified — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, ky and ofetch recognized only by name, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, Nuxt `useFetch` without its import, socket.io, axios reached through webpack interop, HTTP verbs called on another module's export reached through webpack interop or a Rollup/Vite renamed import (`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery calls on a renamed `$` bound to the jQuery global (`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — and literal clues. Requests inside webpack/JSONP chunk wrappers, AMD factories and callbacks are reported. Lexical shadowing or an explicit in-file replacement kills a client provenance claim. Concatenated and templated URLs keep their static parts around an unresolved slot (`/api/v3/projects/${...}/members` in a request row, `${dynamic}` in a candidate); an unresolved segment carries resolver notes and bounded-resolution telemetry. |
 | **Route inventory** | INFO | `client_route`, `route_path`, `chunk_route`, and `nextjs_page` findings from recognized framework declarations plus bounded unused TypeScript enums, static catalogs, transpiled enums, and supported aliases. Next.js `__BUILD_MANIFEST` page keys and `sortedPages` give `client_route` kinds `next_build_manifest` / `next_ssg_manifest` (`[id]` → `:id`, catch-all → `*`); hashed chunk file names never become routes, and `/_app`, `/_document`, `/_error`, `/_not-found` are neither routes nor `hidden_endpoint` findings. A `__rewrites` destination on another host is a `full_url` clue (`kind: next_rewrite`). A `path:` value of a socket.io/engine.io option object, a cookie attribute object, a `fetch` init object or SVG path data is not a `route_path`, and a `route_path` that a `client_route` or an endpoint row already reports at the same site is not repeated. They preserve query/hash identity and remain `execution_state=not_assessed`; inventory is not proof of reachability or an HTTP request. |
 | **Secret** | HIGH | Credential-capable AWS/Azure/GCP/OpenAI/Anthropic/GitHub/GitLab/Stripe/Slack/Twilio tokens, DB connection strings, JWT/private-key material, generic secret assignments, and entropy-backed random blobs. Obvious placeholders are excluded; demo/mock provider-shaped credentials are retained with context-suppressed evidence. Published AWS documentation example credentials (`AKIAIOSFODNN7EXAMPLE` and its siblings) are kept but demoted to LOW with the tag `documentation_example` and treated as noise. A self-identifying provider format in a data-type slot such as `accessKeyId` is not demoted by the slot name. A 40-character AWS secret access key in an AWS slot is typed `aws_secret_key` (CRITICAL when an AWS key ID sits in the same object literal or the same declaration, or the object's access-key-ID slot references a variable declared with one; HIGH otherwise); 40-character hex digests and long ascending or descending character runs are not typed. A generic `key: "value"` match needs one string literal; label values (`password: "password"`) and placeholders (`your_...`, `****`, `{{...}}`) are not reported; an exact default password (`changeme`, `change_me`) is reported LOW with the tag `default_credential` and stays actionable, and one database URL gives one finding. A provider-shaped value whose generated part is a placeholder fill (`AKIAXXXXXXXXXXXXXXXX`, `sk_live_000...`) is kept but demoted to LOW with the tag `placeholder_credential` and treated as noise. Context-less identifier, file-path, CSS (including BEM class names), selector, URL-scheme, colon-namespaced hook-name, comma-separated identifier-list and generated module-id shapes are not emitted as entropy noise. A credential slot is also read through a substitution-free template literal, a `"Bearer "+"..."` concatenation, a template or `+` concatenation that substitutes a constant (`` `Bearer ${token}` ``, also when the composed header is first held in a variable) and each literal alternative of `||` / `??` / `?:` (`apiKey: window.KEY || "..."`), with the same classification as the plain string. When the credential is a string literal of its own (the substituted constant or the concatenated part), the one finding for it is reported at that literal and keeps the literal's source context; a literal already typed by its own name (`const apiKey = "..."`) keeps that type. A test or mock location (`/test/`, `/spec/`, `/fixtures/`, `__tests__`, `.test.` / `.spec.` file names) is judged on the path only, never on the host, scheme or query; there a provider secret keeps its confidence and is lowered one severity step, other secrets get LOW confidence, and both carry the tag `test-context` with a `test_context_reason`. Content collected at several locations is analyzed once; test context then applies only when every location is a test path, and the findings name the strongest location (`metadata.strongest_content_location`, a non-test copy when one exists, shown by the console and the reports) with `content_alias_count` and up to 8 sorted `content_alias_urls`. Intentionally public provider identifiers, including Sentry DSNs on Sentry SaaS hosts, are reported separately as **Config**. |
 | **Config** | INFO | Intentionally public client configuration: Google OAuth client IDs, Stripe publishable keys, Twilio account/API-key SIDs, Firebase database/storage hosts, Auth0 domains, Sentry DSNs, browser monitoring keys, SSH public keys, and a Google service-account document marker. These findings are not authenticators, are not secret-masked, and do not recommend rotation by default; review origin, referrer, bundle, and provider restrictions instead. |
@@ -727,7 +921,7 @@ Each request-shaped site is reported in exactly one lane.
 
 | Lane | Value type | What it states | Where it goes |
 |---|---|---|---|
-| A | `api_endpoint`, `websocket_url` | A request that the provenance walk proved, or one whose only doubt is code outside the file (tag `provenance-assumed`, `metadata.provenance_assumptions: ["external_code_preserves_network_globals"]`, confidence at most MEDIUM) | Request contracts, PoCs, `api_map.json`, MCP request contracts |
+| A | `api_endpoint`, `websocket_url` | A request that the provenance walk proved, or one whose only doubt is code outside the file or the identity of an established client (tag `provenance-assumed`, the assumptions in `metadata.provenance_assumptions`, such as `["external_code_preserves_network_globals"]`, confidence at most MEDIUM) | Request contracts, PoCs, `api_map.json`, MCP request contracts |
 | B | `request_site_candidate` | Request syntax whose implementation is unverified, with `request_family`, `expected_method`, a `request_shape` (method, URL, field names) and the `projection_assumptions` it relied on; LOW confidence | Reports, dashboard, wordlists, `api_map_unverified.json`; never replayed |
 | C | `api_path`, `full_url`, `route_path`, ...; `graphql_document` | A URL- or path-shaped literal; `graphql_document`: an executable GraphQL document that no reported operation covers (LOW) | Reports and path wordlists (`graphql_document`: reports only) |
 
@@ -743,6 +937,41 @@ Each request-shaped site is reported in exactly one lane.
   you need proof of the network primitive. A call of a bundler-renamed axios export (`r.Z.get(url)`,
   `o().post(url)`) is published the same way when the file also bundles that module and its code
   carries axios's own names (`bundled_module_identity_by_signatures`); otherwise it is a candidate.
+- **Established ofetch and ky clients are assumed Lane A.** An unbound `$fetch` (the global Nuxt
+  installs) with no in-file evidence against it is an ofetch request under
+  `nuxt_global_fetch_is_ofetch`. A call of `ofetch`/`$fetch` imported from `ofetch`/`ohmyfetch`, of
+  `$fetch` imported from Nuxt's `#build/fetch`, of `useFetch`/`useLazyFetch` imported from
+  `#app`/`#imports`/`nuxt/app`, or of the default import of `ky`/`ky-universal` is one under
+  `imported_module_is_named_library`. Both add `external_code_preserves_network_globals`,
+  `metadata.request_client` (`ofetch` or `ky`) and `request_callee_basis` (`native_global` or
+  `module_import`). The contract and the reconstruction follow the client's own options (see
+  [ofetch and ky](#request-reconstruction)). A call the client or fetch refuses (a body with GET or
+  HEAD, a leading `/` under ky's `prefixUrl`, a ky input that is not a string) or that the client's
+  versions send differently (ky `searchParams` with a query already in the URL, an ofetch target
+  that continues its `baseURL` with another character, such as `/apix` under `/api`, a ky `baseUrl`
+  that is not known text) stays a candidate. So do a name alone (`ofetch(...)`, `ky.get(...)`,
+  `useFetch(...)` without its import), a guarded `$fetch` factory and an import of these names from
+  another module.
+- **Instances of an established client are assumed Lane A too.** A call of an instance created from
+  one of these clients (`ky.create(d)`, `ky.extend(d)`, `api.extend(d)`, `api.create(d)`,
+  `$fetch.create(d)`, `ofetch.create(d)`, up to 8 such steps) is a request of that client with the
+  instance's defaults merged as the library merges them: ky deep-merges `extend` layers (headers by
+  name, where `undefined` deletes one) and starts over at `create`; ofetch keeps the options of its
+  last `create` layer that sets them and sets a call's headers and query over them. The instance
+  name must be an in-file binding nothing rewrites and every layer a static object; otherwise
+  (spread or computed defaults, ky's function form of `extend`, ofetch's second `create` argument,
+  a written `create` member) the call stays a candidate of its client. Defaults the library
+  versions merge differently also keep a candidate: defaults that set a body, ky `searchParams` in
+  several layers unless they are static objects with distinct names, ofetch default `query` with a
+  call's `params`, and a call's (for ky also a later layer's) `undefined` or `null` for an option set
+  before it. A ky header whose value is `undefined` is not sent. Nuxt's `useFetch`
+  with a `$fetch` option sends through that instance and states both identities when the instance
+  comes from Nuxt's global.
+- **Nuxt's app base URL.** Nuxt's `$fetch` joins a target without a scheme with the app base URL,
+  which code outside the file configures (`/` by default). A request through Nuxt's `$fetch` (the
+  global, `#build/fetch`, `useFetch`, or an instance of these) with no `baseURL` in its defaults or
+  its options and a target without a scheme carries
+  `projection_assumptions: ["nuxt_app_base_url_is_root"]`.
 - **Never erase.** Analysis uncertainty or a budget moves a site to a weaker lane; it does not
   remove it from all lanes. The provenance walk is bounded by a deterministic work budget
   (1,600,000 units, independent of wall-clock time); past it, the remaining sites are assumed or
@@ -760,13 +989,292 @@ webpack chunk wrapper is `api_endpoint POST /api/chunk/ping`, MEDIUM, `provenanc
 `o().create({baseURL: "https://api.example.com/v1"}).get("/orders/" + id)` in the same wrapper is
 the candidate `axios GET https://api.example.com/v1/orders/${dynamic}`.
 
+### Request reconstruction
+
+Every replayable HTTP request finding (`api_endpoint`) carries `metadata.request_reconstruction`
+(version 1): the request as the code builds it. Values the analysis establishes are filled in —
+from literals, constants, module exports, static member paths, an HTTP client's base URL, or the
+arguments a caller passes — and every value it cannot establish stays a named placeholder such as
+`{{token}}` instead of being dropped, so a request with one unknown header still shows its other
+headers and its body. `extracted_value` and `metadata.request_contract` keep their meaning.
+
+| Key | Content |
+|---|---|
+| `method` | `value` and `source` |
+| `url` | `template` with placeholders, its `parts`, `resolution`, up to 8 conditional `variants`, and up to 16 `absolute` URLs (`absolute_total` counts them all) |
+| `query`, `headers` | Name, value and `source` of each entry, up to 64 each; an axios entry whose whole value is unknown lists the values that leave it out (`omitted_if`), and a query entry whose whole value is unknown names how an array or object in its place would be written (`params_serializer`); an ofetch entry written in place of the URL's own pairs of its name carries `replaces` (the reconstruction's `query_merge` is `set`) |
+| `body` | `kind` (`none`, `json`, `text`, `urlencoded`, `form`, `unknown`), the text with placeholders, and up to 8 `variants` built from different callers' arguments |
+| `placeholders` | Each placeholder with the reason it was not resolved — for example `parameter_of:<function>#<index>` (a caller supplies it), `unresolved_binding`, `external_value`, `written_elsewhere`, `dynamic_expression`, `params_serialization`, `body_serialization` — up to 5 candidate values, and, for a global value the request writes in an encoding, its `encodings` |
+| `confidence` | Separately for `method`, `url`, `headers` and `body` |
+| `options`, `analysis_assumptions`, `limits` | `credentials`, `mode`, `cache` and `redirect`; what the reconstruction assumed; which lists were cut |
+
+`source` names where a value came from: `literal`, `binding`, `module_export`, `member_path`,
+`caller_argument`, `default`, `assumed` or `unresolved`. A URL or header read from another
+module's export — also an export of another chunk of the same bundle on the same origin (webpack
+4/5, Rollup and Vite output) — is resolved, and `metadata.module_export_resolution` names the
+export's file and position.
+
+**Values axios leaves out.** axios does not send a header whose value is `null`, `undefined` or
+`false` (axios 1.x; 0.x sent their text), nor, with its default `params` serializer, a `params`
+entry whose value is `null` or `undefined` (a `false` param is sent as `false`). The reconstruction of an axios request leaves
+such entries out; `request_contract` still lists every header and param the code declares, with
+its value. An entry whose whole value is unknown keeps its placeholder and lists in `omitted_if`
+the values that would leave it out (`["null", "undefined", "false"]` for a header,
+`["null", "undefined"]` for a param) — only the value itself: `String(x)`, a template literal, a
+concatenation or an encoding sends its text. When a global member path's value or a module export
+later fills such an entry with one of those values, the entry is removed, and
+`member_path_resolution` or `module_export_resolution` still names the write; a filled entry
+loses its `omitted_if`. A header left out for its value adds `axios_1x_header_semantics` to the
+reconstruction's `analysis_assumptions`; it does not cap confidence. `fetch`, `XMLHttpRequest`
+and other clients send the text of every header value.
+
+**How `params` becomes the query.** axios writes `params` with its default serializer, the one
+axios 1.x uses: members in JavaScript's property order (array-index keys first, ascending; a later
+member of one name in the first one's place), each key trimmed of whitespace, `null` and
+`undefined` members left out. An array of strings, numbers and booleans, or any array under a key
+ending in `[]`, is one `ids[]` entry per item that is not `null` or `undefined`
+(`ids[]=1&ids[]=2`). Any other array or object is walked with bracket keys — `filter[a]=1`,
+`items[0][a]=1`, `nested[ids][0]=1`. An array or object under a key ending in `{}` is its JSON
+(`meta{}={"a":1}`), and a boolean is `true` or `false`. The names are listed as written; axios
+percent-encodes the brackets on the wire (`ids%5B%5D=1`). A param written this way (an array or
+object, or a trimmed key) adds `axios_default_params_serializer` to `analysis_assumptions`: a
+`paramsSerializer` set up by another script, or axios 0.27 and older (which wrote an object as its
+JSON), writes something else.
+
+A file that names `paramsSerializer` anywhere (a request's config, `axios.create`,
+`axios.defaults`), and every other HTTP client, write `params` their own way. There an array, an
+object, `null` or `undefined` stays one placeholder with the reason `params_serialization` (its
+`expr` is the member's expression), and a string, number or boolean is written as its text. The
+same placeholder stands for a value whose entries the default serializer's output cannot be
+established for: an object with a spread or a computed key, an array with a spread, a function, an
+object with a `length` under a `[]` key, or a value the analysis cut short. `request_contract`
+still lists such a param, typed `array` or `object`. A query entry whose whole value is unknown
+marks how it would be written: `params_serializer: axios` (a global's array or object filled in
+later becomes the entries above, and the contract types it) or `opaque` (an item or member of a
+structured param, or another client's param: an array, an object or `null` there stays the
+placeholder, with the value as a candidate). `fetch` has no `params` option: a `params` member of
+its init object is never sent, so neither the reconstruction nor `request_contract` lists it, and
+the request-site inventory lists no query names for it.
+
+**ofetch and ky.** ofetch (`$fetch`, `ofetch`, Nuxt `useFetch`) joins `baseURL` as ufo's `withBase`
+does (a target that has a scheme, or already starts with the base, is kept) and writes `params` and
+then `query` with ufo's `withQuery`, an instance's default `params` and `query` before the call's
+(entries from instance defaults have `source: default`, like its headers). The URL's own pairs come
+first; a member takes the place of
+every pair of its name (`replaces: true`; the reconstruction's `query_merge` is `set`, which the
+PoC and copy texts follow) or is appended, and `undefined` removes its name, also from the URL and
+from `request_contract`. A string, number or boolean is its text, an object its JSON, and an array
+of strings, numbers and booleans one entry per item. ufo's versions write `null`, an empty string,
+an array for a name the URL already has and any other array differently, so each stays one
+`params_serialization` placeholder. For `PATCH`, `POST`, `PUT` and `DELETE`, ofetch sends a truthy
+object or array body as JSON and a string as it is, and adds `content-type` and
+`accept: application/json` (`source: default`) unless the call sets them; `FormData`,
+`URLSearchParams` and other objects pass through. An object or array body under an urlencoded or
+unknown content type, or with another verb, is one `body_serialization` placeholder. ky joins
+`prefixUrl` (ky 1), `prefix` and `baseUrl` (ky 2, resolved as a URL). It writes the `searchParams`
+of each instance layer and then the call's as `new URLSearchParams(value)` does: query text (one
+leading `?` dropped), a list of pairs, or an
+object whose strings, numbers, booleans and `null` are text, while an `undefined`, array or object
+member is a `params_serialization` placeholder. It writes `json` with `JSON.stringify` (a string
+becomes a quoted JSON string) and a `content-type: application/json` default; `json` wins over
+`body`, which passes through. ky has no `params` option.
+
+**Values of global member paths.** A header, query or body value that reads a global member path
+(`window.APP_CLIENT_ID`, `NX.api.KEY`) is filled in from the value that the same script, or another
+script of the same page, writes to that path, the way a URL that reads such a path is completed.
+Scripts share a page when a scanned document loaded them, or, for `analyze`, when `--base-url`
+names the page. A value is filled in only when it is one string, number, boolean, `null`, array
+or plain object that depends neither on the page location nor on anything the analysis cannot read;
+its `source` is `member_path`, and `request_contract` follows (header and query values, the body's
+`raw_preview` and `shape` — `string`, `number`, `boolean`, `null`, `array` or `object` — and a
+whole body that was one unknown value, which is then described as a string literal body with that
+text would be; a JSON body that is one object lists its members as an object literal body does).
+Only a string completes a URL; the other values fill header, query and body values alone.
+
+The value is written the way the request writes it. `encodeURIComponent(window.X)` and
+`encodeURI(window.X)` are filled in percent-encoded, `JSON.stringify(window.X)` as JSON text, a
+`URLSearchParams` field form-encoded, a string inside `JSON.stringify({...})` JSON-escaped, and a
+number or boolean member of such a JSON text unquoted (`{"size":50}`), while `String(window.X)`
+or a template literal keeps it a string (`{"size":"50"}`). Numbers are spelled as JavaScript
+spells them (`0.5`, `0.00005`, `1e+21`); an array or object is its `JSON.stringify` text
+(`{"o":{"a":"x"}}`, keys in JavaScript's property order) and, where it is converted to a string,
+`[object Object]` or its items joined with `,`. The token itself never changes; the
+placeholder's `encodings` records, for each request part (`header`, `query`, `body`), how the
+places it stands in write it — steps applied innermost first: `json`, `json_value` (the quoted
+token is the value's JSON), `json_string`, `encodeURIComponent`, `encodeURI`, `form`, and
+`opaque` (a spread marker, never filled); `[]` is written as it is, and a part that writes it as it
+is everywhere is left out.
+
+The placeholder stays, and the values become its candidates (up to 5), when the writes give
+several values (which script ran last is not known), when the places of one part would spell the
+value differently (`{"size": window.N, "label": "n=" + window.N}`), or when a value written as it is
+into concatenated text that looks like JSON or URL-encoded data would need escaping there; an
+array or object is listed as its JSON. A path that `Object.defineProperty`, `delete`, a compound
+assignment or a `with` body may change is not resolved. `metadata.member_path_resolution` names the
+write each value came from, with `target` `url`, `header`, `query` or `body`.
+
+A value that reads another global path is followed: with `window.B = window.A + "-x"` in one
+script and `window.A = "acme"` in another, a read of `window.B` is filled with `acme-x`, also when
+the request's own script writes `window.B`. Up to 8 paths are followed one inside the other, each
+with its assumptions, and the reference lists them with their writes (`through`); a cycle, or a
+path that does not resolve, keeps the placeholder. A URL is completed this way only through
+string values. An array or object is filled in only from an array or object literal written to
+the path, with plain members (no spread, getter, setter or method, no `toJSON`), and only when no
+script of the page shows a change to it after the write — a write below it that is not part of the
+literal, a computed-key write, `delete`, `Object.assign`, a method such as `push` called on it, or
+a `with` statement anywhere. It always states `member_path_not_aliased`: the object could still be
+changed through another reference to it. A `BigInt`, `NaN` or an infinite number is never filled in.
+
+Two assumptions keep a request at MEDIUM confidence at most and are listed in
+`analysis_assumptions`. `string_builtins_preserved`: the file holds code that could replace a
+`String.prototype` method the URL is built with (a core-js style `redefine`, for example), and the
+URL is reported on the assumption that it was not replaced; a replacement the file itself makes
+(`String.prototype.concat = …`) leaves that part `${dynamic}`. `request_site_unverified`: the
+request call lies in code the full analysis did not reach within its work limits, and it was
+recovered from the call's own arguments and the constants of its function or module.
+
+**Absolute URLs.** A relative or page-based URL is completed for the pages the script ran in. Each
+item of `url.absolute` gives the `url`, its `basis`, the `page_url` it was composed for, its
+`confidence`, the `target_ids` it belongs to and, for a conditional URL, the `condition`. Items are
+ordered by basis:
+
+| Basis | The URL comes from |
+|---|---|
+| `literal` | An absolute URL written in the code |
+| `static_binding` | A constant the URL reads |
+| `module_export` | Another module's export |
+| `member_path` | A static member path such as `config.api.base` |
+| `client_config` | An HTTP client's base URL (`axios.create({baseURL})`) |
+| `page_location` | The page's location (`location.origin + "/api"`) |
+| `page_relative` | A relative URL resolved against the page or its `<base href>` |
+| `worker_relative` | A relative URL in a worker, resolved against the worker script |
+| `user_base_url` | The page given to `analyze --base-url` |
+| `base_candidate` | An **estimate**: a base-like value found elsewhere in the script, LOW confidence, never used by default |
+
+The page comes from where the script was loaded; in a multi-target scan, a script with no recorded
+page is completed against its target's pages. A URL whose host cannot be established keeps its
+template. The absolute URLs are added beside the finding; its `extracted_value` is not replaced by
+one.
+
+**In the dashboard.** A request finding's drawer has a **Request** section: the method, the URL
+(choose among its absolute URLs, each labelled with its basis, page and condition; an estimate is
+marked "Estimated, not established"), the URL variants, query, headers and body with the source of
+each value, the placeholders with their reasons, and the request as **HTTP**, **curl** (selected
+by default), **fetch** or **PowerShell** text to copy; its URL keeps the URL's own query and adds
+the query entries after it, as axios appends `params`, also under a name the URL already has.
+Placeholders can be shown as `{{name}}`,
+`FUZZ` or `<name>`. A body built from several callers has a tab per caller, and an Ext.Direct request has an
+action selector. A `Content-Type` the body needs but the code does not set is added and marked
+"Added by the generator". The **Attack Surface** page lists every request in a **Reconstructed
+requests** table that copies or saves the requests the filter shows as a curl script, an `.http`
+file or a JSON array. When the browser blocks the clipboard (as some do for a `file://` page), the
+text is selected in a box to copy by hand. One request text is at most 128 KiB; a request over the
+dashboard's 64 KiB limit is shown without texts, and the report JSON keeps it whole. To turn the
+requests into files you run yourself, use [`replay`](#replay--bulk-replay-material).
+
+### URLs built from the page location
+
+Many bundles build their API address from the page they run on. The analysis reads `location`,
+`window.location`, `document.URL`, `document.baseURI`, `window.origin` and `new URL(location.href)`,
+with their properties, as parts of the executing page unless a local variable of that name shadows
+them, and compiles how the code combines them — concatenation, template literals, string methods,
+conditionals — into a URL template such as `{{location.origin}}/api`. Nothing is executed.
+
+**`base_url` findings.** An assignment, declaration or configuration property whose value combines
+a location part with a path (`const api = location.origin + "/api"`), or holds a location part under
+a base-like name (`baseUrl = location.origin`), is reported once as a `base_url` finding: INFO,
+category `endpoint`, title "Document-based URL definition", tags `base-url` and `page-location`.
+Its metadata holds the assigned name (`definition_target`), the URL with its absolute form for each
+page (`url_resolution`), up to 16 `readers` — the requests, configuration objects and URL
+compositions that use the value, with line and column — and any `analysis_assumptions`. An absolute
+URL literal under a base-like name is not reported twice: its `full_url` finding receives the same
+metadata.
+
+**Requests.** A request whose URL reads such a value is reported with the template
+(`${location.origin}/api/items`) and its [reconstruction](#request-reconstruction) keeps the
+location part as a placeholder. A ternary or an `if`/`else` assignment gives up to 8 conditional
+URL variants. A path literal that only completes a location-based URL is not reported as a separate
+clue. Static member paths such as `NX.direct.api.URL = …` are followed to the reads that come after
+them; a read whose last write is uncertain states so in `analysis_assumptions`
+(`member_path_last_write_unknown`, `member_path_not_aliased`), and a `top.location` or
+`parent.location` read is taken as the same document's location (`same_document_location`).
+`encodeURIComponent(…)` and `encodeURI(…)` are part of the template: an encoded value the analysis
+knows is written encoded (`{{location.origin}}/s?q=a%20b`), an encoded location part is a
+placeholder filled in for each page (`{{location.origin}}/login?next={{expr#1}}`), and a URL that
+encodes a global path another script of the page writes is completed with the encoded value
+(`/search?q=acme%20corp`; the reconstruction's query entry and `request_contract.query_params`
+follow, with source `member_path`). Any other expression the analysis can compute without the page is
+written as its text rather than as a placeholder. A template that names no location part (only
+`"/login?next=" + encodeURIComponent(location.href)`) is not re-templated.
+
+**Concrete URLs.** The page part is filled in for every page the script ran in (basis
+`page_location`), or for the page given to `analyze --base-url` (basis `user_base_url`). Without a
+known page no absolute URL is composed, and the dashboard says so in the finding's **Base URL
+definition** section, which also lists the URL per page and the requests that use the value. The
+**Attack Surface** page lists every definition in a **Base URL definitions** table.
+
+**Ext.Direct.** An `Ext.direct.Manager.addProvider` configuration is a request site. A `remoting`
+provider is a `POST` with `Content-Type: application/json` and the body
+`{"action":"{{action}}","method":"{{method}}","data":[],"type":"rpc","tid":1}`, whose placeholders
+list the actions the configuration declares as candidates (up to 64, kept in
+`metadata.rpc_actions` as `{action, method}` pairs). A `polling` provider uses its
+literal `GET` or `POST`, otherwise `POST` when it has `baseParams`, otherwise `GET`.
+
+More than 8 variants, more than 50,000 member paths in one script, or more than 8 writes to one
+global member path are recorded as the analysis notes `location_variants_truncated` and
+`member_path_budget_exhausted` (component `location_urls`). A path over the write limit is not
+resolved across the scripts of a page.
+
+### Base64-encoded payloads
+
+After its own rules, every analyzed script — remote or local, first- or third-party — has its
+string literals checked for base64 text: a whole literal, a `data:` URI with a text type, the header
+and payload of a JWT, the value after `Basic `, and (with `include_embedded_runs`) a base64 run
+inside a longer string. A candidate that decodes to strict UTF-8 text is analyzed again by the same
+rules, custom rules included, through up to `max_depth` nested layers. A payload that parses as a
+JavaScript program is analyzed as code, so a request in it is a request; JSON and plain text are
+analyzed as data, so a URL in them is a clue. A literal that the code itself decodes with
+`atob`/`Buffer.from` is left to that static decoding and is not decoded twice, unless the decoded
+text is passed to `eval`.
+
+A finding from decoded text:
+
+- points at the encoded literal (`evidence.line` / `column`), has the tag `decoded-base64` and the
+  title `Encoded <type>`, and records `metadata.decoded_payload`: `encoding`, `mode` (`code`, `json`
+  or `text`), `container` (`data_uri`, `jwt`, `embedded_run`), `depth`, `literal_line`,
+  `literal_column`, `literal_length`, `decoded_length`, `decoded_sha256` and the match offsets;
+- as a credential, keeps the decoded credential in `extracted_value` and carries no source snippet
+  (see [Decoded credentials](#decoded-credentials));
+- as any other finding — endpoint, domain, flag, configuration, route, custom rule — reports the
+  decoded value, with up to 120 decoded characters on each side in `decoded_snippet`; one that
+  contains a credential found in the same payload is not reported;
+- has at most MEDIUM confidence and the assumption `encoded_literal_decoded_by_runtime`
+  (`decoded_payload_executed` for code), unless the code proves the payload runs: a literal decoded
+  straight into `eval`, `Function` or a string timer (`decoded_payload_eval_proven`), or a `data:`
+  URI used as an `import()`, worker or script source.
+
+An entropy finding for the encoded literal itself whose decoded JSON or code produced findings
+records them in `metadata.base64_children` and is labelled a likely false positive
+(`encoded_document_carrier`, see [Noise reduction & triage](#noise-reduction--triage)).
+
+The dashboard drawer shows a **Base64 source** section (location, encoding, payload type, container,
+depth, decoded length, and the decoded text with the match highlighted), and the **Found in decoded
+text** filter selects these findings. A cap or failure is a `rule_analysis_incomplete` issue of
+component `base64_rescan` with reason `base64_rescan_candidate_cap`,
+`base64_rescan_decoded_bytes_cap`, `base64_rescan_literal_too_large`,
+`base64_rescan_code_payload_cap`, `base64_rescan_depth_limit`, `base64_rescan_deadline`,
+`base64_rescan_parse_failed` or `base64_rescan_failed` (coverage loss). The limits are in
+[`rules.base64_rescan`](CONFIG_REFERENCE.md#rules); a first-party asset collected without limits
+gets four times the candidate and decoded-byte caps. `rules.base64_rescan.enabled: false` turns
+the pass off.
+
 ### The seven enhancements
 
 | ID | Name | What it does |
 |---|---|---|
 | **enh1** | Client-side access-control gating | Flags positive HTTP or `websocket_url` network requests guarded by real role/permission/entitlement/`canX` authorization evidence and raises severity. Route/import/GraphQL/`ws_message` inventory is excluded without a separate positive request finding. Generic browser Permissions APIs, `accessKey`, or upload `allowedTypes` configuration do not imply authz. |
 | **enh2** | Dormant / hidden endpoints | Compares static endpoints only with a **complete response-observed** runtime baseline. A partial baseline can annotate observed positives but never proves dormant negatives; `not_collected` performs no dormancy claim. |
-| **enh3** | Replayable request contract + PoC | Reconstructs method, URL, headers, auth, query, and body shape across request clones/overrides, exact clients, aliases, source-ordered XHR lifecycles, and URL mutations. Unresolved dynamic segments and resolver caps remain explicit notes; available credential values and body literals are retained. |
+| **enh3** | Replayable request contract + PoC | Reconstructs method, URL, headers, auth, query, and body shape across request clones/overrides, exact clients, aliases, source-ordered XHR lifecycles, and URL mutations. Unresolved dynamic segments and resolver caps remain explicit notes; available credential values and body literals are retained. See [Request reconstruction](#request-reconstruction). |
 | **enh4** | IDOR + HTTP method-flip | Tags every dynamic path segment neutrally as `path_parameter`; only entity/object-selector evidence adds `idor_candidate`. Calendar, version, search, and socket numbers remain neutral. Unseen standard methods remain advisory fuzz hints. |
 | **enh5** | Client route inventory | Emits `client_route`, `route_path`, `chunk_route`, and `nextjs_page` from recognized framework provenance and bounded unused TypeScript enum/static-catalog/transpiled-enum/alias recovery. Every route remains `not_assessed`; hidden/dormant/reachable claims require separate runtime or request evidence. |
 | **enh6** | GraphQL + WebSocket surface | Extracts `gql` tagged operations and plain query-object properties only through verified GraphQL HTTP/client transport. Renamed tags (compiled or source-level) whose text parses as an executable GraphQL document that is neither CSS-declaration-like (anonymous `{ ... }` shorthand whose top-level selections are all aliased leaf fields, as CSS-in-JS ``a.ZP`{ color: red }` `` parses) nor an ICU MessageFormat message (a shorthand operation opening with `{Arg, select|plural|selectordinal,` with literal commas, or any shorthand under Angular's `$localize`; a document with an operation keyword always qualifies), outside code the provenance walk proved unreachable, in a file that sends GraphQL (also to a client known only by its `/graphql` endpoint, which applies to `gql`-named tags too), and static documents sent as a request body's `query` are reported at medium confidence with `tag_basis: shape`; a compiled document object (`{kind: "Document", ...}`) passed to a verified GraphQL client call is an operation of that call. An executable document that no rule reports as an operation (a compiled or renamed tag, a tagged template, a compiled document object) is a LOW Lane-C `graphql_document` clue, one per operation, tagged `transport-not-in-file` when the file has no GraphQL transport (a code-split chunk) or `transport-unattributed` when it has one that no rule attributes the document to; it is never a `graphql_operation`. Fragment-only documents, schema definitions, look-alike text, CSS-declaration-like shorthand, ICU messages, a renamed tag's template in proven-unreachable code, the `{ ... }` shorthand under a tag not named `gql`/`graphql` in a file without a GraphQL transport (a clue under such a tag needs an operation keyword: text alone cannot tell such shorthand from CSS-in-JS, ICU messages, placeholder-only messages or GROQ projections) and runtime-built document objects give nothing. WebSocket `.send()`/`.emit()` messages require a verified WS/Socket.IO client, so unrelated application methods abstain. |
@@ -876,6 +1384,7 @@ A presentation-layer pass tags a finding `likely_fp` (with a reason) when:
 | **D** | A LOW-confidence entropy-only `potential_secret` with no credential context (`entropy-no-context`) or an unverified credential role | A high-entropy string is not evidence of a credential by itself | Never applied to transformed or decoded values, encoded sources, or confirmed findings; the row stays in the raw inventory |
 | **E** | A published vendor documentation example credential (e.g. `AKIAIOSFODNN7EXAMPLE`; tag `documentation_example`, reason code `documentation_example`) | Non-functional by publication | Only the secret detector's exact AWS documentation-example grammars set the tag; the finding keeps `pre_demotion_severity` |
 | **F** | A provider-shaped placeholder fill (e.g. `AKIAXXXXXXXXXXXXXXXX`; tag `placeholder_credential`, reason code `placeholder_credential`) | The generated part is a fill, not key material: non-functional by construction | Only the secret detector's fill test (at most 2 distinct characters, or one character filling at least half of the generated part; connection URLs, PEM, webhooks and JWTs exempt) sets the tag; real-looking values stay CRITICAL; an exact default password (`default_credential`) is **not** demoted |
+| **G** | An entropy-only `potential_secret` that is itself an encoded document: its decoded JSON or code produced findings (`metadata.base64_children`, reason code `encoded_document_carrier`) | The literal carries a document, and what the document contains is reported as decoded findings of its own | Only the secret detector's entropy lane, and only when the decoded payload yielded at least one finding |
 
 A finding with the **CONFIRMED** scanner evidence class is **never** demoted by triage. That
 precedence is not exploit proof or confirmation that the target is vulnerable.
@@ -995,7 +1504,9 @@ SHA-256, and plaintext size. Legacy checkpoint schema v1 remains readable with r
 `captured_content` or `inline_content`; schema v1 rejects `body_ref`, and schema v2 rejects either
 raw-body field. These are three independent 64 MiB (67,108,864-byte) admissions: the artifact body
 plaintext limit, the complete authenticated checkpoint envelope limit, and the complete serialized
-persisted report limit.
+persisted report limit. A first-party JavaScript body collected without limits may exceed the first:
+above 64 MiB it is stored as a chunked artifact of authenticated 8 MiB chunks, up to the 1 GiB
+storage ceiling, and its `body_ref` records that size.
 
 Externalizing bodies fixes body-driven checkpoint overflow only. Findings, provenance, line maps,
 source maps, stage state, completeness evidence, and the complete report still materialize in
@@ -1013,6 +1524,70 @@ When final report serialization or persistence fails, the returned output is par
 presentation-only with the retryable `report_persistence_failed` issue. It carries no dashboard/MCP
 join references and exposes no new canonical/exact report. The prior authenticated report payload,
 exact and latest HEADs, report key state, membership, and latest selection remain unchanged.
+
+### Decoded credentials
+
+A credential a bundle carries base64-encoded is reported with its decoded text, so you read what
+was actually found rather than a digest you cannot act on. How it is reported depends on how the
+bundle carried it, and the two differ for a reason.
+
+| the bundle carries it as | `extracted_value` | where the credential reads |
+|---|---|---|
+| a base64 **string literal** | the decoded credential | `extracted_value` |
+| `atob("…")` or `Buffer.from("…", "base64")` | the **encoded literal** | `metadata.decoded_credential` |
+
+In the second case `extracted_value` stays the encoded literal because it anchors the finding: its
+identity and dedup key, and its source provenance — the span that drives which bytes a redacted
+report removes is measured in the *literal's* coordinate space. Reporting the decoded text there
+would make a report redact the wrong bytes. The credential is therefore an explicit field beside
+it, and the dashboard drawer shows it as **Decoded credential** under the value. In the first case
+no such anchor is involved: `literal_line`, `literal_column` and `literal_length` already locate
+the encoded literal in the source, so the credential itself is the subject.
+
+The field travels in the local `json`, `sarif` and `html` output. It is **not** in the MCP
+projections, which build their payloads from named fields rather than copying metadata — so an
+agent reading a scan over MCP sees the encoded subject and not the plaintext.
+
+A string that `atob`/`Buffer.from` decodes and that merely *looks* like a URL or an endpoint is not
+published in full. Only a value a secret detector matched is reported as a credential; a weak clue
+stays a reference to the encoded occurrence, because an endpoint value can carry adjacent field
+values the clue does not justify disclosing. A base64 string literal outside those decoder calls is
+covered by the [base64 rescan](#base64-encoded-payloads) instead, which reports decoded endpoints,
+domains and flags with the decoded text around them and leaves out a non-secret finding that
+contains a credential of the same payload.
+
+### Per-target attribution
+
+A [multi-target scan](#multi-target-scans) lists its targets in `Report.targets` and attributes
+every asset and finding to them. A single-target scan (one target, or `--target-mode single`)
+records no targets and leaves `target_ids` empty.
+
+Each target carries `id`, `key`, `label`, `group`, `entry_urls`, `origin`, `final_urls` (up to 16
+pages its sub-job collected from, entry pages first), `sub_job_id`, `status` (`complete`,
+`partial`, `failed`, `blocked`, `skipped`), `status_reason`, and `started_at` / `completed_at` /
+`duration_seconds`. A target is `complete` when its sub-job's report is complete, `failed` when its
+sub-job failed or its collection failed before any script was collected, `blocked` when its entry
+was not a usable URL, and `partial` otherwise.
+
+| Field | On | Meaning |
+|---|---|---|
+| `target_ids` | assets, findings | Every target whose sub-job loaded the asset or reported the finding |
+| `first_party_target_ids` | assets | The targets for which the asset was first-party |
+
+A third-party CDN script is therefore attributed to every site that pulled it in, and a script or
+finding two sites share is attributed to both; `metadata.target_contexts` records what differs per
+target. In a request reconstruction, each absolute URL lists the targets it was composed for. A
+record that belongs to no target keeps an empty `target_ids` rather than being assigned to a target
+it did not come from.
+
+**In the dashboard.** With two or more targets the dashboard adds a **Targets** page — target and
+URL, group, coverage, first- and third-party assets, P0 / P1 / P2, endpoints, secret groups and
+shared findings for each target — and a **Scope** selector in the top bar: all targets, a group,
+one target, or the unattributed records. The selection filters every page, including the API map,
+the request table and the issue list, and is kept in the address (`#scope=…`), so a link opens the
+same view. A finding's drawer lists its **Targets** and how many it is shared with. Per-target
+totals can add up to more than the whole run, because a shared finding or asset counts toward each
+of its targets.
 
 ### Analysis completeness
 
@@ -1075,6 +1650,23 @@ it redefines, as `probable` and one confidence level lower. At most 32 runs per 
 none after the asset's work deadline; the event `partial_parse_fragment_replay` (coverage loss)
 records what was added and what was skipped. A replayed finding that the confidence threshold
 removes is counted in the threshold note.
+
+**Codes of multi-target scans, request reconstruction, location URLs, the base64 rescan and
+first-party collection.**
+
+| Code or reason | Meaning | Coverage effect |
+|---|---|---|
+| `multi_target_target_failed` / `multi_target_target_blocked` | A target's sub-job failed (retryable), or its entry was not a usable URL; `details.target_id` and `reason` name it | coverage loss |
+| `request_reconstruction_budget_exhausted` (component `endpoint_detector`) | A request exceeded the reconstruction work allowance; the finding is kept and the values beyond it stay placeholders | analysis note |
+| `request_sites_unpublished` | Network call sites that request recovery tracked were published in no lane (`affected_count`, `sample_locations`) | coverage loss |
+| `request_site_recovery_budget_exhausted` | Request-site recovery stopped at its bound (20,000 sites, 2,000 work units per site) | coverage loss |
+| `syntax_index_unavailable:<cause>` (component `source_syntax`) | The file's syntax index could not be built from a verified syntax tree (`<cause>`, for example `partial_ast`, `regex_fallback` or `source_hash_mismatch`), so the analyses that need it skipped the file | coverage loss |
+| `module_export_conflict` / `module_link_budget_exhausted` (component `module_export_linker`) | One module is defined with different exports in two files of a bundle, or a bundle exceeded 50,000 modules or 100,000 references; the references concerned stay placeholders | analysis note |
+| `location_variants_truncated` / `member_path_budget_exhausted` (component `location_urls`) | More than 8 conditional URL variants, or more than 50,000 member paths | analysis note |
+| `base64_rescan_*` (component `base64_rescan`) | A base64 rescan cap or failure; see [Base64-encoded payloads](#base64-encoded-payloads) | coverage loss |
+| `first_party_limits_bypassed` | What [first-party collection without limits](#first-party-collection-without-limits) let through | informational; never makes a report `partial` |
+| `first_party_asset_storage_ceiling` | A first-party asset above the 1 GiB storage ceiling was not collected (`bytes`, `limit`) | coverage loss |
+| `server_throttled` (`details.reason` of `download_transient_failure`, `crawl_transient_failure`, and a source-map failure) | The server still answered `429` or `503` after every retry | coverage loss |
 
 A `partial`, `failed`, or `cancelled` run cannot establish the absence of findings or false negatives.
 After detector or classification upgrades, only a fresh `scan` or `analyze` evaluates the current
@@ -1193,7 +1785,7 @@ output-identical copy-on-write speed-up for such shapes is a scheduled follow-up
   post-change wheel build/install/real-stdio run, a fresh Linux installed-wheel run, and an
   external GitHub Actions run remain release gates; earlier installed-artifact/full-suite
   snapshots do not certify the current public-v6 source state.
-- The public labeled corpus recorded baseline passes all 31 release gates over 53 cases and 2,815
+- The public labeled corpus recorded baseline passes all 31 release gates over 53 cases and 2,870
   labels/predictions, with labeled FP/FN, parser, completeness, invariance, graph, and regression
   failure lists empty.
 - The repository-visible frozen governance artifact passes the same 31-key profile over 13 cases
@@ -1207,12 +1799,16 @@ output-identical copy-on-write speed-up for such shapes is a scheduled follow-up
   distinct cases, so a bound such as 0.993 for `config` overstates certainty; the same formula
   with one observation per case gives 0.342 for 2 cases.
 - The operational pipeline gate (`scripts/run_pipeline_detection_metrics.py`) passes after the
-  reviewed 2026-12-01 re-freeze of its frozen profile: all 16 local and real-loopback remote lanes
-  over the 53 public cases (2,815 adjudicated predictions plus 437 unadjudicated findings) agree on
-  one semantic digest. Every moved value was attributed to an intended change (the 2026-11-20
-  original-value relabel, the 2026-11-29 detector and collection changes, and the
-  `graphql_document` labels); the location-derived `test_context_reason` text is excluded from the
-  cross-lane comparison like other location-derived metadata (canonicalizer 3).
+  reviewed 2026-12-14 re-freeze of its frozen profile: all 16 local and real-loopback remote lanes
+  over the 53 public cases (2,870 adjudicated predictions plus 437 unadjudicated findings) agree on
+  one semantic digest. The 2026-12-14 values follow the request reconstruction, the
+  location-composed URL examples added to the endpoint cases, and the page-location model. A
+  remote lane runs each shard as the scripts of one page, and the frozen profile lists the
+  member-path budget notes that only a page adds. The earlier 2026-12-01 re-freeze attributed every
+  moved value to an intended change (the 2026-11-20 original-value relabel, the 2026-11-29
+  detector and collection changes, and the `graphql_document` labels); the location-derived
+  `test_context_reason` text is excluded from the cross-lane comparison like other
+  location-derived metadata (canonicalizer 3).
 - Exact import-edge precision, original source-map column accuracy, injected-cap attribution, and
   diagnostic recall do not each have an independent external labeled estimate.
 
@@ -1253,6 +1849,33 @@ bundleInspector scan https://app.example.com --cookies-file cookies.txt --scope 
 ```
 
 This is preferred over `-c name=value` for long sessions: it needs no shell escaping (values may contain `$`, `%`, `:`, `=`, empty values) and injects real cookies into the headless browser's cookie jar. Treat the file as a secret — it holds a live session; don't commit it.
+
+### Several sites in one run (per-site sessions)
+
+`scan` accepts several URLs and a [targets file](#multi-target-scans). A cookie jar is normally
+valid for one site, so a multi-site run keeps the sessions apart: each target origin is sent the
+cookies the jar recorded for **that host**, and nothing else. `--cookies-from` reads the browser's
+cookies once for each target host.
+
+```bash
+bundleInspector scan https://app.example.com https://portal.other.com \
+  --cookies-file cookies.txt --scope "*.example.com,*.other.com"
+```
+
+`--cookies-file` and `--cookies-from` carry a host per cookie, so they can be attributed. The
+credentials you pass directly — `-c/--cookie`, `-H/--header`, `--bearer-token`, `--basic-auth` —
+carry no host. Sending those to every target would hand each site the others' session, so a
+multi-target run that supplies them is **refused** rather than broadcast. Two ways forward:
+
+- they genuinely span the targets (a single SSO cookie, say) — pass
+  `--share-credentials-across-targets` to say so explicitly;
+- they belong to one site each — give them in that target's `auth` block of a
+  [targets file](#multi-target-scans), or bind them per origin under `auth.per_origin` in a config
+  file (see [`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md#auth)).
+
+Per-origin credentials apply to **every** lane that touches the site: the page crawl, the headless
+browser context, and the asset downloads. An authenticated multi-site run therefore does not crawl
+one of its sites anonymously while downloading that site's assets authenticated.
 
 ---
 
@@ -1297,7 +1920,7 @@ is unchanged.
 The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent local pipeline):
 
 1. **Crawl** — discover JS (static HTML collector — external `<script src>` **and inline `<script>` bodies** — optional headless render with link and declared-route exploration, build-manifest probing, and a dependency frontier that follows imports plus runtime references: webpack chunk maps, workers, service-worker registrations, `importScripts`, Vite preload lists and the Next.js build manifest); seeds checked for an `http(s)` URL with a host; only response-observed headless HTTP/WS traffic feeds runtime analysis, while attempted/blocked/dispatched request telemetry remains separate.
-2. **Download** — fetch JS with per-domain rate limiting, a concurrency semaphore, per-hop scope and URL checks, size caps, and content-hash dedup; decode pages and classic scripts with the browser's encoding rules (module scripts are UTF-8).
+2. **Download** — fetch JS with per-domain rate limiting, a concurrency semaphore, per-hop scope and URL checks, size caps (first-party, in-scope URLs: unspaced, up to the storage ceiling), and content-hash dedup; decode pages and classic scripts with the browser's encoding rules (module scripts are UTF-8).
 3. **Normalize** — retain the raw content-hash artifact; optionally beautify eligible plain JS
    after a raw-literal monotonicity check, build generated/original line mappings, and resolve
    bounded inline + external source maps (a `sourceMappingURL` directive, else a
@@ -1306,7 +1929,7 @@ The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent 
 4. **Parse** — build the AST with the language-hinted Tree-sitter grammar first for
    JS/JSX/TypeScript/TSX, or the optional Acorn and legacy/recovery sequence for unhinted input; a
    hinted JS/JSX syntax error falls back to the unhinted sequence.
-5. **Analyze** — run provenance-aware built-in/custom rules, typed dataflow, context filtering, enh1 gating, and position mapping. Source-map `sourcesContent` is scanned as bounded virtual source evidence, each original source as a work item of its own; a partially parsed file replays the flag, route and taint detectors on the statement runs that did parse; every configured loss remains explicit.
+5. **Analyze** — run provenance-aware built-in/custom rules, typed dataflow, context filtering, enh1 gating, and position mapping, then build URLs from the page location, analyze the base64 text of string literals again, and reconstruct each request; module exports are linked across the chunks of one bundle before correlation. Source-map `sourcesContent` is scanned as bounded virtual source evidence, each original source as a work item of its own; a partially parsed file replays the flag, route and taint detectors on the statement runs that did parse; every configured loss remains explicit.
 6. **Correlate** — link cross-module taint flows between relatively imported ES modules, apply observation-safe enh2 annotation, then build deterministic directional edges and clusters from canonical exact import/re-export/dynamic/runtime identities. Partition-fair work caps emit exact or lower-bound/unknown drop telemetry instead of silently shortening the graph.
 7. **Classify** — assign raw risk/severity, then add canonical effective triage without overwriting raw evidence.
 8. **Report** — assemble, summarize, and persist findings/report/checkpoints; console, dashboard, SARIF, and MCP consume the same effective operational projection while preserving raw audit values.
@@ -1319,7 +1942,8 @@ The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent 
 - **Exit codes.** `0` = success (even **with** findings), `1` = error or interrupt, `2` = the `--fail-on` effective-severity gate or the `--fail-on-tier` effective-tier gate tripped. Without either flag there is no finding-based gate, so a clean-exit-with-findings stays `0` — either use a gate flag, or decide pass/fail from the report/SARIF. (A malformed CLI invocation also exits `2` at parse time, per Click — but *before* the scan runs and with no report written, so it is distinguishable from a gate trip.)
 - **Config-only settings.** Examples include `interactive_clicking`,
   `block_state_changing_requests`, `route_param_placeholder`, `probe_chunk_directories`,
-  `probe_sourcemaps`, `min_severity`, and `min_risk_tier`; set them in a
+  `probe_sourcemaps`, `first_party_analysis_timeout_ceiling`, `base64_rescan`, `min_severity`, and
+  `min_risk_tier`; set them in a
   `--config` YAML/JSON file.
 - **The `on_state_change_attempt` confirmation callback** is a low-level
   `HeadlessCollector` integration point, not a CLI option or a wired high-level
@@ -1327,7 +1951,8 @@ The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent 
 - **Duplicate cookie names** in a header string resolve last-wins.
 - **Headless response memory bound.** A trustworthy `Content-Length` is rejected before capture,
   but Playwright's `response.body()` must materialize one response whose length is absent or false
-  before the post-read `max_file_size` check. The capture semaphore bounds concurrency, not that
+  before the post-read body-size check (`max_file_size`, or the storage ceiling for a first-party
+  URL). The capture semaphore bounds concurrency, not that
   single response's allocation.
 - **Static-analysis boundary.** Dynamic code, unresolved cross-file/runtime values, server-side
   authorization/validation, and intentionally bounded caps can still produce false positives or
@@ -1371,7 +1996,7 @@ The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent 
 | `playwright install` fails with `SELF_SIGNED_CERT_IN_CHAIN` | A TLS-intercepting proxy (corporate MITM) is breaking Node's download. **Secure fix:** point Node at your proxy's root CA — `setx NODE_EXTRA_CA_CERTS C:\path\to\corp-root-ca.pem` then reopen the shell and re-run. **Quick (insecure) fix:** `$env:NODE_TLS_REJECT_UNAUTHORIZED=0; playwright install chromium` (one session only). If a proxy is required, also set `$env:HTTPS_PROXY`. |
 | Scan feels too aggressive / noisy | Use `--config examples/scan-profiles/conservative.yml`, raise `--rate-limit`, lower `max_concurrent` |
 | Acorn path not used | Acorn is optional. Ensure Node.js is on `PATH`, `acorn` is resolvable, and `BUNDLEINSPECTOR_NATIVE_PARSER=1`; language-hinted modern input intentionally uses Tree-sitter first. |
-| Resume re-runs from scratch | The config changed under the same `--job-id` (profile/rules/scope/etc.), which invalidates stale state by design |
+| Resume re-runs from scratch | The config changed under the same `--job-id` (profile/rules/scope/`--bounded-first-party`/etc.), which invalidates stale state by design. Reports and checkpoints written by an earlier version of the analysis are not reused either. In a multi-target scan only the targets whose configuration changed start afresh, and adding or removing a target usually changes the others' configuration |
 | Older reports still contain masks | Masking is removed for new analysis; reanalyze the original source to recover values that were overwritten in older reports |
 | Large local bundles are slow | Local `analyze` is serial by default. Opt into `performance.execution: isolated` with `performance.workers` to use several workers, use a config that disables beautify/source maps when that fidelity tradeoff is acceptable, or split independent input sets. Bundles above 100,000 AST nodes are now analyzed instead of skipped, so they take longer than before. |
 | The console shows `analysis deadline reached (<seconds>s): rule analysis incomplete` | The asset's work deadline (isolated execution or the remote process pool) ended before every rule ran; the rules named in `rule_analysis_incomplete` issues (reason `analysis_deadline`) did not complete and the findings of the others are kept. Raise `parser.analysis_worker_timeout` or `parser.analysis_worker_timeout_per_mib`. |

@@ -24,13 +24,13 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 
 ## ✨ Highlights
 
-- **Two modes** — `scan` a live site (crawl → render → download → analyze) or `analyze` local bundles with **zero network traffic**.
-- **Deep static extraction** — hidden REST / GraphQL / WebSocket endpoints (incl. server-side `.do`/`.jsp`/`.php`/`.aspx` paths), ~100 secret types, client-visible provider configuration classified separately from credentials, internal & staging domains, feature flags, debug endpoints, modern **DOM-XSS / code-injection sinks**, reachability-aware **confirmed/probable dataflow** (also between relatively imported ES modules), and evidence-backed **file-upload surfaces** — resolved through template literals, string concatenation, branches, constants, aliases, typed receivers, and practical call flows.
-- **Production bundle shapes** — requests inside webpack/JSONP chunk wrappers and AMD factories; Angular, Vue, AngularJS, jQuery, ky, RTK Query, socket.io and `EventSource` clients; axios through webpack interop; compiled React/Vue HTML sinks; Next.js build-manifest routes and webpack runtime chunk URLs. Every request site lands in one evidence lane: a proven request, a request published under an explicit assumption about code outside the file (`provenance-assumed`), an unverified request-site candidate with its method, or a literal clue. Analysis uncertainty moves a site to a weaker lane instead of removing it; the caps that can still drop sites are reported as coverage loss.
+- **Two modes** — `scan` one or more live sites (crawl → render → download → analyze; several targets are scanned separately and merged into one report) or `analyze` local bundles with **zero network traffic**.
+- **Deep static extraction** — hidden REST / GraphQL / WebSocket endpoints (incl. server-side `.do`/`.jsp`/`.php`/`.aspx` paths), ~100 secret types, client-visible provider configuration classified separately from credentials, internal & staging domains, feature flags, debug endpoints, modern **DOM-XSS / code-injection sinks**, reachability-aware **confirmed/probable dataflow** (also between relatively imported ES modules), and evidence-backed **file-upload surfaces** — resolved through template literals, string concatenation, branches, constants, aliases, typed receivers, module exports shared between chunks, the page `location`, and practical call flows; base64-encoded text in any string literal is decoded and analyzed again.
+- **Production bundle shapes** — requests inside webpack/JSONP chunk wrappers and AMD factories; Angular, Vue, AngularJS, jQuery, ky, ofetch/Nuxt `$fetch`, RTK Query, socket.io and `EventSource` clients; axios through webpack interop; compiled React/Vue HTML sinks; Next.js build-manifest routes and webpack runtime chunk URLs. Every request site lands in one evidence lane: a proven request, a request published under an explicit assumption about code outside the file or about the identity of an established client such as Nuxt's `$fetch` or an imported ky (`provenance-assumed`), an unverified request-site candidate with its method, or a literal clue. Analysis uncertainty moves a site to a weaker lane instead of removing it; the caps that can still drop sites are reported as coverage loss.
 - **Collection that follows the bundle** — `scan` also requests the chunks, workers and manifests that collected scripts load at run time, honors `SourceMap` response headers, probes `<script>.map` once per first-party script that declares no map (off in `ultra-safe`/`conservative`), and with headless enabled opens the client routes the bundles declare, under the same state-change guard.
 - **Precision before presentation** — context/role-aware secret checks, evidence-backed flags, and endpoint-owned config paths suppress structural and public-literal noise at detection time. A finding is one observed **occurrence**, not a vulnerability count; raw detector severity remains auditable while effective severity drives triage.
-- **Offensive recon built in** — seven enhancements: client-side access-control gating, **dormant/hidden endpoints**, replayable curl/fetch PoCs, IDOR + HTTP method-flip hints, reconstructed SPA route maps, GraphQL/WebSocket surface, and **runtime-observed endpoints** whose responses were seen during the crawl but were missed statically.
-- **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting, adaptive backoff, and scope guards also apply. Reports retain original finding and credential values — review a report before uploading SARIF/JSON/HTML to a shared system.
+- **Offensive recon built in** — seven enhancements: client-side access-control gating, **dormant/hidden endpoints**, reconstructed requests with named placeholders for unresolved values, copyable as HTTP/curl/fetch/PowerShell, IDOR + HTTP method-flip hints, reconstructed SPA route maps, GraphQL/WebSocket surface, and **runtime-observed endpoints** whose responses were seen during the crawl but were missed statically.
+- **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting for third-party and out-of-scope hosts, adaptive backoff, and scope guards also apply; the target's own first-party requests are bounded by concurrency instead (`--bounded-first-party` spaces them too). Reports retain original finding and credential values — review a report before uploading SARIF/JSON/HTML to a shared system.
 - **Bounded and regression-gated** — required Tree-sitter JS/TS/TSX backends, optional Acorn,
   content-hash dedup, resumable checkpoints, and opt-in remote-scan asset multiprocessing. The
   default and local `analyze` paths are serial. Terminal collection loss, deterministic caps,
@@ -141,7 +141,7 @@ This table summarizes the scope of the current test-suite, static-check and gate
 | Area | Status |
 |---|---|
 | **Runtime** | Python 3.10–3.13 (source). The latest complete test-suite run, Ruff and mypy results, the wheel/sdist build and distribution checks, and what is not covered are listed with their date and method in the verification record. No installed-wheel validation in a fresh environment covers the current source. |
-| **Detection** | Public corpus: 53 cases / 2,815 labels; visible frozen governance: 13 cases / 2,772 labels; recorded baselines pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
+| **Detection** | Public corpus: 53 cases / 2,870 labels; visible frozen governance: 13 cases / 2,772 labels; recorded baselines pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
 | **MCP** | Public schema **6**, privileged **`mcp-ai-analysis-9` / `passive-privileged.v9`**. The public three-tool surface and the default-off privileged projection are contract-tested. Real Claude Desktop, an installed Burp MCP, and a live target are **not assessed**. |
 | **Performance** | Deterministic p95 / RSS / semantic regression gates are committed as reproducibility baselines — **not** a before/after speedup claim. |
 
@@ -156,14 +156,14 @@ BundleInspector is a recon tool, not a DoS tool — and the defaults reflect tha
 
 - **Interactive clicking is OFF by default.** The crawler won't click buttons/tabs that could submit forms or trigger deletes.
 - **Exploration-induced state changes are blocked by default.** While route/click exploration is active, every request whose method is not `GET` or `HEAD` (a browser CORS preflight passes) is intercepted, recorded as a **blocked attempt**, and **not sent** unless an explicitly configured low-level collector callback approves it. A blocked attempt is not a dispatched or response-observed runtime request. Session-ending targets (logout, session or account deletion) are never opened.
-- **Throttled & scoped.** Per-domain rate limiting (default `1 req/s`) with `429`/`5xx` backoff and strict scope patterns. Destinations are not filtered by IP address: loopback, internal-network and cloud-metadata hosts are requested whenever the scope admits them, so narrow the scope when scanning from a machine with internal network access.
+- **Throttled & scoped.** Per-domain rate limiting (default `1 req/s`) with `429`/`5xx` backoff and strict scope patterns. The spacing applies to third-party and out-of-scope hosts: the target's own first-party, in-scope pages, scripts and source maps are collected without request spacing, redirect-count or size limits, bounded by `max_concurrent` (default `10`); `--bounded-first-party` applies every limit to them too. Destinations are not filtered by IP address: loopback, internal-network and cloud-metadata hosts are requested whenever the scope admits them, so narrow the scope when scanning from a machine with internal network access.
 
 Initial page-load requests are not covered by the exploration guard, and method-based interception
 does not recognize a semantically mutating `GET`. The guard can also be disabled or explicitly
 approved through a low-level collector callback. Keep interactive clicking off and use a profile
 with headless collection disabled when the target requires the narrowest traffic surface.
 
-> **New to a target?** Start with the **`ultra-safe`** or **`conservative`** profile.
+> **New to a target?** Start with the **`ultra-safe`** or **`conservative`** profile. Both keep their request spacing, redirect cap and size limit for the target's own pages and scripts too (`first_party_unbounded: false`); with any other profile, add `--bounded-first-party` for the same effect.
 > Full details in the [Traffic & Safety guide »](docs/USER_GUIDE.md#-traffic--safety)
 
 ## 🎚️ Scan Profiles
@@ -178,7 +178,7 @@ Presets in [`examples/scan-profiles/`](examples/scan-profiles/) trade coverage f
 | `deep` | broad | on + routes | high | SPA-heavy targets |
 | `fast` | shallow | off | low | reduced local normalization/source-map work |
 
-`ultra-safe` and `conservative` also turn off the blind chunk-directory and `<script>.map` probes.
+`ultra-safe` and `conservative` also turn off the blind chunk-directory and `<script>.map` probes, and keep their request spacing, redirect cap and size limit for the target's own first-party requests.
 
 ```bash
 bundleInspector scan https://target.example.com --config examples/scan-profiles/conservative.yml
@@ -188,15 +188,18 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 
 | Command | What it does |
 |---|---|
-| `scan <urls…>` | Crawl + analyze one or more **live** targets |
+| `scan <urls…>` | Crawl + analyze one or more **live** targets, also from a `--targets-file`; several targets are merged into one report |
 | `analyze <paths…>` | Analyze local files / dirs / globs — **no network** |
 | `render` | Render an authenticated stored report as JSON / HTML / SARIF |
 | `publish` | Recover report publication from an authenticated analysis checkpoint |
+| `replay` | Generate bulk replay material from a stored report — one file per target, no credential written, nothing sent |
 | `bounded` | Run `scan` / `analyze` under an explicit OS command-tree memory boundary |
 | `convert <report>` | Convert a report between JSON ⇄ HTML |
 | `version` | Print the version |
 
-Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--chains`, and `--first-party-only`.
+Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--targets-file`, `--bounded-first-party`, `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--chains`, and `--first-party-only`.
+
+Scanning several authenticated sites in one run keeps their sessions apart: each target origin is sent only the cookies the jar recorded for that host. So use `--cookies-file` or `--cookies-from` there — those carry a host per cookie. `-c/--cookie`, `-H/--header`, `--bearer-token` and `--basic-auth` carry none, and sending them to every target would hand each site the others' session, so a multi-target run that supplies them is refused rather than broadcast; pass `--share-credentials-across-targets` if they genuinely span the targets (a single SSO cookie), give each target its own `auth` block in a `--targets-file`, or bind them per origin under `auth.per_origin` in a config file.
 Dashboard locale defaults to `en`. For `scan`/`analyze`, precedence is explicit CLI > `output.locale` > `en`; for `convert`, it is explicit CLI > embedded report locale > `en`. The offline selector can switch language after the HTML opens.
 Full reference → [CLI section of the User Guide »](docs/USER_GUIDE.md#-cli-reference)
 
@@ -204,8 +207,8 @@ Full reference → [CLI section of the User Guide »](docs/USER_GUIDE.md#-cli-re
 
 | Category | Examples |
 |---|---|
-| **Endpoints** | Provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` calls, including inside webpack chunk wrappers; Angular/Vue/AngularJS/jQuery/ky/RTK Query/socket.io request sites as unverified candidates with method; REST · `/graphql` · WebSocket URLs, resolved from templates, concatenation, URL objects, and constants; executable GraphQL documents that no reported operation covers (for example in a code-split chunk) as LOW `graphql_document` clues |
-| **Secrets** | ~100 credential types (AWS, GCP, GitHub, Slack, JWT, private keys) + entropy analysis; AWS documentation examples demoted to noise, AWS secret access keys typed and paired, provider tokens inside `atob`/`Buffer` base64 literals |
+| **Endpoints** | Provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` calls, including inside webpack chunk wrappers; ofetch (Nuxt `$fetch`, imported `ofetch`/`useFetch`) and imported ky calls, and calls of instances created from them with their defaults merged, under a named assumption; Angular/Vue/AngularJS/jQuery/RTK Query/socket.io and name-only ky/ofetch request sites as unverified candidates with method; REST · `/graphql` · WebSocket URLs, resolved from templates, concatenation, URL objects, constants, and the page `location` (`base_url` definitions, Ext.Direct providers); every request reconstructed with its method, URL, headers and body; executable GraphQL documents that no reported operation covers (for example in a code-split chunk) as LOW `graphql_document` clues |
+| **Secrets** | ~100 credential types (AWS, GCP, GitHub, Slack, JWT, private keys) + entropy analysis; AWS documentation examples demoted to noise, AWS secret access keys typed and paired, provider tokens inside `atob`/`Buffer` base64 literals, and credentials found in any base64-encoded string literal |
 | **Public config** | OAuth client IDs, publishable provider keys/SIDs, Firebase/Auth0 hosts, Sentry DSNs, and browser monitoring identifiers — INFO, not authenticators |
 | **Domains** | internal/staging hosts, `.internal`/`.local`, `corp` and `-internal` host labels, hosts passed through constant arrays, private IPs, S3/GCS/Azure buckets |
 | **Feature flags** | LaunchDarkly/Optimizely/Split keywords and LaunchDarkly `variation()` reads, `featureFlags.*` conditions, `isFeatureEnabled`, admin/debug toggles, client-side role checks |

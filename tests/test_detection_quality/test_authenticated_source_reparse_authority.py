@@ -90,9 +90,14 @@ def _assert_one_raw_free_event(
     context: AnalysisContext,
     reason: str,
     *protected: str,
+    syntax_index_cause: str | None = None,
 ) -> None:
     events = _incomplete_events(context)
-    assert [event.get("reason") for event in events] == [reason]
+    # A syntax index refused for the same cause records why it has no root (F02 §6.2).
+    expected = [reason] if syntax_index_cause is None else [
+        reason, f"syntax_index_unavailable:{syntax_index_cause}",
+    ]
+    assert [event.get("reason") for event in events] == expected
     serialized = json.dumps(events, allow_nan=False, sort_keys=True)
     for value in protected:
         assert value not in serialized
@@ -185,6 +190,7 @@ def test_resealed_arbitrary_jsx_projection_cannot_mint_endpoint() -> None:
         "coordinate_ast_structure_invalid",
         "/admin",
         "fetch",
+        syntax_index_cause="source_binding_invalid",
     )
 
 
@@ -299,6 +305,7 @@ def test_resealed_string_interior_graph_cannot_mint_endpoint() -> None:
         "coordinate_ast_structure_invalid",
         "/admin",
         "fetch",
+        syntax_index_cause="source_binding_invalid",
     )
 
 
@@ -329,7 +336,10 @@ def test_resealed_duplicate_identity_cannot_become_call_argument() -> None:
 
     assert analysis.source_binding_valid is False
     assert endpoints == []
-    _assert_one_raw_free_event(context, "coordinate_ast_structure_invalid", "/admin")
+    _assert_one_raw_free_event(
+        context, "coordinate_ast_structure_invalid", "/admin",
+        syntax_index_cause="source_binding_invalid",
+    )
 
 
 def test_resealed_program_security_projection_field_is_rejected() -> None:
@@ -356,6 +366,7 @@ def test_resealed_program_security_projection_field_is_rejected() -> None:
         "coordinate_ast_structure_invalid",
         _ENCODED,
         _DECODED,
+        syntax_index_cause="source_binding_invalid",
     )
 
 
@@ -885,6 +896,7 @@ def test_authenticated_reparse_failure_is_atomic_and_raw_free(
         _ENCODED,
         _DECODED,
         "private parser failure",
+        syntax_index_cause="source_binding_invalid",
     )
 
 

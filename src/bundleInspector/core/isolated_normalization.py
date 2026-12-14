@@ -21,6 +21,7 @@ from bundleInspector.core.asset_executor import (
     WorkerFailure,
     run_configured_asset_slots,
 )
+from bundleInspector.core.source_limits import CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.normalizer.beautify import Beautifier, NormalizationLevel
 from bundleInspector.normalizer.line_mapping import LineMapper, LineMapping
@@ -34,7 +35,9 @@ _artifacts: ArtifactStore | None = None
 _beautifier: Beautifier | None = None
 _beautify = True
 _max_bytes = 0
-_MAX_SOURCE_BYTES = 64 * 1024 * 1024
+# The largest stored body (a chunked artifact above 64 MiB, F-05 §8); the result's transport is
+# held to `performance.serialized_payload_max_mib` on its own.
+_MAX_SOURCE_BYTES = CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 _FAILURES = {"asset_source_unavailable", "normalization_source_identity_mismatch", "normalization_failed"}
 
 

@@ -89,4 +89,140 @@
     });
     t.appendChild(tb); wrap.appendChild(t); return wrap;
   };
+
+  // Polite status region for one surface: inside an open dialog (whose background is inert) or
+  // on the page.
+  function liveRegion(anchor) {
+    var host = (anchor && anchor.closest && anchor.closest("[role='dialog']")) || document.body;
+    for (var i = 0; i < host.children.length; i++) {
+      if (host.children[i].classList.contains("bi-live")) { return host.children[i]; }
+    }
+    var region = el("div", "bi-live bi-sr-only");
+    region.setAttribute("role", "status");
+    region.setAttribute("aria-live", "polite");
+    region.setAttribute("aria-atomic", "true");
+    region.setAttribute("data-testid", "live-status");
+    host.appendChild(region);
+    return region;
+  }
+
+  // Announce a message to screen readers. The region is emptied first so a repeated message is
+  // announced again.
+  UI.announce = function (message, anchor) {
+    var region = liveRegion(anchor);
+    var text = BI.i18n && BI.i18n.value ? BI.i18n.value(message) : String(message);
+    region.textContent = "";
+    window.setTimeout(function () { region.textContent = text; }, 30);
+  };
+
+  function copyHost(anchor) {
+    return (anchor && anchor.closest && anchor.closest("[data-copy-host]")) || (anchor && anchor.parentNode);
+  }
+
+  // Second copy route: a hidden textarea and document.execCommand("copy"). Focus returns to
+  // where it was.
+  function copyWithCommand(text, anchor) {
+    var area = document.createElement("textarea");
+    area.value = text;
+    area.readOnly = true;
+    area.tabIndex = -1;
+    area.setAttribute("aria-hidden", "true");
+    area.className = "bi-copy-buffer";
+    var host = (anchor && anchor.closest && anchor.closest("[role='dialog']")) || document.body;
+    var focused = document.activeElement;
+    host.appendChild(area);
+    var copied = false;
+    try {
+      area.focus();
+      area.select();
+      area.setSelectionRange(0, text.length);
+      copied = typeof document.execCommand === "function" && document.execCommand("copy") === true;
+    } catch (error) {
+      copied = false;
+    }
+    area.remove();
+    if (focused && focused.focus) { focused.focus(); }
+    return copied;
+  }
+
+  // Last route: the text opens selected below its copy control, for a manual copy.
+  function openManualCopy(text, anchor) {
+    var host = copyHost(anchor);
+    var box = el("div", "bi-copy-manual");
+    box.setAttribute("data-testid", "manual-copy");
+    box.appendChild(el("p", "bi-note", msg("copy.manual",
+      "Copying was blocked. The text below is selected; copy it with the keyboard.")));
+    var area = el("textarea", "bi-copy-area");
+    area.value = text;
+    area.readOnly = true;
+    area.rows = Math.min(12, text.split("\n").length + 1);
+    bindAttr(area, "aria-label", msg("aria.copy_manual_text", "Text to copy"));
+    box.appendChild(area);
+    var close = el("button", "bi-btn", msg("action.close", "Close"));
+    close.type = "button";
+    bindAttr(close, "aria-label", msg("aria.copy_manual_close", "Close the text to copy"));
+    close.addEventListener("click", function () {
+      box.remove();
+      if (anchor && anchor.focus) { anchor.focus(); }
+    });
+    box.appendChild(close);
+    if (host && host.parentNode) {
+      var existing = host.nextSibling;
+      if (existing && existing.classList && existing.classList.contains("bi-copy-manual")) { existing.remove(); }
+      host.parentNode.insertBefore(box, host.nextSibling);
+    } else {
+      document.body.appendChild(box);
+    }
+    area.focus();
+    area.select();
+  }
+
+  // Copy `text`: the Clipboard API first, then execCommand, then a selected text area for a manual
+  // copy (F02 §15.4). The outcome is announced through a polite live region.
+  UI.copyText = function (text, anchor) {
+    text = String(text == null ? "" : text);
+    function copied() { UI.announce(msg("copy.done", "Copied to the clipboard."), anchor); }
+    function fallback() {
+      if (copyWithCommand(text, anchor)) { copied(); return; }
+      openManualCopy(text, anchor);
+      UI.announce(msg("copy.failed", "Copying failed. The text is shown selected for a manual copy."), anchor);
+    }
+    var clipboard = navigator.clipboard;
+    if (!clipboard || typeof clipboard.writeText !== "function") { fallback(); return; }
+    var pending;
+    try {
+      pending = clipboard.writeText(text);
+    } catch (error) {
+      fallback();
+      return;
+    }
+    if (pending && typeof pending.then === "function") { pending.then(copied, fallback); }
+    else { copied(); }
+  };
+
+  // A copy button. `getText` is read at click time; `ariaLabel` names what is copied.
+  UI.copyButton = function (label, ariaLabel, getText) {
+    var button = el("button", "bi-btn bi-copy-btn", label);
+    button.type = "button";
+    bindAttr(button, "aria-label", ariaLabel || label);
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      UI.copyText(getText(), button);
+    });
+    return button;
+  };
+
+  // Save `text` as a file through a Blob URL and a[download]; the dashboard never navigates.
+  UI.download = function (filename, text, type) {
+    var blob = new Blob([text], { type: type || "text/plain;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var link = document.createElement("a");
+    link.hidden = true;
+    link.download = filename;
+    link.href = url;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+  };
 })(window.BI = window.BI || {});

@@ -206,7 +206,8 @@ def test_poc_preserves_known_body_and_quotes_original_url():
     for value in poc.values():
         assert BODY in value and HEADER in value and QUERY in value
     quoted = dict(contract, url='https://example.test/"quoted"')
-    assert json.dumps(quoted["url"]) in build_poc(quoted)["fetch"]
+    # F02 §14.3: the contract's query parameters are appended to the quoted request URL.
+    assert json.dumps(quoted["url"] + "?token=" + QUERY) in build_poc(quoted)["fetch"]
 
 
 async def test_authorized_source_service_returns_original_with_disclosure_budget():

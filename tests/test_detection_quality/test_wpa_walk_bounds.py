@@ -273,14 +273,17 @@ def test_past_the_index_node_cap_nothing_claims_preserved_coverage(monkeypatch) 
     context, ir = _context_and_ir(source)
     results = list(EndpointDetector().match(ir, context))
 
-    # The one syntax index is the outermost bound of the syntax lanes. Past it there is
-    # no assumed or candidate lane; what remains are the literal clues, the index's own
-    # event, and provenance events that no longer claim preserved coverage.
+    # The one syntax index is the outermost bound of the syntax lanes. Past it the request
+    # sites the walk could not verify are recovered from their own arguments (F02 §9.2
+    # item 1): as unverified candidates, which own their literals; what remains besides
+    # are the index's own event and provenance events that no longer claim preserved coverage.
     assert source_syntax.source_syntax(ir, context) is None
     assert source_syntax.syntax_index(ir, context) is None
-    assert lane_a(results) == [] and candidates(results) == []
-    assert ("api_path", "/api/injected/canary") in literals(results)
-    assert ("api_path", "/api/helpers/49/") in literals(results)
+    assert lane_a(results) == []
+    assert candidates(results) == [
+        ("/api/helpers/49/${dynamic}", "GET", "fetch"),
+        ("/api/injected/canary", "POST", "fetch"),
+    ]
     # The walk still proved the constant-false branch unreachable: no clue from it.
     assert not any("unreachable" in value for _, value in literals(results))
     recorded = events(context)
@@ -343,13 +346,16 @@ def test_source_view_ended_at_its_cap_keeps_the_candidate_lane_without_a_walk(mo
     results = list(EndpointDetector().match(ir, context))
 
     # A walk could publish nothing here; it is not run. The request syntax still surfaces
-    # from an independent parse of the sealed source, and the cap keeps its own event.
+    # from an independent parse of the sealed source, and the cap keeps its own event. The
+    # cap stops work without revoking the binding (F02 §9.2 item 6): the assumable sites
+    # are published as assumed rows that name the missing verification.
     assert walks == []
-    assert lane_a(results) == [] and literals(results) == []
-    assert candidates(results) == [
-        ("/api/v2/items/${dynamic}", "PUT", "fetch"),
-        ("/api/injected/canary", "POST", "fetch"),
-    ]
+    assert literals(results) == [] and candidates(results) == []
+    assert assumed(results) == [("/api/v2/items/${...}", "PUT"), ("/api/injected/canary", "POST")]
+    assert all(
+        item.metadata["analysis_assumptions"] == ["request_site_unverified"]
+        for item in results if item.value_type == "api_endpoint"
+    )
     assert [(event["component"], event["phase"], event["reason"]) for event in events(context)] == [
         ("public_config_detector", "source_bound_ir_validation", "source_bound_ir_work_cap"),
     ]
@@ -384,8 +390,9 @@ def test_capped_source_view_fallback_needs_the_cap_event_and_the_parser_seal(mon
     context, ir = _context_and_ir(source)
     context.metadata.setdefault("analysis_incomplete", []).append(dict(cap))
     results = list(EndpointDetector().match(ir, context))
-    assert lane_a(results) == []
-    assert candidates(results) == [("/api/injected/canary", "POST", "fetch")]
+    # F02 §9.2 item 6: the request sites of the sealed source are published as assumed rows.
+    assert strict(results) == [] and candidates(results) == []
+    assert assumed(results) == [("/api/injected/canary", "POST")]
     context, ir = _context_and_ir(source)
     context.metadata.setdefault("analysis_incomplete", []).append(dict(cap))
     ir.raw_ast[AST_SOURCE_SHA256_METADATA_KEY] = "0" * 64

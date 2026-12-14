@@ -100,6 +100,20 @@ def _is_endpoint_with_type(finding: Finding, value_types: frozenset[str]) -> boo
     return finding.category == Category.ENDPOINT and finding.value_type in value_types
 
 
+def is_decoded_string_clue(metadata: object) -> bool:
+    """Whether finding metadata marks a string read from decoded base64 that is not code.
+
+    A finding of a decoded ``code`` payload (F04 §9.2) comes from a program the page runs: its
+    requests are requests, under the ``decoded_payload_executed`` assumption (or proven by an
+    ``eval``/``data:`` execution). JSON and text payloads only carry strings, so what they hold
+    is a Lane C clue that never becomes a request, a replay or a fuzzing input.
+    """
+    if not isinstance(metadata, Mapping) or "decoded_payload" not in metadata:
+        return False
+    payload = metadata["decoded_payload"]
+    return not (isinstance(payload, Mapping) and payload.get("mode") == "code")
+
+
 def is_route_inventory_finding(finding: Finding) -> bool:
     """Return whether a finding declares a client-side route rather than a request."""
     return _is_endpoint_with_type(finding, ROUTE_INVENTORY_VALUE_TYPES)
@@ -111,7 +125,9 @@ def is_replayable_http_finding(finding: Finding) -> bool:
     The name is retained for callers; a dynamic target still needs resolution
     before a replay, and this predicate never authorizes network execution.
     """
-    return "decoded_payload" not in finding.metadata and _is_endpoint_with_type(finding, REPLAYABLE_HTTP_VALUE_TYPES)
+    return not is_decoded_string_clue(finding.metadata) and _is_endpoint_with_type(
+        finding, REPLAYABLE_HTTP_VALUE_TYPES,
+    )
 
 
 def is_http_location_finding(finding: Finding) -> bool:
@@ -131,7 +147,9 @@ def finding_meaning(finding: Finding) -> FindingMeaning:
     """
     value_type = finding.value_type
     metadata = finding.metadata if type(finding.metadata) is dict else {}
-    if finding.category == Category.ENDPOINT and (value_type == "base_url" or "decoded_payload" in metadata):
+    if finding.category == Category.ENDPOINT and (
+        value_type == "base_url" or is_decoded_string_clue(metadata)
+    ):
         return FindingMeaning(
             kind="string_clue", basis="syntax" if value_type == "base_url" else "text",
             execution="not_applicable", security_impact="not_assessed",
@@ -249,6 +267,22 @@ def replayable_http_request_contract(
     return contract if type(contract) is dict else None
 
 
+def replayable_http_request_reconstruction(
+    finding: Finding,
+) -> dict[str, Any] | None:
+    """Return the structured request reconstruction only for a replayable HTTP finding.
+
+    `metadata.request_reconstruction` (F02-9, version 1) follows the request contract: a
+    finding whose contract is not replayable carries no reconstruction either.
+    """
+    if replayable_http_request_contract(finding) is None:
+        return None
+    reconstruction = dict.get(finding.metadata, "request_reconstruction")
+    if type(reconstruction) is not dict or reconstruction.get("version") != 1:
+        return None
+    return reconstruction
+
+
 def is_websocket_endpoint_finding(finding: Finding) -> bool:
     """Return whether a finding represents a WebSocket endpoint."""
     return _is_endpoint_with_type(finding, WEBSOCKET_ENDPOINT_VALUE_TYPES)
@@ -256,12 +290,16 @@ def is_websocket_endpoint_finding(finding: Finding) -> bool:
 
 def is_network_request_finding(finding: Finding) -> bool:
     """Return whether a finding represents an HTTP or WebSocket network request."""
-    return "decoded_payload" not in finding.metadata and _is_endpoint_with_type(finding, NETWORK_REQUEST_VALUE_TYPES)
+    return not is_decoded_string_clue(finding.metadata) and _is_endpoint_with_type(
+        finding, NETWORK_REQUEST_VALUE_TYPES,
+    )
 
 
 def is_fuzzable_path_finding(finding: Finding) -> bool:
     """Return whether a finding contributes an HTTP or client-route path inventory."""
-    return "decoded_payload" not in finding.metadata and _is_endpoint_with_type(finding, FUZZABLE_PATH_VALUE_TYPES)
+    return not is_decoded_string_clue(finding.metadata) and _is_endpoint_with_type(
+        finding, FUZZABLE_PATH_VALUE_TYPES,
+    )
 
 
 def project_route_incomplete_details(
@@ -392,4 +430,5 @@ __all__ = [
     "project_route_incomplete_details",
     "project_semantic_occurrence_incomplete_details",
     "replayable_http_request_contract",
+    "replayable_http_request_reconstruction",
 ]

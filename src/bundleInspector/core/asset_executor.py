@@ -1118,12 +1118,18 @@ async def run_configured_asset_slots(
     input_dimensions: Callable[[Any], AdmissionDimensions] | None = None,
     ordered_delivery: bool = False,
     work_bytes: Callable[[Any], int | None] | None = None,
+    unbounded: Callable[[Any], bool] | None = None,
 ) -> list[Any | BaseException]:
     """Compatibility adapter preserving the existing worker result tuples.
 
     Each input's work window is ``parser.analysis_worker_timeout`` plus the size allowance
     ``parser.analysis_worker_timeout_per_mib`` for the bytes the work scales with: ``work_bytes``
     when given, else ``referenced_input_bytes``, else none (the flat window).
+
+    ``unbounded`` marks the inputs of a first-party asset collected without the default limits
+    (F-05 §10): their window is held to ``parser.first_party_analysis_timeout_ceiling`` instead
+    of the bounded allowance, and one whose estimated memory exceeds the admission budget runs
+    alone instead of being refused.
     """
     from bundleInspector.core.performance_worker import create_worker_observer
 
@@ -1171,10 +1177,12 @@ async def run_configured_asset_slots(
     size_of = work_bytes if work_bytes is not None else referenced_input_bytes
 
     def prepare(index: int, payload: Any) -> tuple[Callable[[Any], Any], Any] | ReferencedPayload:
+        solo = unbounded is not None and unbounded(payload) is True
         windows[index] = effective_work_timeout(
             policy.work_timeout,
             config.parser.analysis_worker_timeout_per_mib,
             size_of(payload) if size_of is not None else None,
+            config.parser.first_party_analysis_timeout_ceiling if solo else None,
         )
         source_bytes = referenced_input_bytes(payload) if referenced_input_bytes else 0
         dimensions = input_dimensions(payload) if input_dimensions else AdmissionDimensions()
@@ -1185,8 +1193,10 @@ async def run_configured_asset_slots(
             _observed_task, _observed_payload, reference = observer.prepare(task, payload, capture_failure=True)
             references[index] = reference
         return (
-            ReferencedPayload(prepared, source_bytes, dimensions.ast_nodes, dimensions.virtual_sources)
-            if referenced_input_bytes is not None or input_dimensions is not None
+            ReferencedPayload(
+                prepared, source_bytes, dimensions.ast_nodes, dimensions.virtual_sources, solo,
+            )
+            if referenced_input_bytes is not None or input_dimensions is not None or solo
             else prepared
         )
 

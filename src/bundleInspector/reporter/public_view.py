@@ -92,6 +92,8 @@ _PUBLIC_ISSUE_CODES = (
             "download_policy_skip",
             "download_transient_failure",
             "finding_enrichment_failed",
+            "first_party_asset_storage_ceiling",
+            "first_party_limits_bypassed",
             "headless_browser_link_limit",
             "headless_crawl_failed",
             "headless_interactive_element_limit",
@@ -100,6 +102,7 @@ _PUBLIC_ISSUE_CODES = (
             "headless_max_pages_reached",
             "headless_navigation_http_terminal",
             "headless_page_link_limit",
+            "headless_response_body_admission_cap",
             "headless_route_discovery_limit",
             "headless_route_exploration_limit",
             "headless_runtime_observation_limit",
@@ -116,6 +119,8 @@ _PUBLIC_ISSUE_CODES = (
             "local_sourcemap_oversized",
             "local_sourcemap_unreadable",
             "max_js_files_reached",
+            "multi_target_target_blocked",
+            "multi_target_target_failed",
             "manifest_access_denied",
             "manifest_redirect_limit_exceeded",
             "manifest_redirect_not_followed",
@@ -171,10 +176,12 @@ _PUBLIC_NUMERIC_DETAIL_KEYS = frozenset(
         "affected_count",
         "analyzed_bytes",
         "analyzed_count",
+        "assets_over_default_size",
         "attempts",
         "base_cap",
         "base_count",
         "byte_cap",
+        "bytes",
         "candidate_count",
         "depth_cap_hit",
         "discovered",
@@ -185,6 +192,7 @@ _PUBLIC_NUMERIC_DETAIL_KEYS = frozenset(
         "exception_cap_hit",
         "failure_count",
         "http_status",
+        "largest_bytes",
         "limit",
         "loop_cap_hit",
         "max_call_depth",
@@ -199,10 +207,12 @@ _PUBLIC_NUMERIC_DETAIL_KEYS = frozenset(
         "partial_results",
         "processed",
         "produced",
+        "redirect_hops_uncounted",
         "request_limit",
         "resumable_frontier",
         "retained",
         "retained_bytes",
+        "server_throttle_retries",
         "skipped_count",
         "source_cap",
         "source_count",
@@ -213,6 +223,8 @@ _PUBLIC_NUMERIC_DETAIL_KEYS = frozenset(
         "truncated_candidates",
         "truncated_candidates_lower_bound",
         "truncated_candidates_unknown",
+        "unbounded_hosts_total",
+        "unpaced_requests",
         "value_length",
         "virtual_source",
         "websocket_limit",
@@ -222,6 +234,20 @@ _PUBLIC_NUMERIC_DETAIL_KEYS = frozenset(
 )
 _PUBLIC_INTEGER_SEQUENCE_DETAIL_KEYS = frozenset({"status_codes"})
 _PUBLIC_STRICT_INTEGER_DETAIL_KEYS = frozenset({"request_limit", "websocket_limit"})
+# Fixed request-reconstruction coverage reasons (F02 §6.2, §9.2) by (component, phase).
+# `rules.source_syntax.SYNTAX_INDEX_UNAVAILABLE_REASONS` and the endpoint detector own them.
+_PUBLIC_REQUEST_COVERAGE_REASONS: dict[tuple[str, str], frozenset[str]] = {
+    ("source_syntax", "syntax_inventory"): frozenset(
+        f"syntax_index_unavailable:{cause}" for cause in (
+            "raw_ast_missing", "regex_fallback", "partial_ast", "source_view_missing",
+            "source_view_partial", "source_binding_invalid", "source_unavailable",
+            "source_hash_mismatch",
+        )
+    ),
+    ("endpoint_detector", "request_site_recovery"): frozenset({
+        "request_sites_unpublished", "request_site_recovery_budget_exhausted",
+    }),
+}
 _PUBLIC_CAPPED_PASS_NAMES = frozenset(
     {
         "_add_call_graph_edges",
@@ -1472,6 +1498,10 @@ class PublicReportProjector:
                 public_details["reason"] = reason
             if code == "download_transient_failure" and stage == "download" and reason == "server_throttled":
                 public_details["reason"] = reason
+            if code == "crawl_transient_failure" and stage == "crawl" and reason == "server_throttled":
+                public_details["reason"] = reason
+            if code == "first_party_asset_storage_ceiling" and reason == "storage_ceiling":
+                public_details["reason"] = reason
             if (code == "rule_analysis_incomplete" and stage == "analyze"
                     and raw_details.get("component") == "base64_rescan" and raw_details.get("partial_results") is True
                     and raw_details.get("phase") in ("decode", "analyze") and reason in (
@@ -1481,7 +1511,27 @@ class PublicReportProjector:
                         "base64_rescan_failed",
                     )):
                 public_details.update(component="base64_rescan", phase=raw_details["phase"], reason=reason)
+            if (code == "rule_analysis_incomplete" and stage == "analyze"
+                    and raw_details.get("component") == "location_urls" and raw_details.get("partial_results") is True
+                    and (raw_details.get("phase"), reason) in (
+                        ("location_variants", "location_variants_truncated"),
+                        ("member_paths", "member_path_budget_exhausted"),
+                    )):
+                public_details.update(component="location_urls", phase=raw_details["phase"], reason=reason)
+            if (code == "rule_analysis_incomplete" and stage == "analyze"
+                    and raw_details.get("component") == "module_export_linker"
+                    and raw_details.get("partial_results") is True
+                    and reason in ("module_export_conflict", "module_link_budget_exhausted")):
+                public_details.update(component="module_export_linker", reason=reason)
+            component, phase = raw_details.get("component"), raw_details.get("phase")
+            if (code == "rule_analysis_incomplete" and stage == "analyze"
+                    and isinstance(component, str) and isinstance(phase, str)
+                    and raw_details.get("partial_results") is True
+                    and reason in _PUBLIC_REQUEST_COVERAGE_REASONS.get((component, phase), ())):
+                public_details.update(component=component, phase=phase, reason=reason)
         message = ("Analysis completed without caching the oversized AST" if code == "ast_persistence_skipped_large"
+                   else "First-party assets were collected beyond the default limits"
+                   if code == "first_party_limits_bypassed"
                    else f"Analysis coverage was reduced ({code})")
         return {"code": code, "stage": stage, "message": message, "retryable": bool(issue.retryable),
                 "affected_count": issue.affected_count, "details": public_details}

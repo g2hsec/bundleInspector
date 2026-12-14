@@ -54,6 +54,7 @@ from bundleInspector.rules.detectors.sinks import (
     _unwrap_bundler_callee,
     _vue_runtime_hyperscript_locals,
 )
+from bundleInspector.rules.string_ops import js_array_index
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -567,6 +568,22 @@ _STRING_COERCIBLE_LABELS = _STRING_SOURCE_LABELS | {_MODULE_IMPORT_LABEL}
 _PathAtom = tuple[Any, ...]
 _AbruptState = tuple[str, dict, dict | None]
 _SourcePosition = tuple[int, int]
+
+
+def _heap_elements(env: dict, root: tuple[Any, ...]) -> list[tuple[tuple, int, Any]]:
+    """The heap entries at or below the elements of array ``root``: (key, element index, value).
+
+    A key's fourth part names the element when it is an array index (`js_array_index`); other
+    property names (`length`, `"01"`, a key of non-ASCII digits) are not elements. The list is a
+    snapshot, so callers may change ``env`` while they go through it.
+    """
+    elements: list[tuple[tuple, int, Any]] = []
+    for key, value in list(env.items()):
+        if isinstance(key, tuple) and len(key) >= 4 and key[0] == "heap" and key[1:3] == root:
+            heap_index = js_array_index(str(key[3]))
+            if heap_index is not None:
+                elements.append((key, heap_index, value))
+    return elements
 
 
 def _prop_name(node: Any) -> str:
@@ -7174,33 +7191,12 @@ class TaintFlowDetector(BaseRule):
         length = env.get(("heap-meta", root[0], root[1], "length"))
         if isinstance(length, int) and length >= 0:
             return length
-        return (
-            max(
-                (
-                    int(key[3])
-                    for key in env
-                    if isinstance(key, tuple)
-                    and len(key) >= 4
-                    and key[0] == "heap"
-                    and key[1:3] == root
-                    and str(key[3]).isdigit()
-                ),
-                default=-1,
-            )
-            + 1
-        )
+        return max((heap_index for _, heap_index, _ in _heap_elements(env, root)), default=-1) + 1
 
     @staticmethod
     def _set_array_length(root: tuple[int, str], env: dict, length: int) -> None:
-        for key in list(env):
-            if (
-                isinstance(key, tuple)
-                and len(key) >= 4
-                and key[0] == "heap"
-                and key[1:3] == root
-                and str(key[3]).isdigit()
-                and int(key[3]) >= length
-            ):
+        for key, heap_index, _ in _heap_elements(env, root):
+            if heap_index >= length:
                 env.pop(key, None)
         env[("heap-meta", root[0], root[1], "length")] = length
 
@@ -8147,23 +8143,18 @@ class TaintFlowDetector(BaseRule):
                 if spread_root is None:
                     continue
                 source_items = [
-                    (key, info)
-                    for key, info in list(env.items())
-                    if isinstance(key, tuple)
-                    and len(key) >= 4
-                    and key[0] == "heap"
-                    and key[1:3] == spread_root
-                    and str(key[3]).isdigit()
-                    and isinstance(info, dict)
+                    (key, heap_index, info)
+                    for key, heap_index, info in _heap_elements(env, spread_root)
+                    if isinstance(info, dict)
                 ]
-                source_length = max((int(key[3]) for key, _ in source_items), default=-1) + 1
-                for key, info in source_items:
+                source_length = max((heap_index for _, heap_index, _ in source_items), default=-1) + 1
+                for key, heap_index, info in source_items:
                     destination = (
                         "heap",
                         root[0],
                         root[1],
                         *prefix,
-                        str(destination_index + int(key[3])),
+                        str(destination_index + heap_index),
                         *key[4:],
                     )
                     env[destination] = dict(info)
@@ -10926,23 +10917,16 @@ class TaintFlowDetector(BaseRule):
                     return new_array(values)
                 if last == "reverse":
                     reverse_moved: dict[tuple, Any] = {}
-                    for key, info in list(env.items()):
-                        if (
-                            isinstance(key, tuple)
-                            and len(key) >= 4
-                            and key[0] == "heap"
-                            and key[1:3] == receiver_root
-                            and str(key[3]).isdigit()
-                        ):
-                            env.pop(key, None)
-                            reverse_moved[
-                                (
-                                    "heap",
-                                    *receiver_root,
-                                    str(length - 1 - int(key[3])),
-                                    *key[4:],
-                                )
-                            ] = info
+                    for key, heap_index, info in _heap_elements(env, receiver_root):
+                        env.pop(key, None)
+                        reverse_moved[
+                            (
+                                "heap",
+                                *receiver_root,
+                                str(length - 1 - heap_index),
+                                *key[4:],
+                            )
+                        ] = info
                     env.update(reverse_moved)
                     return dict(receiver_marker)
                 if last == "fill":
@@ -10952,15 +10936,8 @@ class TaintFlowDetector(BaseRule):
                         return None
                     start, end = bounded_index(raw_start), bounded_index(raw_end)
                     fill_value = arg_values[0] if arg_values else None
-                    for key in list(env):
-                        if (
-                            isinstance(key, tuple)
-                            and len(key) >= 4
-                            and key[0] == "heap"
-                            and key[1:3] == receiver_root
-                            and str(key[3]).isdigit()
-                            and start <= int(key[3]) < end
-                        ):
+                    for key, heap_index, _ in _heap_elements(env, receiver_root):
+                        if start <= heap_index < end:
                             env.pop(key, None)
                     for index in range(start, end):
                         env[("heap", *receiver_root, str(index))] = dict(
@@ -10982,15 +10959,8 @@ class TaintFlowDetector(BaseRule):
                         )
                         for offset in range(count)
                     ]
-                    for key in list(env):
-                        if (
-                            isinstance(key, tuple)
-                            and len(key) >= 4
-                            and key[0] == "heap"
-                            and key[1:3] == receiver_root
-                            and str(key[3]).isdigit()
-                            and copy_target <= int(key[3]) < copy_target + count
-                        ):
+                    for key, heap_index, _ in _heap_elements(env, receiver_root):
+                        if copy_target <= heap_index < copy_target + count:
                             env.pop(key, None)
                     for offset, value in enumerate(snapshot):
                         env[("heap", *receiver_root, str(copy_target + offset))] = dict(value)
@@ -11010,15 +10980,8 @@ class TaintFlowDetector(BaseRule):
                     remaining = (
                         existing[:start] + list(arg_values[2:]) + existing[start + delete_count :]
                     )
-                    for key in list(env):
-                        if (
-                            isinstance(key, tuple)
-                            and len(key) >= 4
-                            and key[0] == "heap"
-                            and key[1:3] == receiver_root
-                            and str(key[3]).isdigit()
-                        ):
-                            env.pop(key, None)
+                    for key, _, _ in _heap_elements(env, receiver_root):
+                        env.pop(key, None)
                     for index, value in enumerate(remaining):
                         env[("heap", *receiver_root, str(index))] = dict(
                             value or {"label": _CLEAN_VALUE, "line": _line_of(node)}
@@ -11046,37 +11009,18 @@ class TaintFlowDetector(BaseRule):
                 if last == "shift":
                     value = self._detach_heap_path(receiver_root, ("0",), env, _line_of(node))
                     shift_moved: dict[tuple, Any] = {}
-                    for key, info in list(env.items()):
-                        if not (
-                            isinstance(key, tuple)
-                            and len(key) >= 4
-                            and key[0] == "heap"
-                            and key[1:3] == receiver_root
-                            and str(key[3]).isdigit()
-                        ):
-                            continue
+                    for key, heap_index, info in _heap_elements(env, receiver_root):
                         env.pop(key, None)
-                        index = int(key[3])
-                        if index > 0:
-                            shift_moved[("heap", *receiver_root, str(index - 1), *key[4:])] = info
+                        if heap_index > 0:
+                            shift_moved[("heap", *receiver_root, str(heap_index - 1), *key[4:])] = info
                     env.update(shift_moved)
                     self._set_array_length(receiver_root, env, max(0, length - 1))
                     return value
                 shift = len(arg_values)
                 unshift_moved: dict[tuple, Any] = {}
-                for key, info in list(env.items()):
-                    if not (
-                        isinstance(key, tuple)
-                        and len(key) >= 4
-                        and key[0] == "heap"
-                        and key[1:3] == receiver_root
-                        and str(key[3]).isdigit()
-                    ):
-                        continue
+                for key, heap_index, info in _heap_elements(env, receiver_root):
                     env.pop(key, None)
-                    unshift_moved[("heap", *receiver_root, str(int(key[3]) + shift), *key[4:])] = (
-                        info
-                    )
+                    unshift_moved[("heap", *receiver_root, str(heap_index + shift), *key[4:])] = info
                 env.update(unshift_moved)
                 for index, value in enumerate(arg_values):
                     env[("heap", *receiver_root, str(index))] = dict(

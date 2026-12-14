@@ -258,6 +258,50 @@ def build_corpus(root: Path) -> tuple[int, int]:
             },
         ]
     )
+    # F-03 §13: URLs composed from the page location. A page-location read is a known value
+    # (F03 §5), so these requests and base URL definitions disclose no coverage loss and stay
+    # in this hard-zero case. Framework request shapes (Ext.Direct, `$.ajax`, `Ext.Ajax`, a
+    # `NX.direct.api` member path) read globals this file does not define; their F03-4/5/7
+    # semantics are covered by `tests/test_rules/test_location_composed_urls.py`.
+    def location_row(line: str, subtype: str, value: str, method: str = "") -> None:
+        endpoint_lines.append(line)
+        label: dict[str, object] = {
+            "category": "endpoint",
+            "subtype": subtype,
+            "value": value,
+            "line": len(endpoint_lines),
+        }
+        if method:
+            label["method"] = method
+        endpoint_labels.append(label)
+
+    for index in range(25):
+        location_row(
+            f'fetch(location.origin + "/api/corpus/location/{index:03d}", {{method: "GET"}});',
+            "api_endpoint", f"${{location.origin}}/api/corpus/location/{index:03d}", "GET",
+        )
+    for index in range(10):
+        location_row(
+            'fetch(window.location.protocol + "//" + window.location.host + '
+            f'"/rest/corpus/{index:03d}", {{method: "POST"}});',
+            "api_endpoint", f"${{location.origin}}/rest/corpus/{index:03d}", "POST",
+        )
+    for index in range(10):
+        location_row(
+            f'var corpusApiBase{index:03d} = location.origin + "/api/corpus/base/{index:03d}";',
+            "base_url", f"${{location.origin}}/api/corpus/base/{index:03d}",
+        )
+    for index in range(5):
+        location_row(
+            f'var corpusDocumentUrl{index:03d} = location.href.split("#")[0] + "?corpus={index:03d}";',
+            "base_url", f"${{location.documentUrl}}?corpus={index:03d}",
+        )
+    for index in range(5):
+        location_row(
+            f"var corpusHostUrl{index:03d} = "
+            f"`${{location.protocol}}//${{location.hostname}}:${{location.port}}/corpus{index:03d}`;",
+            "base_url", f"${{location.origin}}/corpus{index:03d}",
+        )
     endpoint_negative_count = sum(item["category"] == "endpoint" for item in endpoint_forbidden)
     secret_negative_count = sum(item["category"] == "secret" for item in endpoint_forbidden)
     endpoint_asset = _write_asset(root, "generated/endpoint_positive.js", endpoint_lines)
@@ -269,7 +313,7 @@ def build_corpus(root: Path) -> tuple[int, int]:
             forbidden=endpoint_forbidden,
             evaluated_categories=["endpoint", "secret"],
             evaluated_subtypes={
-                "endpoint": ["api_endpoint"],
+                "endpoint": ["api_endpoint", "base_url"],
                 "secret": ["potential_secret"],
             },
             negative_opportunities={
@@ -278,7 +322,10 @@ def build_corpus(root: Path) -> tuple[int, int]:
                 "secret": secret_negative_count,
                 "secret/potential_secret": secret_negative_count,
             },
-            tags=["encoded-static-endpoint", "fetch", "hard-zero", "request-contract"],
+            tags=[
+                "encoded-static-endpoint", "fetch", "hard-zero", "location-composed",
+                "request-contract",
+            ],
         )
     )
 
@@ -419,6 +466,26 @@ def build_corpus(root: Path) -> tuple[int, int]:
                 "line": len(endpoint_negative_lines),
             }
         )
+    # F-03 §13 item 9: path words and page-location text that are not URLs, and a shadowed
+    # `location` that is never the page's.
+    endpoint_negative_lines.extend([
+        *(f'const serviceName{index:03d} = "service";' for index in range(100)),
+        *(f'const modeName{index:03d} = "service/extdirect";' for index in range(50)),
+        *(f"const pageLabel{index:03d} = location.origin;" for index in range(50)),
+        *(
+            f'const searchQuery{index:03d} = location.search + "&page={index:03d}";'
+            for index in range(50)
+        ),
+        *(
+            f'var apiNotice{index:03d} = location.origin + " is not allowed ({index:03d})";'
+            for index in range(50)
+        ),
+        *(
+            f"function shadowedLocation{index:03d}(location) "
+            "{ var apiBaseUrl = location.origin; return apiBaseUrl; }"
+            for index in range(50)
+        ),
+    ])
     endpoint_negative_asset = _write_asset(
         root, "generated/endpoint_negative.js", endpoint_negative_lines
     )
@@ -437,19 +504,23 @@ def build_corpus(root: Path) -> tuple[int, int]:
             ],
             forbidden=endpoint_negative_forbidden,
             evaluated_categories=["endpoint"],
-            evaluated_subtypes={"endpoint": ["api_endpoint"]},
+            evaluated_subtypes={"endpoint": ["api_endpoint", "base_url"]},
             negative_opportunities={
-                "endpoint": 500 + len(encoded_state_negative_rows),
-                "endpoint/api_endpoint": 500 + len(encoded_state_negative_rows),
+                "endpoint": len(endpoint_negative_lines),
+                "endpoint/api_endpoint": len(endpoint_negative_lines),
+                "endpoint/base_url": len(endpoint_negative_lines),
             },
             tags=[
                 "atob-static-state",
                 "category-negative",
                 "finite-opportunities",
+                "location-composed",
+                "shadowing",
                 "static-assets",
             ],
         )
     )
+
 
     route_negative_lines = [
         f'const navigationLabel{index:03d}="settings breadcrumb {index:03d}";'

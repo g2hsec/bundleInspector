@@ -132,17 +132,20 @@ def test_anonymous_callback_and_beacon_argument_declarations_are_traced():
     assert row.meaning.execution == "unverified"
 
 
-def test_framework_method_options_and_property_callback_reference():
-    source = '''
+_FRAMEWORK_OPTIONS_SOURCE = '''
     function configure(){
         const load=async locale=>{
             const options={method:'POST',body:'private-canary',baseURL:'/api'};
-            return $fetch(`/lang/${locale}`,options);
+            return CLIENT(`/lang/${locale}`,options);
         };
         return {loader:load};
     }
     '''
-    row, = candidates(source)
+
+
+def test_framework_method_options_and_property_callback_reference():
+    # A name alone (`ofetch`) is the unverified candidate that carries the relation trace.
+    row, = candidates(_FRAMEWORK_OPTIONS_SOURCE.replace("CLIENT", "ofetch"))
     trace = row.metadata["request_trace"]
     assert row.metadata["expected_method"] == "POST"
     assert set(trace["options"]) == {"method", "body", "baseURL"}
@@ -156,9 +159,37 @@ def test_framework_method_options_and_property_callback_reference():
     "delete options.method", "options[key]='DELETE'",
 ])
 def test_mutated_options_do_not_reuse_stale_method(mutation):
-    row, = candidates("const options={method:'POST'};" + mutation + ";$fetch('/x',options)")
+    row, = candidates("const options={method:'POST'};" + mutation + ";ofetch('/x',options)")
     assert row.metadata["expected_method"] == "UNKNOWN"
     assert "method" not in row.metadata["request_trace"]["options"]
+
+
+def test_an_unbound_dollar_fetch_with_framework_options_is_an_assumed_request():
+    # The global Nuxt installs is ofetch under a named assumption: a Lane A request.
+    rows = [
+        row for row in findings(_FRAMEWORK_OPTIONS_SOURCE.replace("CLIENT", "$fetch"))
+        if row.value_type in {"api_endpoint", "request_site_candidate"}
+    ]
+    assert [(row.value_type, row.extracted_value, row.metadata["method"]) for row in rows] == [
+        ("api_endpoint", "/api/lang/${...}", "POST"),
+    ]
+    assert rows[0].metadata["provenance_assumptions"] == [
+        "nuxt_global_fetch_is_ofetch", "external_code_preserves_network_globals",
+    ]
+    assert rows[0].metadata["request_contract"]["method"] == "POST"
+
+
+@pytest.mark.parametrize("mutation", [
+    "options.method='DELETE'", "const alias=options;alias.method='DELETE'",
+    "delete options.method", "options[key]='DELETE'",
+])
+def test_mutated_options_never_give_an_assumed_dollar_fetch_the_stale_method(mutation):
+    rows = [
+        row for row in findings("const options={method:'POST'};" + mutation + ";$fetch('/x',options)")
+        if row.value_type in {"api_endpoint", "request_site_candidate"}
+    ]
+    assert [(row.value_type, row.metadata["method"]) for row in rows] == [("api_endpoint", "UNKNOWN")]
+    assert rows[0].metadata["request_contract"]["method"] == "UNKNOWN"
 
 
 def test_shadowed_functions_do_not_borrow_outer_callers():

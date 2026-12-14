@@ -86,8 +86,10 @@ def test_transformed_entropy_matches_plaintext_scoring_without_disclosure() -> N
     assert encoded.metadata["transformed_match_start"] == 0
     assert encoded.metadata["transformed_match_end"] == len(_DECODED_SECRET)
 
+    assert encoded.metadata["decoded_credential"] == _DECODED_SECRET
     serialized = json.dumps(encoded.model_dump(mode="json"), sort_keys=True)
-    assert _DECODED_SECRET not in serialized
+    # The credential is reported in `decoded_credential`; the decoding internals are not.
+    assert _DECODED_SECRET in serialized
     assert "analysis_value" not in serialized
     assert '"decoded_value":' not in serialized
 
@@ -163,7 +165,8 @@ def test_intrinsic_alias_preserves_provider_secret_and_api_parity(
         [finding.model_dump(mode="json") for finding in aliased],
         sort_keys=True,
     )
-    assert _AWS_DECODED not in serialized
+    assert _AWS_DECODED in serialized
+    assert aliased_aws.metadata["decoded_credential"] == _AWS_DECODED
 
 
 @pytest.mark.parametrize("initializer", ["atob", "window.atob"])
@@ -184,5 +187,7 @@ def test_intrinsic_alias_preserves_transformed_entropy_and_flag_suppression(
         [finding.model_dump(mode="json") for finding in findings],
         sort_keys=True,
     )
-    assert _DECODED_SECRET not in serialized
+    assert transformed[0].metadata["decoded_credential"] == _DECODED_SECRET
+    assert _DECODED_SECRET in serialized
+    # A feature flag is not a credential: it is neither typed as a secret nor disclosed.
     assert _DECODED_FLAG not in serialized

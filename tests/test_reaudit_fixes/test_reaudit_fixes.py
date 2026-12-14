@@ -460,13 +460,15 @@ def test_endpoint_dormant_capture_prunes_only_proven_sibling_functions(
     # None of these nonrecursive bodies reads a sibling or its own function
     # binding. The projected environment can omit all eight function values.
     assert observations == [(8, 0)] * 8
+    # `location.hash` is a page-location read the interpreter models as a known symbolic
+    # string (modify_plan F03 §5.2), so it is no longer an unresolved ambient property read.
     assert context.metadata["analysis_incomplete"] == [{
         "component": "endpoint_detector", "rule_id": "endpoint-detector",
         "phase": "http_provenance", "reason": reason,
         "partial_results": True, "limit": limit,
         "coverage_preserved": True,
     } for reason, limit in [
-        ("implicit_coercion_unresolved", 0), ("ambient_property_read_unresolved", 0),
+        ("implicit_coercion_unresolved", 0),
         ("provenance_budget_exhausted", 64), ("provenance_budget_exhausted", 32),
         ("member_update_semantics_unresolved", 0),
     ]]
@@ -479,16 +481,26 @@ def test_route_detector_deep_ast_does_not_wipe_file():
     # The call after the truncated argument is not a request; its literal clue remains.
     assert values == ["/a", "/admin", "/api/route-normal"]
     assert _endpoint_types(src)["/api/route-normal"] == {"api_path"}
+    # F02-1 records why the syntax index is missing; F02 §9.2 item 3 discloses the call read
+    # past the truncated argument, which a partial view does not publish as a row.
     assert [event["reason"] for event in events] == [
         "partial_ast_authority", "unsupported_expression_ast",
         "partial_recovery_completion_budget_exhausted",
+        "syntax_index_unavailable:partial_ast", "request_sites_unpublished",
     ]
+    assert events[-1]["affected_count"] == 1
+    assert events[-1]["sample_locations"] == [{"line": 1, "column": src.rindex("fetch(")}]
     # A truncated argument can conceal effects on the later transport. Keep
     # route inventory and completed calls without certifying that suffix.
-    before, before_events = _endpoint_snapshot('fetch("/api/route-normal");' + src)
+    prefix = 'fetch("/api/route-normal");'
+    before, before_events = _endpoint_snapshot(prefix + src)
     assert before == ["/a", "/admin", "/api/route-normal"]
-    assert _endpoint_types('fetch("/api/route-normal");' + src)["/api/route-normal"] == {"api_endpoint"}
-    assert before_events == events
+    assert _endpoint_types(prefix + src)["/api/route-normal"] == {"api_endpoint"}
+    # The same disclosure: only the unpublished site's column moves with the prefix.
+    assert before_events[:-1] == events[:-1]
+    assert before_events[-1] == {
+        **events[-1], "sample_locations": [{"line": 1, "column": len(prefix) + src.rindex("fetch(")}],
+    }
 
 
 def test_iter_nodes_iterative_matches_recursive_order():

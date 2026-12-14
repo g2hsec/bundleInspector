@@ -271,6 +271,9 @@ def analyze_remote_virtual_source(
 
     item = request.item
     try:
+        analyzer = asset_analysis._ANALYZER
+        if analyzer is None:  # pragma: no cover - the pool initializer builds it
+            raise RuntimeError("remote analysis worker is not initialized")
         content = item.content
         if content is None:
             reference = request.sourcemap
@@ -279,14 +282,15 @@ def analyze_remote_virtual_source(
             if _virtual_map is None or _virtual_map[0] != reference:
                 _virtual_map = None
                 _virtual_map = (
-                    reference, admitted_by_key(asyncio.run(reference.load(_artifacts, request.asset))),
+                    reference, admitted_by_key(
+                        asyncio.run(reference.load(_artifacts, request.asset)),
+                        # The planner's decision (F-05 §10), from the same first-party flag.
+                        unbounded=analyzer.analysis_unbounded(request.is_first_party),
+                    ),
                 )
             content = _virtual_map[1].get(item.key)
             if content is None:
                 raise SourceMapUnavailable()
-        analyzer = asset_analysis._ANALYZER
-        if analyzer is None:  # pragma: no cover - the pool initializer builds it
-            raise RuntimeError("remote analysis worker is not initialized")
         return run_virtual_source(analyzer, item.source_path, content, request.is_first_party)
     except (AtomicCommitError, UnsafePathError):
         return RemoteInputFailure(item.asset_index, "remote_analysis_storage_integrity_failed", True)

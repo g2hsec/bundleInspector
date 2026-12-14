@@ -192,7 +192,11 @@ def _asset(path: str, body: str, headers: dict[str, str]) -> JSAsset:
 
 @pytest.mark.parametrize(
     ("crawler", "reason"),
-    [({"follow_redirects": False}, "redirect_not_followed"), ({"max_redirects": 0}, "redirect_limit")],
+    [
+        ({"follow_redirects": False}, "redirect_not_followed"),
+        # F-05 §6.2: first-party hops are uncounted by default; this pins the bounded redirect limit.
+        ({"max_redirects": 0, "first_party_unbounded": False}, "redirect_limit"),
+    ],
 )
 async def test_isolated_preparation_applies_the_crawler_redirect_policy_to_every_map_request(
     tmp_path, monkeypatch, crawler: dict[str, Any], reason: str

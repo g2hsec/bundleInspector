@@ -30,6 +30,9 @@ _ORIGINALS = {
         "/api/minified", "GET",
     ),
 }
+# F03 §5: the modern TSX original's only ambient read is `location.hash`, a known page-location
+# value that runs no code, so its request is authenticated exactly as in the captured control.
+_PAGE_LOCATION_ONLY_ORIGINALS = frozenset({"modern-tsx-multidetector-positive"})
 
 
 @pytest.mark.parametrize("case_id", _ORIGINALS)
@@ -55,13 +58,14 @@ def test_original_opaque_sources_and_captured_request_controls(case_id, captured
     found = [f for f in engine.analyze(ir, context) if f.extracted_value == url]
     assert len(found) == 1
     assert context.metadata["analysis_incomplete"]
-    if captured:
+    if captured or case_id in _PAGE_LOCATION_ONLY_ORIGINALS:
         assert found[0].value_type == "api_endpoint"
         assert not is_assumed(found[0])
         assert found[0].metadata["request_contract"]["method"] == method
         if method == "POST":
+            # modify_plan F02 §12.2.5: raw_preview holds the restored body text (first 2,048 chars).
             assert found[0].metadata["request_contract"]["body"] == {
-                "kind": "json", "shape": {"name": "string"}, "raw_preview": None,
+                "kind": "json", "shape": {"name": "string"}, "raw_preview": '{"name":"value"}',
             }
     else:
         # The uncertain original is not an authenticated request. Its request syntax is
@@ -75,9 +79,11 @@ def test_original_opaque_sources_and_captured_request_controls(case_id, captured
 
 def test_mutated_decoder_negative_case_accounts_for_real_replacement_requests():
     case = next(case for case in load_manifest(_CORPUS) if case.case_id == "endpoint-category-negative")
+    # The F03 §13 page-location negatives read the page `location`; they make no request.
     driver = r"""
 const vm=require('node:vm'),fs=require('node:fs'),calls=[];
-const sandbox={fetch:url=>calls.push(String(url)),atob:value=>Buffer.from(value,'base64').toString('binary')};
+const sandbox={fetch:url=>calls.push(String(url)),atob:value=>Buffer.from(value,'base64').toString('binary'),
+  location:new URL('https://corpus.example/app/index.html?view=1#top')};
 vm.runInNewContext(fs.readFileSync(0,'utf8'),sandbox,{timeout:1000});
 process.stdout.write(JSON.stringify(calls));
 """
@@ -179,8 +185,9 @@ def test_frozen_request_controls_survive_opaque_host_writes(name, captured, froz
         assert not any("callable identity" in note for note in contract["notes"])
         if name != "scheduled":
             assert json.loads(runtime[0]["body"]) == {"account": "frozen"}
+            # modify_plan F02 §12.2.5: raw_preview holds the restored body text (first 2,048 chars).
             assert contract["body"] == {
-                "kind": "json", "shape": {"account": "string"}, "raw_preview": None,
+                "kind": "json", "shape": {"account": "string"}, "raw_preview": '{"account":"frozen"}',
             }
             assert contract["headers"]["X-Governance"] == "batch"
             assert contract["auth"]["scheme"] == "bearer"

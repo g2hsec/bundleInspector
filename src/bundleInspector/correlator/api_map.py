@@ -8,12 +8,17 @@ Only replayable HTTP request evidence (``api_endpoint``) enters the route tree. 
 sites (``request_site_candidate``: request-shaped calls whose implementation or execution is
 unverified) are listed in a separate "unverified request sites" section with their expected method
 and URL shape; they are never merged into the replayable route tree.
+
+A multi-target report (one whose ``targets`` are recorded) does not collapse every site's
+root-relative endpoints into one ``(relative)`` bucket: each is placed under the host of the site that
+requested it (see :func:`target_endpoint_urls`). Single-target and legacy reports keep the bucket.
 """
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs
@@ -33,6 +38,124 @@ UNVERIFIED_SECTION_NOTE = (
     "replayable API routes"
 )
 _UNKNOWN_METHOD = "UNKNOWN"
+RELATIVE_DOMAIN = "(relative)"
+_HTTP_SCHEMES = frozenset({"http", "https"})
+_ABSOLUTE_PREFIXES = ("http://", "https://", "ws://", "wss://", "//")
+# F-02 §4.3: a synthesized base candidate is low confidence and never shown as confirmed, so it does
+# not decide which site an endpoint belongs to.
+_UNPLACED_BASES = frozenset({"base_candidate"})
+
+
+def report_target_origins(report: object) -> dict[str, str]:
+    """Map each recorded target id to its origin; empty for a single-target or legacy report."""
+    return {target.id: target.origin for target in getattr(report, "targets", None) or ()}
+
+
+def _http_origin(value: object) -> str | None:
+    """Return the credential-free ``scheme://host[:port]`` of an absolute http(s) URL."""
+    if not isinstance(value, str):
+        return None
+    parsed = urlparse(value.strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.rpartition("@")[2].lower()
+    if scheme not in _HTTP_SCHEMES or not netloc:
+        return None
+    return f"{scheme}://{netloc}"
+
+
+def _resolved_absolute_urls(metadata: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    """Yield the absolute URLs F-02/F-03 resolved for a finding (`AbsoluteUrl` items)."""
+    reconstruction = metadata.get("request_reconstruction")
+    models = (
+        reconstruction.get("url") if isinstance(reconstruction, Mapping) else None,
+        metadata.get("url_resolution"),
+    )
+    for model in models:
+        items = model.get("absolute") if isinstance(model, Mapping) else None
+        if isinstance(items, list):
+            yield from (item for item in items if isinstance(item, Mapping))
+
+
+def target_endpoint_urls(
+    finding: Finding, value: str, target_origins: Mapping[str, str]
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Place a relative endpoint of a multi-target report under the site(s) that requested it (G10).
+
+    Returns ``(absolute URL, target ids)`` pairs in first-seen order, or ``[]`` when the endpoint is
+    already absolute, the report records no targets, or nothing attributes it to a site. In order:
+
+    1. the absolute URLs request reconstruction (`request_reconstruction.url.absolute`) or document
+       URL resolution (`url_resolution.absolute`) recorded, each under its own ``target_ids``;
+    2. otherwise, for a root- or path-relative value, the page origin each attributed target loaded
+       it from (`target_contexts[*].load_context`, then ``initiator``), falling back to the
+       target's own origin; a finding attributed to one target may name its page in the legacy
+       ``load_context``/``initiator`` fields.
+
+    A value that starts with an unresolved expression (``${base}/x``) has an unknown base, which may
+    itself be another host, so only a recorded absolute URL places it.
+    """
+    if not target_origins or value.startswith(_ABSOLUTE_PREFIXES):
+        return []
+    metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
+    own = tuple(tid for tid in finding.target_ids if tid in target_origins)
+    placements: dict[str, list[str]] = {}
+
+    def place(url: str, target_ids: tuple[str, ...]) -> None:
+        bucket = placements.setdefault(url, [])
+        bucket.extend(tid for tid in target_ids if tid not in bucket)
+
+    for item in _resolved_absolute_urls(metadata):
+        url = item.get("url")
+        if item.get("basis") in _UNPLACED_BASES or not isinstance(url, str):
+            continue
+        if _http_origin(url) is None:
+            continue
+        listed = item.get("target_ids")
+        ids = tuple(
+            tid for tid in (listed if isinstance(listed, list) else ())
+            if isinstance(tid, str) and tid in target_origins
+        )
+        place(url.strip(), ids or own)
+    if not placements and not value.startswith(("${", "{")):
+        path = value if value.startswith("/") else f"/{value}"
+        contexts = metadata.get("target_contexts")
+        for context in contexts if isinstance(contexts, list) else ():
+            tid = context.get("target_id") if isinstance(context, Mapping) else None
+            if not isinstance(tid, str) or tid not in target_origins:
+                continue
+            origin = (
+                _http_origin(context.get("load_context"))
+                or _http_origin(context.get("initiator"))
+                or _http_origin(target_origins[tid])
+            )
+            if origin is not None:
+                place(origin + path, (tid,))
+        if not placements:
+            page = (
+                _http_origin(metadata.get("load_context")) or _http_origin(metadata.get("initiator"))
+                if len(own) == 1
+                else None
+            )
+            for tid in own:
+                origin = page or _http_origin(target_origins[tid])
+                if origin is not None:
+                    place(origin + path, (tid,))
+    return [(url, tuple(sorted(ids))) for url, ids in placements.items()]
+
+
+def _domain_base(domain: str) -> str:
+    return f"https://{domain}" if domain != RELATIVE_DOMAIN else ""
+
+
+@dataclass(frozen=True)
+class EndpointLocation:
+    """Where one endpoint finding sits in the route tree."""
+
+    domain: str
+    base_url: str
+    path: str
+    query: str
+    target_ids: tuple[str, ...] = ()
 
 
 def is_unverified_request_site(finding: Finding) -> bool:
@@ -63,6 +186,8 @@ class APIRoute:
     children: dict[str, APIRoute] = field(default_factory=dict)
     finding_count: int = 0
     finding_indexes: list[int] = field(default_factory=list)
+    # Sites (multi-target reports only) whose findings reached this route.
+    target_ids: set[str] = field(default_factory=set)
 
     def add_method(self, method: str) -> None:
         self.methods.add(method.upper())
@@ -73,6 +198,8 @@ class APIRoute:
             result["methods"] = sorted(self.methods)
         if include_finding_indexes and self.finding_indexes:
             result["finding_indexes"] = sorted(set(self.finding_indexes))
+        if include_finding_indexes and self.target_ids:
+            result["target_ids"] = sorted(self.target_ids)
         if self.parameters:
             result["parameters"] = [
                 {"name": p.name, "in": p.location, **({"example": p.example} if p.example else {})}
@@ -148,6 +275,11 @@ class APIMapBuilder:
         self.domains: dict[str, APIDomain] = {}
         self.unverified_request_sites: list[UnverifiedRequestSite] = []
         self.include_finding_indexes = include_finding_indexes
+        self.target_origins: dict[str, str] = {}
+
+    def bind_targets(self, report: object) -> None:
+        """Adopt a report's recorded targets; none keeps single-site placement."""
+        self.target_origins = report_target_origins(report)
 
     def build(self, report: Report | JournalCommandReport) -> dict[str, APIDomain]:
         """Build API map from report findings.
@@ -156,6 +288,7 @@ class APIMapBuilder:
         :attr:`unverified_request_sites`.
         """
         self.domains.clear()
+        self.bind_targets(report)
         unverified: dict[tuple[str, str, str, int, str], UnverifiedRequestSite] = {}
         for finding_index, finding in enumerate(report.findings):
             if is_replayable_http_finding(finding):
@@ -197,30 +330,54 @@ class APIMapBuilder:
             finding_index=finding_index,
         )
 
-    def _process_finding(self, finding: Finding, finding_index: int) -> None:
-        """Process a single endpoint finding into the API map."""
+    def endpoint_locations(self, finding: Finding) -> list[EndpointLocation]:
+        """Return the route-tree location(s) of one endpoint finding.
+
+        A single-site report yields exactly the parsed location. In a multi-target report a relative
+        endpoint yields one location per site that requested it (:func:`target_endpoint_urls`); one
+        nothing attributes stays in the ``(relative)`` bucket.
+        """
         value = finding.extracted_value
         if not value:
-            return
-
-        # Parse the URL/path
+            return []
         domain, path, query = self._parse_endpoint(value)
-        if not path:
+        own = tuple(tid for tid in finding.target_ids if tid in self.target_origins)
+        if domain == RELATIVE_DOMAIN and self.target_origins:
+            placed = []
+            for url, target_ids in target_endpoint_urls(finding, value, self.target_origins):
+                placed_domain, placed_path, placed_query = self._parse_endpoint(url)
+                base_url = _http_origin(url)
+                if placed_domain != RELATIVE_DOMAIN and base_url is not None:
+                    placed.append(
+                        EndpointLocation(
+                            placed_domain, base_url, placed_path, placed_query, target_ids
+                        )
+                    )
+            if placed:
+                return placed
+        return [EndpointLocation(domain, _domain_base(domain), path, query, own)]
+
+    def _process_finding(self, finding: Finding, finding_index: int) -> None:
+        """Process a single endpoint finding into the API map."""
+        method = (finding.metadata or {}).get("method", "GET")
+        for location in self.endpoint_locations(finding):
+            self._add_route(location, method, finding, finding_index)
+
+    def _add_route(
+        self, location: EndpointLocation, method: str, finding: Finding, finding_index: int
+    ) -> None:
+        if not location.path:
             return
 
         # Get or create domain
-        if domain not in self.domains:
-            self.domains[domain] = APIDomain(
-                domain=domain,
-                base_url=f"https://{domain}" if domain != "(relative)" else "",
+        if location.domain not in self.domains:
+            self.domains[location.domain] = APIDomain(
+                domain=location.domain, base_url=location.base_url
             )
-        api_domain = self.domains[domain]
-
-        # Extract method from finding metadata
-        method = (finding.metadata or {}).get("method", "GET")
+        api_domain = self.domains[location.domain]
 
         # Normalize path: /api/v1/users/{id} pattern
-        normalized_path = self._normalize_path(path)
+        normalized_path = self._normalize_path(location.path)
 
         # Build route tree
         segments = [s for s in normalized_path.split("/") if s]
@@ -243,9 +400,10 @@ class APIMapBuilder:
                 route.finding_count += 1
                 route.finding_indexes.append(finding_index)
                 route.sources.append(finding.evidence.file_url)
+                route.target_ids.update(location.target_ids)
 
                 # Extract parameters from normalized path (has {id}, {uuid} placeholders)
-                self._extract_parameters(route, normalized_path, query, finding)
+                self._extract_parameters(route, normalized_path, location.query, finding)
 
             current_routes = route.children
 
@@ -256,7 +414,7 @@ class APIMapBuilder:
 
         if value.startswith(("http://", "https://", "//")):
             parsed = urlparse(value)
-            domain = parsed.netloc or "(relative)"
+            domain = parsed.netloc or RELATIVE_DOMAIN
             return domain, parsed.path or "/", parsed.query
         elif value.startswith("/"):
             # Split path and query string for relative paths
@@ -264,13 +422,13 @@ class APIMapBuilder:
                 path, query = value.split("?", 1)
             else:
                 path, query = value, ""
-            return "(relative)", path, query
+            return RELATIVE_DOMAIN, path, query
         else:
             if "?" in value:
                 path, query = value.split("?", 1)
             else:
                 path, query = value, ""
-            return "(relative)", f"/{path}", query
+            return RELATIVE_DOMAIN, f"/{path}", query
 
     def _normalize_path(self, path: str) -> str:
         """Normalize path by replacing IDs with parameter placeholders."""

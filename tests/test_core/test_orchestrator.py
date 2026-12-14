@@ -4397,7 +4397,10 @@ async def test_stage_download_does_not_mark_transient_failures_complete(monkeypa
     it instead of permanently dropping the asset and its findings. Success and permanent skips
     (SSRF/too-large -> None) ARE marked complete."""
     import httpx
-    orchestrator = Orchestrator(Config(crawler=CrawlerConfig(max_retries=2, retry_delay=0)))
+    # F-05 §9.2: first-party requests skip the spacing by default; this pins the paced retry loop.
+    orchestrator = Orchestrator(Config(crawler=CrawlerConfig(
+        max_retries=2, retry_delay=0, first_party_unbounded=False,
+    )))
     orchestrator._seed_urls = ["https://example.com"]
 
     async def _fake_download(ref):

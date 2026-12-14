@@ -1,6 +1,6 @@
 # 📖 BundleInspector — 사용설명서
 
-> 2026-12-01 갱신: 모듈 간 DOM 데이터 흐름, 완료한 결과를 반환하는 작업 단위별 분석 제한 시간, 체크포인트 실패와 리포트 크기 계약, partial-parse fragment replay, hinted parse fallback, 브라우저와 같은 텍스트 디코딩, confidence-threshold note, 스캔 브라우저 트래픽 정책, taint/sink 규칙 보완, 파일 안의 전송 수단이 보내지 않는 GraphQL 문서의 `graphql_document` 단서를 반영했습니다. 이전 갱신(2026-11-30): endpoint evidence lane, 런타임 참조 수집, source-map header와 probe, route 기반 headless 탐색, semantic risk tier, coverage signal, `--fail-on-tier`, legacy masking 경고. 출력은 원문을 보존하며 public MCP schema는 6, privileged는 analysis 9 / policy v9입니다.
+> 2026-12-10 갱신: 리포트 하나로 병합하는 다중 target 스캔, 복사할 수 있는 요청 텍스트를 제공하는 요청 재구성, 페이지 location으로 만든 URL(`base_url` finding), 분석하는 모든 스크립트의 base64 재분석, 크기·리다이렉트 횟수·요청 간격 제한 없는 first-party 수집을 반영했습니다. 이전 갱신(2026-12-01): 모듈 간 DOM 데이터 흐름, 완료한 결과를 반환하는 작업 단위별 분석 제한 시간, 체크포인트 실패와 리포트 크기 계약, partial-parse fragment replay, hinted parse fallback, 브라우저와 같은 텍스트 디코딩, confidence-threshold note, 스캔 브라우저 트래픽 정책, taint/sink 규칙 보완, 파일 안의 전송 수단이 보내지 않는 GraphQL 문서의 `graphql_document` 단서를 반영했습니다. 이전 갱신(2026-11-30): endpoint evidence lane, 런타임 참조 수집, source-map header와 probe, route 기반 headless 탐색, semantic risk tier, coverage signal, `--fail-on-tier`, legacy masking 경고. 출력은 원문을 보존하며 public MCP schema는 6, privileged는 analysis 9 / policy v9입니다.
 
 
 BundleInspector 설치·설정·실행에 대한 완전한 레퍼런스입니다.
@@ -34,7 +34,7 @@ BundleInspector 설치·설정·실행에 대한 완전한 레퍼런스입니다
 
 BundleInspector는 자바스크립트 번들을 위한 Python 보안/정찰 스캐너입니다. 두 가지 방식으로 동작합니다:
 
-- **`scan`** — 라이브 사이트를 크롤(정적 HTML 수집기 + 링크와 client route를 탐색하는 선택적 헤드리스 Playwright 렌더링 + 빌드 매니페스트 프로빙)하고, 발견한 자바스크립트와 그 코드가 런타임에 불러오는 스크립트(webpack chunk map, worker, service worker 등록, `importScripts`, Vite preload 목록, Next.js build manifest)를 함께 다운로드해 분석합니다.
+- **`scan`** — 하나 이상의 라이브 사이트를 크롤(정적 HTML 수집기 + 링크와 client route를 탐색하는 선택적 헤드리스 Playwright 렌더링 + 빌드 매니페스트 프로빙)하고, 발견한 자바스크립트와 그 코드가 런타임에 불러오는 스크립트(webpack chunk map, worker, service worker 등록, `importScripts`, Vite preload 목록, Next.js build manifest)를 함께 다운로드해 분석합니다. target이 여러 개면 target마다 sub-job 하나로 스캔한 뒤 리포트 하나로 병합합니다.
 - **`analyze`** — 동일한 분석 엔진을 로컬 파일/디렉터리/글롭에 대해 **네트워크 트래픽 없이** 실행합니다.
 
 다운로드한 byte는 content hash 아래 보존합니다. 조건에 맞는 일반 JavaScript는 raw literal
@@ -228,12 +228,12 @@ budget, disclosure profile, 저장소 key 도메인)은
 콘솔 명령 **`bundleInspector`**(또는 `python -m bundleInspector.cli`)로 실행합니다. 전역 옵션: `--version`, `--help`.
 
 ```
-bundleInspector [scan | analyze | render | publish | bounded | convert | version]
+bundleInspector [scan | analyze | render | publish | replay | bounded | convert | version]
 ```
 
 ### `scan <urls…>` — 원격
 
-하나 이상의 라이브 타겟 URL을 크롤·분석합니다(URL 최소 1개 필수).
+하나 이상의 라이브 타겟 URL을 크롤·분석합니다. URL 인자나 `--targets-file`을 하나 이상 지정해야 하며, target이 두 개 이상이면 [다중 target 스캔](#다중-target-스캔)으로 실행됩니다.
 
 | 플래그 | 기본값 | 설명 |
 |---|---|---|
@@ -242,8 +242,10 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 | `-c, --cookie name=value` | — | 세션 쿠키(반복 가능) |
 | `-H, --header name:value` | — | HTTP 헤더(반복 가능) |
 | `-d, --depth INT` | `3` | 크롤 깊이 |
-| `-r, --rate-limit FLOAT` | `1.0` | 요청 간 간격(초, 도메인별) |
+| `-r, --rate-limit FLOAT` | `1.0` | 요청 간 간격(초, 도메인별). first-party·스코프 안 요청에는 `--bounded-first-party`를 지정할 때만 적용 |
 | `--no-headless` | 헤드리스 on | 헤드리스 브라우저 수집기 비활성화 |
+| `--max-asset-size MiB` | `10` | 수집할 third-party 또는 스코프 밖 자산의 최대 크기(상한 `64`). `crawler.max_file_size`를 설정. first-party·스코프 안 자산은 `--bounded-first-party`가 없으면 1 GiB storage ceiling까지 수집 |
+| `--bounded-first-party` | off | first-party·스코프 안 URL에도 리다이렉트 횟수·body 크기·요청 간격 제한을 적용(`crawler.first_party_unbounded: false`). [제한 없는 first-party 수집](#제한-없는-first-party-수집) 참고 |
 | `-o, --output PATH` | `bundleInspector_report.<ext>` | 리포트 경로 |
 | `-f, --format {json,html,sarif}` | `html` | 리포트 형식; `html`은 대시보드를 렌더링 |
 | `--locale {en,ko,auto}` | `en` | 대시보드 locale; `auto`는 브라우저 언어를 해석 |
@@ -255,6 +257,11 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 | `--user-agent STRING` | Chrome UA | 커스텀 User-Agent |
 | `--cookies-file PATH` | — | 쿠키 임포트(JSON / Netscape / 헤더 문자열) |
 | `--cookies-from {chrome,firefox,edge,chromium}` | — | 로컬 브라우저에서 쿠키 임포트(`--cookies-file`과 배타) |
+| `--share-credentials-across-targets` | off | 다중 target 실행에서 `-c`, `-H`, `--bearer-token`, `--basic-auth`를 모든 target에 전송(지정하지 않으면 거부). [한 번에 여러 사이트](#한-번에-여러-사이트-사이트별-세션) 참고 |
+| `--targets-file PATH` | — | 텍스트·YAML·JSON 파일에서 target을 읽어(`-`는 표준 입력) URL 인자에 추가 |
+| `--target-mode {origin,url,single}` | `origin` | origin마다 target 하나, URL마다 target 하나, 또는 `single`: 모든 URL을 target별 귀속 없이 한 job으로 |
+| `--target-concurrency INT` | `1` | 동시에 스캔하는 target 수, `1`–`8`. target마다 crawler를 따로 실행하므로 메모리도 함께 늘어남 |
+| `--target-group NAME` | — | URL 인자로 준 target의 group 이름 |
 | `--rules-file PATH` | — | 커스텀 regex/AST/semantic 룰 로드 |
 | `--job-id ID` | 자동 uuid | 캐시/재개용 영속 job id |
 | `--resume` | off | 해당 job id의 최신 저장 리포트/체크포인트 재사용 |
@@ -263,6 +270,86 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 | `--chains` | off | 발견 목록 뒤에 통합 **ATTACK CHAINS**를 출력 — sink 지표 + CONFIRMED 데이터플로우(`taint_flow`) + 업로드↔sink 상관관계를 sink별로 묶어 보고된 `source → flow → sink` 경로(연결된 업로드 표면·재요청용 동일-파일 엔드포인트 포함)를 한 체인으로 보여줌. CONFIRMED와 휴리스틱 **후보(candidate)** 체인을 구분 표기하며, CONFIRMED는 scanner classification이지 exploit proof가 아님. |
 | `--first-party-only` | off | **노이즈 감소(비파괴적).** 벤더 파일 발견(`[3p:<lib>]`) **및** 오탐 가능(likely-FP, [노이즈 감소 & 트리아지](#노이즈-감소--트리아지) 참고)은 항상 **라벨링**되고 **맨 아래로 정렬**됨. 이 플래그는 추가로 *콘솔*에서 **숨김**. 저장 리포트에선 안 지워지고 탐지도 불변. |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | 출력 상세도 제어 |
+
+### 다중 target 스캔
+
+한 번의 실행에서 여러 사이트를 URL 인자로, targets 파일로, 또는 둘을 함께 지정할 수 있습니다:
+
+```bash
+bundleInspector scan https://app.example.com https://admin.example.net --job-id estate
+bundleInspector scan --targets-file targets.txt --target-concurrency 2 --job-id estate
+```
+
+**URL이 target이 되는 방식.** `--target-mode origin`(기본값)에서는 서로 다른 origin
+(`scheme://host[:port]`)마다 target이 하나이므로, 한 사이트의 URL 두 개는 한 target의 entry URL
+두 개가 됩니다. `url`은 URL마다 별도 target을 만들고, `single`은 모든 URL을 target별 기록 없이 한
+job으로 스캔합니다. label이 같은 entry는 origin과 관계없이 한 target이 됩니다. target의 `id`는
+key(label, 없으면 origin, `url` 모드에서는 URL)에서 파생한 `t-`와 hex 12자리이므로 반복하거나
+재개한 실행에서도 같은 이름을 가지며, 기본 label은 `host[:port]`입니다. host가 있는 `http(s)`
+URL이 아닌 entry는 status `blocked`(`url_invalid`)인 별도 target이 되고 나머지 target은 그대로
+실행됩니다. 사용할 수 있는 target이 하나도 없으면 실행을 거부하며(종료 코드 `2`), target이
+1,000개를 넘으면 경고를 출력합니다.
+
+**targets 파일.** 텍스트 파일은 한 줄에 URL 하나를 쓰고, 그 뒤에 TAB으로 구분한 label과 다시
+TAB으로 구분한 group을 붙일 수 있습니다. 빈 줄과 `#`으로 시작하는 줄은 무시합니다:
+
+```text
+# url<TAB>label<TAB>group
+https://app.example.com	App	production
+https://staging.example.com	Staging	pre-production
+```
+
+YAML 또는 JSON 파일에는 `targets` key 하나만 두며, 각 항목은 `url`(문자열)과 `urls`(목록) 중
+정확히 하나를 가지고 `label`, `group`, `auth`를 선택적으로 가집니다:
+
+```yaml
+targets:
+  - urls: [https://app.example.com, https://app.example.com/admin]
+    label: App
+    group: production
+    auth:
+      cookies_file: cookies/app.txt   # 이 파일 기준 상대 경로
+  - url: https://partner.example.org
+    auth:
+      bearer_token: "..."
+```
+
+`auth`는 `headers`, `cookies`, `cookies_file`, `bearer_token`, `basic_auth`(`"user:password"`
+또는 `[user, password]`)를 받으며, target의 credential은 그 target 자신의 origin에만 전송됩니다.
+텍스트 파일은 credential을 담지 않습니다. `.json`, `.yaml`, `.yml` 파일은 구조화 파일로,
+`.txt`, `.tsv`, `.list` 파일은 텍스트로 읽고, 그 밖의 이름과 표준 입력(`-`)은 처음 나오는 의미
+있는 줄로 형식을 판단합니다. 16 MiB를 넘는 파일, 8 KiB를 넘는 줄, UTF-8이 아닌 텍스트, 200자를
+넘는 label이나 group, 그리고 한 target에 서로 다른 group 두 개나 서로 다른 `auth` 블록 두 개를
+준 입력은 거부합니다. `--target-group`은 URL 인자로 준 target의 group을 정합니다.
+
+**실행 방식.** 각 target은 일반 pipeline을 거치는 자기만의 sub-job `<job id>--<target id>`로
+스캔되며, 스코프는 사용자가 준 `--scope` 패턴에 그 target의 seed domain을 더한 것입니다. 링크
+크롤은 다른 target의 page host로 들어가지 않고(스크립트는 어디서든 load됩니다), 모든 sub-job이
+rate limiter 하나를 공유합니다. 동시에 실행하는 sub-job 수는 `--target-concurrency`입니다. 실패한
+target은 `failed`(`status_reason`이 `sub_job_failed:<error type>`, 또는 수집이 실패해 스크립트를
+하나도 수집하지 못하면 `collection_failed`)로 기록되고 나머지는 계속 실행됩니다. 중단(`Ctrl+C`)하면
+병합 리포트는 작성되지 않으며, 각 sub-job은 `--resume`을 위해 자기 checkpoint를 유지합니다. 다중
+target 실행의 job id는 최대 112자이므로 모든 sub-job id가 128자 한도 안에 들어갑니다.
+
+**병합된 리포트 하나.** sub-job들의 리포트는 상위 job id 아래 저장되는 리포트 하나로 병합되므로
+`render`, `publish`, `replay`에는 그 id를 줍니다. asset은 URL과 content hash로, finding은 identity로
+병합됩니다. 두 target이 공유하는 finding은 한 번만 나타나 `target_ids`에 둘을 모두 담고, 가장 높은
+severity·confidence·risk tier를 유지하며, target별로 다른 점은 `metadata.target_contexts`(최대
+64개)와 점수가 다를 때 `metadata.target_scores`에 기록합니다. correlation과 cluster id 앞에는
+target id가 붙습니다. sub-job의 모든 completeness issue에는 `details.target_id`가 붙고, 실패하거나
+blocked인 target은 `multi_target_target_failed`(retryable) 또는 `multi_target_target_blocked`를
+추가합니다. 리포트를 리포트 예산에 맞춰야 할 때는 다른 finding을 모두 제외할 때까지 target마다
+순위가 가장 높은 finding 200개를 유지하며, `report_findings_dropped`는 `dropped_by_target`을
+보고합니다. 병합 리포트는 target 순서에만 의존하고 어느 sub-job이 먼저 끝났는지에는 의존하지
+않습니다.
+
+**재개.** 같은 `--job-id`로 `--resume`하면 설정과 entry URL이 바뀌지 않은 target의 sub-job은
+재개하고(완료된 sub-job은 저장된 리포트를 재사용) 나머지는 처음부터 시작합니다. target의 설정에는
+다른 target의 page host가 포함되므로, target을 추가하거나 제거하면 대개 나머지 target도 처음부터
+시작합니다. 상위 job은 target별 status를 `multi_target_manifest.json`에 보관합니다.
+
+리포트 field와 대시보드는 [target별 귀속](#target별-귀속), credential은
+[한 번에 여러 사이트](#한-번에-여러-사이트-사이트별-세션)를 참고하세요.
 
 ### `analyze <paths…>` — 로컬, 네트워크 없음
 
@@ -274,6 +361,7 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 | `-r, --recursive / --no-recursive` | recursive | 디렉터리 재귀 |
 | `--include-json` | off | `.json` 파일도 분석 |
 | `--base-url URL` | 미지정 | 상대 경로와 지원하는 JavaScript Location 표현식을 해석할 HTTP(S) 문서 URL |
+| `--bounded-first-party` | off | 입력 파일에도 `crawler.max_file_size`를 적용. 기본값에서는 사용자가 지정해 first-party인 로컬 입력을 1 GiB storage ceiling까지 분석 |
 | `-o, --output PATH` | `bundleInspector_local_report.<ext>` | 리포트 경로 |
 | `-f, --format {json,html,sarif}` | `html` | 리포트 형식; `html`은 대시보드를 렌더링 |
 | `--locale {en,ko,auto}` | `en` | 대시보드 locale; `auto`는 브라우저 언어를 해석 |
@@ -289,11 +377,11 @@ bundleInspector [scan | analyze | render | publish | bounded | convert | version
 
 `scan`과 `analyze`의 대시보드 locale 우선순위는 명시적 CLI > `output.locale` > `en`입니다.
 
-로컬 파일에서 `bundleInspector analyze dist/app.js --base-url https://example.test/guide/`를 실행하면 `fetch("./notes")`의 문서 기준 URL이 `https://example.test/guide/notes`로 표시됩니다. 보고서는 기준 문서와 해석 결과를 함께 기록합니다. Base64에서 발견한 항목은 원본 리터럴의 행과 열을 가리킵니다.
+로컬 파일에서 `bundleInspector analyze dist/app.js --base-url https://example.test/guide/`를 실행하면 `fetch("./notes")`의 문서 기준 URL이 `https://example.test/guide/notes`로 표시됩니다. 보고서는 기준 문서와 해석 결과(basis `user_base_url`, medium confidence)를 함께 기록하며, 같은 페이지로 코드가 `location`에서 만드는 URL도 완성합니다([페이지 location으로 만든 URL](#페이지-location으로-만든-url) 참고). base64로 인코딩된 텍스트에서 발견한 항목은 원본 리터럴의 행과 열을 가리킵니다([Base64로 인코딩된 payload](#base64로-인코딩된-payload) 참고).
 
 ### `render` — 저장 보고서 출력
 
-대상 소속이 기록된 저장 보고서는 대시보드 개요에서 대상별·그룹별 합계를 보여 줍니다. 표의 행을 선택하면 해당 발견 항목을 볼 수 있습니다. 같은 그룹에서 공유하는 항목은 한 번 집계하며, 대상이 확인되지 않은 항목은 ‘대상 미지정’ 행에 표시합니다.
+저장된 [다중 target](#다중-target-스캔) 보고서의 대시보드는 **대상** 페이지에서 대상별·그룹별 합계를 보여 줍니다. 대상 행을 선택하면 그 대상으로 범위를 좁힌 실행 결과를 볼 수 있습니다. 같은 그룹에서 공유하는 항목은 한 번 집계하며, 대상이 확인되지 않은 항목은 ‘대상 미지정’ 행에 표시합니다.
 
 수집·분석을 다시 실행하지 않고 인증된 저장 보고서를 출력합니다:
 
@@ -305,6 +393,52 @@ bundleInspector render --job-id my-job -f html -o recovered.html
 `--cache-dir`는 원래 저장소를 가리켜야 합니다. 형식은 `json`, `html`, `sarif`이며,
 `--locale` 기본값은 저장된 locale 또는 `en`입니다. 출력은 캐시 밖에 둡니다.
 partial 상태는 유지되며 저장소가 없거나 손상되면 새 스캔 없이 실패합니다.
+
+### `replay` — 일괄 재실행 자료
+
+저장된 report의 재구성한 request를 직접 실행하는 shell 자료로 변환합니다.
+[다중 target 스캔](#다중-target-스캔)의 target별로 파일 하나씩 생성됩니다.
+
+```bash
+bundleInspector replay --job-id my-job -o ./material
+export BI_REPLAY_COOKIE='<본인 session cookie 헤더>'
+export BI_REPLAY_TOKEN='<본인 bearer/API token>'
+sh ./material/replay-t-1a2b3c4d5e6f.sh
+```
+
+`render`와 같은 방식으로 저장된 report를 읽습니다 — `--report-id`로 commit을 고정하고,
+`--cache-dir`은 원본 store를 지정해야 하며, 출력 디렉터리는 cache 밖이어야 합니다. 수집을
+시작하지 않고 request도 보내지 않습니다.
+
+**스캐너에는 일괄 실행기가 의도적으로 없습니다.** report의 request를 실제 사이트로 되쏘는 것은
+테스트 권한이 있는 대상을 상대하는 운영자의 결정이므로, 생성과 실행을 분리해 둡니다.
+
+**자격증명 값은 자료에 기록되지 않습니다.** session은 `BI_REPLAY_COOKIE`와 `BI_REPLAY_TOKEN`으로
+참조되며, 실행 전에 직접 export합니다. 스캔이 값을 확인한 자격증명 계열 헤더도 마찬가지입니다 —
+`Authorization`, `Cookie`, `X-Api-Key` 및 유사 헤더는 같은 방식으로 참조되고 리터럴 값은 report에
+남습니다. 2026-11-20 masking 변경 이후 report는 원본 값을 담고 있으며, 여기서의 목적은 *새* 파일이
+그 노출면을 넓히지 않게 하는 것입니다. 이 파일은 공유하거나 commit할 수 있는 파일이기 때문입니다.
+
+**분석이 확정한 request만 실행 가능한 형태로 출력됩니다.** 자료는 각 finding의
+[요청 재구성](#요청-재구성)으로 만들며, 이전 report에서는 request contract로 만듭니다. method가
+확정된 HTTP verb이고 선택한 URL이 `{{name}}` placeholder가 남지 않은 확정된 절대 URL이면 실행
+가능합니다. 그 밖의 request — verb가 `UNKNOWN`으로 남았거나, URL이 아직 상대 URL이거나 host가
+확정되지 않은 경우 — 는 모든 줄이 **주석 처리된** 인벤토리 항목으로 기록되어 직접 완성하도록
+합니다. header나 body에 남은 placeholder는 request를 실행 불가로 만들지 않으며, 주석에 request에
+남은 모든 placeholder와 풀리지 않은 이유를 나열합니다. 각 target의 파일은 그 target에 귀속된 첫
+번째 확정 URL을 쓰고, 다른 확정 URL과 추정한 base 후보는 주석에 나열하되 후보에는 확정되지 않았다고
+표시하며 후보를 쓰지는 않습니다. 모든 request는 자체 `confidence`와 `notes`를 함께 담으므로 `low`
+항목이 복원된 호출로 오해되지 않습니다. 파일 하나는 request를 최대 2,000개 담고, 넘친 개수를
+밝힙니다.
+
+**RPC 연산은 나열되며, 주장되지 않습니다.** GraphQL 연산은 문서에 transport가 귀속되었다는 사실만
+기록하고 어느 URL이 수신하는지는 기록하지 않습니다. 따라서 연산은 RPC endpoint처럼 보이는 경로의
+request 옆에 주석으로 나타나며, 어느 request가 어느 연산을 보내는지는 확립되지 않았음을 명시합니다.
+transport가 귀속되지 않은 문서는 그렇게 표시됩니다.
+
+`replay-manifest.json`이 자료와 함께 생성되어 group별 개수를 담습니다 — request 수, 실행 가능한
+수, confidence 분포, RPC 연산을 가진 수입니다. 어느 target에도 귀속되지 않은 finding(target을 기록하지 않는
+단일 target 스캔에서는 모든 finding)은 `replay-unattributed.sh`로 가고, 두 사이트가 공유하는 request는 양쪽 파일에 모두 나타납니다.
 
 ### `publish` — 체크포인트에서 보고서 복구
 
@@ -407,12 +541,12 @@ transport-controlled header 거부)
 | 필드 | 기본값 | 용도 |
 |---|---|---|
 | `max_depth` | `3` | 재귀 크롤 깊이 |
-| `max_pages` | `100` | 재귀 수집기 최대 페이지 |
-| `max_js_files` | `1000` | 다운로드 JS 자산 상한 |
-| `rate_limit` | `1.0` | 요청 간 간격(초, 도메인별) |
+| `max_pages` | `100` | 재귀 수집기 최대 페이지. `null`이면 상한 해제 |
+| `max_js_files` | `1000` | 다운로드 JS 자산 상한. `null`이면 상한 해제 |
+| `rate_limit` | `1.0` | 요청 간 간격(초, 도메인별). `first_party_unbounded`가 켜져 있으면 first-party·스코프 안 URL에는 적용하지 않음 |
 | `max_concurrent` | `10` | 동시 요청 상한 |
 | `request_timeout` / `page_timeout` | `30.0` / `60.0` | HTTP / 브라우저 네비게이션 타임아웃(초) |
-| `max_redirects` / `follow_redirects` | `10` / `true` | 리다이렉트 처리 |
+| `max_redirects` / `follow_redirects` | `10` / `true` | 리다이렉트 처리. `first_party_unbounded`가 켜져 있으면 first-party·스코프 안 URL 두 개 사이의 hop은 세지 않음(loop나 20 hop 초과는 여전히 중단) |
 | `use_headless` | `true` | 헤드리스 브라우저 수집기 |
 | `headless_wait_time` | `2.0` | 페이지 로드 후 대기(초) |
 | `explore_routes` | `true` | 라우트 탐색: 같은 origin의 링크, 그다음 수집한 번들이 선언한 client route |
@@ -422,7 +556,8 @@ transport-controlled header 거부)
 | **`interactive_clicking`** | **`false`** | 버튼/탭 클릭으로 지연 JS 유도 — **기본 off**(안전 참고) |
 | **`block_state_changing_requests`** | **`true`** | UI 조작이 유발하는 상태변경 요청 차단 — **기본 on** |
 | `max_retries` / `retry_delay` | `3` / `1.0` | 재시도 횟수 / 기본 지연 |
-| `max_file_size` | `10 MB` | 원격/로컬 JS body 최대 크기, `0..67,108,864` byte(64 MiB) |
+| `max_file_size` | `10 MB` | third-party 또는 스코프 밖 URL의 JS body 최대 크기(`first_party_unbounded`가 `false`면 모든 URL과 로컬 파일), `0..67,108,864` byte(64 MiB). CLI `--max-asset-size`(MiB) |
+| `first_party_unbounded` | `true` | first-party·스코프 안 URL과 로컬 입력을 리다이렉트 횟수·body 크기·요청 간격 제한 없이 수집. `false`는 CLI `--bounded-first-party`. [제한 없는 first-party 수집](#제한-없는-first-party-수집) 참고 |
 | `user_agent` | Chrome UA | 원격 스캔 User-Agent |
 
 **`parser`**
@@ -438,13 +573,15 @@ transport-controlled header 거부)
 | `build_call_graph` | `true` | 분석/상관관계용 호출 엣지 구축; `false`면 생략 |
 | `analysis_worker_timeout` | `30.0` | 자산별 프로세스 워커 기본 제한 시간(초, `0.1`-`600`) |
 | `analysis_worker_timeout_per_mib` | `90.0` | 자산 입력 MiB당 추가 시간(초, `0`-`600`; `0`이면 고정). 실효 제한 시간: `max(base, min(600, base + per_mib x MiB, 4 x base))` |
+| `first_party_analysis_timeout_ceiling` | `1800.0` | 제한 없이 수집한 first-party 자산의 제한 시간 상한(초, `30`-`7200`): `max(실효 제한 시간, min(ceiling, base + per_mib x MiB))`. `600`과 `4 x base` 항이 상한이 되지 않음 |
 
 격리 실행과 프로세스 풀에서 제한 시간 안에 끝나지 않은 자산은 중단되는 대신 완료된 결과와 함께
 반환됩니다. 실행되지 못한 룰은 사유 `analysis_deadline`인 `rule_analysis_incomplete` 이슈로
 룰마다 하나씩(자산 수만큼 집계, 커버리지 손실) 표시되고, 콘솔의 자산 줄에는
 `analysis deadline reached (<seconds>s): rule analysis incomplete`가 표시됩니다. 이런 자산을
 완전히 분석하려면 `analysis_worker_timeout` 또는 `analysis_worker_timeout_per_mib`를 늘리세요.
-자산 소스맵의 원본 소스(맵당 최대 20 MiB)는 각각 그 소스 크기에 맞춘 제한 시간을 가진 별도 작업
+자산 소스맵의 원본 소스(자산당 최대 512개·20 MiB, 제한 없이 수집한 first-party 자산은 번들된
+의존성보다 애플리케이션 소스를 먼저 해서 4,096개·256 MiB)는 각각 그 소스 크기에 맞춘 제한 시간을 가진 별도 작업
 단위로 분석되며, 제한 시간은 새 워커 풀이 기동하는 동안이 아니라 워커가 작업을 시작할 때부터
 계산됩니다. 저장할 수 없는
 체크포인트(64 MiB 초과 또는 저장 오류)는 스캔을 중단하지 않고 분석 노트
@@ -453,8 +590,8 @@ transport-controlled header 거부)
 `report_persistence_failed`).
 리포트 투영 예산을 넘는 리포트는 파일 단위 메타데이터를 파일당 한 번만 유지하고
 (`report_file_metadata_elided`), 그래도 크면 가치가 가장 낮은 finding부터 제외합니다
-(`report_findings_dropped`). 8 MiB 분석 레코드 한도를 넘는 단일 finding(예: `crawler.max_file_size`를
-올린 매우 조밀한 파일)도 같은 방식으로 파일 단위 메타데이터 없이 유지되며(같은 파일의 다른 finding이
+(`report_findings_dropped`). 8 MiB 분석 레코드 한도를 넘는 단일 finding(예: 큰 first-party 번들처럼
+매우 조밀한 파일)도 같은 방식으로 파일 단위 메타데이터 없이 유지되며(같은 파일의 다른 finding이
 그 메타데이터를 유지하면 `report_file_metadata_elided`, 아니면 커버리지 손실
 `analysis_file_metadata_dropped`), 그래도 크면 제외됩니다(`report_findings_dropped`). 스캔은 항상
 리포트로 끝납니다. finding을 제외한 부분만으로 예산을 넘는 리포트(예: 수만 개 파일 분석)는 클러스터,
@@ -475,6 +612,7 @@ transport-controlled header 거부)
 | `entropy_threshold` | `3.5` | 제네릭 시크릿 엔트로피 임계값 |
 | `custom_rules_file` | `null` | 커스텀 룰 경로 |
 | `extract_headers` / `extract_parameters` | `true` | endpoint request contract 추출 |
+| `base64_rescan` | 활성 | 분석하는 모든 스크립트의 문자열 literal이 base64로 담은 텍스트를 다시 분석. [Base64로 인코딩된 payload](#base64로-인코딩된-payload)와 [`rules.base64_rescan`](CONFIG_REFERENCE.md#rules) 참고 |
 | **`client_side_gating_enabled`** | **`true`** | enh1 — 클라이언트 사이드 접근제어 게이팅 |
 | **`client_side_gating_severity`** | **`medium`** | enh1 — 심각도 하한; high-confidence role/permission/entitlement guard는 최소 `high`로 승격 |
 | **`dormant_endpoint_detection_enabled`** | **`true`** | enh2 — complete response-observed runtime baseline에서만 휴면/은닉 endpoint 판정 |
@@ -498,8 +636,9 @@ triage, `--fail-on`(effective severity)과 `--fail-on-tier`(effective risk tier)
 사용하고 raw value는 finding metadata에 보존됩니다. Wordlist는 이 output threshold와 무관하게
 eligible replayable-HTTP 및 client-route path inventory를 보고, `api_map.json` 트리는
 replayable HTTP finding만 받습니다(request-site candidate는 별도 `api_map_unverified.json`에
-기록). `route_param_placeholder`, `probe_chunk_directories`, `probe_sourcemaps`에는 CLI 플래그가
-없으므로 설정 파일로 지정하세요.
+기록). `route_param_placeholder`, `probe_chunk_directories`, `probe_sourcemaps`,
+`parser.first_party_analysis_timeout_ceiling`, `rules.base64_rescan`에는 CLI 플래그가 없으므로 설정
+파일로 지정하세요.
 
 **최상위:** `log_level`(`info`), `verbose`, `quiet`, `cache_dir`
 (`~/.bundleInspector/cache`, 쓰기 불가 시 워크스페이스 로컬로 폴백), `temp_dir`(병렬
@@ -541,6 +680,8 @@ bundleInspector scan https://target.example.com \
 **가이드.** 버그바운티/운영 트리아지의 첫 선택은 `ultra-safe` / `conservative`입니다. 주요 탐지기 세트는 유지하지만 트래픽과 함께 수집·source-map 커버리지를 의도적으로 줄입니다. `standard`는 인가된 진단에 적합합니다. `deep`은 커버리지가 가장 높고, 작거나 취약한 서비스에서 눈에 띄는 부하를 줄 가능성도 가장 큽니다. `fast`는 여기에 정규화 정밀도까지 속도와 맞바꾸므로, 그 트레이드오프가 허용될 때만 쓰세요.
 
 `ultra-safe`와 `conservative`는 `probe_chunk_directories: false`, `probe_sourcemaps: false`도 지정하므로 chunk 디렉터리 탐색 요청을 보내지 않으며, `resolve_sourcemaps: false`이기 때문에 소스맵 요청도 전혀 하지 않습니다. `standard`와 `deep`은 두 탐색을 모두 켜 두므로 소스맵을 선언하지 않은 first-party 스크립트마다 `<script>.map`을 한 번 요청합니다(디렉터리당 최대 8번 miss). 모든 프로파일은 수집한 스크립트의 런타임 참조(webpack chunk map, worker, Vite preload 목록, Next.js build manifest)를 따라갑니다. route 기반 탐색에는 headless 수집과 `explore_routes`가 모두 필요하며, 제공 프로파일 중에서는 `deep`만 둘 다 켭니다.
+
+`ultra-safe`와 `conservative`는 `crawler.first_party_unbounded: false`도 지정하므로 rate limit, 리다이렉트 상한, 크기 제한이 대상 자신의 first-party·스코프 안 요청에도 적용됩니다. `standard`, `fast`, `deep`에서는 프로파일의 rate limit이 third-party와 스코프 밖 요청의 간격만 둡니다. 대상 자신의 요청은 간격 없이 보내고 대신 프로파일의 동시성으로 제한합니다. 프로파일의 간격을 이 요청에도 적용해야 하면 `--bounded-first-party`를 추가하세요([제한 없는 first-party 수집](#제한-없는-first-party-수집) 참고).
 
 ---
 
@@ -584,19 +725,64 @@ surface가 필요하면 interactive clicking을 끄고 headless 수집을 비활
 
 ### 스로틀링 & 스코프
 
-- **도메인별 적응형 레이트리밋** — 요청 간 `rate_limit`초(기본 `1.0`), `429`/`5xx`에 자동 백오프(×2, 최대 60s), 성공 시 회복. 동시성은 `max_concurrent`로 제한.
+- **도메인별 적응형 레이트리밋** — 요청 간 `rate_limit`초(기본 `1.0`), `429`/`5xx`에 자동 백오프(×2, 최대 60s), 성공 시 회복. 동시성은 `max_concurrent`로 제한. 간격은 third-party와 스코프 밖 요청에 적용하며, first-party·스코프 안 요청은 기본적으로 간격을 두지 않습니다([제한 없는 first-party 수집](#제한-없는-first-party-수집) 참고).
 - **스코프 가드** — 모든 시드·다운로드·redirect hop·소스맵 요청을 검사: `ScopePolicy`가 허용/차단 도메인과 경로를 적용하고, host가 있는 `http://`·`https://` URL만 요청합니다.
 - **주소 기반 차단 없음** — 목적지를 IP 주소나 host 이름으로 거르지 않습니다. `localhost`, 루프백, 사설(RFC1918/CGNAT/ULA), 링크로컬, 클라우드 메타데이터 호스트(`169.254.169.254` 등)도 스코프가 허용하는 다른 host와 똑같이 요청하므로 내부망 dev/staging 대상에 별도 옵션이 필요 없습니다. 기본 `third_party_policy: tag_only`는 페이지가 참조하는 모든 host를 허용하므로, 내부망이나 클라우드 메타데이터 서비스에 닿는 머신에서 직접 통제하지 않는 대상을 스캔할 때는 스코프를 좁히세요(`allowed_domains`와 `third_party_policy: skip`, 또는 `denied_domains`).
 - **원본 값 보존** — 시크릿, 요청 계약, 저장 보고서와 모든 출력 형식에서 자격증명·헤더·쿼리·확인된 body 값을 보존합니다. 기존 마스킹 옵션은 무시합니다.
-- **기타 하드닝** — 10 MB 다운로드 상한, 10 리다이렉트 상한, 인증 입력 CR/LF/NUL 검증, 로컬 분석 경로 순회 방지.
+- **기타 하드닝** — third-party와 스코프 밖 URL의 10 MB 다운로드 상한과 10 리다이렉트 상한(first-party·스코프 안 URL은 1 GiB storage ceiling과 20 hop 리다이렉트 상한), 인증 입력 CR/LF/NUL 검증, 로컬 분석 경로 순회 방지.
 
-**부하는 어느 정도?** download limiter 기본 목표는 도메인당 약 초당 1요청이지만
-collector/navigation request와 target이 생성하는 browser traffic이 더해지므로 보편적인 “사용자
+**부하는 어느 정도?** download limiter 기본 목표는 third-party와 스코프 밖 host에 대해 도메인당
+약 초당 1요청입니다. 대상 자신의 first-party·스코프 안 요청은 기본적으로 간격 없이 보내고 대신
+`max_concurrent`(기본 `10`)로 제한하며, `--bounded-first-party`를 쓰면 이 요청에도 간격을 둡니다.
+여기에 collector/navigation request와 target이 생성하는 browser traffic이 더해지므로 보편적인 “사용자
 한 명” 부하로 환산할 수 없습니다. `rate_limit`을 `0`에 가깝게 낮추고
 `max_concurrent`를 올리면 burst가 발생할 수 있으므로 기본값 또는 conservative profile을
 유지하세요.
 
 > **BundleInspector는 DoS 도구가 아닙니다.** 다만 잘못 설정한 공격적 스캔은 일부 프로그램에 과할 수 있습니다. 항상 타겟 규칙과 트래픽 제한을 준수하세요.
+
+### 제한 없는 first-party 수집
+
+기본값(`crawler.first_party_unbounded: true`)에서는 스코프 안에 있으면서 first-party인 URL — 대상
+자신의 페이지, 스크립트, 소스맵 — 을 커버리지를 대가로 신중함만 얻는 제한 없이 수집합니다:
+
+- **요청 간격 없음.** `rate_limit`이 이 요청들을 늦추지 않습니다.
+- **리다이렉트 횟수 계산 없음.** first-party·스코프 안 URL 두 개 사이의 hop은 `max_redirects`나
+  소스맵의 5 hop 한도에 세지 않습니다. 그 밖의 URL로 가거나 그 밖의 URL에서 오는 hop은 그대로
+  셉니다.
+- **크기 상한 없음.** 스크립트 body는 `max_file_size`를 넘어 1 GiB storage ceiling까지, 소스맵은
+  10 MiB 대신 64 MiB까지 받을 수 있습니다. 16 MiB를 넘는 다운로드 body는 받는 동안 디스크에
+  spool하며 동시에 최대 두 개까지만 받고, 64 MiB를 넘는 body는 인증된 8 MiB chunk로 저장합니다.
+- **더 큰 분석 예산.** 이런 자산은 소스맵 원본 소스를 512개(20 MiB) 대신 4,096개(256 MiB)까지,
+  번들된 의존성보다 애플리케이션 소스를 먼저 분석합니다. 작업 제한 시간은 크기에 따라
+  `parser.first_party_analysis_timeout_ceiling`(기본 1,800초)까지 늘어나고,
+  [base64 재분석](#base64로-인코딩된-payload) 상한은 설정값의 네 배입니다. `max_js_files`에
+  도달하면 first-party 스크립트를 third-party 스크립트보다 먼저 유지합니다.
+- **메모리.** 예상 분석 메모리가 worker 예산을 넘는 first-party 자산은
+  `asset_memory_admission_limit`로 거부하지 않고 단독으로 분석합니다. 이때 메모리는
+  `performance.worker_memory_limit_mib`(기본값은 제한 없음)로만 제한되며, 이 한도를 넘은 자산은
+  `asset_os_memory_limit`로 보고됩니다. 분석 메모리는 바이트 크기보다 이름과 구문 노드의 수에
+  따라 늘어나므로 수십 MiB 스크립트에 수 GiB가 필요할 수 있습니다. 메모리가 제한된 호스트에서는
+  이 한도를 설정하거나 `--bounded-first-party`를 사용하십시오.
+
+그대로 남는 것: redirect loop 감지와 브라우저가 적용하는 20 hop 상한, `request_timeout`,
+`max_concurrent`, `max_js_files`, 스코프, 상태변경 가드, 그리고 서버가 지시하는 재시도입니다.
+`429`나 `503`은 `Retry-After` 지연(최대 60초, 없으면 지수 백오프) 뒤에 `max_retries`번까지
+재시도하며, 서버가 계속 제한하면 `details.reason`이 `server_throttled`인
+`download_transient_failure` 또는 `crawl_transient_failure` issue가 남습니다. storage ceiling을
+넘는 body는 수집하지 않고 크기와 함께 `first_party_asset_storage_ceiling`(coverage loss)으로
+보고합니다. third-party와 스코프 밖 URL에는 모든 제한이 그대로 적용됩니다.
+
+리포트는 이 정책이 허용한 내용을 informational note `first_party_limits_bypassed` 하나에
+기록하며, 이 note는 리포트를 `partial`로 만들지 않습니다: `assets_over_default_size`,
+`largest_bytes`, `redirect_hops_uncounted`, `unpaced_requests`, `server_throttle_retries`, 그리고
+최대 32개의 `unbounded_hosts`(`unbounded_hosts_total`이 전체 수)입니다.
+
+`--bounded-first-party`(`crawler.first_party_unbounded: false`)는 모든 URL에 모든 제한을 다시
+적용합니다. "first-party"는 스코프를 따릅니다. seed는 자기 host와 그 host의 subdomain을 포함하므로,
+`static.example.com` 같은 형제 host도 같은 방식으로 수집하려면 `--scope "*.example.com"`을
+추가하세요. `analyze`에서는 사용자가 지정한 입력이 first-party입니다. 다른 설정값으로 재개한 job은
+분석을 처음부터 다시 합니다.
 
 ### 수집 요청과 라우트 탐색
 
@@ -618,8 +804,8 @@ collector/navigation request와 target이 생성하는 browser traffic이 더해
   HTTP로 받은 first-party 스크립트에 대해 형제 경로 `<script>.map`을 한 번 요청합니다. hit 없이
   miss가 8번 쌓인 디렉터리는 이후 수집 라운드와 `--resume`을 포함해 그 job이 끝날 때까지 다시
   탐색하지 않습니다. miss는 completeness issue가 아닙니다. 소스맵 요청은 `crawler.follow_redirects`와
-  `max_redirects`를 따르며(최대 5 hop), 거부된 redirect는 소스맵 실패 `redirect_not_followed`로
-  기록합니다.
+  `max_redirects`를 따르며(세는 hop 최대 5개, first-party·스코프 안 URL 두 개 사이의 hop은 세지
+  않음), 거부된 redirect는 소스맵 실패 `redirect_not_followed`로 기록합니다.
 - **chunk 디렉터리 탐색.** 매니페스트 단계는 디렉터리 listing을 기대하고 관례적인 chunk
   디렉터리(`/static/js/`, `/assets/` 등)도 요청합니다. `crawler.probe_chunk_directories: false`로
   끌 수 있습니다.
@@ -657,7 +843,8 @@ collector/navigation request와 target이 생성하는 browser traffic이 더해
 |---|---|---|
 | `seed_url_blocked` / `download_url_blocked` — *"Unsupported scheme"* / *"No hostname in URL"* | host가 있는 `http(s)` URL이 아님(`javascript:`/`data:`/`file:`, 오타) | `http://` 또는 `https://` URL 사용 |
 | `Request error fetching …` — *"unable to resolve connection host"* | 이 머신에서 대상 이름이 resolve되지 않음(VPN, 내부 DNS, 오타) | DNS를 고치거나 IP 주소·hosts 항목 사용. 내부망·루프백 대상은 그대로 스캔됨 |
-| `file_too_large` | JS가 `crawler.max_file_size`(기본 10 MB) 초과 | `--config`에서 최대 67,108,864 byte(64 MiB)까지 상향 |
+| `file_too_large` | third-party 또는 스코프 밖 JS(`--bounded-first-party`면 모든 JS)가 `crawler.max_file_size`(기본 10 MB) 초과 | `--max-asset-size`나 `--config`로 최대 67,108,864 byte(64 MiB)까지 상향 |
+| `first_party_asset_storage_ceiling` | first-party JS가 1 GiB storage ceiling 초과 | 없음. 자산은 수집하지 않고 리포트가 크기를 기록 |
 | `headless_error` | Playwright/Chromium 미설치 또는 TLS 가로채기 프록시 | `playwright install chromium`, 또는 `--no-headless`(conservative 프로파일) |
 | **JS 0개 분석** | 시드 접근 불가 / 스코프 밖 / 런타임 주입 JS | 출력된 권장 목록 참고: URL·네트워크 접근 확인, `--scope` 확대, 또는 헤드리스 프로파일 |
 
@@ -669,7 +856,7 @@ collector/navigation request와 target이 생성하는 browser traffic이 더해
 
 | 카테고리 | 기본 심각도 | 무엇을 찾나 |
 |---|---|---|
-| **Endpoint** | INFO | provenance-aware global `fetch`/`Request` clone·override, exact axios import/`require`/instance/default, 할당된 `XMLHttpRequest`의 open/header/send 순서, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, API/server-path literal을 세 가지 [evidence lane](#엔드포인트-evidence-lane)으로 보고합니다. request row(`api_endpoint`, `websocket_url`), 구현이 확인되지 않은 요청 구문의 request-site candidate(`request_site_candidate`) — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, ky, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, Nuxt `useFetch`/`$fetch`, socket.io, webpack interop을 거친 axios, webpack interop이나 Rollup/Vite가 이름을 바꾼 import를 거친 다른 module export의 HTTP verb 호출(`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery global에 바인딩된 이름 바뀜 `$`의 jQuery 호출(`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — 그리고 literal clue입니다. webpack/JSONP chunk wrapper, AMD factory, callback 안의 요청도 보고합니다. lexical shadowing이나 파일 안의 명시적 교체는 client provenance를 kill합니다. 문자열 결합과 template URL은 해석되지 않은 슬롯 앞뒤의 고정 조각을 유지하며(request row는 `/api/v3/projects/${...}/members`, candidate는 `${dynamic}`), 해석되지 않은 segment에는 resolver note와 bounded-resolution telemetry가 붙습니다. |
+| **Endpoint** | INFO | provenance-aware global `fetch`/`Request` clone·override, exact axios import/`require`/instance/default, 확립된 ofetch·ky 호출(Nuxt의 `$fetch` global, import한 `ofetch`/`$fetch`/`useFetch`/`useLazyFetch`, `ky` default import, 그리고 이들로 만든 instance), 할당된 `XMLHttpRequest`의 open/header/send 순서, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, API/server-path literal을 세 가지 [evidence lane](#엔드포인트-evidence-lane)으로 보고합니다. request row(`api_endpoint`, `websocket_url`), 구현이 확인되지 않은 요청 구문의 request-site candidate(`request_site_candidate`) — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, 이름으로만 인식되는 ky와 ofetch, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, import 없는 Nuxt `useFetch`, socket.io, webpack interop을 거친 axios, webpack interop이나 Rollup/Vite가 이름을 바꾼 import를 거친 다른 module export의 HTTP verb 호출(`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery global에 바인딩된 이름 바뀜 `$`의 jQuery 호출(`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — 그리고 literal clue입니다. webpack/JSONP chunk wrapper, AMD factory, callback 안의 요청도 보고합니다. lexical shadowing이나 파일 안의 명시적 교체는 client provenance를 kill합니다. 문자열 결합과 template URL은 해석되지 않은 슬롯 앞뒤의 고정 조각을 유지하며(request row는 `/api/v3/projects/${...}/members`, candidate는 `${dynamic}`), 해석되지 않은 segment에는 resolver note와 bounded-resolution telemetry가 붙습니다. |
 | **Route inventory** | INFO | 인식된 framework declaration뿐 아니라 bounded unused TypeScript enum, static catalog, transpiled enum, supported alias에서 `client_route`, `route_path`, `chunk_route`, `nextjs_page`를 찾습니다. Next.js `__BUILD_MANIFEST`의 page key와 `sortedPages`는 kind `next_build_manifest` / `next_ssg_manifest`의 `client_route`가 됩니다(`[id]` → `:id`, catch-all → `*`). hash가 붙은 chunk 파일명은 route가 되지 않으며 `/_app`, `/_document`, `/_error`, `/_not-found`는 route도 `hidden_endpoint`도 아닙니다. 다른 host로 향하는 `__rewrites` destination은 `full_url` clue(`kind: next_rewrite`)입니다. socket.io/engine.io option 객체, cookie attribute 객체, `fetch` init 객체, SVG path data의 `path:` 값은 `route_path`가 아니며, 같은 위치를 `client_route`나 endpoint row가 이미 보고한 `route_path`는 다시 나오지 않습니다. Query/hash identity를 보존하고 `execution_state=not_assessed`이므로 inventory 자체는 reachability나 HTTP request의 증명이 아닙니다. |
 | **Secret** | HIGH | credential capability가 있는 AWS/Azure/GCP/OpenAI/Anthropic/GitHub/GitLab/Stripe/Slack/Twilio token, DB connection string, JWT/private-key material, generic secret assignment, entropy-backed random blob을 찾습니다. 명백한 placeholder는 제외하고 demo/mock provider 형태 credential은 context-suppressed evidence로 보존합니다. AWS 공식 문서의 예제 credential(`AKIAIOSFODNN7EXAMPLE`과 같은 계열)은 보존하되 `documentation_example` tag와 함께 LOW로 낮추고 noise로 처리합니다. `accessKeyId` 같은 데이터 타입 slot에 들어 있는 자기식별 provider 형식은 slot 이름 때문에 강등되지 않습니다. AWS slot의 40자 secret access key는 `aws_secret_key`로 분류합니다(같은 객체 literal이나 같은 선언에 AWS key ID가 있거나, 그 객체의 access-key-ID slot이 key ID로 선언된 변수를 참조하면 CRITICAL, 아니면 HIGH). 40자 hex digest와 길게 오르거나 내리는 문자 나열은 분류하지 않습니다. generic `key: "value"` 매치는 string literal 하나여야 하며, label 값(`password: "password"`)과 placeholder(`your_...`, `****`, `{{...}}`)는 보고하지 않습니다. 정확한 기본 비밀번호(`changeme`, `change_me`)는 `default_credential` tag와 함께 LOW로 보고하며 조치 대상으로 남고, database URL 하나는 finding 하나가 됩니다. 생성 부분이 placeholder 채움인 provider 형태 값(`AKIAXXXXXXXXXXXXXXXX`, `sk_live_000...`)은 보존하되 `placeholder_credential` tag와 함께 LOW로 낮추고 noise로 처리합니다. 문맥이 없는 identifier·파일 경로·CSS(BEM class 이름 포함)·selector·URL scheme·콜론 namespace hook 이름·쉼표로 나열한 identifier 목록·생성된 module id 형태는 entropy noise로 내지 않습니다. credential slot은 치환이 없는 template literal, `"Bearer "+"..."` 연결, 상수를 치환하는 template 또는 `+` 연결(`` `Bearer ${token}` ``, 조합한 header를 먼저 변수에 담은 경우 포함), `||` / `??` / `?:`의 각 literal 후보(`apiKey: window.KEY || "..."`)를 통해서도 읽으며 일반 문자열과 같은 분류를 적용합니다. credential이 독립된 문자열 literal(치환된 상수나 연결된 조각)이면 그 credential의 finding 하나를 그 literal 위치에 보고하고 literal의 source context를 유지합니다. 자기 이름으로 이미 분류된 literal(`const apiKey = "..."`)은 그 분류를 유지합니다. test·mock 위치(`/test/`, `/spec/`, `/fixtures/`, `__tests__`, `.test.` / `.spec.` 파일 이름)는 경로로만 판단하고 host·scheme·query는 보지 않습니다. 그 위치의 provider secret은 confidence를 유지한 채 severity가 한 단계 낮아지고, 그 밖의 secret은 LOW confidence가 되며, 둘 다 `test-context` tag와 `test_context_reason`을 가집니다. 여러 위치에서 수집한 같은 content는 한 번만 분석하며, 이때 test context는 모든 위치가 test 경로일 때만 적용되고 finding은 가장 강한 위치(`metadata.strongest_content_location`, test가 아닌 사본이 있으면 그 사본이며 콘솔과 리포트가 이 위치를 표시)와 `content_alias_count`, 정렬된 `content_alias_urls` 최대 8개를 담습니다. 의도적으로 공개되는 provider identifier(Sentry SaaS host의 Sentry DSN 포함)는 별도 **Config**로 보고합니다. |
 | **Config** | INFO | Google OAuth client ID, Stripe publishable key, Twilio account/API-key SID, Firebase database/storage host, Auth0 domain, Sentry DSN, browser monitoring key, SSH public key, Google service-account document marker처럼 의도적으로 공개되는 client configuration을 찾습니다. authenticator가 아니므로 secret masking이나 기본 rotation 권고를 적용하지 않으며 origin/referrer/bundle/provider restriction을 검토해야 합니다. |
@@ -712,7 +899,7 @@ re-export, 세 개 이상의 module을 거치는 경로는 따라가지 않으�
 
 | Lane | Value type | 의미 | 쓰이는 곳 |
 |---|---|---|---|
-| A | `api_endpoint`, `websocket_url` | provenance walk가 증명한 요청, 또는 파일 밖의 코드만 불확실한 요청(tag `provenance-assumed`, `metadata.provenance_assumptions: ["external_code_preserves_network_globals"]`, confidence 최대 MEDIUM) | request contract, PoC, `api_map.json`, MCP request contract |
+| A | `api_endpoint`, `websocket_url` | provenance walk가 증명한 요청, 또는 파일 밖의 코드나 확립된 client의 정체만 불확실한 요청(tag `provenance-assumed`, `metadata.provenance_assumptions`에 가정 기록 — 예: `["external_code_preserves_network_globals"]`, confidence 최대 MEDIUM) | request contract, PoC, `api_map.json`, MCP request contract |
 | B | `request_site_candidate` | 구현이 확인되지 않은 요청 구문. `request_family`, `expected_method`, `request_shape`(method, URL, 필드 이름)와 사용한 `projection_assumptions`를 담으며 LOW confidence | 리포트, 대시보드, wordlist, `api_map_unverified.json`; replay하지 않음 |
 | C | `api_path`, `full_url`, `route_path` 등; `graphql_document` | URL·경로 형태의 literal; `graphql_document`는 보고된 operation이 다루지 않는 실행 가능한 GraphQL 문서(LOW) | 리포트와 경로 wordlist(`graphql_document`는 리포트만) |
 
@@ -728,6 +915,36 @@ re-export, 세 개 이상의 module을 거치는 경로는 따라가지 않으�
   `provenance-assumed`로 걸러내세요. bundler가 이름을 바꾼 axios export 호출(`r.Z.get(url)`,
   `o().post(url)`)도 같은 파일에 그 module이 함께 bundle되어 있고 그 코드에 axios 고유 이름이 있으면
   같은 방식으로 보고합니다(`bundled_module_identity_by_signatures`). 그렇지 않으면 candidate입니다.
+- **확립된 ofetch·ky client는 가정이 붙은 Lane A입니다.** 파일 안에 반대 증거가 없는 unbound
+  `$fetch`(Nuxt가 설치하는 global)는 `nuxt_global_fetch_is_ofetch` 가정 아래 ofetch 요청입니다.
+  `ofetch`/`ohmyfetch`에서 import한 `ofetch`/`$fetch`, Nuxt의 `#build/fetch`에서 import한 `$fetch`,
+  `#app`/`#imports`/`nuxt/app`에서 import한 `useFetch`/`useLazyFetch`, `ky`/`ky-universal`의 default
+  import 호출은 `imported_module_is_named_library` 가정 아래 요청입니다. 둘 다
+  `external_code_preserves_network_globals`, `metadata.request_client`(`ofetch` 또는 `ky`),
+  `request_callee_basis`(`native_global` 또는 `module_import`)를 함께 기록합니다. contract와
+  재구성은 client 자신의 option을 따릅니다([ofetch와 ky](#요청-재구성) 참고). client나 fetch가
+  거부하는 호출(GET·HEAD의 body, ky `prefixUrl` 아래에서 `/`로 시작하는 target, 문자열이 아닌 ky
+  input)과 client 버전마다 다르게 보내는 호출(URL에 이미 query가 있는 ky `searchParams`, `/api` 아래
+  `/apix`처럼 `baseURL` 뒤에 다른 문자가 이어지는 ofetch target, 알려진 텍스트가 아닌 ky `baseUrl`)은
+  candidate로 남습니다. 이름만 있는 호출(`ofetch(...)`, `ky.get(...)`, import 없는 `useFetch(...)`),
+  guarded `$fetch` factory, 다른 module에서 import한 같은 이름도 candidate로 남습니다.
+- **확립된 client의 instance도 가정이 붙은 Lane A입니다.** 이 client들로 만든 instance(`ky.create(d)`,
+  `ky.extend(d)`, `api.extend(d)`, `api.create(d)`, `$fetch.create(d)`, `ofetch.create(d)`, 최대 8단계)의
+  호출은 그 client의 요청이며, instance 기본값은 library가 병합하는 방식대로 합칩니다. ky는
+  `extend` layer를 깊게 병합하고(header는 이름별로, `undefined`는 그 header를 지움) `create`에서 새로
+  시작합니다. ofetch는 option마다 그 option을 정한 마지막 `create` layer의 값을 쓰고 호출의 header와
+  query를 그 위에 덮어씁니다. instance 이름은 아무것도 다시 쓰지 않는 파일 안의 binding이어야 하고
+  모든 layer는 정적 객체여야 합니다. 그렇지 않으면(spread·computed 기본값, ky `extend`의 함수 형태,
+  ofetch `create`의 두 번째 인자, 쓰기가 있는 `create` member) 그 호출은 해당 client의 candidate로
+  남습니다. library 버전마다 다르게 병합하는 기본값도 candidate로 남습니다: body를 정하는 기본값, 정적
+  객체이면서 이름이 겹치지 않는 경우가 아닌 여러 layer의 ky `searchParams`, ofetch 기본 `query`와 호출의
+  `params`, 앞에서 정한 option에 대한 호출(ky는 뒤의 layer도)의 `undefined`나 `null`.
+  값이 `undefined`인 ky header는 보내지 않습니다. `$fetch` option이 있는 Nuxt `useFetch`는 그
+  instance로 보내며, instance가 Nuxt global에서 왔으면 두 identity 가정을 모두 기록합니다.
+- **Nuxt app base URL.** Nuxt의 `$fetch`는 scheme이 없는 target을 파일 밖의 코드가 설정하는 app base
+  URL(기본값 `/`)과 붙입니다. Nuxt `$fetch`(global, `#build/fetch`, `useFetch`, 또는 이들의 instance)를
+  거치는 요청 중 기본값과 option에 `baseURL`이 없고 target에 scheme이 없는 요청은
+  `projection_assumptions: ["nuxt_app_base_url_is_root"]`를 기록합니다.
 - **지우지 않습니다.** 분석의 불확실성이나 예산 소진은 호출 위치를 더 약한 lane으로 옮길 뿐 모든
   lane에서 없애지 않습니다. provenance walk는 wall-clock과 무관한 결정적 작업 예산(1,600,000
   unit)으로 제한되며, 이를 넘으면 남은 호출은 assumed 또는 candidate row가 되고 walk의 세밀한
@@ -745,13 +962,275 @@ re-export, 세 개 이상의 module을 거치는 경로는 따라가지 않으�
 `o().create({baseURL: "https://api.example.com/v1"}).get("/orders/" + id)`는
 candidate `axios GET https://api.example.com/v1/orders/${dynamic}`가 됩니다.
 
+### 요청 재구성
+
+재현 가능한 모든 HTTP request finding(`api_endpoint`)은 `metadata.request_reconstruction`(version
+1)을 가집니다. 코드가 만드는 그대로의 request입니다. 분석이 확정한 값 — literal, 상수, module
+export, 정적 member path, HTTP client의 base URL, 호출자가 넘기는 인자에서 온 값 — 은 채워지고,
+확정하지 못한 값은 버려지지 않고 `{{token}}` 같은 이름 있는 placeholder로 남습니다. 그래서 header
+하나를 모르는 request도 나머지 header와 body를 보여 줍니다. `extracted_value`와
+`metadata.request_contract`의 의미는 그대로입니다.
+
+| Key | 내용 |
+|---|---|
+| `method` | `value`와 `source` |
+| `url` | placeholder가 들어간 `template`, 그 `parts`, `resolution`, 조건부 `variants` 최대 8개, `absolute` URL 최대 16개(`absolute_total`이 전체 수) |
+| `query`, `headers` | 각 항목의 이름·값·`source`, 각각 최대 64개; 값 전체를 알 수 없는 axios 항목은 그 항목을 빠지게 하는 값을 `omitted_if`에 나열하고, 값 전체를 알 수 없는 query 항목은 그 자리의 배열·객체를 어떻게 쓰는지를 `params_serializer`에 표시; URL 자신의 같은 이름 쌍 자리에 쓰는 ofetch 항목은 `replaces`를 가짐(재구성의 `query_merge`는 `set`) |
+| `body` | `kind`(`none`, `json`, `text`, `urlencoded`, `form`, `unknown`), placeholder가 들어간 텍스트, 서로 다른 호출자의 인자로 만든 `variants` 최대 8개 |
+| `placeholders` | 각 placeholder와 풀리지 않은 이유 — 예: `parameter_of:<function>#<index>`(호출자가 넘김), `unresolved_binding`, `external_value`, `written_elsewhere`, `dynamic_expression`, `params_serialization`, `body_serialization` — 후보 값 최대 5개, 그리고 request가 인코딩해서 쓰는 전역 값이면 그 `encodings` |
+| `confidence` | `method`, `url`, `headers`, `body` 각각 |
+| `options`, `analysis_assumptions`, `limits` | `credentials`, `mode`, `cache`, `redirect`; 재구성이 둔 가정; 잘린 목록 |
+
+`source`는 값의 출처입니다: `literal`, `binding`, `module_export`, `member_path`,
+`caller_argument`, `default`, `assumed`, `unresolved`. 다른 module의 export — 같은 origin에 있는
+같은 번들의 다른 chunk가 정의한 export 포함(webpack 4/5, Rollup, Vite 출력) — 에서 읽은 URL이나
+header도 해석하며, `metadata.module_export_resolution`이 그 export의 파일과 위치를 기록합니다.
+
+**axios가 빼는 값.** axios는 값이 `null`, `undefined`, `false`인 header를 보내지 않고(axios 1.x;
+0.x는 그 텍스트를 보냈음), 기본 `params` serializer에서는 값이 `null`이나 `undefined`인 `params`
+항목도 보내지 않습니다(`false` param은 `false`로 보냄). axios request의 재구성은 이런 항목을 뺍니다. `request_contract`는 코드가
+선언한 header와 param을 값과 함께 모두 그대로 나열합니다. 값 전체를 알 수 없는 항목은
+placeholder를 유지하고, 그 항목을 빠지게 할 값을 `omitted_if`에 나열합니다(header는
+`["null", "undefined", "false"]`, param은 `["null", "undefined"]`) — 값 자체일 때만 그렇습니다.
+`String(x)`, template literal, 문자열 연결, 인코딩은 그 텍스트를 보냅니다. 나중에 전역 member
+path의 값이나 module export가 이 항목을 그 값 중 하나로 채우면 항목이 빠지고,
+`member_path_resolution`이나 `module_export_resolution`은 그 쓰기를 그대로 기록합니다. 값이 채워진
+항목에서는 `omitted_if`가 없어집니다. 값 때문에 header가 빠지면 재구성의 `analysis_assumptions`에
+`axios_1x_header_semantics`가 추가되며, 이 가정은 confidence를 제한하지 않습니다. `fetch`,
+`XMLHttpRequest` 등 다른 client는 모든 header 값의 텍스트를 보냅니다.
+
+**`params`가 query가 되는 방식.** axios는 axios 1.x의 기본 serializer로 `params`를 씁니다:
+member는 JavaScript의 property 순서(배열 index 키가 먼저 오름차순, 같은 이름의 나중 member는 첫
+member 자리)를 따르고, 각 키의 앞뒤 공백을 지우며, `null`과 `undefined` member는 뺍니다. 문자열·
+숫자·불리언만 담은 배열, 또는 `[]`로 끝나는 키 아래의 모든 배열은 `null`·`undefined`가 아닌
+item마다 `ids[]` 항목 하나가 됩니다(`ids[]=1&ids[]=2`). 그 밖의 배열과 객체는 대괄호 키로
+펼칩니다 — `filter[a]=1`, `items[0][a]=1`, `nested[ids][0]=1`. `{}`로 끝나는 키 아래의 배열이나
+객체는 그 JSON이 되고(`meta{}={"a":1}`), 불리언은 `true`나 `false`가 됩니다. 이름은 쓰인 그대로
+나열하며, 실제 전송에서 axios는 대괄호를 percent-encoding합니다(`ids%5B%5D=1`). 이렇게 쓰인
+param(배열이나 객체, 또는 공백을 지운 키)이 있으면 `analysis_assumptions`에
+`axios_default_params_serializer`가 추가됩니다: 다른 script가 설정한 `paramsSerializer`나 axios
+0.27 이하(객체를 JSON으로 썼음)는 다르게 씁니다.
+
+`paramsSerializer`를 어디서든(request config, `axios.create`, `axios.defaults`) 이름으로 쓰는
+파일과 다른 모든 HTTP client는 `params`를 자기 방식으로 씁니다. 그때 배열, 객체, `null`,
+`undefined`는 이유가 `params_serialization`인 placeholder 하나로 남고(`expr`은 member의 식),
+문자열·숫자·불리언은 그 텍스트로 씁니다. 기본 serializer의 출력을 확정할 수 없는 값도 같은
+placeholder로 남습니다: spread나 계산된 키가 있는 객체, spread가 있는 배열, 함수, `[]` 키 아래에서
+`length`를 가진 객체, 분석이 잘라낸 값. `request_contract`는 이런 param도 `array`나 `object`
+타입으로 나열합니다. 값 전체를 알 수 없는 query 항목은 쓰이는 방식을 표시합니다:
+`params_serializer: axios`(나중에 전역의 배열이나 객체로 채워지면 위의 항목들로 펼쳐지고 contract에
+그 타입이 들어감) 또는 `opaque`(구조화된 param의 item·member, 또는 다른 client의 param: 그
+자리의 배열·객체·`null`은 placeholder로 남고 값은 후보가 됨). `fetch`에는 `params` 옵션이
+없으므로 init 객체의 `params` member는 전송되지 않고, 재구성과 `request_contract` 모두 이를
+나열하지 않으며 request-site 목록도 그 query 이름을 나열하지 않습니다.
+
+**ofetch와 ky.** ofetch(`$fetch`, `ofetch`, Nuxt `useFetch`)는 `baseURL`을 ufo의 `withBase`처럼
+붙이고(scheme이 있거나 이미 base로 시작하는 target은 그대로 둠) `params`와 `query`를 차례로 ufo의
+`withQuery`로 씁니다. instance 기본값의 `params`와 `query`가 호출의 것보다 먼저 오며, instance
+기본값에서 온 항목은 header처럼 `source: default`입니다. URL 자신의 쌍이 먼저 오고, member는
+같은 이름의 모든 쌍 자리를 대신하거나
+(`replaces: true`; 재구성의 `query_merge`는 `set`이며 PoC와 복사 텍스트가 이를 따름) 뒤에
+붙으며, `undefined`는 그 이름을 URL과 `request_contract`에서도 지웁니다. 문자열·숫자·불리언은 그
+텍스트, 객체는 JSON, 문자열·숫자·불리언 배열은 item마다 항목 하나입니다. `null`, 빈 문자열, URL에
+이미 있는 이름의 배열, 그 밖의 배열은 ufo 버전마다 다르게 쓰므로 각각 `params_serialization`
+placeholder 하나로 남습니다. ofetch는 `PATCH`, `POST`, `PUT`, `DELETE`에서 truthy한 객체·배열
+body를 JSON으로, 문자열은 그대로 보내고, 호출이 정하지 않은 `content-type`과
+`accept: application/json`을 기본값(`source: default`)으로 붙입니다. `FormData`,
+`URLSearchParams`와 그 밖의 객체는 그대로 넘깁니다. urlencoded이거나 알 수 없는 content type
+아래의 객체·배열 body, 또는 다른 verb의 객체·배열 body는 `body_serialization` placeholder 하나입니다.
+ky는 `prefixUrl`(ky 1), `prefix`, `baseUrl`(ky 2, URL로 resolve)을 붙입니다. instance 각 layer의
+`searchParams`, 그다음 호출의 `searchParams`를 `new URLSearchParams(value)`처럼 씁니다:
+query 텍스트(앞의 `?` 하나는 뺌), 쌍의 목록, 또는
+문자열·숫자·불리언·`null`을 텍스트로 쓰는 객체이며, `undefined`·배열·객체 member는
+`params_serialization` placeholder입니다. `json`은 `JSON.stringify`로 쓰고(문자열은 따옴표가 붙은
+JSON 문자열) `content-type: application/json` 기본값을 붙입니다. `json`이 `body`보다 우선하고
+`body`는 그대로 넘깁니다. ky에는 `params` 옵션이 없습니다.
+
+**전역 member path 값.** header, query, body 값이 전역 member path(`window.APP_CLIENT_ID`,
+`NX.api.KEY`)를 읽으면, 같은 script나 같은 페이지의 다른 script가 그 경로에 쓰는 값으로
+채웁니다. 그런 경로를 읽는 URL을 완성하는 방식과 같습니다. 스캔한 문서가 불러온 script들, 그리고
+`analyze`에서는 `--base-url`로 지정한 페이지의 파일들이 한 페이지를 이룹니다. 값은 페이지
+location에도, 분석이 읽을 수 없는 값에도 의존하지 않는 문자열·숫자·boolean·`null`·배열·일반 객체
+하나일 때만 채우며, `source`는 `member_path`이고 `request_contract`도 함께 갱신됩니다(header·query
+값, body의 `raw_preview`와 `shape` — `string`, `number`, `boolean`, `null`, `array`, `object` —
+그리고 하나의 알 수 없는 값이던 body 전체는 그 텍스트의 문자열 literal body와 똑같이 기술되며, 객체 하나인
+JSON body는 객체 literal body처럼 member를 나열함). URL은 문자열만 완성하며, 그 밖의 값은 header,
+query, body 값만 채웁니다.
+
+값은 request가 쓰는 방식 그대로 씁니다. `encodeURIComponent(window.X)`와 `encodeURI(window.X)`는
+percent 인코딩해서, `JSON.stringify(window.X)`는 JSON 텍스트로, `URLSearchParams` 필드는 form
+인코딩해서, `JSON.stringify({...})` 안의 문자열은 JSON escape해서, 그런 JSON 텍스트의 숫자·boolean
+member는 따옴표 없이(`{"size":50}`) 채우고, `String(window.X)`나 template literal은 문자열로
+남깁니다(`{"size":"50"}`). 숫자는 JavaScript가 쓰는 표기 그대로(`0.5`, `0.00005`, `1e+21`), 배열과
+객체는 `JSON.stringify` 텍스트로(`{"o":{"a":"x"}}`, key는 JavaScript의 속성 순서) 쓰고, 문자열로
+변환되는 자리에서는 `[object Object]` 또는 `,`로 이은 항목들로 씁니다. token 자체는 바뀌지 않으며,
+placeholder의 `encodings`가 request 부분
+(`header`, `query`, `body`)마다 그 token이 놓인 자리가 값을 어떻게 쓰는지 기록합니다 — 안쪽부터
+적용되는 단계: `json`, `json_value`(따옴표를 포함한 token이 값의 JSON), `json_string`,
+`encodeURIComponent`, `encodeURI`, `form`, `opaque`(spread 표시, 채우지 않음). `[]`는 그대로 쓰는
+자리이고, 모든 자리가 그대로 쓰는 부분은 생략합니다.
+
+쓰기에서 값이 여러 개 나오거나(어느 script가 마지막에 실행되는지 알 수 없음), 한 부분 안의
+자리들이 값을 서로 다르게 쓰거나(`{"size": window.N, "label": "n=" + window.N}`), 그대로 쓰는 값이
+JSON 또는 URL 인코딩 데이터처럼 보이는 이어 붙인 텍스트 안에서 escape가 필요하면 placeholder를
+그대로 두고 그 값들을 후보로 올립니다(최대 5개). 배열과 객체 후보는 JSON으로 올립니다.
+`Object.defineProperty`, `delete`, 복합 대입, `with` 블록이 바꿀 수 있는 경로는 해석하지 않습니다.
+`metadata.member_path_resolution`은 각 값이 온 쓰기 위치와 `target`(`url`, `header`, `query`,
+`body`)을 기록합니다.
+
+다른 전역 경로를 읽는 값은 따라갑니다. 한 script에 `window.B = window.A + "-x"`, 다른 script에
+`window.A = "acme"`가 있으면 `window.B` 읽기는 `acme-x`로 채워지며, request의 script 자신이
+`window.B`를 쓰는 경우도 같습니다. 서로 안에 든 경로를 최대 8개까지 따라가고 각 경로의 가정을
+함께 기록하며, 참조에는 거쳐 간 경로와 그 쓰기 위치가 남습니다(`through`). 순환하거나 해석되지 않는
+경로가 있으면 placeholder를 그대로 둡니다. URL은 문자열 값만 거쳐서 완성합니다. 배열과 객체는 그
+경로에 쓴 배열·객체 literal에서만, 일반 member만 있을 때(spread, getter, setter, 메서드, `toJSON`
+없음), 그리고 쓰기 이후 페이지의 어떤 script도 그것을 바꾸지 않을 때만 채웁니다 — literal에 속하지
+않는 하위 경로 쓰기, 계산된 key 쓰기, `delete`, `Object.assign`, 그것에 대한 `push` 같은 메서드 호출,
+어딘가의 `with` 문이 있으면 채우지 않습니다. 이 값에는 항상 `member_path_not_aliased`가 붙습니다
+(다른 참조를 통해 객체가 바뀔 수 있음). `BigInt`, `NaN`, 무한대 숫자는 채우지 않습니다.
+
+다음 두 가정은 request의 confidence를 최대 MEDIUM으로 두며 `analysis_assumptions`에 기록됩니다.
+`string_builtins_preserved`: URL을 만드는 `String.prototype` 메서드를 바꿀 수 있는 코드(예:
+core-js 방식의 `redefine`)가 파일에 있지만, 바뀌지 않았다고 보고 URL을 보고합니다. 파일이 직접
+바꾸는 경우(`String.prototype.concat = …`)에는 그 부분이 `${dynamic}`으로 남습니다.
+`request_site_unverified`: 전체 분석이 작업 상한 안에 도달하지 못한 코드의 request 호출을, 호출
+인자와 같은 함수·module의 상수만으로 복구한 결과입니다.
+
+**절대 URL.** 상대 URL이나 페이지 기준 URL은 스크립트가 실행된 페이지마다 완성합니다.
+`url.absolute`의 각 항목은 `url`, `basis`, 기준이 된 `page_url`, `confidence`, 속한
+`target_ids`, 조건부 URL이면 `condition`을 가지며, basis 순서로 나열됩니다:
+
+| Basis | URL의 출처 |
+|---|---|
+| `literal` | 코드에 적힌 절대 URL |
+| `static_binding` | URL이 읽는 상수 |
+| `module_export` | 다른 module의 export |
+| `member_path` | `config.api.base` 같은 정적 member path |
+| `client_config` | HTTP client의 base URL(`axios.create({baseURL})`) |
+| `page_location` | 페이지의 location(`location.origin + "/api"`) |
+| `page_relative` | 페이지나 그 `<base href>` 기준으로 해석한 상대 URL |
+| `worker_relative` | worker 스크립트 기준으로 해석한 worker 안의 상대 URL |
+| `user_base_url` | `analyze --base-url`로 준 페이지 |
+| `base_candidate` | **추정값**: 스크립트의 다른 곳에서 찾은 base 형태의 값. LOW confidence이며 기본으로는 쓰지 않음 |
+
+페이지는 스크립트를 load한 위치에서 정해지며, 다중 target 스캔에서 기록된 페이지가 없는 스크립트는
+그 target의 페이지를 기준으로 완성합니다. host를 확정할 수 없는 URL은 template로 남습니다. 절대
+URL은 finding 옆에 추가될 뿐이고 `extracted_value`를 대신하지 않습니다.
+
+**대시보드에서.** request finding의 drawer에는 **요청** 섹션이 있습니다: method, URL(basis·페이지·
+조건이 표시된 절대 URL 중에서 선택하며, 추정값에는 "추정값이며 확정되지 않음"이 표시됨), URL
+variant, 값마다 출처를 표시한 query·header·body, placeholder와 그 이유, 그리고 복사할 수 있는
+**HTTP**, **curl**(기본 선택), **fetch**, **PowerShell** 텍스트입니다. 그 URL은 URL 자체의 query를
+유지하고 그 뒤에 query 항목을 붙입니다 — axios가 `params`를 붙이듯, URL에 이미 있는 이름이어도
+붙입니다. placeholder는 `{{name}}`,
+`FUZZ`, `<name>` 중 하나로 표시할 수 있습니다. 여러 호출자에서 만든 body는 호출자마다 탭이 있고,
+Ext.Direct request에는 action 선택기가 있습니다. body에 필요한데 코드가 지정하지 않은
+`Content-Type`은 추가되고 "생성기가 추가"로 표시됩니다. **공격 표면** 페이지의 **재구성한 요청**
+표는 모든 request를 나열하며, 필터에 보이는 request를 curl 스크립트, `.http` 파일, JSON 배열로
+복사하거나 저장합니다. 브라우저가 클립보드를 막으면(일부 브라우저는 `file://` 페이지에서 막습니다)
+텍스트를 상자 안에 선택해 두어 직접 복사하게 합니다. request 텍스트 하나는 최대 128 KiB이고,
+대시보드의 64 KiB 한도를 넘는 request는 텍스트 없이 표시되며 리포트 JSON에는 전체가 남습니다.
+request를 직접 실행할 파일로 만들려면 [`replay`](#replay--일괄-재실행-자료)를 사용하세요.
+
+### 페이지 location으로 만든 URL
+
+많은 번들은 실행되는 페이지에서 API 주소를 만듭니다. 분석은 `location`, `window.location`,
+`document.URL`, `document.baseURI`, `window.origin`, `new URL(location.href)`와 그 속성을 — 같은
+이름의 지역 변수가 가리지 않는 한 — 실행 중인 페이지의 부분으로 읽고, 코드가 이들을 조합하는 방식
+(문자열 결합, template literal, 문자열 메서드, 조건식)을 `{{location.origin}}/api` 같은 URL
+template로 변환합니다. 아무것도 실행하지 않습니다.
+
+**`base_url` finding.** location 부분과 경로를 조합한 값(`const api = location.origin + "/api"`)이나
+base 형태의 이름 아래 location 부분을 담은 값(`baseUrl = location.origin`)을 가진 할당·선언·설정
+속성은 `base_url` finding 하나로 보고합니다: INFO, category `endpoint`, 제목 "Document-based URL
+definition", tag `base-url`과 `page-location`. metadata에는 할당 대상 이름(`definition_target`),
+페이지별 절대 형태를 포함한 URL(`url_resolution`), 그 값을 쓰는 request·설정 객체·URL 조합을 줄과
+열로 담은 `readers` 최대 16개, 그리고 `analysis_assumptions`가 있습니다. base 형태의 이름 아래 있는
+절대 URL literal은 두 번 보고하지 않고, 그 `full_url` finding이 같은 metadata를 받습니다.
+
+**request.** URL이 이런 값을 읽는 request는 template(`${location.origin}/api/items`)로 보고하며,
+그 [재구성](#요청-재구성)은 location 부분을 placeholder로 유지합니다. 삼항 연산자나 `if`/`else`
+할당은 조건부 URL variant를 최대 8개 만듭니다. location 기반 URL을 완성하는 데만 쓰인 경로
+literal은 별도 단서로 보고하지 않습니다. `NX.direct.api.URL = …` 같은 정적 member path는 그 뒤에
+오는 읽기까지 따라가며, 마지막 쓰기가 불확실한 읽기는 `analysis_assumptions`
+(`member_path_last_write_unknown`, `member_path_not_aliased`)에 그렇다고 기록합니다. `top.location`
+이나 `parent.location` 읽기는 같은 문서의 location으로 간주합니다(`same_document_location`).
+`encodeURIComponent(…)`와 `encodeURI(…)`도 template의 일부입니다. 분석이 아는 값을 인코딩하면 인코딩된
+텍스트로(`{{location.origin}}/s?q=a%20b`), location 부분을 인코딩하면 페이지마다 채우는
+placeholder로(`{{location.origin}}/login?next={{expr#1}}`) 쓰며, 페이지의 다른 script가 쓰는 전역
+경로를 인코딩한 URL은 인코딩된 값으로 완성합니다(`/search?q=acme%20corp`. 재구성의 query 항목과
+`request_contract.query_params`도 source `member_path`로 함께 갱신). 그 밖에 페이지 없이 계산할
+수 있는 식도 placeholder 대신 그 텍스트로 씁니다. location 부분을 이름으로 쓰지 않는 template
+(`"/login?next=" + encodeURIComponent(location.href)`뿐인 경우)은 다시 template화하지 않습니다.
+
+**구체적인 URL.** 페이지 부분은 스크립트가 실행된 페이지마다(basis `page_location`), 또는
+`analyze --base-url`로 준 페이지에 대해(basis `user_base_url`) 채웁니다. 알려진 페이지가 없으면
+절대 URL을 만들지 않으며, 대시보드는 finding의 **기본 URL 정의** 섹션에서 이를 알려 줍니다. 이
+섹션은 페이지별 URL과 그 값을 쓰는 request도 보여 줍니다. **공격 표면** 페이지의 **기본 URL 정의**
+표는 모든 정의를 나열합니다.
+
+**Ext.Direct.** `Ext.direct.Manager.addProvider` 설정은 request 위치입니다. `remoting` provider는
+`Content-Type: application/json`과 body
+`{"action":"{{action}}","method":"{{method}}","data":[],"type":"rpc","tid":1}`를 가진 `POST`이며,
+placeholder의 후보로 설정이 선언한 action을 최대 64개 나열합니다(`metadata.rpc_actions`에
+`{action, method}` 쌍으로 기록). `polling` provider는 literal로
+적힌 `GET`이나 `POST`를 쓰고, 없으면 `baseParams`가 있을 때 `POST`, 그 밖에는 `GET`을 씁니다.
+
+variant가 8개를 넘거나, 한 script의 member path가 50,000개를 넘거나, 한 전역 member path에
+8번 넘게 대입하면 analysis note `location_variants_truncated`, `member_path_budget_exhausted`
+(component `location_urls`)로 기록합니다. 대입 상한을 넘은 경로는 한 페이지의 script 사이에서
+해석하지 않습니다.
+
+### Base64로 인코딩된 payload
+
+분석하는 모든 스크립트 — 원격이든 로컬이든, first-party든 third-party든 — 는 자체 룰을 실행한 뒤
+문자열 literal에 base64 텍스트가 있는지 검사합니다: literal 전체, 텍스트 type의 `data:` URI, JWT의
+header와 payload, `Basic ` 뒤의 값, 그리고(`include_embedded_runs`일 때) 긴 문자열 안의 base64
+구간입니다. 엄격한 UTF-8 텍스트로 디코딩되는 후보는 같은 룰 — custom rule 포함 — 로 다시 분석하며,
+중첩은 최대 `max_depth` 겹까지 따라갑니다. JavaScript 프로그램으로 파싱되는 payload는 코드로
+분석하므로 그 안의 request는 request가 되고, JSON과 일반 텍스트는 데이터로 분석하므로 그 안의 URL은
+단서가 됩니다. 코드가 직접 `atob`/`Buffer.from`으로 디코딩하는 literal은 그 정적 디코딩에 맡기고 두
+번 디코딩하지 않습니다. 단, 디코딩한 텍스트를 `eval`에 넘기는 경우는 예외입니다.
+
+디코딩한 텍스트에서 나온 finding은:
+
+- 인코딩된 literal을 가리키고(`evidence.line` / `column`), tag `decoded-base64`와 제목
+  `Encoded <type>`을 가지며, `metadata.decoded_payload`에 `encoding`, `mode`(`code`, `json`,
+  `text`), `container`(`data_uri`, `jwt`, `embedded_run`), `depth`, `literal_line`,
+  `literal_column`, `literal_length`, `decoded_length`, `decoded_sha256`, 매치 offset을
+  기록합니다.
+- 자격증명이면 디코딩된 자격증명을 `extracted_value`에 두고 source snippet은 담지 않습니다
+  ([디코딩한 자격증명](#디코딩한-자격증명) 참고).
+- 그 밖의 finding — endpoint, domain, flag, 설정, route, custom rule — 이면 디코딩된 값을 보고하고,
+  앞뒤로 디코딩된 문자를 최대 120자씩 `decoded_snippet`에 담습니다. 같은 payload에서 찾은 자격증명을
+  포함하는 finding은 보고하지 않습니다.
+- confidence는 최대 MEDIUM이고 가정 `encoded_literal_decoded_by_runtime`(코드는
+  `decoded_payload_executed`)을 가집니다. 단, payload가 실행된다는 것을 코드가 증명하면 예외입니다:
+  디코딩 결과를 곧바로 `eval`, `Function`, 문자열 timer에 넘기는 literal
+  (`decoded_payload_eval_proven`), 또는 `import()`·worker·script의 source로 쓰는 `data:` URI입니다.
+
+인코딩된 literal 자체에 대한 entropy finding은, 그 디코딩된 JSON이나 코드에서 finding이 나오면
+`metadata.base64_children`에 그 내용을 기록하고 오탐 가능으로 표시됩니다
+(`encoded_document_carrier`, [노이즈 감소 & 트리아지](#노이즈-감소--트리아지) 참고).
+
+대시보드 drawer는 **Base64 디코딩 출처** 섹션(위치, 인코딩, payload 유형, container, 깊이, 디코딩 길이,
+그리고 매치를 강조한 디코딩 텍스트)을 보여 주며, **디코딩에서 발견** 필터가 이 finding들을 고릅니다.
+상한에 걸리거나 실패하면 component `base64_rescan`의 `rule_analysis_incomplete` issue가 되며, 사유는
+`base64_rescan_candidate_cap`, `base64_rescan_decoded_bytes_cap`,
+`base64_rescan_literal_too_large`, `base64_rescan_code_payload_cap`,
+`base64_rescan_depth_limit`, `base64_rescan_deadline`, `base64_rescan_parse_failed`,
+`base64_rescan_failed`(coverage loss) 중 하나입니다. 한도는
+[`rules.base64_rescan`](CONFIG_REFERENCE.md#rules)에 있으며, 제한 없이 수집한 first-party 자산은
+후보 수와 디코딩 byte 상한을 네 배로 받습니다. `rules.base64_rescan.enabled: false`로 이 단계를 끌 수
+있습니다.
+
 ### 7가지 고도화
 
 | ID | 이름 | 내용 |
 |---|---|---|
 | **enh1** | 클라이언트 사이드 접근제어 게이팅 | 실제 role/permission/entitlement/`canX` authorization evidence가 guard하는 positive HTTP 또는 `websocket_url` network request를 표시하고 심각도를 올립니다. 별도 positive request finding이 없는 route/import/GraphQL/`ws_message` inventory는 제외합니다. generic browser Permissions API, `accessKey`, upload `allowedTypes` config는 authz evidence가 아닙니다. |
 | **enh2** | 휴면/은닉 엔드포인트 | 정적 endpoint를 **complete response-observed** runtime baseline과만 대조합니다. partial baseline은 관측된 positive를 annotate할 수 있지만 dormant negative를 증명하지 않으며, `not_collected`는 dormancy claim을 만들지 않습니다. |
-| **enh3** | 재현 가능한 요청 컨트랙트 + PoC | request clone/override, exact client, alias, source-ordered XHR lifecycle, URL mutation을 따라 method, URL, header, auth, query, body shape를 복원합니다. unresolved dynamic segment와 resolver cap은 note로 남고 확인된 credential과 body 원문은 보존합니다. |
+| **enh3** | 재현 가능한 요청 컨트랙트 + PoC | request clone/override, exact client, alias, source-ordered XHR lifecycle, URL mutation을 따라 method, URL, header, auth, query, body shape를 복원합니다. unresolved dynamic segment와 resolver cap은 note로 남고 확인된 credential과 body 원문은 보존합니다. [요청 재구성](#요청-재구성) 참고. |
 | **enh4** | IDOR + HTTP 메서드-플립 | 모든 dynamic path segment를 먼저 neutral `path_parameter`로 태깅하고 entity/object selector evidence가 있을 때만 `idor_candidate`를 추가합니다. calendar/version/search/socket 숫자는 neutral이며 unseen 표준 method는 advisory fuzz hint입니다. |
 | **enh5** | 클라이언트 라우트 inventory | 인식된 framework provenance와 bounded unused TypeScript enum/static catalog/transpiled enum/alias recovery에서 `client_route`, `route_path`, `chunk_route`, `nextjs_page`를 냅니다. 모든 route는 `not_assessed`이며 hidden/dormant/reachable claim에는 별도 runtime 또는 request evidence가 필요합니다. |
 | **enh6** | GraphQL + WebSocket 표면 | `gql` tagged operation과 verified GraphQL HTTP/client transport의 plain query-object property만 추출합니다. GraphQL을 보내는 파일(`/graphql` endpoint로만 알려진 client 포함, `gql` 이름의 tag에도 적용)에서 text가 executable GraphQL document로 parse되고 CSS 선언 모양(모든 top-level selection이 alias가 붙은 leaf field뿐인 익명 `{ ... }` shorthand로, CSS-in-JS ``a.ZP`{ color: red }` ``가 이렇게 parse됩니다)도 ICU MessageFormat 메시지(쉼표를 그대로 둔 `{Arg, select|plural|selectordinal,`로 시작하는 shorthand operation, 또는 Angular `$localize` 아래의 모든 shorthand. operation keyword가 있는 document는 언제나 해당하지 않습니다)도 아니며 provenance walk가 도달할 수 없다고 증명한 코드 밖에 있는 이름 바뀜 tag(compiled 또는 source-level)와 request body의 `query`로 보내는 static document는 `tag_basis: shape`, medium confidence로 보고합니다. verified GraphQL client 호출에 전달되는 compiled document object(`{kind: "Document", ...}`)는 그 호출의 operation입니다. 어떤 규칙도 operation으로 보고하지 않는 executable document(compiled 또는 이름 바뀐 tag, 모든 tag 이름의 tagged template, compiled document object)는 operation마다 하나씩 LOW Lane-C `graphql_document` 단서가 되며, 파일에 GraphQL 전송 수단이 없으면(code-split chunk) `transport-not-in-file`, 전송 수단은 있지만 어떤 규칙도 문서를 그 수단에 연결하지 않으면 `transport-unattributed` tag를 붙입니다. `graphql_operation`이 되는 일은 없습니다. fragment만 있는 document, schema 정의, 비슷하게 생긴 텍스트, CSS 선언 모양의 shorthand, ICU 메시지, 도달할 수 없다고 증명된 코드 안의 이름 바뀜 tag template, 파일에 GraphQL 전송 수단이 없을 때 `gql`/`graphql` 이름이 아닌 tag 아래의 `{ ... }` shorthand(그런 tag 아래에서 단서가 되려면 operation keyword가 필요합니다. text만으로는 CSS-in-JS, ICU 메시지, placeholder만 있는 메시지, GROQ projection과 구별할 수 없습니다), 실행 중에 만드는 document object는 operation도 단서도 되지 않습니다. WebSocket `.send()`/`.emit()`도 verified WS/Socket.IO client가 필요하므로 무관한 application method는 abstain합니다. |
@@ -855,6 +1334,7 @@ severity*를 비교하며 동작은 바뀌지 않았습니다. `--fail-on-tier {
 | **D** | credential 문맥이 없거나(`entropy-no-context`) credential 역할이 확인되지 않은 LOW-confidence entropy 전용 `potential_secret` | entropy가 높은 문자열만으로는 credential의 근거가 아님 | 변환·decode된 값, encoded source, confirmed finding에는 적용하지 않으며 row는 raw inventory에 남음 |
 | **E** | 공개된 vendor 문서 예제 credential(예: `AKIAIOSFODNN7EXAMPLE`; tag `documentation_example`, reason code `documentation_example`) | 공개된 예제라 동작하지 않음 | secret detector의 정확한 AWS 문서 예제 문법만 이 tag를 붙이며 finding은 `pre_demotion_severity`를 유지 |
 | **F** | provider 형태의 placeholder 채움 값(예: `AKIAXXXXXXXXXXXXXXXX`; tag `placeholder_credential`, reason code `placeholder_credential`) | 생성 부분이 키 material이 아니라 채움 문자라 구조적으로 동작하지 않음 | secret detector의 채움 판정(서로 다른 문자 2개 이하, 또는 한 문자가 생성 부분의 절반 이상; connection URL·PEM·webhook·JWT 제외)만 이 tag를 붙이며 실제처럼 보이는 값은 CRITICAL 유지; 정확한 기본 비밀번호(`default_credential`)는 강등하지 **않음** |
+| **G** | 그 자체가 인코딩된 문서인 entropy 전용 `potential_secret`: 디코딩된 JSON이나 코드에서 finding이 나옴(`metadata.base64_children`, reason code `encoded_document_carrier`) | literal은 문서를 담고 있을 뿐이며, 문서의 내용은 디코딩된 별도 finding으로 보고됨 | secret detector의 entropy lane에만, 그리고 디코딩된 payload에서 finding이 하나 이상 나온 경우에만 적용 |
 
 **CONFIRMED** scanner evidence class를 가진 finding은 triage에서 **절대** 강등되지 않습니다.
 이 우선순위는 exploit proof나 타겟이 취약하다는 확인이 아닙니다.
@@ -967,7 +1447,9 @@ descriptor만 들어갑니다. Legacy checkpoint schema v1은 raw `captured_cont
 `inline_content`를 계속 읽을 수 있습니다. Schema v1은 `body_ref`를 거부하고 schema v2는 두
 raw-body field를 거부합니다. 다음 세 admission은 서로 독립적인 64 MiB(67,108,864 byte)
 경계입니다: artifact body plaintext limit, complete authenticated checkpoint envelope limit,
-complete serialized persisted report limit.
+complete serialized persisted report limit. 제한 없이 수집한 first-party JavaScript body는 첫 번째
+한도를 넘을 수 있습니다. 64 MiB를 넘으면 인증된 8 MiB chunk로 이루어진 chunked artifact로 1 GiB
+storage ceiling까지 저장하며, `body_ref`가 그 크기를 기록합니다.
 
 Body externalization은 body-driven checkpoint overflow만 해결합니다. Finding, provenance, line
 map, source map, stage state, completeness evidence, complete report는 계속 memory와 각 serialized
@@ -985,6 +1467,67 @@ Final report serialization 또는 persistence가 실패하면 반환 output은 r
 `report_persistence_failed` issue가 있는 partial presentation-only 상태입니다. Dashboard/MCP join
 reference와 새 canonical/exact report가 없으며 prior authenticated report payload, exact/latest
 HEAD, report key state, membership, latest selection은 변경되지 않습니다.
+
+### 디코딩한 자격증명
+
+번들이 base64로 운반하는 자격증명은 디코딩된 원문과 함께 보고됩니다. 조치할 수 없는 digest가 아니라
+실제로 발견된 값을 읽게 하기 위한 것입니다. 보고 방식은 번들이 그것을 어떻게 운반했는지에 따라
+달라지며, 둘이 다른 데는 이유가 있습니다.
+
+| 번들의 운반 형태 | `extracted_value` | 자격증명을 읽는 위치 |
+|---|---|---|
+| base64 **문자열 리터럴** | 디코딩된 자격증명 | `extracted_value` |
+| `atob("…")` 또는 `Buffer.from("…", "base64")` | **인코딩된 리터럴** | `metadata.decoded_credential` |
+
+두 번째 경우 `extracted_value`가 인코딩된 리터럴로 남는 이유는 그것이 finding을 고정하기
+때문입니다 — finding의 identity와 dedup key이자 source provenance이며, redaction된 report가 어느
+바이트를 제거할지 결정하는 span이 *리터럴의* 좌표 공간에서 측정됩니다. 여기에 디코딩된 원문을
+넣으면 report가 잘못된 바이트를 redaction합니다. 그래서 자격증명은 그 옆의 명시적 필드가 되고,
+dashboard drawer가 값 아래에 **디코딩한 자격증명**으로 표시합니다. 첫 번째 경우에는 그런 anchor가
+없습니다. `literal_line`, `literal_column`, `literal_length`가 이미 원문에서 인코딩된 리터럴의
+위치를 잡으므로 자격증명 자체가 subject입니다.
+
+이 필드는 로컬 `json`, `sarif`, `html` 출력에 포함됩니다. MCP projection에는 **없습니다** — MCP는
+metadata를 복사하는 대신 명명된 field로 payload를 구성하므로, MCP로 스캔을 읽는 agent는 인코딩된
+subject를 보고 평문은 보지 않습니다.
+
+`atob`/`Buffer.from`이 디코딩한 문자열이 단지 URL이나 endpoint처럼 *보이는* 경우에는 전문이
+공개되지 않습니다. secret detector가 매치한 값만 자격증명으로 보고되고, 약한 단서는 인코딩된
+occurrence에 대한 참조로 남습니다. endpoint 값은 그 단서가 공개를 정당화하지 않는 인접 field
+값(예: query token)을 함께 담을 수 있기 때문입니다. 이런 디코더 호출 밖의 base64 문자열 literal은
+대신 [base64 재분석](#base64로-인코딩된-payload)이 다룹니다. 재분석은 디코딩된 endpoint·domain·flag를
+주변 디코딩 텍스트와 함께 보고하고, 같은 payload의 자격증명을 포함하는 secret 외 finding은 보고하지
+않습니다.
+
+### target별 귀속
+
+[다중 target 스캔](#다중-target-스캔)은 target 목록을 `Report.targets`에 기록하고 모든 asset과
+finding을 그 target들에 귀속시킵니다. 단일 target 스캔(target 하나, 또는 `--target-mode single`)은
+target을 기록하지 않으며 `target_ids`를 비워 둡니다.
+
+각 target은 `id`, `key`, `label`, `group`, `entry_urls`, `origin`, `final_urls`(그 sub-job이 실제로
+수집한 페이지 최대 16개, entry 페이지가 먼저), `sub_job_id`, `status`(`complete`, `partial`,
+`failed`, `blocked`, `skipped`), `status_reason`, `started_at` / `completed_at` /
+`duration_seconds`를 가집니다. sub-job 리포트가 complete이면 `complete`, sub-job이 실패했거나
+스크립트를 하나도 수집하기 전에 수집이 실패했으면 `failed`, entry가 사용할 수 없는 URL이면
+`blocked`, 그 밖에는 `partial`입니다.
+
+| 필드 | 대상 | 의미 |
+|---|---|---|
+| `target_ids` | asset, finding | 그 asset을 load했거나 그 finding을 보고한 sub-job의 모든 target |
+| `first_party_target_ids` | asset | 그 asset이 first-party였던 target |
+
+따라서 third-party CDN script는 그것을 끌어온 모든 사이트에 귀속되고, 두 사이트가 공유하는 script나
+finding은 양쪽에 귀속되며, target별로 다른 점은 `metadata.target_contexts`가 기록합니다. 요청
+재구성에서는 절대 URL마다 그 URL을 만든 target을 나열합니다. 어느 target에도 속하지 않는 기록은
+유래하지 않은 target에 배정되는 대신 `target_ids`를 빈 값으로 유지합니다.
+
+**대시보드에서.** target이 두 개 이상이면 대시보드에 **대상** 페이지 — target별 target과 URL, group,
+coverage, first-/third-party asset, P0 / P1 / P2, endpoint, secret group, 공유 finding — 와 상단
+막대의 **범위** 선택기(전체 대상, group, target 하나, 대상 미지정 기록)가 추가됩니다. 선택한 범위는
+API map, request 표, issue 목록을 포함한 모든 페이지를 거르며, 주소(`#scope=…`)에 남으므로 링크가
+같은 화면을 엽니다. finding의 drawer는 그 finding의 **대상**과 공유된 수를 보여 줍니다. 공유된
+finding이나 asset은 각 target에 모두 집계되므로 target별 합계를 더하면 전체 실행보다 클 수 있습니다.
 
 ### 분석 completeness
 
@@ -1043,6 +1586,22 @@ top-level 문장이 이어진 각 구간을 원래 줄·열 번호를 유지한 
 confidence를 한 단계 낮춰 보고합니다. 파일당 최대 32개 구간만 다시 분석하고 자산의 작업 제한 시간이 지나면
 시작하지 않으며, 추가한 결과와 건너뛴 작업은 `partial_parse_fragment_replay` event(coverage loss)에
 기록합니다. confidence threshold가 제외한 재분석 finding은 threshold note에 집계됩니다.
+
+**다중 target 스캔, 요청 재구성, location URL, base64 재분석, first-party 수집의 코드.**
+
+| 코드 또는 사유 | 의미 | Coverage 영향 |
+|---|---|---|
+| `multi_target_target_failed` / `multi_target_target_blocked` | target의 sub-job이 실패했거나(retryable) entry가 사용할 수 없는 URL임. `details.target_id`와 `reason`이 대상을 가리킴 | coverage loss |
+| `request_reconstruction_budget_exhausted`(component `endpoint_detector`) | request가 재구성 작업 허용량을 넘음. finding은 유지되고 허용량을 넘는 값은 placeholder로 남음 | analysis note |
+| `request_sites_unpublished` | request 복구가 추적한 네트워크 호출 위치가 어느 lane에도 게시되지 않음(`affected_count`, `sample_locations`) | coverage loss |
+| `request_site_recovery_budget_exhausted` | request 위치 복구가 한도(위치 20,000개, 위치당 작업 단위 2,000)에서 멈춤 | coverage loss |
+| `syntax_index_unavailable:<cause>`(component `source_syntax`) | 검증된 syntax tree로 파일의 syntax index를 만들 수 없었음(`<cause>` 예: `partial_ast`, `regex_fallback`, `source_hash_mismatch`). 그 index가 필요한 분석은 그 파일을 건너뜀 | coverage loss |
+| `module_export_conflict` / `module_link_budget_exhausted`(component `module_export_linker`) | 한 module이 번들의 두 파일에서 서로 다른 export로 정의됐거나, 번들이 module 50,000개나 참조 100,000개를 넘음. 해당 참조는 placeholder로 남음 | analysis note |
+| `location_variants_truncated` / `member_path_budget_exhausted`(component `location_urls`) | 조건부 URL variant 8개 초과, 또는 member path 50,000개 초과 | analysis note |
+| `base64_rescan_*`(component `base64_rescan`) | base64 재분석의 상한 도달 또는 실패. [Base64로 인코딩된 payload](#base64로-인코딩된-payload) 참고 | coverage loss |
+| `first_party_limits_bypassed` | [제한 없는 first-party 수집](#제한-없는-first-party-수집)이 허용한 내용 | informational. 리포트를 `partial`로 만들지 않음 |
+| `first_party_asset_storage_ceiling` | 1 GiB storage ceiling을 넘는 first-party 자산을 수집하지 않음(`bytes`, `limit`) | coverage loss |
+| `server_throttled`(`download_transient_failure`, `crawl_transient_failure`, 소스맵 실패의 `details.reason`) | 모든 재시도 뒤에도 서버가 `429`나 `503`으로 응답함 | coverage loss |
 
 `partial`, `failed`, `cancelled` 실행은 finding 또는 false negative가 없음을 입증하지 못합니다.
 Detector나 classification이 업그레이드된 뒤에는 fresh `scan` 또는 `analyze`만 현재 code와 rule을
@@ -1159,7 +1718,7 @@ endpoint provenance walk의 비용은 그대로입니다. 12 KB promisify helper
   build/install/real-stdio, fresh Linux installed-wheel, external GitHub Actions 실행은 release
   gate로 남으며 이전 installed-artifact/full-suite snapshot은 현재 public-v6 source state를 인증하지
   않습니다.
-- public labeled corpus의 기록된 baseline은 53 case와 2,815 label/prediction에서 31개 release gate를 모두
+- public labeled corpus의 기록된 baseline은 53 case와 2,870 label/prediction에서 31개 release gate를 모두
   통과하며 labeled FP/FN, parser, completeness, invariance, graph, regression failure list가
   비어 있습니다.
 - repository-visible frozen governance artifact도 13 case와 2,772 label/prediction에서 같은
@@ -1172,11 +1731,14 @@ endpoint provenance walk의 비용은 그대로입니다. 12 KB promisify helper
   label 전체가 case 2개에서 나옵니다. 실질 표본 크기는 서로 다른 case 수에 가까우므로 `config`의
   0.993 같은 하한은 확실성을 과대 표시합니다. case 하나를 관측 하나로 보고 같은 식을 쓰면 case
   2개에서 0.342입니다.
-- operational pipeline gate(`scripts/run_pipeline_detection_metrics.py`)는 2026-12-01의 검토된
-  frozen profile 재고정 이후 통과합니다. 53개 public case(adjudicated prediction 2,815개와
+- operational pipeline gate(`scripts/run_pipeline_detection_metrics.py`)는 2026-12-14의 검토된
+  frozen profile 재고정 이후 통과합니다. 53개 public case(adjudicated prediction 2,870개와
   unadjudicated finding 437개)에서 local과 real-loopback remote 16개 lane이 모두 같은 semantic
-  digest를 냅니다. 달라진 값은 모두 의도된 변경(2026-11-20의 원본 값 relabel, 2026-11-29의
-  detector·수집 변경, `graphql_document` label)으로 귀속되었고, 위치에서 파생되는
+  digest를 냅니다. 2026-12-14의 값은 요청 재구성, endpoint case에 더한 위치 조합 URL 예시,
+  페이지 위치 모델을 따릅니다. remote lane은 각 shard를 한 페이지의 script로 실행하며, frozen
+  profile은 페이지에서만 생기는 member-path 상한 note를 따로 기록합니다. 앞선 2026-12-01
+  재고정에서는 달라진 값을 모두 의도된 변경(2026-11-20의 원본 값 relabel, 2026-11-29의
+  detector·수집 변경, `graphql_document` label)으로 귀속했고, 위치에서 파생되는
   `test_context_reason` 문구는 다른 위치 파생 metadata처럼 lane 간 비교에서 제외됩니다
   (canonicalizer 3).
 - exact import-edge precision, original source-map column 정확도, injected-cap attribution,
@@ -1222,6 +1784,33 @@ bundleInspector scan https://app.example.com --cookies-file cookies.txt --scope 
 
 ---
 
+### 한 번에 여러 사이트 (사이트별 세션)
+
+`scan`은 URL 여러 개와 [targets 파일](#다중-target-스캔)을 받습니다. cookie jar는 보통 한 사이트에만
+유효하므로, 다중 사이트 run은 세션을 분리해서 유지합니다. 각 target origin에는 jar가 **그 host에
+대해** 기록한 cookie만 전송되고, 그 밖의 것은 전송되지 않습니다. `--cookies-from`은 target host마다
+한 번씩 브라우저 cookie를 읽습니다.
+
+```bash
+bundleInspector scan https://app.example.com https://portal.other.com \
+  --cookies-file cookies.txt --scope "*.example.com,*.other.com"
+```
+
+`--cookies-file`과 `--cookies-from`은 cookie별 host를 가지므로 귀속이 가능합니다. 직접 전달하는
+credential — `-c/--cookie`, `-H/--header`, `--bearer-token`, `--basic-auth` — 은 host가 없습니다.
+이를 모든 target에 보내면 각 사이트에 다른 사이트의 세션을 넘기게 되므로, 이들을 지정한 다중
+target run은 broadcast 대신 **거부**됩니다. 두 가지 방법이 있습니다.
+
+- credential이 실제로 모든 target에 걸쳐 있다면(단일 SSO cookie 등)
+  `--share-credentials-across-targets`로 명시합니다.
+- 사이트마다 따로라면 [targets 파일](#다중-target-스캔)에서 그 target의 `auth` 블록으로 주거나,
+  config file의 `auth.per_origin`에 origin별로 bind합니다
+  ([`CONFIG_REFERENCE.md`](CONFIG_REFERENCE.md#auth) 참고).
+
+per-origin credential은 해당 사이트를 건드리는 **모든** lane에 적용됩니다. page crawl, headless
+browser context, asset download 전부입니다. 따라서 인증된 다중 사이트 run이 어떤 사이트의 asset은
+인증된 상태로 내려받으면서 page는 익명으로 crawl하는 일은 발생하지 않습니다.
+
 ## 커스텀 룰
 
 `--rules-file`로 나만의 탐지를 추가합니다(단일 JSON/YAML 파일, 디렉터리, 또는 `rules/` 형제 디렉터리를 둔 `meta.yml`). 세 가지 매처 계열을 지원합니다: **regex**, **ast_pattern**, **semantic**. 전체 DSL과 예제는 [`docs/CUSTOM_RULES.md`](CUSTOM_RULES.md) 참고.
@@ -1263,7 +1852,7 @@ asyncio.run(main())
 `scan` 파이프라인은 8단계로 실행됩니다(`analyze`는 동등한 로컬 파이프라인 실행):
 
 1. **Crawl** — JS 발견(정적 HTML 수집기 — 외부 `<script src>` **및 인라인 `<script>` 본문** — 링크와 선언된 route를 탐색하는 선택적 헤드리스 렌더, 빌드 매니페스트 프로빙, import와 런타임 참조(webpack chunk map, worker, service worker 등록, `importScripts`, Vite preload 목록, Next.js build manifest)를 따라가는 dependency frontier); host가 있는 `http(s)` URL인지 검사한 시드; response-observed headless HTTP/WS traffic만 runtime 분석에 들어가며 attempted/blocked/dispatched telemetry는 분리.
-2. **Download** — 도메인별 레이트리밋·동시성 세마포어·hop별 스코프·URL 검사·크기 상한·콘텐츠 해시 중복 제거로 JS 다운로드. 페이지와 classic 스크립트는 브라우저의 인코딩 규칙으로 디코딩(module 스크립트는 UTF-8).
+2. **Download** — 도메인별 레이트리밋·동시성 세마포어·hop별 스코프·URL 검사·크기 상한(first-party·스코프 안 URL은 간격 없이 storage ceiling까지)·콘텐츠 해시 중복 제거로 JS 다운로드. 페이지와 classic 스크립트는 브라우저의 인코딩 규칙으로 디코딩(module 스크립트는 UTF-8).
 3. **Normalize** — raw content-hash artifact를 유지하고, raw-literal monotonicity 검사를 통과한
    일반 JS만 선택적으로 beautify하며, generated/original line mapping과 bounded inline/external
    source map(`sourceMappingURL` directive, 없으면 `SourceMap`/`X-SourceMap` response header,
@@ -1272,7 +1861,7 @@ asyncio.run(main())
 4. **Parse** — JS/JSX/TypeScript/TSX language hint가 있으면 해당 Tree-sitter 문법을 먼저
    사용하고, 힌트가 없는 입력은 선택적 Acorn 및 legacy/recovery 순서로 AST 생성. hint가 있는
    JS/JSX의 syntax error는 힌트 없는 순서로 fallback.
-5. **Analyze** — provenance-aware built-in/custom rule, typed dataflow, context filtering, enh1 gating, position mapping 실행. source-map `sourcesContent`는 원본 소스마다 별도 작업 단위의 bounded virtual-source evidence로 분석하고, 부분 파싱된 파일은 파싱된 문장 구간에서 flag·route·taint detector를 다시 실행하며, configured loss를 명시.
+5. **Analyze** — provenance-aware built-in/custom rule, typed dataflow, context filtering, enh1 gating, position mapping 실행 뒤 페이지 location으로 만든 URL 구성, 문자열 literal의 base64 텍스트 재분석, request별 재구성. module export는 correlation 전에 한 번들의 chunk 사이에서 연결. source-map `sourcesContent`는 원본 소스마다 별도 작업 단위의 bounded virtual-source evidence로 분석하고, 부분 파싱된 파일은 파싱된 문장 구간에서 flag·route·taint detector를 다시 실행하며, configured loss를 명시.
 6. **Correlate** — 상대경로로 import한 ES module 사이의 cross-module taint flow를 연결하고 observation-safe enh2 annotation 뒤 canonical exact import/re-export/dynamic/runtime identity로 deterministic directional edge와 cluster 구축. partition-fair work cap은 graph를 조용히 자르지 않고 exact 또는 lower-bound/unknown drop telemetry를 기록.
 7. **Classify** — raw risk/severity를 부여한 뒤 raw evidence를 덮어쓰지 않고 canonical effective triage 추가.
 8. **Report** — finding/report/checkpoint 조립·요약·영속화. console, dashboard, SARIF, MCP가 같은 effective operational projection을 사용하면서 raw audit value를 보존.
@@ -1285,7 +1874,8 @@ asyncio.run(main())
 - **종료 코드.** `0` = 성공(발견이 **있어도**), `1` = 오류/중단, `2` = `--fail-on` effective-severity gate 또는 `--fail-on-tier` effective-tier gate 발동. 두 플래그가 모두 없으면 발견 기반 게이트가 없어 발견이 있어도 `0`으로 종료됩니다 — gate 플래그를 쓰거나 리포트/SARIF로 판정하세요. (잘못된 CLI 인자도 Click에 의해 파싱 단계에서 `2`로 종료되지만, 스캔 전·리포트 미생성 시점이라 게이트 발동과 구분됩니다.)
 - **설정 파일 전용 항목.** 주요 예로 `interactive_clicking`,
   `block_state_changing_requests`, `route_param_placeholder`, `probe_chunk_directories`,
-  `probe_sourcemaps`, `min_severity`, `min_risk_tier`가 있으며
+  `probe_sourcemaps`, `first_party_analysis_timeout_ceiling`, `base64_rescan`, `min_severity`,
+  `min_risk_tier`가 있으며
   `--config` YAML/JSON 파일로 지정합니다.
 - **`on_state_change_attempt` 승인 callback**은 저수준 `HeadlessCollector` integration
   point이며 CLI option이나 wiring된 high-level `BundleInspector` API가 아닙니다. callback이
@@ -1293,7 +1883,7 @@ asyncio.run(main())
 - **중복 쿠키 이름**은 헤더 문자열에서 뒤 값이 채택됩니다(last-wins).
 - **Headless response memory bound.** 신뢰할 수 있는 `Content-Length`는 capture 전에
   거부하지만, length가 없거나 거짓인 한 response는 Playwright `response.body()`가 materialize한
-  뒤에야 `max_file_size`를 검사할 수 있습니다. capture semaphore는 동시성만 제한하고 이 한
+  뒤에야 body 크기(`max_file_size`, first-party URL은 storage ceiling)를 검사할 수 있습니다. capture semaphore는 동시성만 제한하고 이 한
   response allocation을 제한하지 않습니다.
 - **정적 분석 경계.** dynamic code, unresolved cross-file/runtime value, server-side
   authorization/validation, 의도적으로 bounded cap은 여전히 FP/FN을 만들 수 있습니다.
@@ -1337,7 +1927,7 @@ asyncio.run(main())
 | `playwright install`이 `SELF_SIGNED_CERT_IN_CHAIN`으로 실패 | TLS를 가로채는 프록시(사내 MITM)가 Node 다운로드를 깨뜨리는 경우. **안전한 해결:** 프록시 루트 CA를 지정 — `setx NODE_EXTRA_CA_CERTS C:\경로\corp-root-ca.pem` 후 셸 재시작하고 재실행. **빠른(비보안) 해결:** `$env:NODE_TLS_REJECT_UNAUTHORIZED=0; playwright install chromium` (해당 세션만). 프록시가 필요하면 `$env:HTTPS_PROXY`도 설정. |
 | 스캔이 너무 공격적/시끄러움 | `--config examples/scan-profiles/conservative.yml` 사용, `--rate-limit` 상향, `max_concurrent` 하향 |
 | Acorn 경로가 안 쓰임 | Acorn은 선택 사항입니다. Node.js가 `PATH`에 있고 `acorn`을 찾을 수 있으며 `BUNDLEINSPECTOR_NATIVE_PARSER=1`인지 확인하세요. language hint가 있는 최신 입력은 의도적으로 Tree-sitter를 먼저 사용합니다. |
-| 재개가 처음부터 다시 돎 | 동일 `--job-id`에서 설정(프로파일/룰/스코프 등)이 바뀌어 오래된 상태가 의도적으로 무효화됨 |
+| 재개가 처음부터 다시 돎 | 동일 `--job-id`에서 설정(프로파일/룰/스코프/`--bounded-first-party` 등)이 바뀌어 오래된 상태가 의도적으로 무효화됨. 이전 버전의 분석이 쓴 리포트와 체크포인트도 재사용하지 않음. 다중 target 스캔에서는 설정이 바뀐 target만 처음부터 시작하며, target을 추가하거나 제거하면 대개 다른 target의 설정도 바뀜 |
 | 이전 보고서에 마스크가 남음 | 새 분석은 마스킹하지 않음. 이미 덮어쓴 값은 원본 소스를 다시 분석해야 복구 가능 |
 | 큰 로컬 번들이 느림 | 로컬 `analyze`는 기본적으로 serial입니다. 여러 worker를 쓰려면 `performance.execution: isolated`와 `performance.workers`를 지정하고, fidelity tradeoff가 허용되면 config에서 beautify/source map을 끄거나 독립 input set을 나누세요. AST node가 100,000개를 넘는 번들도 이제 건너뛰지 않고 분석하므로 이전보다 오래 걸립니다. |
 | 콘솔에 `analysis deadline reached (<seconds>s): rule analysis incomplete`가 표시됨 | 자산의 작업 제한 시간(격리 실행 또는 원격 프로세스 풀)이 모든 룰이 실행되기 전에 끝났습니다. `rule_analysis_incomplete` issue(사유 `analysis_deadline`)에 이름이 나온 룰은 완료되지 않았고 나머지 룰의 finding은 유지됩니다. `parser.analysis_worker_timeout` 또는 `parser.analysis_worker_timeout_per_mib`를 늘리세요. |

@@ -214,6 +214,15 @@ class RuleEngine:
         # Replay the detectors that abstain on a partial AST over its recovered fragments (P4).
         # The engines that replay one fragment never replay again (a fragment parses completely).
         self._partial_parse_replay: bool = True
+        # How deep in base64 rescans this engine runs: 0 analyzes an input and rescans its
+        # encoded literals (F-04); the child engine that analyzes a decoded payload is 1 and
+        # never rescans (the rescanner itself follows nested payloads up to `max_depth`).
+        self._base64_rescan_depth: int = 0
+        self._base64_child: RuleEngine | None = None
+        # `crawler.first_party_unbounded` (F-05): a first-party input's base64 rescan caps are
+        # raised only while first-party collection is unbounded (F04 §10.2). The asset analyzer
+        # that owns this engine sets it from the scan configuration.
+        self.first_party_unbounded: bool = True
 
     def register(self, rule: BaseRule) -> None:
         """
@@ -307,7 +316,7 @@ class RuleEngine:
             with eval_consumption_scope(ir, context):
                 findings = self._analyze_rules(ir, context)
             self._record_hinted_parse_fallback(ir, context)
-            return findings
+            return self._apply_location_urls(ir, context, findings)
         # What `rules.min_confidence` removes from this file's own findings: a replayed
         # finding with the same key is already counted in the file's threshold note.
         removed: list[Finding] = []
@@ -318,7 +327,108 @@ class RuleEngine:
         finally:
             _THRESHOLD_REMOVALS.reset(token)
         self._record_hinted_parse_fallback(ir, context)
-        return self._recover_partial_parse(ir, context, findings, removed)
+        findings = self._recover_partial_parse(ir, context, findings, removed)
+        findings = self._apply_location_urls(ir, context, findings)
+        return self._rescan_base64(ir, context, findings)
+
+    def _rescan_base64(
+        self,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+        findings: list[Finding],
+    ) -> list[Finding]:
+        """Analyze the text this input's string literals encode in base64 (F04 §7.1).
+
+        Runs after the input's own rules (partial-parse recovery and the location lane included)
+        on every analysis path, and adds what the child engine finds in decoded payloads at the
+        literals' positions.
+        Losses are disclosed as ``base64_rescan`` events; nothing here drops a parent finding.
+        """
+        if (
+            self._base64_rescan_depth
+            or not self.config.base64_rescan.enabled
+            or not ir.string_literals
+        ):
+            return findings
+        from bundleInspector.rules.base64_rescan import Base64Rescanner
+
+        Base64Rescanner(self, context).run(ir, findings)
+        return findings
+
+    def base64_child_engine(self) -> RuleEngine:
+        """The engine that analyzes this engine's decoded base64 payloads.
+
+        Built like a replay engine (`_new_replay_engine`): this engine's configuration and
+        rules (the same instances, so custom rules and detector settings carry over) with its
+        own context filter. It never rescans or replays: a decoded program parses completely.
+        """
+        child = self._base64_child
+        if child is None or child.rules != self.rules:
+            child = RuleEngine(self.config)
+            child._partial_parse_replay = False
+            child._defaults_registered = True
+            child._base64_rescan_depth = self._base64_rescan_depth + 1
+            child.first_party_unbounded = self.first_party_unbounded
+            child.rules = list(self.rules)
+            if self._context_filter is not None:
+                child._context_filter = type(self._context_filter)()
+            self._base64_child = child
+        return child
+
+    def _apply_location_urls(
+        self,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+        findings: list[Finding],
+    ) -> list[Finding]:
+        """Describe page-location URLs over the file's findings (F-03, ``rules.location_urls``).
+
+        The lane adds ``base_url`` definitions and Ext.Direct request sites, and re-templates the
+        endpoint detector's location-composed requests. It runs wherever the endpoint detector
+        runs (enabled, in an enabled category), after the partial-parse recovery; its findings
+        pass the configured ``rules.min_confidence``. A deadline or a failure keeps the findings
+        the detectors produced, and is disclosed like any rule's.
+        """
+        from bundleInspector.rules.detectors.endpoints import EndpointDetector
+        from bundleInspector.rules.location_urls import (
+            LANE_ID,
+            apply_location_lane,
+            location_lane_applies,
+        )
+
+        if not any(
+            type(rule) is EndpointDetector and rule.enabled
+            and rule.category in self._enabled_categories()
+            for rule in self.rules
+        ):
+            return findings
+        if not location_lane_applies(context, findings):
+            # A file the lane has nothing to describe in loses nothing when the deadline passes.
+            return findings
+        if soft_deadline_passed():
+            self._record_deadline_event(context, rule_id=LANE_ID, phase="not_started")
+            return findings
+        try:
+            return apply_location_lane(ir, context, findings, self)
+        except AnalysisDeadlineReached:
+            self._record_deadline_event(context, rule_id=LANE_ID, phase="interrupted")
+            return findings
+        except Exception as error:
+            logger.warning("rule_error", rule_id=LANE_ID, error=str(error))
+            self._record_rule_execution_error(
+                context, rule_id=LANE_ID, phase="location_urls", error=error,
+            )
+            return findings
+
+    def _enabled_categories(self) -> set[Category]:
+        """The configured categories that name a category (case and whitespace normalized)."""
+        enabled: set[Category] = set()
+        for value in self.config.enabled_categories:
+            try:
+                enabled.add(Category(value.strip().lower() if isinstance(value, str) else value))
+            except (ValueError, AttributeError):
+                continue
+        return enabled
 
     def _record_hinted_parse_fallback(
         self,
@@ -391,14 +501,7 @@ class RuleEngine:
 
     def _replay_rule_types(self) -> dict[str, type[BaseRule]]:
         """Registered, enabled replay detectors whose category is enabled, by rule id."""
-        enabled_categories: set[Category] = set()
-        for value in self.config.enabled_categories:
-            try:
-                enabled_categories.add(
-                    Category(value.strip().lower() if isinstance(value, str) else value)
-                )
-            except (ValueError, AttributeError):
-                continue
+        enabled_categories = self._enabled_categories()
         return {
             rule.id: type(rule)
             for rule in self.rules
@@ -632,6 +735,7 @@ class RuleEngine:
         engine = RuleEngine(self.config)
         engine._partial_parse_replay = False
         engine._defaults_registered = True
+        engine.first_party_unbounded = self.first_party_unbounded
         for rule_id in REPLAY_RULE_IDS:
             if rule_id in rule_ids:
                 engine.register(rule_types[rule_id]())

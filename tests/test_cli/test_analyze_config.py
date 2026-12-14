@@ -1074,6 +1074,8 @@ async def test_collect_checkpoint_contains_fresh_collector_diagnostics(tmp_path)
     config.cache_dir = tmp_path / "cache"
     config.job_id = "collector-diagnostic-checkpoint"
     config.crawler.max_file_size = 1
+    # F-05 §7.4: local input is collected past max_file_size by default; this pins the bound.
+    config.crawler.first_party_unbounded = False
     config.ensure_dirs()
 
     report = await _run_local_analysis(

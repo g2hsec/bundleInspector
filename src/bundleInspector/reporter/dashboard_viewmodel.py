@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from collections.abc import Mapping, Sized
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
@@ -28,14 +29,21 @@ from bundleInspector.core.finding_semantics import (
 from bundleInspector.core.report_context import (
     dashboard_join_references,
 )
-from bundleInspector.core.runtime_observation import runtime_observation_marker
+from bundleInspector.core.runtime_observation import (
+    canonical_origin_identity,
+    runtime_observation_marker,
+)
 from bundleInspector.core.triage import (
     finding_effective_risk_score,
     finding_effective_risk_tier,
     finding_effective_severity,
     finding_is_noise,
 )
-from bundleInspector.correlator.api_map import build_api_map
+from bundleInspector.correlator.api_map import (
+    build_api_map,
+    report_target_origins,
+    target_endpoint_urls,
+)
 from bundleInspector.correlator.dormant import _split as split_runtime_endpoint
 from bundleInspector.reporter.chain_view import build_chains
 from bundleInspector.reporter.dashboard_i18n import build_i18n_contract
@@ -46,7 +54,13 @@ from bundleInspector.reporter.explain import (
     flow_steps,
     highlight_snippet,
 )
-from bundleInspector.reporter.poc import build_poc
+from bundleInspector.reporter.poc import (
+    absolute_urls_from,
+    build_poc,
+    order_absolute_urls,
+    request_fragment,
+    url_entry,
+)
 from bundleInspector.reporter.public_view import (
     PublicAsset,
     PublicCluster,
@@ -637,6 +651,16 @@ def _build_facets_and_fragments(
                 fragment["poc"] = build_poc(contract)
             except Exception as exc:
                 _record_derived_error(errors, "endpoint_poc", exc)
+        # F02 §15.5: the request the drawer, the endpoint table and the exports show, with its
+        # texts rendered here so both dashboard builders emit the same bytes. Built from
+        # `request_reconstruction`, or the legacy contract for an older report.
+        try:
+            request = request_fragment(finding)
+        except Exception as exc:
+            _record_derived_error(errors, "endpoint_request", exc)
+        else:
+            if request is not None:
+                fragment["request"] = request
         if fragment_spool is None:
             fragments[str(i)] = fragment
         else:
@@ -1028,9 +1052,65 @@ def _primary_hosts(report: Report) -> set[str]:
     return hosts
 
 
+def _runtime_target_hosts(report: Report) -> dict[str, list[str]] | None:
+    """G10: each recorded target's own canonical origins; None for a single-site report.
+
+    A multi-target report keeps every endpoint's host in the reconciliation identity, so one site's
+    ``GET /api/x`` never merges with another's. The browser hides only the selected target's own
+    hosts (these sets) when a single target is in scope.
+    """
+    if not report.targets:
+        return None
+    hosts: dict[str, list[str]] = {}
+    for target in report.targets:
+        found = {
+            canonical_origin_identity(url)
+            for url in (target.origin, *target.entry_urls, *target.final_urls)
+        }
+        hosts[target.id] = sorted(host for host in found if host is not None)
+    return hosts
+
+
+def _runtime_placements(
+    target_origins: Mapping[str, str], finding: Finding, value: str, host: str, path: str,
+) -> list[tuple[str, str, list[str]]]:
+    """Return the ``(host, path, target ids)`` reconciliation rows one endpoint finding joins.
+
+    An absolute endpoint keeps its host and is attributed to the finding's targets. A relative one is
+    placed under the site(s) that requested it (`target_endpoint_urls`); one nothing attributes
+    keeps the empty host.
+    """
+    own = [tid for tid in finding.target_ids if tid in target_origins]
+    if host:
+        return [(host, path, own)]
+    placed: dict[tuple[str, str], list[str]] = {}
+    for url, target_ids in target_endpoint_urls(finding, value, target_origins):
+        try:
+            placed_host, placed_path = split_runtime_endpoint(url)
+        except (TypeError, ValueError):
+            continue
+        ids = placed.setdefault((placed_host, placed_path), [])
+        ids.extend(tid for tid in target_ids if tid not in ids)
+    if not placed:
+        return [("", path, own)]
+    return [(key[0], key[1], sorted(ids)) for key, ids in placed.items()]
+
+
+# A template whose origin is the executing page's own (README §4.4 location parts, written in the
+# legacy `${...}` notation an `extracted_value` keeps): its path is page-relative.
+_PAGE_LOCATION = r"\$\{(?:(?:window|self|globalThis|document)\.)?location\."
+_PAGE_ORIGIN_PREFIX_RE = re.compile(
+    rf"(?:{_PAGE_LOCATION}origin\}}|{_PAGE_LOCATION}protocol\}}//{_PAGE_LOCATION}host\}})"
+)
+
+
 def _endpoint_parts(value: str) -> dict[str, Any]:
     """Return stable URL fields for absolute, protocol-relative, and path-only endpoints."""
     try:
+        page_origin = _PAGE_ORIGIN_PREFIX_RE.match(value)
+        if page_origin and value[page_origin.end():].startswith("/"):
+            # `${location.origin}/api` is a path on whatever page runs it, like `/api`.
+            value = value[page_origin.end():]
         if value.startswith("//"):
             parsed = urlsplit(f"https:{value}")
             relative = False
@@ -1091,6 +1171,34 @@ def _parameter_names(metadata: dict[str, Any], contract: dict[str, Any]) -> list
     return sorted(names)
 
 
+def _base_url_entry(finding: Finding, md: dict[str, Any]) -> dict[str, Any]:
+    """F-03 §8.3: a base URL definition, its variants and the URL it becomes on each page."""
+    resolution = md.get("url_resolution")
+    resolution = resolution if isinstance(resolution, dict) else {}
+    value = finding.extracted_value or ""
+    template = resolution.get("template")
+    variants = resolution.get("variants")
+    readers = md.get("readers")
+    urls = order_absolute_urls(absolute_urls_from(resolution.get("absolute")))
+    total = resolution.get("absolute_total")
+    definition_target = md.get("definition_target")
+    return {
+        "value": value,
+        "definition_target": definition_target if isinstance(definition_target, str) else "",
+        "template": template if isinstance(template, str) and template else value,
+        "variant_count": (
+            sum(1 for item in variants if isinstance(item, dict))
+            if isinstance(variants, list) else 0
+        ),
+        "urls": [url_entry(item) for item in urls],
+        "absolute_total": max(total if type(total) is int else 0, len(urls)),
+        "reader_count": (
+            sum(1 for item in readers if isinstance(item, dict)) if isinstance(readers, list) else 0
+        ),
+        "confidence": _enum_value(finding.confidence, "low"),
+    }
+
+
 def _build_catalogs(
     report: Report,
     fragments: Mapping[str, dict[str, Any]],
@@ -1100,6 +1208,7 @@ def _build_catalogs(
 ) -> dict[str, Any]:
     catalogs: dict[str, Any] = {
         "endpoints": [],
+        "base_urls": [],
         "routes": [],
         "realtime": {
             "graphql": [],
@@ -1171,6 +1280,8 @@ def _build_catalogs(
                         "value": value,
                     }
                 )
+            elif value_type == "base_url" and finding.category == Category.ENDPOINT:
+                catalogs["base_urls"].append({**source, **_base_url_entry(finding, md)})
             elif is_replayable_http_finding(finding):
                 contract = replayable_http_request_contract(finding) or {}
                 parts = _endpoint_parts(value)
@@ -1403,8 +1514,12 @@ def _build_static_runtime(report: Report, errors: list[dict[str, str]]) -> dict[
             "not_measured": 0,
         },
     }
+    target_hosts = _runtime_target_hosts(report)
+    if target_hosts is not None:
+        result["target_hosts"] = target_hosts
     try:
         primary_hosts = _primary_hosts(report)
+        target_origins = report_target_origins(report)
         grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
         for index, finding in enumerate(report.findings):
             if not is_replayable_http_finding(finding):
@@ -1418,31 +1533,43 @@ def _build_static_runtime(report: Report, errors: list[dict[str, str]]) -> dict[
             except (TypeError, ValueError):
                 parts = _endpoint_parts(value)
                 host, path = parts["host"], parts["path"]
-            scope_host = "" if not host or host in primary_hosts else host
-            key = (method, scope_host, path)
-            item = grouped.setdefault(
-                key,
-                {
-                    "identity": f"{method} {scope_host}{path}"
-                    if scope_host
-                    else f"{method} {path}",
-                    "method": method,
-                    "host": scope_host,
-                    "path": path,
-                    "declared_indexes": [],
-                    "runtime_indexes": [],
-                    "not_measured_indexes": [],
-                },
-            )
-            if _is_runtime_only(finding):
-                item["runtime_indexes"].append(index)
-                continue
-            item["declared_indexes"].append(index)
-            observed = md.get("observed_at_runtime")
-            if observed is True:
-                item["runtime_indexes"].append(index)
-            elif observed is not False:
-                item["not_measured_indexes"].append(index)
+            placements: list[tuple[str, str, list[str] | None]]
+            if target_hosts is None:
+                scope_host = "" if not host or host in primary_hosts else host
+                placements = [(scope_host, path, None)]
+            else:
+                placements = list(
+                    _runtime_placements(target_origins, finding, value, host, path)
+                )
+            for scope_host, placed_path, target_ids in placements:
+                key = (method, scope_host, placed_path)
+                item = grouped.get(key)
+                if item is None:
+                    item = {
+                        "identity": f"{method} {scope_host}{placed_path}"
+                        if scope_host
+                        else f"{method} {placed_path}",
+                        "method": method,
+                        "host": scope_host,
+                        "path": placed_path,
+                    }
+                    if target_ids is not None:
+                        item["target_ids"] = []
+                    item.update(
+                        {"declared_indexes": [], "runtime_indexes": [], "not_measured_indexes": []}
+                    )
+                    grouped[key] = item
+                if target_ids is not None:
+                    item["target_ids"] = sorted({*item["target_ids"], *target_ids})
+                if _is_runtime_only(finding):
+                    item["runtime_indexes"].append(index)
+                    continue
+                item["declared_indexes"].append(index)
+                observed = md.get("observed_at_runtime")
+                if observed is True:
+                    item["runtime_indexes"].append(index)
+                elif observed is not False:
+                    item["not_measured_indexes"].append(index)
         for item in grouped.values():
             if item["declared_indexes"] and item["runtime_indexes"]:
                 bucket = "both"

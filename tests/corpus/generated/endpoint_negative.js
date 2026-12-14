@@ -502,3 +502,353 @@ atob.call=()=>'/not-api';fetch(atob.call(null,"L2FwaS9jb3JwdXMvZW5jb2RlZC9jYWxsL
 atob.bind=()=>()=>'/not-api';const mutatedBoundAtob=atob.bind(null);fetch(mutatedBoundAtob("L2FwaS9jb3JwdXMvZW5jb2RlZC9iaW5kLW11dGF0ZWQ="));
 const values=[atob("L2FwaS9jb3JwdXMvZW5jb2RlZC9zdGFsZS1hcnJheQ==")];values[0]='/assets/not-api.js';fetch(values[0]);
 eval?.("var atob=value=>value");fetch(atob?.("L2FwaS9jb3JwdXMvZW5jb2RlZC9ldmFsLW9wdGlvbmFsLXBvaXNvbg=="));
+const serviceName000 = "service";
+const serviceName001 = "service";
+const serviceName002 = "service";
+const serviceName003 = "service";
+const serviceName004 = "service";
+const serviceName005 = "service";
+const serviceName006 = "service";
+const serviceName007 = "service";
+const serviceName008 = "service";
+const serviceName009 = "service";
+const serviceName010 = "service";
+const serviceName011 = "service";
+const serviceName012 = "service";
+const serviceName013 = "service";
+const serviceName014 = "service";
+const serviceName015 = "service";
+const serviceName016 = "service";
+const serviceName017 = "service";
+const serviceName018 = "service";
+const serviceName019 = "service";
+const serviceName020 = "service";
+const serviceName021 = "service";
+const serviceName022 = "service";
+const serviceName023 = "service";
+const serviceName024 = "service";
+const serviceName025 = "service";
+const serviceName026 = "service";
+const serviceName027 = "service";
+const serviceName028 = "service";
+const serviceName029 = "service";
+const serviceName030 = "service";
+const serviceName031 = "service";
+const serviceName032 = "service";
+const serviceName033 = "service";
+const serviceName034 = "service";
+const serviceName035 = "service";
+const serviceName036 = "service";
+const serviceName037 = "service";
+const serviceName038 = "service";
+const serviceName039 = "service";
+const serviceName040 = "service";
+const serviceName041 = "service";
+const serviceName042 = "service";
+const serviceName043 = "service";
+const serviceName044 = "service";
+const serviceName045 = "service";
+const serviceName046 = "service";
+const serviceName047 = "service";
+const serviceName048 = "service";
+const serviceName049 = "service";
+const serviceName050 = "service";
+const serviceName051 = "service";
+const serviceName052 = "service";
+const serviceName053 = "service";
+const serviceName054 = "service";
+const serviceName055 = "service";
+const serviceName056 = "service";
+const serviceName057 = "service";
+const serviceName058 = "service";
+const serviceName059 = "service";
+const serviceName060 = "service";
+const serviceName061 = "service";
+const serviceName062 = "service";
+const serviceName063 = "service";
+const serviceName064 = "service";
+const serviceName065 = "service";
+const serviceName066 = "service";
+const serviceName067 = "service";
+const serviceName068 = "service";
+const serviceName069 = "service";
+const serviceName070 = "service";
+const serviceName071 = "service";
+const serviceName072 = "service";
+const serviceName073 = "service";
+const serviceName074 = "service";
+const serviceName075 = "service";
+const serviceName076 = "service";
+const serviceName077 = "service";
+const serviceName078 = "service";
+const serviceName079 = "service";
+const serviceName080 = "service";
+const serviceName081 = "service";
+const serviceName082 = "service";
+const serviceName083 = "service";
+const serviceName084 = "service";
+const serviceName085 = "service";
+const serviceName086 = "service";
+const serviceName087 = "service";
+const serviceName088 = "service";
+const serviceName089 = "service";
+const serviceName090 = "service";
+const serviceName091 = "service";
+const serviceName092 = "service";
+const serviceName093 = "service";
+const serviceName094 = "service";
+const serviceName095 = "service";
+const serviceName096 = "service";
+const serviceName097 = "service";
+const serviceName098 = "service";
+const serviceName099 = "service";
+const modeName000 = "service/extdirect";
+const modeName001 = "service/extdirect";
+const modeName002 = "service/extdirect";
+const modeName003 = "service/extdirect";
+const modeName004 = "service/extdirect";
+const modeName005 = "service/extdirect";
+const modeName006 = "service/extdirect";
+const modeName007 = "service/extdirect";
+const modeName008 = "service/extdirect";
+const modeName009 = "service/extdirect";
+const modeName010 = "service/extdirect";
+const modeName011 = "service/extdirect";
+const modeName012 = "service/extdirect";
+const modeName013 = "service/extdirect";
+const modeName014 = "service/extdirect";
+const modeName015 = "service/extdirect";
+const modeName016 = "service/extdirect";
+const modeName017 = "service/extdirect";
+const modeName018 = "service/extdirect";
+const modeName019 = "service/extdirect";
+const modeName020 = "service/extdirect";
+const modeName021 = "service/extdirect";
+const modeName022 = "service/extdirect";
+const modeName023 = "service/extdirect";
+const modeName024 = "service/extdirect";
+const modeName025 = "service/extdirect";
+const modeName026 = "service/extdirect";
+const modeName027 = "service/extdirect";
+const modeName028 = "service/extdirect";
+const modeName029 = "service/extdirect";
+const modeName030 = "service/extdirect";
+const modeName031 = "service/extdirect";
+const modeName032 = "service/extdirect";
+const modeName033 = "service/extdirect";
+const modeName034 = "service/extdirect";
+const modeName035 = "service/extdirect";
+const modeName036 = "service/extdirect";
+const modeName037 = "service/extdirect";
+const modeName038 = "service/extdirect";
+const modeName039 = "service/extdirect";
+const modeName040 = "service/extdirect";
+const modeName041 = "service/extdirect";
+const modeName042 = "service/extdirect";
+const modeName043 = "service/extdirect";
+const modeName044 = "service/extdirect";
+const modeName045 = "service/extdirect";
+const modeName046 = "service/extdirect";
+const modeName047 = "service/extdirect";
+const modeName048 = "service/extdirect";
+const modeName049 = "service/extdirect";
+const pageLabel000 = location.origin;
+const pageLabel001 = location.origin;
+const pageLabel002 = location.origin;
+const pageLabel003 = location.origin;
+const pageLabel004 = location.origin;
+const pageLabel005 = location.origin;
+const pageLabel006 = location.origin;
+const pageLabel007 = location.origin;
+const pageLabel008 = location.origin;
+const pageLabel009 = location.origin;
+const pageLabel010 = location.origin;
+const pageLabel011 = location.origin;
+const pageLabel012 = location.origin;
+const pageLabel013 = location.origin;
+const pageLabel014 = location.origin;
+const pageLabel015 = location.origin;
+const pageLabel016 = location.origin;
+const pageLabel017 = location.origin;
+const pageLabel018 = location.origin;
+const pageLabel019 = location.origin;
+const pageLabel020 = location.origin;
+const pageLabel021 = location.origin;
+const pageLabel022 = location.origin;
+const pageLabel023 = location.origin;
+const pageLabel024 = location.origin;
+const pageLabel025 = location.origin;
+const pageLabel026 = location.origin;
+const pageLabel027 = location.origin;
+const pageLabel028 = location.origin;
+const pageLabel029 = location.origin;
+const pageLabel030 = location.origin;
+const pageLabel031 = location.origin;
+const pageLabel032 = location.origin;
+const pageLabel033 = location.origin;
+const pageLabel034 = location.origin;
+const pageLabel035 = location.origin;
+const pageLabel036 = location.origin;
+const pageLabel037 = location.origin;
+const pageLabel038 = location.origin;
+const pageLabel039 = location.origin;
+const pageLabel040 = location.origin;
+const pageLabel041 = location.origin;
+const pageLabel042 = location.origin;
+const pageLabel043 = location.origin;
+const pageLabel044 = location.origin;
+const pageLabel045 = location.origin;
+const pageLabel046 = location.origin;
+const pageLabel047 = location.origin;
+const pageLabel048 = location.origin;
+const pageLabel049 = location.origin;
+const searchQuery000 = location.search + "&page=000";
+const searchQuery001 = location.search + "&page=001";
+const searchQuery002 = location.search + "&page=002";
+const searchQuery003 = location.search + "&page=003";
+const searchQuery004 = location.search + "&page=004";
+const searchQuery005 = location.search + "&page=005";
+const searchQuery006 = location.search + "&page=006";
+const searchQuery007 = location.search + "&page=007";
+const searchQuery008 = location.search + "&page=008";
+const searchQuery009 = location.search + "&page=009";
+const searchQuery010 = location.search + "&page=010";
+const searchQuery011 = location.search + "&page=011";
+const searchQuery012 = location.search + "&page=012";
+const searchQuery013 = location.search + "&page=013";
+const searchQuery014 = location.search + "&page=014";
+const searchQuery015 = location.search + "&page=015";
+const searchQuery016 = location.search + "&page=016";
+const searchQuery017 = location.search + "&page=017";
+const searchQuery018 = location.search + "&page=018";
+const searchQuery019 = location.search + "&page=019";
+const searchQuery020 = location.search + "&page=020";
+const searchQuery021 = location.search + "&page=021";
+const searchQuery022 = location.search + "&page=022";
+const searchQuery023 = location.search + "&page=023";
+const searchQuery024 = location.search + "&page=024";
+const searchQuery025 = location.search + "&page=025";
+const searchQuery026 = location.search + "&page=026";
+const searchQuery027 = location.search + "&page=027";
+const searchQuery028 = location.search + "&page=028";
+const searchQuery029 = location.search + "&page=029";
+const searchQuery030 = location.search + "&page=030";
+const searchQuery031 = location.search + "&page=031";
+const searchQuery032 = location.search + "&page=032";
+const searchQuery033 = location.search + "&page=033";
+const searchQuery034 = location.search + "&page=034";
+const searchQuery035 = location.search + "&page=035";
+const searchQuery036 = location.search + "&page=036";
+const searchQuery037 = location.search + "&page=037";
+const searchQuery038 = location.search + "&page=038";
+const searchQuery039 = location.search + "&page=039";
+const searchQuery040 = location.search + "&page=040";
+const searchQuery041 = location.search + "&page=041";
+const searchQuery042 = location.search + "&page=042";
+const searchQuery043 = location.search + "&page=043";
+const searchQuery044 = location.search + "&page=044";
+const searchQuery045 = location.search + "&page=045";
+const searchQuery046 = location.search + "&page=046";
+const searchQuery047 = location.search + "&page=047";
+const searchQuery048 = location.search + "&page=048";
+const searchQuery049 = location.search + "&page=049";
+var apiNotice000 = location.origin + " is not allowed (000)";
+var apiNotice001 = location.origin + " is not allowed (001)";
+var apiNotice002 = location.origin + " is not allowed (002)";
+var apiNotice003 = location.origin + " is not allowed (003)";
+var apiNotice004 = location.origin + " is not allowed (004)";
+var apiNotice005 = location.origin + " is not allowed (005)";
+var apiNotice006 = location.origin + " is not allowed (006)";
+var apiNotice007 = location.origin + " is not allowed (007)";
+var apiNotice008 = location.origin + " is not allowed (008)";
+var apiNotice009 = location.origin + " is not allowed (009)";
+var apiNotice010 = location.origin + " is not allowed (010)";
+var apiNotice011 = location.origin + " is not allowed (011)";
+var apiNotice012 = location.origin + " is not allowed (012)";
+var apiNotice013 = location.origin + " is not allowed (013)";
+var apiNotice014 = location.origin + " is not allowed (014)";
+var apiNotice015 = location.origin + " is not allowed (015)";
+var apiNotice016 = location.origin + " is not allowed (016)";
+var apiNotice017 = location.origin + " is not allowed (017)";
+var apiNotice018 = location.origin + " is not allowed (018)";
+var apiNotice019 = location.origin + " is not allowed (019)";
+var apiNotice020 = location.origin + " is not allowed (020)";
+var apiNotice021 = location.origin + " is not allowed (021)";
+var apiNotice022 = location.origin + " is not allowed (022)";
+var apiNotice023 = location.origin + " is not allowed (023)";
+var apiNotice024 = location.origin + " is not allowed (024)";
+var apiNotice025 = location.origin + " is not allowed (025)";
+var apiNotice026 = location.origin + " is not allowed (026)";
+var apiNotice027 = location.origin + " is not allowed (027)";
+var apiNotice028 = location.origin + " is not allowed (028)";
+var apiNotice029 = location.origin + " is not allowed (029)";
+var apiNotice030 = location.origin + " is not allowed (030)";
+var apiNotice031 = location.origin + " is not allowed (031)";
+var apiNotice032 = location.origin + " is not allowed (032)";
+var apiNotice033 = location.origin + " is not allowed (033)";
+var apiNotice034 = location.origin + " is not allowed (034)";
+var apiNotice035 = location.origin + " is not allowed (035)";
+var apiNotice036 = location.origin + " is not allowed (036)";
+var apiNotice037 = location.origin + " is not allowed (037)";
+var apiNotice038 = location.origin + " is not allowed (038)";
+var apiNotice039 = location.origin + " is not allowed (039)";
+var apiNotice040 = location.origin + " is not allowed (040)";
+var apiNotice041 = location.origin + " is not allowed (041)";
+var apiNotice042 = location.origin + " is not allowed (042)";
+var apiNotice043 = location.origin + " is not allowed (043)";
+var apiNotice044 = location.origin + " is not allowed (044)";
+var apiNotice045 = location.origin + " is not allowed (045)";
+var apiNotice046 = location.origin + " is not allowed (046)";
+var apiNotice047 = location.origin + " is not allowed (047)";
+var apiNotice048 = location.origin + " is not allowed (048)";
+var apiNotice049 = location.origin + " is not allowed (049)";
+function shadowedLocation000(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation001(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation002(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation003(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation004(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation005(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation006(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation007(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation008(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation009(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation010(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation011(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation012(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation013(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation014(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation015(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation016(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation017(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation018(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation019(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation020(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation021(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation022(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation023(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation024(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation025(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation026(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation027(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation028(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation029(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation030(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation031(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation032(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation033(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation034(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation035(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation036(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation037(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation038(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation039(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation040(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation041(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation042(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation043(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation044(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation045(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation046(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation047(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation048(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }
+function shadowedLocation049(location) { var apiBaseUrl = location.origin; return apiBaseUrl; }

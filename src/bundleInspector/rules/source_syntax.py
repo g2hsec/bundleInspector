@@ -25,6 +25,22 @@ from bundleInspector.rules.detectors.public_config import (
     public_static_analysis,
     source_bound_ir_view,
 )
+from bundleInspector.rules.string_ops import (
+    UNDEFINED,
+    Hole,
+    JsRegExp,
+    Operand,
+    StringParts,
+    apply_method,
+    has_location_token,
+    js_number_to_string,
+    known_text,
+    normalize_location_text,
+    page_location_read,
+    parts_from_text,
+    split_join,
+    string_method_call,
+)
 from bundleInspector.storage.models import IntermediateRepresentation
 
 # One syntax index is built per analyzed input and shared by every consumer. Building it
@@ -87,11 +103,12 @@ _CONSTANT_CONDITION_DEPTH = 32
 # Class members whose code runs when the class is evaluated or instantiated, not where it
 # is written.
 _DEFERRED_CLASS_MEMBERS = frozenset({"PropertyDefinition", "ClassProperty", "StaticBlock"})
-# WhiteSpace and LineTerminator code points removed by `String.prototype.trim`.
-_JS_WHITESPACE = (
-    "\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009"
-    "\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
-)
+# Who a built-in method is looked up through (F02 §8.2) and what in-file code did to it.
+BuiltinReceiverKind = Literal["primitive", "global_binding"]
+BuiltinMethodState = Literal["intact", "possible", "replaced"]
+PrototypeExposure = Literal["none", "read", "escaped"]
+# A projection that computed a String built-in only possibly replaced in this file.
+STRING_BUILTINS_ASSUMPTION = "string_builtins_preserved"
 _GLOBAL_OBJECT_MEMBERS = frozenset({"window", "self", "globalThis", "top", "parent", "frames"})
 # Members of the global object that are the global object itself (`window.window`, `self.globalThis`).
 # `top`, `parent` and `frames` may be another browsing context's global object instead.
@@ -236,6 +253,23 @@ class StringProjection:
 
 
 UNKNOWN_STRING = StringProjection("${dynamic}", (), shape_kind="dynamic")
+# Arguments of `getPrototypeOf` that are never a string primitive.
+_NON_PRIMITIVE_LITERALS = frozenset({
+    "ObjectExpression", "ArrayExpression", "FunctionExpression", "ArrowFunctionExpression",
+    "ClassExpression", "NewExpression", "ThisExpression",
+})
+
+
+def _projection_parts(shape: StringProjection) -> StringParts:
+    """A projection in the shared `rules.string_ops` model.
+
+    `${dynamic}` slots are holes; page-location values are `LocationPart` holes (F03 §5).
+    """
+    if shape.shape_kind == "dynamic":
+        return (Hole(),)
+    if shape.shape_kind == "literal":
+        return (shape.value,) if shape.value else ()
+    return parts_from_text(shape.value, "${dynamic}")
 
 
 @dataclass(frozen=True)
@@ -269,6 +303,7 @@ class SourceSyntax:
         self._shape_arguments: dict[tuple[int, str], dict[str, Any]] = {}
         self._class_fields: dict[int, dict[str, list[dict[str, Any]]]] = {}
         self._global_effects: dict[str, Any] | None = None
+        self._prototype_exposure: dict[str, PrototypeExposure] = {}
         self._dead_nodes: dict[int, bool] = {}
         self._block_exits: dict[int, tuple[dict[int, int], int | None]] = {}
         self._constant_conditions: dict[int, bool | None] = {}
@@ -325,6 +360,7 @@ class SourceSyntax:
         self._shape_arguments = {}
         self._class_fields = {}
         self._global_effects = None
+        self._prototype_exposure = {}
         self._dead_nodes = {}
         self._block_exits = {}
         self._constant_conditions = {}
@@ -553,6 +589,9 @@ class SourceSyntax:
         prop = node.get("property") or {}
         projected = self.project(prop) if node.get("computed") else None
         key = projected.value if projected is not None else name(prop) if not node.get("computed") else ""
+        if node.get("computed") and projected is None:
+            # `(function(w,l){w[l]=…})(window,"dataLayer")`: the key is the literal argument.
+            key = self._bound_argument_text(prop)
         if reference_owner == (0, ()) and key in _SAME_GLOBAL_OBJECT_MEMBERS:
             # `window.window`, `self.globalThis`: still the global object. `window.top` is
             # indexed as `top`, the spelling `_written_through_related_global` reads.
@@ -1564,9 +1603,39 @@ class SourceSyntax:
         if depth:
             return self._request_shape(node, depth, stable)
         try:
-            return self._request_shape(node, 0, stable)
+            shape = self._request_shape(node, 0, stable)
         except _ShapeDepthExceeded:
             return UNKNOWN_STRING
+        # The display form of a page-location composition (F03 §5.3), as the location lane spells it.
+        normalized = normalize_location_text(shape.value)
+        return shape if normalized == shape.value else replace(shape, value=normalized)
+
+    def _page_location_shape(self, node: dict[str, Any]) -> StringProjection | None:
+        """A page-location read (F03 §5.2): known text that differs per page, never `${dynamic}`.
+
+        Every root must be the global it names (no scope binds it, and no `with` or direct
+        `eval` can); a document-URL form relies on intact String built-ins, as
+        `_string_method_shape` does.
+        """
+        read = page_location_read(node)
+        if read is None or self.dynamic_scope:
+            return None
+        for global_name, identifier in read.roots:
+            self.spend()
+            scope = self.scopes.get(id(identifier))
+            if scope is None or scope.owner(global_name) is not None:
+                return None
+        states = {
+            self.builtin_method_state("String", method, receiver_kind="primitive")
+            for method in read.string_methods
+        }
+        if "replaced" in states:
+            return None
+        assumed = frozenset({STRING_BUILTINS_ASSUMPTION}) if "possible" in states else frozenset()
+        return StringProjection(
+            read.token, (), shape_kind="template", builtins=bool(read.string_methods),
+            assumptions=read.assumptions | assumed,
+        )
 
     def _concatenation_operands(self, node: dict[str, Any]) -> list[Any]:
         """Operands of a left-nested `a + b + c` chain, in source order."""
@@ -1617,6 +1686,10 @@ class SourceSyntax:
         if projected is not None:
             return projected
         kind = node.get("type")
+        if kind in {"Identifier", "MemberExpression", "CallExpression"}:
+            location = self._page_location_shape(node)
+            if location is not None:
+                return location
         if kind == "BinaryExpression" and node.get("operator") == "+":
             return StringProjection.compose([
                 self.request_shape(operand, depth=depth + 1, stable=stable)
@@ -1690,39 +1763,11 @@ class SourceSyntax:
         if kind == "NewExpression":
             return self._url_constructor_shape(node, depth=depth, stable=stable)
         if kind == "CallExpression" and not node.get("optional"):
+            string_shape = self._string_method_shape(node, depth, stable)
+            if string_shape is not None:
+                return string_shape
             callee = self.unwrap(node.get("callee"))
             arguments = node.get("arguments") or []
-            owner, method, _ = self.member(callee)
-            chain = self._concat_call_operands(node) if method == "concat" else None
-            if chain is not None:
-                receiver, chained_arguments = chain
-                receiver_shape = self.request_shape(receiver, depth=depth + 1, stable=stable)
-                if receiver_shape.shape_kind == "dynamic" or self.builtin_method_replaced("String", "concat"):
-                    # An unresolved receiver can be an array; only strings concatenate text.
-                    return UNKNOWN_STRING
-                parts = [receiver_shape]
-                for argument in chained_arguments:
-                    if not isinstance(argument, dict) or argument.get("type") == "SpreadElement":
-                        parts.append(UNKNOWN_STRING)
-                    else:
-                        parts.append(self.request_shape(argument, depth=depth + 1, stable=stable))
-                return replace(StringProjection.compose(parts), builtins=True)
-            if method in {"toString", "valueOf", "trim"} and isinstance(owner, dict) and not arguments:
-                receiver_shape = self.request_shape(owner, depth=depth + 1, stable=stable)
-                if receiver_shape.shape_kind == "dynamic" or any(
-                    self.builtin_method_replaced(constructor, method) for constructor in ("String", "URL")
-                ):
-                    return UNKNOWN_STRING
-                text = receiver_shape.value
-                if method == "trim":
-                    # Only literal text at an end is trimmed; an unresolved slot hides its own.
-                    if not text.startswith("${dynamic}"):
-                        text = text.lstrip(_JS_WHITESPACE)
-                    if not text.endswith("${dynamic}"):
-                        text = text.rstrip(_JS_WHITESPACE)
-                    if not text:
-                        return UNKNOWN_STRING
-                return replace(receiver_shape, value=text, builtins=True)
             projection = self._called_function_shape(callee, arguments, depth, stable)
             if projection.shape_kind == "dynamic" and not stable:
                 # The function is unknown, or it is not a plain single return. One that is
@@ -1730,6 +1775,162 @@ class SourceSyntax:
                 return self._url_builder_argument(callee, arguments, depth) or projection
             return projection
         return UNKNOWN_STRING
+
+    def _string_method_shape(self, node: Any, depth: int, stable: bool) -> StringProjection | None:
+        """A String built-in call on a projected receiver (F02 §7.2, `rules.string_ops`).
+
+        None leaves the call to the in-file function projection: the callee is not a String
+        method of a string, or its arguments are outside the shared model.
+        """
+        call = string_method_call(node)
+        if call is None:
+            return self._split_join_shape(node, depth, stable)
+        # Receivers the index always treated as strings (their unresolved form is unknown).
+        established = call.method in {"concat", "toString", "valueOf", "trim"}
+        receiver, arguments = call.receiver, list(call.arguments)
+        constructors: tuple[str, ...] = ("String",)
+        receiver_kind: BuiltinReceiverKind = "primitive"
+        if call.borrowed_from is not None:
+            if self._reference(call.borrowed_from) != (0, ("String",)):
+                return None
+            receiver_kind = "global_binding"
+        else:
+            if call.method in {"toString", "valueOf", "trim"} and arguments:
+                return None
+            if call.method in {"toString", "valueOf"}:
+                # A URL object's own built-in answers these as well.
+                constructors = ("String", "URL")
+            if call.method == "concat":
+                chain = self._concat_call_operands(node)
+                if chain is not None:
+                    receiver, arguments = chain
+        receiver_shape = self.request_shape(receiver, depth=depth + 1, stable=stable)
+        if receiver_shape.shape_kind == "dynamic" and call.borrowed_from is None:
+            # An unresolved receiver can be an array or another object: only a string
+            # has the string semantics of these methods.
+            return UNKNOWN_STRING if established else None
+        states = {
+            self.builtin_method_state(constructor, call.method, receiver_kind=receiver_kind)
+            for constructor in constructors
+        }
+        if "replaced" in states:
+            return UNKNOWN_STRING
+        assumed = frozenset({STRING_BUILTINS_ASSUMPTION}) if "possible" in states else frozenset()
+        if call.method == "concat":
+            result = StringProjection.compose([
+                receiver_shape,
+                *(self._string_operand_shape(argument, depth, stable) for argument in arguments),
+            ])
+        elif call.method in {"toString", "valueOf"}:
+            result = receiver_shape
+        else:
+            operands = [self._string_operand(argument, depth, stable) for argument in arguments]
+            computed = apply_method(
+                _projection_parts(receiver_shape), call.method,
+                [operand for operand in operands if operand is not None],
+            ) if all(operand is not None for operand in operands) else None
+            text = known_text(computed) if computed is not None else None
+            if text is None:
+                # Never a partial result: an unknown operand leaves the whole value unknown.
+                return UNKNOWN_STRING
+            result = replace(receiver_shape, value=text, shape_kind="literal")
+        return replace(result, builtins=True, assumptions=result.assumptions | assumed)
+
+    def _split_join_shape(self, node: Any, depth: int, stable: bool) -> StringProjection | None:
+        """`s.split(separator).join(joiner)` on a projected string (F02 §7.2)."""
+        node = self.unwrap(node)
+        joined = self.unwrap(node.get("callee"))
+        split_call, joiner_method, _ = self.member(joined)
+        split_call = self.unwrap(split_call)
+        joiners = node.get("arguments") or []
+        if (
+            joiner_method != "join" or len(joiners) > 1 or not isinstance(split_call, dict)
+            or split_call.get("type") != "CallExpression" or split_call.get("optional")
+        ):
+            return None
+        split_callee = self.unwrap(split_call.get("callee"))
+        receiver, split_method, _ = self.member(split_callee)
+        separators = split_call.get("arguments") or []
+        if split_method != "split" or len(separators) > 1 or not isinstance(receiver, dict):
+            return None
+        receiver_shape = self.request_shape(receiver, depth=depth + 1, stable=stable)
+        if receiver_shape.shape_kind == "dynamic":
+            return None
+        separator = self._string_operand(separators[0], depth, stable) if separators else UNDEFINED
+        joiner = self._string_operand(joiners[0], depth, stable) if joiners else UNDEFINED
+        if separator is None or joiner is None:
+            return None
+        states = {
+            self.builtin_method_state("String", "split", receiver_kind="primitive"),
+            self.builtin_method_state("Array", "join", receiver_kind="primitive"),
+        }
+        if "replaced" in states:
+            return UNKNOWN_STRING
+        computed = split_join(_projection_parts(receiver_shape), separator, joiner)
+        if computed is None:
+            return None
+        text = known_text(computed)
+        if text is None:
+            return UNKNOWN_STRING
+        assumed = frozenset({STRING_BUILTINS_ASSUMPTION}) if "possible" in states else frozenset()
+        return replace(
+            receiver_shape, value=text, shape_kind="literal", builtins=True,
+            assumptions=receiver_shape.assumptions | assumed,
+        )
+
+    def _string_operand(self, node: Any, depth: int, stable: bool) -> Operand | None:
+        """A String method argument in the `rules.string_ops` model; None when unsupported."""
+        node = self.unwrap(node)
+        if not isinstance(node, dict) or node.get("type") == "SpreadElement":
+            return None
+        found, literal = self._primitive_literal(node)
+        if found:
+            return literal
+        regex = node.get("regex") if node.get("type") == "Literal" else None
+        if isinstance(regex, dict):
+            pattern, flags = regex.get("pattern"), regex.get("flags")
+            return JsRegExp(pattern, flags) if isinstance(pattern, str) and isinstance(flags, str) else None
+        return _projection_parts(self.request_shape(node, depth=depth + 1, stable=stable))
+
+    def _string_operand_shape(self, node: Any, depth: int, stable: bool) -> StringProjection:
+        """A `.concat` argument converted by ToString."""
+        node = self.unwrap(node)
+        if not isinstance(node, dict) or node.get("type") == "SpreadElement":
+            return UNKNOWN_STRING
+        found, literal = self._primitive_literal(node)
+        if found:
+            if literal is None:
+                text = "null"
+            elif literal is UNDEFINED:
+                text = "undefined"
+            elif isinstance(literal, bool):
+                text = "true" if literal else "false"
+            elif isinstance(literal, (int, float)):
+                text = js_number_to_string(literal)
+            else:
+                return UNKNOWN_STRING
+            return StringProjection(text, ())
+        return self.request_shape(node, depth=depth + 1, stable=stable)
+
+    def _primitive_literal(self, node: dict[str, Any]) -> tuple[bool, Operand]:
+        """(True, value) for a non-string primitive literal operand, else (False, None)."""
+        kind = node.get("type")
+        if kind == "Literal" and not isinstance(node.get("regex"), dict) and "bigint" not in node:
+            value = node.get("value")
+            if value is None and node.get("raw") == "null":
+                return True, None
+            if isinstance(value, (bool, int, float)):
+                return True, value
+        if kind == "UnaryExpression" and node.get("operator") in {"-", "void"}:
+            argument = self.unwrap(node.get("argument"))
+            if node.get("operator") == "void" and isinstance(argument, dict) and argument.get("type") == "Literal":
+                return True, UNDEFINED
+            value = argument.get("value") if isinstance(argument, dict) and argument.get("type") == "Literal" else None
+            if node.get("operator") == "-" and isinstance(value, (int, float)) and not isinstance(value, bool):
+                return True, -value
+        if kind == "Identifier" and name(node) == "undefined" and self._reference(node) == (0, ("undefined",)):
+            return True, UNDEFINED
+        return False, None
 
     def _called_function_shape(
         self, callee: Any, arguments: list[Any], depth: int, stable: bool,
@@ -1893,16 +2094,24 @@ class SourceSyntax:
             return replace(projection, heap_state=True)
         return projection
 
-    def builtin_method_replaced(self, constructor: str, method: str) -> bool:
-        """Whether in-file code writes, or may write, `<constructor>.prototype.<method>`.
+    def builtin_method_state(
+        self, constructor: str, method: str, *, receiver_kind: BuiltinReceiverKind,
+    ) -> BuiltinMethodState:
+        """What in-file code does to `<constructor>.prototype.<method>` (F02 §8.2).
 
-        Covers a statically named or wildcard write on that path through any spelling
-        of the global object, a replaced constructor or prototype object, property
-        definers, and dynamic scope or code that can do any of these.
+        ``replaced``: a statically named write of that path -- for a method read through the
+        global binding (``String.prototype.concat.call``) also of the constructor or its
+        prototype. ``possible``: a write that may reach it -- a wildcard path through any
+        spelling of the global object, a property definer, dynamic scope or code.
+        ``intact``: neither. A method looked up on a primitive (``"".concat``) reaches
+        ``%String.prototype%`` without the global binding: a possible write matters only
+        when the file can obtain that object at all (`_builtin_prototype_exposure`, §8.1).
+        An exposure that hands the prototype on as a value (`redefine(g[T].prototype, k, v)`)
+        or reaches it without the global binding is itself a possible write: a write
+        through that value is not a write of a global path.
         """
         effects = self._global_effect_index()
-        if self.dynamic_scope or effects["dynamic_code"] or constructor in effects["named"]:
-            return True
+        possible = bool(self.dynamic_scope or effects["dynamic_code"] or constructor in effects["named"])
         path = (constructor, "prototype", method)
         written_paths = [written for written, _ in effects["writes"]]
         owner_writes = self.reference_write_sites.get(0, {})
@@ -1913,8 +2122,136 @@ class SourceSyntax:
             if len(written) <= len(path) and all(
                 part == expected or part == "*" for part, expected in zip(written, path, strict=False)
             ):
-                return True
-        return False
+                if "*" not in written and (written == path or receiver_kind == "global_binding"):
+                    return "replaced"
+                possible = True
+        exposure = self._builtin_prototype_exposure(constructor)
+        if exposure == "escaped":
+            return "possible"
+        if not possible:
+            return "intact"
+        if receiver_kind == "primitive" and not (
+            self.dynamic_scope or effects["dynamic_code"] or exposure != "none"
+        ):
+            return "intact"
+        return "possible"
+
+    def builtin_method_replaced(
+        self, constructor: str, method: str, *, receiver_kind: BuiltinReceiverKind,
+    ) -> bool:
+        """Whether in-file code writes, or may write, `<constructor>.prototype.<method>`."""
+        return self.builtin_method_state(constructor, method, receiver_kind=receiver_kind) != "intact"
+
+    def _builtin_prototype_exposure(self, constructor: str) -> PrototypeExposure:
+        """How the file can obtain `%<constructor>.prototype%` (F02 §8.1).
+
+        The exposing expressions are `<constructor>.prototype` on a spelling of the global
+        binding, a computed global read followed by `.prototype` (`g[k].prototype`),
+        `<value>.constructor.prototype`, a `__proto__` read and `Object.getPrototypeOf` /
+        `Reflect.getPrototypeOf`. ``read``: one of them occurs and only members of its value
+        are read (`String.prototype.concat.call`, `Object.getPrototypeOf(o).constructor`).
+        ``escaped``: one is written through outside the global path (`"".__proto__.concat = f`)
+        or handed on as a value (`redefine(g[T].prototype, k, v)`), or the constructor itself
+        escapes (`const S = String`): a write through that value is not a write of a global
+        path, which `builtin_method_state` matches. ``none``: no exposing expression.
+        """
+        cached = self._prototype_exposure.get(constructor)
+        if cached is not None:
+            return cached
+        exposure = self._find_prototype_exposure(constructor)
+        self._prototype_exposure[constructor] = exposure
+        return exposure
+
+    def _find_prototype_exposure(self, constructor: str) -> PrototypeExposure:
+        exposure: PrototypeExposure = "none"
+        for node in self.nodes_by_type.get("MemberExpression", ()):
+            self.spend()
+            target, key, _ = self.member(node)
+            target = self.unwrap(target)
+            if key == "prototype":
+                if self._reference(target) == (0, (constructor,)):
+                    if self._escapes_as_value(node):
+                        return "escaped"
+                    exposure = "read"
+                elif isinstance(target, dict) and target.get("type") == "MemberExpression":
+                    _, inner, _ = self.member(target)
+                    if inner in {"", "constructor", constructor}:
+                        if self._prototype_value_use(node) == "escaped":
+                            return "escaped"
+                        exposure = "read"
+            elif key == "__proto__":
+                parent = self.parents.get(id(node), {})
+                if not (parent.get("type") == "AssignmentExpression" and parent.get("left") is node):
+                    if self._prototype_value_use(node) == "escaped":
+                        return "escaped"
+                    exposure = "read"
+            elif key == constructor and self.is_global_object(target) and self._escapes_as_value(node):
+                return "escaped"
+        for call in self.nodes_by_type.get("CallExpression", ()):
+            self.spend()
+            _, key, _ = self.member(self.unwrap(call.get("callee")))
+            if key == "getPrototypeOf" and any(
+                not isinstance(argument, dict) or argument.get("type") not in _NON_PRIMITIVE_LITERALS
+                for argument in call.get("arguments") or ()
+            ):
+                if self._prototype_value_use(call) == "escaped":
+                    return "escaped"
+                exposure = "read"
+        for identifier in self.nodes_by_type.get("Identifier", ()):
+            if name(identifier) != constructor:
+                continue
+            self.spend()
+            if self._is_reference_identifier(identifier) and self._reference(identifier) == (0, (constructor,)) and (
+                self._escapes_as_value(identifier)
+            ):
+                return "escaped"
+        return exposure
+
+    def _is_reference_identifier(self, node: dict[str, Any]) -> bool:
+        """Whether an Identifier node reads a binding (not a property or key name)."""
+        parent = self.parents.get(id(node), {})
+        kind = parent.get("type")
+        if kind == "MemberExpression" and parent.get("property") is node and not parent.get("computed"):
+            return False
+        if kind in {"Property", "MethodDefinition", "PropertyDefinition"} and parent.get("key") is node and not parent.get("computed"):
+            return parent.get("shorthand") is True and parent.get("value") is node
+        return kind not in {"LabeledStatement", "BreakStatement", "ContinueStatement"}
+
+    def _prototype_value_use(self, node: dict[str, Any]) -> PrototypeExposure:
+        """How an expression that may evaluate to a built-in prototype is used (F02 §8.1).
+
+        ``read`` when only a member of its value is read; ``escaped`` when a member of it is
+        written or deleted, or the value itself is handed on.
+        """
+        parent = self.parents.get(id(node), {})
+        if parent.get("type") != "MemberExpression" or parent.get("object") is not node:
+            return "escaped" if self._escapes_as_value(node) else "read"
+        holder = self.parents.get(id(parent), {})
+        holder_type = holder.get("type")
+        written = (
+            (holder_type == "AssignmentExpression" and holder.get("left") is parent)
+            or (holder_type == "UpdateExpression" and holder.get("argument") is parent)
+            or (
+                holder_type == "UnaryExpression" and holder.get("operator") == "delete"
+                and holder.get("argument") is parent
+            )
+        )
+        return "escaped" if written else "read"
+
+    def _escapes_as_value(self, node: dict[str, Any]) -> bool:
+        """Whether a constructor reference is used as a value someone can inspect."""
+        parent = self.parents.get(id(node), {})
+        kind = parent.get("type")
+        if kind in {"CallExpression", "NewExpression"} and parent.get("callee") is node:
+            return False
+        if kind == "MemberExpression" and parent.get("object") is node:
+            # `<constructor>.prototype` is checked by the caller; other members are static.
+            return False
+        if kind == "BinaryExpression" and parent.get("operator") == "instanceof" and parent.get("right") is node:
+            return False
+        if kind == "UnaryExpression" and parent.get("operator") == "typeof":
+            return False
+        return not (kind == "AssignmentExpression" and parent.get("left") is node)
 
     def is_external_value(self, node: Any, *, depth: int = 0) -> bool:
         """Whether an expression reads a value that this file does not define.
@@ -1996,7 +2333,8 @@ class SourceSyntax:
             self.request_shape(arguments[1], depth=depth + 1, stable=stable)
             if isinstance(arguments[1], dict) else UNKNOWN_STRING
         )
-        if base.shape_kind == "dynamic":
+        if base.shape_kind == "dynamic" or has_location_token(base.value):
+            # A page-location base is resolved per page by the location lane (F03-3).
             return target
         prefix = base.value if base.value.endswith("/") else base.value.rsplit("/", 1)[0] + "/"
         return StringProjection.compose([replace(base, value=prefix), target])
@@ -2103,6 +2441,19 @@ class SourceSyntax:
                 return None
             current = parent
         return None
+
+    def _bound_argument_text(self, node: Any) -> str:
+        """The string literal an unwritten parameter of an immediately invoked function holds.
+
+        ``""`` for anything else: a parameter of a function called elsewhere, a written one,
+        or one whose argument is not a string literal.
+        """
+        position = self.parameter_position(node)
+        if position is None:
+            return ""
+        argument = self.invocation_argument(*position)
+        value = argument.get("value") if isinstance(argument, dict) and argument.get("type") == "Literal" else None
+        return value if isinstance(value, str) else ""
 
     def invocation_argument(self, function: dict[str, Any], index: int) -> dict[str, Any] | None:
         """The argument an immediately invoked function receives at parameter ``index``.
@@ -2495,8 +2846,11 @@ class SourceSyntax:
             if not isinstance(current, dict) or current.get("type") != "MemberExpression":
                 break
             prop = current.get("property") or {}
-            projected = self.project(prop) if current.get("computed") else None
-            keys.append(projected.value if projected is not None else name(prop) if not current.get("computed") else "*")
+            if current.get("computed"):
+                projected = self.project(prop)
+                keys.append(projected.value if projected is not None else self._bound_argument_text(prop))
+            else:
+                keys.append(name(prop))
             current = self.unwrap(current.get("object"))
         if not keys or not isinstance(current, dict):
             return None
@@ -3370,8 +3724,10 @@ def source_view_capped(context: AnalysisContext) -> bool:
 def _authenticate_syntax_root(
     ir: IntermediateRepresentation, context: AnalysisContext, analysis: Any, view: Any,
 ) -> dict[str, Any] | None:
+    """The authenticated root, or None after recording why the index has no root (F02 §6.2)."""
     root = ir.raw_ast
     if not isinstance(root, dict):
+        record_syntax_unavailable(context, "raw_ast_missing")
         return None
     if analysis.source_binding_valid:
         if view is NOT_GIVEN:
@@ -3381,20 +3737,26 @@ def _authenticate_syntax_root(
         # The view validates the IR lists against the tree. When its own work cap ended
         # that validation, the syntax is taken from the sealed source below instead.
         if not source_view_capped(context):
+            record_syntax_unavailable(
+                context, "source_view_missing" if view is None else "source_view_partial",
+            )
             return None
     elif not analysis_cap_recorded(context, "static_atob_authority", STATIC_ANALYSIS_CAPS):
+        record_syntax_unavailable(context, "source_binding_invalid")
         return None
     # An execution-analysis cap must not erase independently parseable source syntax.
     # The old diagnostic remains, and no raw IR node is used below. A cap event only
     # admits this fallback; the fresh parse supplies its facts.
     source = context.source_content
     if not isinstance(source, str) or ir.file_hash != context.file_hash:
+        record_syntax_unavailable(context, "source_unavailable")
         return None
     payload = source.encode("utf-8", errors="surrogatepass")
     if len(payload) > MAX_SOURCE_BYTES:
         record_syntax_incomplete(context, "syntax_source_byte_limit")
         return None
     if root.get(AST_SOURCE_SHA256_METADATA_KEY) != hashlib.sha256(payload).hexdigest():
+        record_syntax_unavailable(context, "source_hash_mismatch")
         return None
     try:
         parsed = parse_js(source)
@@ -3432,10 +3794,18 @@ def syntax_index(
     """
     if analysis is None:
         analysis = public_static_analysis(ir, context)
-    if ir.partial or not isinstance(ir.raw_ast, dict):
-        return None
+    # Only the raw AST's own partiality disables the index (F02 §6.2): the index is built from
+    # the tree, so a fact-table bound of the IR never decides it. Every None answer below
+    # leaves an `analysis_incomplete` event -- the request lanes it feeds are never lost silently.
     root = ir.raw_ast
-    if root.get("partial") or root.get("regex_fallback"):
+    if not isinstance(root, dict):
+        record_syntax_unavailable(context, "raw_ast_missing")
+        return None
+    if root.get("regex_fallback"):
+        record_syntax_unavailable(context, "regex_fallback")
+        return None
+    if root.get("partial"):
+        record_syntax_unavailable(context, "partial_ast")
         return None
     cache = context.__dict__.get("_source_syntax_cache")
     key = (id(root), id(analysis), context.file_hash, context.source_content)
@@ -3460,3 +3830,22 @@ def record_syntax_incomplete(context: AnalysisContext, reason: str) -> None:
     events = context.metadata.setdefault("analysis_incomplete", [])
     if isinstance(events, list) and event not in events:
         events.append(event)
+
+
+# Why `syntax_index` had no root to build from (`syntax_index_unavailable:<cause>`, F02 §6.2).
+# A cap of the index itself keeps recording its own reason (`syntax_node_inventory`, ...).
+SYNTAX_INDEX_UNAVAILABLE_PREFIX = "syntax_index_unavailable:"
+SYNTAX_INDEX_UNAVAILABLE_CAUSES = frozenset({
+    "raw_ast_missing", "regex_fallback", "partial_ast", "source_view_missing",
+    "source_view_partial", "source_binding_invalid", "source_unavailable", "source_hash_mismatch",
+})
+SYNTAX_INDEX_UNAVAILABLE_REASONS = frozenset(
+    SYNTAX_INDEX_UNAVAILABLE_PREFIX + cause for cause in SYNTAX_INDEX_UNAVAILABLE_CAUSES
+)
+
+
+def record_syntax_unavailable(context: AnalysisContext, cause: str) -> None:
+    """Record that the syntax index has no authenticated root for this input."""
+    if cause not in SYNTAX_INDEX_UNAVAILABLE_CAUSES:
+        raise ValueError(f"unregistered syntax index cause: {cause}")
+    record_syntax_incomplete(context, SYNTAX_INDEX_UNAVAILABLE_PREFIX + cause)

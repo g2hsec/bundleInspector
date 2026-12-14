@@ -514,8 +514,13 @@ def test_committed_artifact_is_byte_reproducible_and_default_gate_passes(
     diagnostic_bytes = json.dumps(
         case_diagnostics, sort_keys=True, separators=(",", ":"),
     ).encode("utf-8")
+    # Re-pinned 2026-12-14: `governance-confirmed-boundary` gains one
+    # `location_urls/member_paths: member_path_budget_exhausted` note (limit 8): its script writes
+    # one global member path 300 times, above the 8 writes per path that member-path resolution
+    # keeps (modify_plan F03 §9.1 item 5). The other 12 cases' diagnostics are unchanged
+    # (previous digest f04654fc...7774d).
     assert hashlib.sha256(diagnostic_bytes).hexdigest() == (
-        "f04654fc21279705e434bdc90fe93af4d9b610d9028d19b5c9ea63c38b87774d"
+        "be21e5d5584058b76081322cf6fd35b23ae25f3d781ee976c19c0ce78c9f8478"
     )
     assert digest == hashlib.sha256(updater.DEFAULT_ARCHIVE.read_bytes()).hexdigest()
     assert archive.read_bytes() == updater.DEFAULT_ARCHIVE.read_bytes()

@@ -64,9 +64,11 @@ def test_numeric_host_dataflow_has_no_http_work_but_keeps_sink_evidence(monkeypa
     )
     ordinary, ordinary_context = analyze()
     assert [_finding_signature(f) for f in optimized] == [_finding_signature(f) for f in ordinary]
-    assert {event["reason"] for event in ordinary_context.metadata["analysis_incomplete"]} >= {
-        "provenance_budget_exhausted", "ambient_property_read_unresolved",
-    }
+    ordinary_reasons = {event["reason"] for event in ordinary_context.metadata["analysis_incomplete"]}
+    assert "provenance_budget_exhausted" in ordinary_reasons
+    # F03 §5: an unshadowed `location.hash` read is a known page-location value, so the
+    # ordinary walk no longer reports it as an unresolved ambient property read.
+    assert "ambient_property_read_unresolved" not in ordinary_reasons
 
 
 @pytest.mark.parametrize(

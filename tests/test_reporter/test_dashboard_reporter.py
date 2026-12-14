@@ -1400,8 +1400,10 @@ def test_empty_graph_avoids_finding_duplication_and_omits_graph_engine() -> None
 def test_view_model_exposes_the_complete_ia_precomputations() -> None:
     report = _sample_report()
     model = build_view_model(report)
+    # F03 §12: base URL definitions are catalogued beside the endpoints they compose.
     assert set(model["catalogs"]) == {
         "endpoints",
+        "base_urls",
         "routes",
         "realtime",
         "access_control",
@@ -1831,3 +1833,247 @@ def test_mask_off_dashboard_handles_malformed_seed_and_lone_surrogate() -> None:
     assert report_data["config"]["label"] == "value-?"
     assert model["meta"]["target"] == "http://["
     html.encode("utf-8")
+
+
+# --- F02 §15.5 / F03 §12: the request fragment and the base URL catalog ---
+
+
+def _request_finding(index: int, metadata: dict, *, value_type: str = "api_endpoint",
+                     value: str = "${ue}/prompt001A03") -> Finding:
+    return Finding(
+        id=f"request-{index}",
+        rule_id="endpoint-detector",
+        category=Category.ENDPOINT,
+        severity=Severity.MEDIUM if value_type == "api_endpoint" else Severity.INFO,
+        confidence=Confidence.HIGH,
+        title=f"Request {index}",
+        value_type=value_type,
+        extracted_value=value,
+        target_ids=["t-aaaaaaaaaaaa"],
+        metadata=metadata,
+        evidence=Evidence(
+            file_url="https://app.example.test/main.js", file_hash="h", line=index + 1, column=4,
+            snippet="fetch(ue + '/prompt001A03', init)",
+        ),
+    )
+
+
+def request_reconstruction(body_text: str = '{"page":1,"title":["{{e}}"]}') -> dict:
+    """A README §4.2 reconstruction, written out by hand (cross-workstream contract C1)."""
+    return {
+        "version": 1,
+        "method": {"value": "POST", "source": "literal"},
+        "url": {
+            "template": "{{ue}}/prompt001A03",
+            "parts": [{"kind": "placeholder", "token": "{{ue}}", "expr": "ue"},
+                      {"kind": "literal", "text": "/prompt001A03"}],
+            "resolution": "resolved",
+            "variants": [],
+            "variants_truncated": False,
+            "absolute": [
+                {"url": "https://api.example.test/v1/prompt001A03", "basis": "static_binding",
+                 "basis_detail": "ue", "basis_location": {"line": 1, "column": 10234},
+                 "target_ids": ["t-aaaaaaaaaaaa"], "confidence": "high"},
+                {"url": "https://www.example.test/prompt001A03", "basis": "base_candidate",
+                 "target_ids": [], "confidence": "low"},
+            ],
+            "absolute_total": 2,
+        },
+        "query": [],
+        "headers": [
+            {"name": "Content-Type", "value": "application/json", "source": "literal"},
+            {"name": "Group-Seq", "value": "group-7", "source": "binding", "expr": "Ge"},
+        ],
+        "body": {"kind": "json", "text": body_text, "source": "binding", "expr": "A",
+                 "variants": [{"text": '{"page":2}', "source": "caller_argument",
+                               "caller": {"line": 9, "column": 2}, "truncated": False}],
+                 "truncated": False},
+        "placeholders": [{"token": "{{e}}", "expr": "e", "reason": "parameter_of:Oe#0",
+                          "candidates": []}],
+        "options": {"credentials": "include"},
+        "confidence": {"method": "high", "url": "high", "headers": "high", "body": "medium"},
+        "analysis_assumptions": [],
+        "limits": {"query_truncated": False, "headers_truncated": False,
+                   "placeholders_truncated": False},
+    }
+
+
+def request_metadata(reconstruction: dict) -> dict:
+    """A reconstruction with the `request_contract` the endpoint detector writes beside it.
+
+    The detector reconstructs only a request that has a contract, and the reporters keep
+    `request_reconstruction` only beside a replayable contract (F02 §14.1), so a fixture request
+    carries both, as an analyzed one does.
+    """
+    url = reconstruction["url"]["template"]
+    for part in reconstruction["url"]["parts"]:
+        if part["kind"] == "placeholder":
+            url = url.replace(part["token"], "${" + part["expr"] + "}")
+    body = reconstruction["body"]
+    contract = {
+        "method": reconstruction["method"]["value"],
+        "url": url,
+        "headers": {
+            header["name"]: header.get("value") or "${" + str(header.get("expr")) + "}"
+            for header in reconstruction["headers"]
+        },
+        "query_params": {},
+        "body": {"kind": body["kind"], "raw_preview": body["text"][:2048], "shape": {}},
+        "confidence": reconstruction["confidence"]["url"],
+        "notes": [],
+    }
+    return {"request_contract": contract, "request_reconstruction": reconstruction}
+
+
+def base_url_metadata() -> dict:
+    """F-03 §8.3 base URL finding metadata (cross-workstream contract C3)."""
+    return {
+        "definition_target": "NX.direct.api.PROVIDER_BASE_URL",
+        "url_resolution": {
+            "template": "{{location.origin}}/{{contextPath}}service/extdirect",
+            "parts": [],
+            "resolution": "partial",
+            "variants": [
+                {"id": "V1", "condition": "pathname has a context path",
+                 "template": "{{location.protocol}}//{{location.host}}/{{contextPath}}/service/extdirect"},
+                {"id": "V2", "condition": "pathname is the root",
+                 "template": "{{location.protocol}}//{{location.host}}/service/extdirect"},
+            ],
+            "variants_truncated": False,
+            "absolute": [
+                {"url": "https://example.test/nexus/service/extdirect", "basis": "page_location",
+                 "page_url": "https://example.test/nexus/", "condition": "V1",
+                 "target_ids": ["t-aaaaaaaaaaaa"], "confidence": "high"},
+                {"url": "https://repo.example.test/service/extdirect", "basis": "page_location",
+                 "page_url": "https://repo.example.test/", "condition": "V2",
+                 "target_ids": ["t-aaaaaaaaaaaa"], "confidence": "high"},
+            ],
+            "absolute_total": 2,
+        },
+        "readers": [{"line": 3, "column": 4, "kind": "fetch"}],
+    }
+
+
+def request_surface_report() -> Report:
+    """Reconstructed, legacy, oversized, base URL and decoded findings in one report."""
+    legacy = {
+        "method": "GET",
+        "url": "https://api.example.test/v1/users/${id}",
+        "headers": {"Authorization": "Bearer ${token}"},
+        "query_params": {"page": "number"},
+        "body": {"kind": "none", "raw_preview": None, "shape": {}},
+        "confidence": "medium",
+        "notes": [],
+    }
+    decoded = {
+        "request_reconstruction": request_reconstruction(),
+        "decoded_payload": {"encoding": "base64", "mode": "text", "container": None, "depth": 1,
+                            "literal_line": 4, "literal_column": 2, "literal_length": 24,
+                            "decoded_length": 16, "decoded_sha256": "0" * 64,
+                            "match_start": 0, "match_end": 16,
+                            "decoded_snippet": "/api/hidden/path"},
+    }
+    return Report(
+        id="request-surface",
+        job_id="request-surface-job",
+        seed_urls=["https://app.example.test/"],
+        findings=[
+            _request_finding(0, request_metadata(request_reconstruction())),
+            _request_finding(1, {"request_contract": legacy},
+                             value="https://api.example.test/v1/users/${id}"),
+            _request_finding(2, request_metadata(request_reconstruction(
+                '{"blob":"' + "x" * (70 * 1024) + '"}'))),
+            _request_finding(3, base_url_metadata(), value_type="base_url",
+                             value="${location.origin}/${contextPath}service/extdirect"),
+            _request_finding(4, decoded, value="/api/hidden/path"),
+        ],
+    )
+
+
+def test_request_fragment_is_built_from_the_reconstruction() -> None:
+    from bundleInspector.reporter.poc import build_poc, build_request_fragment, request_model
+
+    report = request_surface_report()
+    model = build_view_model(report)
+    fragment = model["fragments"]["0"]["request"]
+    assert fragment == build_request_fragment(request_model(report.findings[0]))
+    assert fragment["source"] == "request_reconstruction"
+    assert [entry["url"] for entry in fragment["urls"]] == [
+        "https://api.example.test/v1/prompt001A03", "https://www.example.test/prompt001A03",
+    ]
+    assert fragment["urls"][0]["target_ids"] == ["t-aaaaaaaaaaaa"]
+    assert fragment["urls"][0]["formats"]["http"].startswith(
+        "POST /v1/prompt001A03 HTTP/1.1\nHost: api.example.test\n"
+    )
+    assert fragment["formats_template"]["curl"].endswith(" --globoff '{{ue}}/prompt001A03'")
+    assert fragment["placeholders"][0] == {
+        "token": "{{e}}", "expr": "e", "reason": "parameter_of:Oe#0",
+    }
+    # The legacy PoC stays one more release for existing consumers (F02 §15.5): it is built from
+    # the contract beside the reconstruction, and the request fragment does not use it.
+    assert model["fragments"]["0"]["poc"] == build_poc(report.findings[0].metadata["request_contract"])
+
+
+def test_request_fragment_falls_back_to_the_legacy_contract() -> None:
+    model = build_view_model(request_surface_report())
+    fragment = model["fragments"]["1"]
+    assert fragment["request"]["source"] == "request_contract"
+    assert fragment["request"]["template"] == "https://api.example.test/v1/users/{{id}}"
+    assert fragment["request"]["urls"][0]["formats"]["curl"] == (
+        "curl -H 'Authorization: Bearer {{token}}'"
+        " --globoff 'https://api.example.test/v1/users/{{id}}?page={{page}}'"
+    )
+    assert fragment["poc"]["curl"].startswith("curl -H 'Authorization: Bearer {{token}}'")
+    assert model["catalogs"]["endpoints"][1]["poc"] == fragment["poc"]
+
+
+def test_request_fragment_over_64_kib_omits_its_texts() -> None:
+    model = build_view_model(request_surface_report())
+    fragment = model["fragments"]["2"]["request"]
+    encoded = json.dumps(fragment, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) <= 64 * 1024
+    assert fragment["formats_omitted"] is True
+    assert "formats_template" not in fragment
+    assert all("formats" not in entry for entry in fragment["urls"])
+    assert fragment["urls"][0]["url"] == "https://api.example.test/v1/prompt001A03"
+
+
+def test_non_replayable_findings_carry_no_request_fragment() -> None:
+    model = build_view_model(request_surface_report())
+    assert "request" not in model["fragments"]["3"]  # base URL definition
+    assert "request" not in model["fragments"]["4"]  # decoded string clue
+    assert [entry["finding_index"] for entry in model["catalogs"]["endpoints"]] == [0, 1, 2]
+
+
+def test_base_url_definitions_get_a_catalog_entry() -> None:
+    model = build_view_model(request_surface_report())
+    (entry,) = model["catalogs"]["base_urls"]
+    assert entry == {
+        "finding_index": 3,
+        "file": "https://app.example.test/main.js",
+        "line": 4,
+        "value": "${location.origin}/${contextPath}service/extdirect",
+        "definition_target": "NX.direct.api.PROVIDER_BASE_URL",
+        "template": "{{location.origin}}/{{contextPath}}service/extdirect",
+        "variant_count": 2,
+        "urls": [
+            {"url": "https://example.test/nexus/service/extdirect", "basis": "page_location",
+             "confidence": "high", "target_ids": ["t-aaaaaaaaaaaa"],
+             "page_url": "https://example.test/nexus/", "condition": "V1"},
+            {"url": "https://repo.example.test/service/extdirect", "basis": "page_location",
+             "confidence": "high", "target_ids": ["t-aaaaaaaaaaaa"],
+             "page_url": "https://repo.example.test/", "condition": "V2"},
+        ],
+        "absolute_total": 2,
+        "reader_count": 1,
+        "confidence": "high",
+    }
+
+
+def test_page_origin_templates_are_page_relative_endpoint_paths() -> None:
+    from bundleInspector.reporter.dashboard_viewmodel import _endpoint_parts
+
+    for value in ("${location.origin}/api/v1", "${window.location.protocol}//${location.host}/api/v1"):
+        parts = _endpoint_parts(value)
+        assert parts["path"] == "/api/v1" and parts["relative"] is True and parts["host"] == ""
+    assert _endpoint_parts("${ue}/api/v1")["path"] == "${ue}/api/v1"

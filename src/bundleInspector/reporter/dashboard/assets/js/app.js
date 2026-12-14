@@ -13,7 +13,11 @@
   var ANALYSIS_REF_PATTERN = /^dashboard-analysis-[0-9a-f]{32}$/;
   var FINDING_REF_PATTERN = /^dashboard-finding-[0-9a-f]{32}$/;
   var MAX_BINDING_ID_LENGTH = 4096;
-  var report, model, root, main, rail, body, state, topControls, searchLookup;
+  var UNATTRIBUTED = "__unattributed__";
+  var TARGET_PAGE_VIRTUAL_ROWS = 200;
+  var TARGET_SEARCH_THRESHOLD = 20;
+  var TARGET_CHIP_LIMIT = 3;
+  var report, model, root, main, rail, body, state, topControls, searchLookup, scopeData;
 
   function msg(key, fallback, params, count) {
     return BI.i18n ? BI.i18n.message(key, fallback, params, count) : fallback;
@@ -286,16 +290,8 @@
   function downloadLines(name, values) {
     var lines = (values || []).map(function (value) { return String(value); });
     if (!lines.length) { return; }
-    var blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
-    var url = URL.createObjectURL(blob);
-    var link = document.createElement("a");
-    link.hidden = true;
-    link.download = "bundleinspector-" + name.replace(/[^a-z0-9_-]/gi, "-") + ".txt";
-    link.href = url;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(function () { URL.revokeObjectURL(url); }, 0);
+    ui.download("bundleinspector-" + name.replace(/[^a-z0-9_-]/gi, "-") + ".txt",
+      lines.join("\n") + "\n", "text/plain;charset=utf-8");
   }
 
   function findingIndexForRoute(route) {
@@ -316,6 +312,468 @@
           && (metadata.sink_line === chain.sink_line || evidence.line === chain.sink_line)) { return i; }
     }
     return -1;
+  }
+
+  /* ---- multi-target scope (F01-6): all -> group -> target ---------------------------------- */
+  // Built only for a report that records two or more targets; a legacy or single-target report
+  // keeps scopeData null and therefore the single-target dashboard unchanged.
+  function buildScopeData() {
+    var targets = Array.isArray(model.targets) ? model.targets : [];
+    if (targets.length < 2 || !model.facets || !model.facets.target) { return null; }
+    var byId = new Map(), groups = new Map();
+    targets.forEach(function (target) {
+      byId.set(target.id, target);
+      if (target.group) {
+        if (!groups.has(target.group)) { groups.set(target.group, []); }
+        groups.get(target.group).push(target.id);
+      }
+    });
+    var unattributed = (model.rollups_by_target || {})[UNATTRIBUTED];
+    var findingIds = new Map();
+    report.findings.forEach(function (finding, index) {
+      if (finding && typeof finding.id === "string" && !findingIds.has(finding.id)) {
+        findingIds.set(finding.id, index);
+      }
+    });
+    return { targets: targets, byId: byId, groups: groups, findingIds: findingIds,
+      hasUnattributed: !!unattributed
+        && ((unattributed.findings_total || 0) + (unattributed.assets_total || 0)) > 0,
+      key: null, mask: null, assetMask: null };
+  }
+
+  function allScope() { return { kind: "all", id: null }; }
+
+  function validScope(scope) {
+    if (!scopeData || !scope) { return false; }
+    if (scope.kind === "all") { return true; }
+    if (scope.kind === "group") { return scopeData.groups.has(scope.id); }
+    return scope.kind === "target" && (scopeData.byId.has(scope.id)
+      || (scope.id === UNATTRIBUTED && scopeData.hasUnattributed));
+  }
+
+  function scopeActive() { return !!scopeData && !!state.scope && state.scope.kind !== "all"; }
+
+  // Target ids the scope covers; null means every finding and asset (no restriction).
+  function scopeTargetIds(scope) {
+    scope = scope || (state && state.scope);
+    if (!scopeData || !scope || scope.kind === "all") { return null; }
+    if (scope.kind === "group") { return (scopeData.groups.get(scope.id) || []).slice(); }
+    return [scope.id];
+  }
+
+  function knownTargets(ids) {
+    return (Array.isArray(ids) ? ids : []).filter(function (id) {
+      return scopeData.byId.has(id);
+    });
+  }
+
+  // scopedBase = rawBase AND scopeBits. The finding bits come from facets.target, the asset bits from
+  // asset.target_ids (an asset no known target claims is unattributed, as in the Python rollups).
+  function scopeMasks() {
+    var key = state.scope.kind + ":" + String(state.scope.id);
+    if (scopeData.key === key) { return scopeData; }
+    var ids = scopeTargetIds(), findingMask = null, assetMask = null;
+    if (ids) {
+      var wanted = new Set(ids);
+      findingMask = new Uint8Array(report.findings.length);
+      ids.forEach(function (id) {
+        (model.facets.target[id] || []).forEach(function (index) {
+          if (index >= 0 && index < findingMask.length) { findingMask[index] = 1; }
+        });
+      });
+      assetMask = new Uint8Array(report.assets.length);
+      report.assets.forEach(function (asset, index) {
+        var owners = knownTargets(asset && asset.target_ids);
+        if (owners.length ? owners.some(function (id) { return wanted.has(id); })
+          : wanted.has(UNATTRIBUTED)) { assetMask[index] = 1; }
+      });
+    }
+    scopeData.key = key; scopeData.mask = findingMask; scopeData.assetMask = assetMask;
+    return scopeData;
+  }
+
+  function inScope(index) {
+    if (!scopeData) { return true; }
+    var mask = scopeMasks().mask;
+    return !mask || mask[index] === 1;
+  }
+
+  function assetInScope(index) {
+    if (!scopeData) { return true; }
+    var mask = scopeMasks().assetMask;
+    return !mask || mask[index] === 1;
+  }
+
+  function recordInScope(record) {
+    return !scopeActive() || !record || typeof record.finding_index !== "number"
+      || inScope(record.finding_index);
+  }
+
+  // An asset's party as the targets in scope judged it (first_party_target_ids), not run-wide.
+  function assetFirstParty(asset) {
+    var ids = scopeTargetIds(), owners = asset && asset.first_party_target_ids;
+    if (!ids || !Array.isArray(owners) || ids.indexOf(UNATTRIBUTED) >= 0) { return asset.is_first_party; }
+    return ids.some(function (id) { return owners.indexOf(id) >= 0; });
+  }
+
+  function scopeRollup() {
+    if (!scopeActive()) { return null; }
+    var rows = state.scope.kind === "group" ? model.rollups_by_group : model.rollups_by_target;
+    return (rows || {})[state.scope.id] || null;
+  }
+
+  function targetLabel(id) {
+    if (id === UNATTRIBUTED) { return msg("targets.unattributed", "Unattributed"); }
+    var target = scopeData && scopeData.byId.get(id);
+    return target ? (target.label || target.origin || id) : id;
+  }
+
+  function scopeLabel(scope) {
+    if (scope.kind === "group") {
+      return msg("targets.scope.group", "Group: {name} ({count})", {
+        name: scope.id, count: (scopeData.groups.get(scope.id) || []).length,
+      });
+    }
+    if (scope.kind === "target") { return targetLabel(scope.id); }
+    return msg("targets.scope.all", "All targets ({count})", { count: scopeData.targets.length });
+  }
+
+  function targetStatus(value) {
+    var known = ["complete", "partial", "failed", "blocked", "skipped"];
+    return known.indexOf(value) >= 0
+      ? msg("targets.status." + value, value.charAt(0).toUpperCase() + value.slice(1))
+      : String(value == null ? "-" : value);
+  }
+
+  function statusDot(value) {
+    var dot = el("span", "bi-status-dot");
+    dot.setAttribute("data-status", String(value || "unknown"));
+    dot.setAttribute("aria-hidden", "true");
+    return dot;
+  }
+
+  // The targets a record belongs to as chips: at most three labels, then "+N" for the rest.
+  function targetChips(ids) {
+    var box = el("span", "bi-target-chips"), known = Array.isArray(ids) ? ids : [];
+    if (!known.length) {
+      box.appendChild(ui.tag(targetLabel(UNATTRIBUTED), "bi-target-chip"));
+      return box;
+    }
+    known.slice(0, TARGET_CHIP_LIMIT).forEach(function (id) {
+      box.appendChild(ui.tag(targetLabel(id), "bi-target-chip"));
+    });
+    if (known.length > TARGET_CHIP_LIMIT) {
+      box.appendChild(ui.tag("+" + String(known.length - TARGET_CHIP_LIMIT), "bi-target-chip bi-target-more"));
+    }
+    box.title = known.map(function (id) { return BI.i18n.value(targetLabel(id)); }).join(", ");
+    return box;
+  }
+
+  function scopedRecords(records) {
+    return scopeActive() ? (records || []).filter(recordInScope) : (records || []);
+  }
+
+  // A route-tree node or reconciliation row is in scope through the target(s) it was placed
+  // under; one placed under no recorded target is in scope through its findings.
+  function placedInScope(targetIds, indexes) {
+    if (!scopeActive()) { return true; }
+    var known = knownTargets(targetIds);
+    if (known.length) {
+      return known.some(function (id) { return scopeTargetIds().indexOf(id) >= 0; });
+    }
+    return (indexes || []).some(function (index) { return typeof index === "number" && inScope(index); });
+  }
+
+  // The API route tree reduced to the routes placed under the targets in scope.
+  function scopedApiMap(apiMap) {
+    if (!scopeActive()) { return apiMap || {}; }
+    function prune(routes) {
+      var kept = {}, total = 0;
+      Object.keys(routes || {}).forEach(function (segment) {
+        var route = routes[segment] || {}, children = prune(route.children);
+        var own = Array.isArray(route.methods) && route.methods.length
+          && placedInScope(route.target_ids, route.finding_indexes);
+        if (!own && !children.total) { return; }
+        var copy = own ? Object.assign({}, route) : {};
+        delete copy.children;
+        if (children.total) { copy.children = children.routes; }
+        kept[segment] = copy;
+        total += children.total + (own ? 1 : 0);
+      });
+      return { routes: kept, total: total };
+    }
+    var result = {};
+    Object.keys(apiMap || {}).forEach(function (key) {
+      var domain = apiMap[key] || {}, pruned = prune(domain.routes);
+      if (pruned.total) {
+        result[key] = Object.assign({}, domain, { routes: pruned.routes, total_endpoints: pruned.total });
+      }
+    });
+    return result;
+  }
+
+  // Reconciliation rows in scope. With one target in scope its own hosts drop out of the identity,
+  // as the single-site dashboard shows them.
+  function scopedRuntimeItems(reconciliation, status) {
+    var items = reconciliation[status] || [];
+    if (!scopeActive()) { return items; }
+    var ownHosts = state.scope.kind === "target"
+      ? ((reconciliation.target_hosts || {})[state.scope.id] || []) : [];
+    return items.filter(function (item) {
+      return placedInScope(item.target_ids, [].concat(item.declared_indexes || [],
+        item.runtime_indexes || [], item.not_measured_indexes || []));
+    }).map(function (item) {
+      if (!item.host || ownHosts.indexOf(item.host) < 0) { return item; }
+      return Object.assign({}, item, { host: "", identity: item.method + " " + item.path });
+    });
+  }
+
+  function correlationInScope(correlation) {
+    var source = scopeData.findingIds.get(correlation && correlation.source_finding_id);
+    var target = scopeData.findingIds.get(correlation && correlation.target_finding_id);
+    return source != null && target != null && inScope(source) && inScope(target);
+  }
+
+  // URL hash state (#scope=t-...&view=findings) so a scoped view can be shared as a link.
+  function scopeToken(scope) {
+    return scope.kind === "all" ? "all" : scope.kind === "group" ? "group:" + scope.id : scope.id;
+  }
+
+  function scopeFromToken(token) {
+    if (!token || token === "all") { return allScope(); }
+    if (token.indexOf("group:") === 0) { return { kind: "group", id: token.slice(6) }; }
+    return { kind: "target", id: token };
+  }
+
+  function readHash() {
+    var values = {};
+    String(window.location.hash || "").replace(/^#/, "").split("&").forEach(function (pair) {
+      if (!pair) { return; }
+      var at = pair.indexOf("=");
+      try {
+        values[decodeURIComponent(at < 0 ? pair : pair.slice(0, at))] =
+          decodeURIComponent(at < 0 ? "" : pair.slice(at + 1));
+      } catch (error) { /* a malformed escape leaves that pair out */ }
+    });
+    return values;
+  }
+
+  function sectionAvailable(id) {
+    return SECTIONS.some(function (section) {
+      return section.id === id && (!section.multiTarget || !!scopeData);
+    });
+  }
+
+  function stateFromHash() {
+    var values = readHash(), scope = scopeFromToken(values.scope);
+    return {
+      scope: validScope(scope) ? scope : allScope(),
+      view: sectionAvailable(values.view) ? values.view : null,
+    };
+  }
+
+  function writeHash() {
+    if (!scopeData) { return; }
+    var next = "#scope=" + encodeURIComponent(scopeToken(state.scope))
+      + "&view=" + encodeURIComponent(state.active);
+    if (window.location.hash === next) { return; }
+    try { window.history.replaceState(window.history.state, "", next); }
+    catch (error) { window.location.hash = next; }
+  }
+
+  function setScope(scope, view) {
+    if (!validScope(scope)) { return; }
+    var changed = state.scope.kind !== scope.kind || state.scope.id !== scope.id;
+    state.scope = { kind: scope.kind, id: scope.kind === "all" ? null : scope.id };
+    if (view) { state.active = view; }
+    if (changed) {
+      state.pendingFacets = null;
+      if (topControls && topControls.scope) { topControls.scope.update(); }
+      document.dispatchEvent(new CustomEvent("bundleinspector:scopechange", {
+        detail: BI.scope.current(),
+      }));
+    }
+    renderSection();
+  }
+
+  // Read-only accessor other dashboard modules use to order scope-specific data (for example the
+  // request URL selection) by the targets in view. targetIds() lists the recorded target ids in
+  // scope; an empty list means no narrower set is selected (all targets, the unattributed bucket,
+  // or a single-target report). A "bundleinspector:scopechange" event follows every change.
+  BI.scope = {
+    current: function () {
+      return state && state.scope ? { kind: state.scope.kind, id: state.scope.id }
+        : { kind: "all", id: null };
+    },
+    targetIds: function () {
+      return ((state && scopeTargetIds()) || []).filter(function (id) { return id !== UNATTRIBUTED; });
+    },
+  };
+  // F02 §14.3 / F01 §12.3 item 6: the request section selects the first URL of a target in view.
+  if (BI.request) BI.request.preferredTargets = BI.scope.targetIds;
+
+  function renderScopeSelector() {
+    var wrap = el("div", "bi-scope"), options = [], active = -1, open = false;
+    var listId = "bi-scope-listbox";
+    var combo = el("div", "bi-btn bi-scope-combo");
+    combo.tabIndex = 0;
+    combo.setAttribute("role", "combobox");
+    combo.setAttribute("aria-haspopup", "listbox");
+    combo.setAttribute("aria-expanded", "false");
+    combo.setAttribute("aria-controls", listId);
+    combo.setAttribute("data-testid", "scope-selector");
+    bindAttr(combo, "aria-label", msg("targets.scope.label", "Scope"));
+    var current = el("span", "bi-scope-value");
+    combo.appendChild(current);
+    var caret = el("span", "bi-scope-caret", "v");
+    caret.setAttribute("aria-hidden", "true");
+    combo.appendChild(caret);
+    wrap.appendChild(combo);
+    var popup = el("div", "bi-scope-pop");
+    popup.hidden = true;
+    var search = null;
+    if (scopeData.targets.length > TARGET_SEARCH_THRESHOLD) {
+      search = el("input", "bi-scope-search");
+      search.type = "search";
+      search.setAttribute("aria-controls", listId);
+      search.setAttribute("aria-autocomplete", "list");
+      search.setAttribute("data-testid", "scope-search");
+      bindAttr(search, "placeholder", msg("targets.search", "Search targets"));
+      bindAttr(search, "aria-label", msg("targets.search", "Search targets"));
+      popup.appendChild(search);
+    }
+    var list = el("ul", "bi-scope-list");
+    list.id = listId;
+    list.setAttribute("role", "listbox");
+    bindAttr(list, "aria-label", msg("targets.scope.label", "Scope"));
+    popup.appendChild(list);
+    var empty = el("div", "bi-scope-empty", msg("targets.search_empty", "No targets match."));
+    empty.hidden = true;
+    popup.appendChild(empty);
+    wrap.appendChild(popup);
+
+    function addOption(scope, label, extra, cls) {
+      var option = el("li", "bi-scope-option" + (cls ? " " + cls : ""));
+      option.id = "bi-scope-option-" + options.length;
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", "false");
+      option.setAttribute("data-scope", scopeToken(scope));
+      if (extra) { option.appendChild(extra); }
+      option.appendChild(el("span", "bi-scope-option-label", label));
+      option.addEventListener("mousedown", function (event) { event.preventDefault(); });
+      option.addEventListener("click", function () { choose(options.indexOf(entry)); });
+      list.appendChild(option);
+      var entry = { scope: scope, node: option };
+      options.push(entry);
+    }
+    addOption(allScope(), scopeLabel(allScope()), null, "bi-scope-all");
+    scopeData.groups.forEach(function (_, name) {
+      var scope = { kind: "group", id: name };
+      addOption(scope, scopeLabel(scope), null, "bi-scope-group");
+    });
+    scopeData.targets.forEach(function (target) {
+      addOption({ kind: "target", id: target.id }, targetLabel(target.id), statusDot(target.status),
+        "bi-scope-target");
+    });
+    if (scopeData.hasUnattributed) {
+      addOption({ kind: "target", id: UNATTRIBUTED }, targetLabel(UNATTRIBUTED), statusDot("unknown"),
+        "bi-scope-target");
+    }
+
+    function visible(index) { return index >= 0 && index < options.length && !options[index].node.hidden; }
+    function selectedIndex() {
+      for (var i = 0; i < options.length; i++) {
+        var scope = options[i].scope;
+        if (scope.kind === state.scope.kind && (scope.id || null) === (state.scope.id || null)) { return i; }
+      }
+      return 0;
+    }
+    function focusTarget() { return search || combo; }
+    function setActive(index) {
+      if (active >= 0 && options[active]) { options[active].node.classList.remove("active"); }
+      active = visible(index) ? index : -1;
+      if (active >= 0) {
+        options[active].node.classList.add("active");
+        focusTarget().setAttribute("aria-activedescendant", options[active].node.id);
+        options[active].node.scrollIntoView({ block: "nearest" });
+      } else { focusTarget().removeAttribute("aria-activedescendant"); }
+    }
+    function move(step) {
+      var index = active;
+      for (var count = 0; count < options.length; count++) {
+        index = (index + step + options.length) % options.length;
+        if (visible(index)) { setActive(index); return; }
+      }
+    }
+    function edge(last) {
+      var order = options.map(function (_, i) { return i; });
+      if (last) { order.reverse(); }
+      for (var i = 0; i < order.length; i++) { if (visible(order[i])) { setActive(order[i]); return; } }
+    }
+    function filter() {
+      var query = search ? search.value.trim().toLowerCase() : "", shown = 0;
+      options.forEach(function (option) {
+        var text = (option.node.textContent + " " + (option.scope.id || "")).toLowerCase();
+        option.node.hidden = !!query && text.indexOf(query) < 0;
+        if (!option.node.hidden) { shown++; }
+      });
+      empty.hidden = shown > 0;
+      if (!visible(active)) { edge(false); }
+    }
+    function onOutside(event) { if (!wrap.contains(event.target)) { close(false); } }
+    function openPopup() {
+      if (open) { return; }
+      open = true; popup.hidden = false;
+      combo.setAttribute("aria-expanded", "true");
+      if (search) { search.value = ""; filter(); search.focus(); }
+      setActive(selectedIndex());
+      document.addEventListener("mousedown", onOutside, true);
+    }
+    function close(restoreFocus) {
+      if (!open) { return; }
+      open = false; popup.hidden = true;
+      combo.setAttribute("aria-expanded", "false");
+      setActive(-1);
+      document.removeEventListener("mousedown", onOutside, true);
+      if (restoreFocus) { combo.focus(); }
+    }
+    function choose(index) {
+      if (!visible(index)) { return; }
+      var scope = options[index].scope;
+      close(true);
+      setScope(scope, null);
+    }
+    function onKey(event) {
+      var key = event.key;
+      if (!open) {
+        if (key === "ArrowDown" || key === "ArrowUp" || key === "Enter" || key === " ") {
+          event.preventDefault(); openPopup();
+        }
+        return;
+      }
+      if (key === "ArrowDown") { event.preventDefault(); move(1); }
+      else if (key === "ArrowUp") { event.preventDefault(); move(-1); }
+      else if ((key === "Home" || key === "End") && event.target === combo) {
+        event.preventDefault(); edge(key === "End");
+      } else if (key === "Enter") { event.preventDefault(); choose(active); }
+      else if (key === "Escape") { event.preventDefault(); close(true); }
+      else if (key === "Tab") { close(false); }
+    }
+    combo.addEventListener("click", function () { if (open) { close(true); } else { openPopup(); } });
+    combo.addEventListener("keydown", onKey);
+    if (search) {
+      search.addEventListener("keydown", onKey);
+      search.addEventListener("input", filter);
+    }
+    function update() {
+      var label = scopeLabel(state.scope);
+      bindMessage(current, label);
+      options.forEach(function (option, index) {
+        option.node.setAttribute("aria-selected", index === selectedIndex() ? "true" : "false");
+      });
+    }
+    update();
+    return { element: wrap, update: update };
   }
 
   function updateTopControls() {
@@ -346,7 +804,11 @@
     brand.appendChild(el("span", "bi-mark", "o"));
     brand.appendChild(document.createTextNode(" BundleInspector"));
     bar.appendChild(brand);
-    if (meta.target) { bar.appendChild(el("span", "bi-target", meta.target)); }
+    var scopeSelector = null;
+    if (scopeData) {
+      scopeSelector = renderScopeSelector();
+      bar.appendChild(scopeSelector.element);
+    } else if (meta.target) { bar.appendChild(el("span", "bi-target", meta.target)); }
 
     var search = el("input", "bi-global-search");
     search.type = "search";
@@ -429,13 +891,32 @@
       bar.appendChild(localeSelect);
     }
     topControls = { rail: railButton, focus: focus, density: density, theme: theme,
-      search: search, locale: localeSelect };
+      search: search, locale: localeSelect, scope: scopeSelector };
     return bar;
   }
 
+  function scopedRailCount(id) {
+    var rollup = scopeRollup() || {}, byCategory = rollup.findings_by_category || {};
+    switch (id) {
+      case "targets": return (scopeTargetIds() || []).filter(function (tid) {
+        return tid !== UNATTRIBUTED;
+      }).length;
+      case "overview": return rollup.findings_total || 0;
+      case "findings": return Math.max(0, (rollup.findings_total || 0) - (rollup.demoted || 0));
+      case "attack": return (byCategory.endpoint || 0) + (byCategory.debug || 0);
+      case "secrets": return byCategory.secret || 0;
+      case "infra": return (byCategory.domain || 0) + (byCategory.flag || 0) + (byCategory.config || 0);
+      case "client": return (byCategory.sink || 0) + (byCategory.upload || 0);
+      case "correlation": return report.correlations.filter(correlationInScope).length;
+      default: return null;
+    }
+  }
+
   function railCount(id) {
+    if (scopeActive()) { return scopedRailCount(id); }
     var counts = model.rollups && model.rollups.counts || {}, summary = report.summary || {};
     switch (id) {
+      case "targets": return scopeData ? scopeData.targets.length : null;
       case "overview": return model.meta.total_findings || 0;
       case "findings": return (report.findings || []).filter(function (finding) {
         return !noiseOf(finding);
@@ -450,6 +931,7 @@
   }
 
   var SECTIONS = [
+    { id: "targets", key: "nav.targets", label: "Targets", multiTarget: true },
     { id: "overview", key: "nav.overview", label: "Overview" },
     { id: "findings", key: "nav.findings", label: "Findings" },
     { id: "attack", key: "nav.attack_surface", label: "Attack Surface" },
@@ -466,6 +948,7 @@
     bindAttr(nav, "aria-label", msg("aria.report_sections", "Report sections"));
     nav.appendChild(el("div", "bi-rail-group", msg("nav.analysis", "Analysis")));
     SECTIONS.forEach(function (section) {
+      if (section.multiTarget && !scopeData) { return; }
       var sectionLabel = msg(section.key, section.label);
       var item = el("button", "bi-nav");
       item.type = "button";
@@ -486,17 +969,59 @@
       item.classList.toggle("active", active);
       if (active) { item.setAttribute("aria-current", "page"); }
       else { item.removeAttribute("aria-current"); }
+      var countNode = scopeData && item.querySelector(".bi-nav-count");
+      if (countNode) { countNode.textContent = num(railCount(item.getAttribute("data-section"))); }
     });
   }
 
   function openFilter(filter) {
     state.pendingFacets = filter || {};
     var statuses = filter && (filter.status || filter.confirmed) || [];
-    if (statuses.indexOf("demoted") >= 0 || (filter && filter.target)) {
+    if (statuses.indexOf("demoted") >= 0) {
       state.firstPartyOnly = false; updateTopControls();
     }
     state.active = "findings";
     renderSection();
+  }
+
+  // Issues a multi-target report could not attribute to one recorded target (the run-wide issues):
+  // an explicit `coverage_run_wide` list when the model carries one, else the issues the target
+  // rollups placed under "__unattributed__".
+  function runWideIssueIndexes(issues) {
+    var listed = Array.isArray(model.coverage_run_wide) ? model.coverage_run_wide
+      : ((model.coverage_by_target || {})[UNATTRIBUTED] || []);
+    var seen = new Set();
+    return listed.filter(function (index) {
+      if (typeof index !== "number" || index < 0 || index >= issues.length || seen.has(index)) {
+        return false;
+      }
+      seen.add(index);
+      return true;
+    }).sort(function (a, b) { return a - b; });
+  }
+
+  function scopeIssueIndexes(issues, runWide) {
+    var seen = new Set(), excluded = new Set(runWide);
+    (scopeTargetIds() || []).forEach(function (id) {
+      ((model.coverage_by_target || {})[id] || []).forEach(function (index) {
+        if (typeof index === "number" && index >= 0 && index < issues.length && !excluded.has(index)) {
+          seen.add(index);
+        }
+      });
+    });
+    return Array.from(seen).sort(function (a, b) { return a - b; });
+  }
+
+  // Coverage issue index -> the recorded targets coverage_by_target lists it under.
+  function issueOwners() {
+    var owners = new Map();
+    scopeData.targets.forEach(function (target) {
+      ((model.coverage_by_target || {})[target.id] || []).forEach(function (index) {
+        if (!owners.has(index)) { owners.set(index, []); }
+        owners.get(index).push(target.id);
+      });
+    });
+    return owners;
   }
 
   function renderCompleteness() {
@@ -517,6 +1042,20 @@
     var thresholdNotes = threshold ? (threshold.issue_count || 0) : 0;
     var notes = signal ? Math.max(0, (signal.note_issue_count || 0) - thresholdNotes) : 0;
     var losses = signal ? (signal.loss_issue_count || 0) : 0;
+    var allIssues = coverage.issues || [], runWide = scopeData ? runWideIssueIndexes(allIssues) : [];
+    var scopedIssues = scopeActive() ? scopeIssueIndexes(allIssues, runWide) : null;
+    if (scopedIssues) {
+      // A target's coverage is its own: the target's status and the issues recorded for it.
+      var rollup = scopeRollup() || {};
+      status = rollup.coverage_status || "unknown";
+      complete = status === "complete";
+      losses = scopedIssues.filter(function (index) {
+        return (coverage.issue_classes || [])[index] === "coverage_loss";
+      }).length;
+      notes = scopedIssues.filter(function (index) {
+        return (coverage.issue_classes || [])[index] === "analysis_note";
+      }).length;
+    }
     var bannerText;
     if (complete && notes) {
       bannerText = msg("completeness.complete_with_notes",
@@ -579,17 +1118,39 @@
     }
     var issues = coverage.issues || [];
     var issueClasses = coverage.issue_classes || [];
-    if (issues.length) {
-      section.appendChild(ui.table([
-        msg("table.code", "Code"), msg("table.stage", "Stage"),
-        msg("table.coverage_class", "Coverage effect"),
-        msg("table.message", "Message"), msg("table.affected", "Affected")], issues.map(function (issue, index) {
-        var code = issue.code || "-";
-        var kind = issueClasses[index];
-        var effect = kind === "analysis_note" ? msg("coverage.class_note", "Analysis note")
-          : kind === "coverage_loss" ? msg("coverage.class_loss", "Coverage loss") : "-";
-        return [code, issue.stage || "-", effect, enumMsg("issue.code", code, issue.message || "-"),
-          num(issue.affected_count || 0)];
+    var issueHeaders = [
+      msg("table.code", "Code"), msg("table.stage", "Stage"),
+      msg("table.coverage_class", "Coverage effect"),
+      msg("table.message", "Message"), msg("table.affected", "Affected")];
+    function issueRow(index) {
+      var issue = issues[index], code = issue.code || "-";
+      var kind = issueClasses[index];
+      var effect = kind === "analysis_note" ? msg("coverage.class_note", "Analysis note")
+        : kind === "coverage_loss" ? msg("coverage.class_loss", "Coverage loss") : "-";
+      return [code, issue.stage || "-", effect, enumMsg("issue.code", code, issue.message || "-"),
+        num(issue.affected_count || 0)];
+    }
+    if (scopedIssues) {
+      section.appendChild(el("h4", "bi-sub bi-sub-minor", msg("targets.issues_scope", "Issues for this scope")));
+      section.appendChild(ui.table(issueHeaders, scopedIssues.map(issueRow),
+        msg("targets.no_scope_issues", "No issues were recorded for this scope."),
+        { label: msg("targets.issues_scope", "Issues for this scope") }));
+      if (runWide.length) {
+        section.appendChild(el("h4", "bi-sub bi-sub-minor", msg("targets.issues_run_wide", "Run-wide issues")));
+        section.appendChild(ui.table(issueHeaders, runWide.map(issueRow), "",
+          { label: msg("targets.issues_run_wide", "Run-wide issues") }));
+      }
+    } else if (issues.length && scopeData) {
+      var owners = issueOwners(), runWideSet = new Set(runWide);
+      section.appendChild(ui.table([msg("field.targets", "Targets")].concat(issueHeaders),
+        issues.map(function (_, index) {
+          var ids = runWideSet.has(index) ? [] : (owners.get(index) || []);
+          return [ids.length ? targetChips(ids) : msg("targets.run_wide", "Run-wide")]
+            .concat(issueRow(index));
+        }), "", { label: msg("aria.coverage_issues", "Coverage issues") }));
+    } else if (issues.length) {
+      section.appendChild(ui.table(issueHeaders, issues.map(function (_, index) {
+        return issueRow(index);
       }), "", { label: msg("aria.coverage_issues", "Coverage issues") }));
     }
     var messages = [];
@@ -621,14 +1182,14 @@
   function renderAssets() {
     var section = el("section", "bi-section");
     section.appendChild(el("h3", "bi-sub", msg("assets.heading", "Identified JS files")));
-    var assets = report.assets || [];
+    var assets = (report.assets || []).filter(function (_, index) { return assetInScope(index); });
     var rows = assets.map(function (asset) {
       var file = el("span", "bi-mono bi-truncate", asset.url || "-");
       file.title = asset.url || "";
       var parse = asset.parse_success ? ui.tag("ok", "bi-ok")
         : ui.tag("failed" + (asset.parse_errors && asset.parse_errors.length
           ? " (" + asset.parse_errors.length + ")" : ""), "bi-fail");
-      return [file, ui.partyTag(asset.is_first_party), asset.source || "-", asset.load_method || "-",
+      return [file, ui.partyTag(assetFirstParty(asset)), asset.source || "-", asset.load_method || "-",
         asset.load_context || "-", fmt.bytes(asset.size), parse,
         String((asset.provenance || []).length)];
     });
@@ -649,7 +1210,7 @@
 
   function renderRiskRanking() {
     var indexes = report.findings.map(function (_, i) { return i; }).filter(function (i) {
-      return focusAllows(report.findings[i]);
+      return inScope(i) && focusAllows(report.findings[i]);
     }).sort(function (a, b) {
       var score = effectiveRiskScore(report.findings[b]) - effectiveRiskScore(report.findings[a]);
       if (score) { return score; }
@@ -679,49 +1240,231 @@
     return section;
   }
 
-  function targetStatus(value) {
-    var names = {
-      complete: msg("target.complete", "Complete"), partial: msg("target.partial", "Partial"),
-      failed: msg("target.failed", "Failed"), blocked: msg("target.blocked", "Blocked"),
-      skipped: msg("target.skipped", "Skipped")
-    };
-    return names[value] || value;
-  }
-
-  function targetOverview() {
-    var section = el("section", "bi-section"), records = [];
-    var groups = new Map();
-    model.targets.forEach(function (target) {
-      if (target.group) {
-        if (!groups.has(target.group)) { groups.set(target.group, []); }
-        groups.get(target.group).push(target.id);
-      }
-      records.push({ name: target.label, group: target.group || "", ids: [target.id],
-        status: targetStatus(target.status), row: model.rollups_by_target[target.id] });
+  // Targets page (F01-6): one row per recorded target, grouped under collapsible group headers.
+  // Group rows carry the group rollup, which counts a record shared by several members once.
+  function renderTargetsPage() {
+    var section = el("section", "bi-section bi-targets-section");
+    section.appendChild(el("h2", "bi-section-title", msg("targets.title", "Targets")));
+    var ids = scopeTargetIds(), wanted = ids ? new Set(ids) : null;
+    var byTarget = model.rollups_by_target || {}, byGroup = model.rollups_by_group || {};
+    var grouped = scopeData.groups.size > 0, sections = new Map(), entries = [];
+    scopeData.targets.forEach(function (target) {
+      if (wanted && !wanted.has(target.id)) { return; }
+      var key = grouped ? (target.group || "") : "";
+      if (!sections.has(key)) { sections.set(key, []); }
+      sections.get(key).push(target);
     });
-    if (model.rollups_by_target.__unattributed__) {
-      records.push({ name: msg("target.unattributed", "Unattributed"), group: "", status: "—",
-        ids: ["__unattributed__"], row: model.rollups_by_target.__unattributed__ });
+    var order = Array.from(scopeData.groups.keys()).filter(function (name) { return sections.has(name); });
+    if (sections.has("")) { order.push(""); }
+    order.forEach(function (key) {
+      var members = sections.get(key);
+      if (grouped) {
+        entries.push({ kind: "group", section: key, name: key, count: members.length,
+          row: key ? (byGroup[key] || {}) : null });
+      }
+      members.forEach(function (target) {
+        entries.push({ kind: "target", section: key, id: target.id, target: target,
+          row: byTarget[target.id] || {} });
+      });
+    });
+    if (scopeData.hasUnattributed && (!wanted || wanted.has(UNATTRIBUTED))) {
+      entries.push({ kind: "unattributed", section: null, id: UNATTRIBUTED, target: null,
+        row: byTarget[UNATTRIBUTED] || {} });
+    }
+
+    function rowOf(i) { return entries[i].row || {}; }
+    function count(field) {
+      return function (i) { return entries[i].row ? num(rowOf(i)[field] || 0) : "-"; };
+    }
+    function numeric(field) { return function (i) { return rowOf(i)[field] || 0; }; }
+    function tiers(i) {
+      var byTier = rowOf(i).findings_by_tier || {};
+      return ["P0", "P1", "P2"].map(function (tier) { return byTier[tier] || 0; });
+    }
+    function padded(value) { return ("000000000000" + String(value)).slice(-12); }
+    var statusRank = { complete: 0, partial: 1, failed: 2, blocked: 3, skipped: 4 };
+    function labelCell(i) {
+      var entry = entries[i], cell = el("span", "bi-target-cell");
+      if (entry.kind === "group") {
+        var caret = el("span", "bi-group-caret", state.collapsedGroups.has(entry.section) ? ">" : "v");
+        caret.setAttribute("aria-hidden", "true");
+        cell.appendChild(caret);
+        cell.appendChild(el("span", "bi-target-label", entry.name ? entry.name
+          : msg("targets.ungrouped", "No group")));
+        cell.appendChild(el("span", "bi-target-count", msg("targets.group_count", "{count} targets",
+          null, entry.count)));
+        return cell;
+      }
+      var name = el("span", "bi-target-label bi-truncate", targetLabel(entry.id));
+      cell.appendChild(name);
+      if (entry.target) {
+        var origin = el("span", "bi-target-url bi-mono bi-truncate", entry.target.origin || "");
+        origin.title = (entry.target.entry_urls || [entry.target.origin]).join("\n");
+        cell.appendChild(origin);
+        name.title = entry.target.label || entry.target.origin || entry.id;
+      }
+      return cell;
     }
     var columns = [
-      { label: msg("overview.target", "Target"), value: function (r) { return r.name; } },
-      { label: msg("target.group", "Group"), value: function (r) { return r.group; } },
-      { label: msg("table.status", "Status"), value: function (r) { return r.status; } },
-      { label: msg("overview.js_files", "JS files"), value: function (r) { return r.row.assets_total; } },
-      { label: msg("table.findings", "Findings"), value: function (r) { return r.row.findings_total; } },
-      { label: msg("target.shared", "Shared findings"), value: function (r) { return r.row.shared_findings; } },
-      { label: msg("target.coverage", "Coverage"), value: function (r) { return targetStatus(r.row.coverage_status); } }
+      { label: msg("targets.column.target", "Target / URL"), width: "minmax(240px, 2fr)", cell: labelCell,
+        sort: function (i) { return BI.i18n.value(targetLabel(entries[i].id)).toLowerCase(); } },
+      { label: msg("targets.column.group", "Group"), width: "120px", cell: function (i) {
+        var entry = entries[i];
+        return entry.kind === "group" ? (entry.name || "-") : ((entry.target && entry.target.group) || "-");
+      }, sort: function (i) { return (entries[i].target && entries[i].target.group) || ""; } },
+      { label: msg("table.status", "Status"), width: "118px", cell: function (i) {
+        var target = entries[i].target;
+        if (!target) { return "-"; }
+        var box = el("span", "bi-target-status");
+        box.appendChild(statusDot(target.status));
+        box.appendChild(el("span", null, targetStatus(target.status)));
+        if (target.status_reason) { box.title = target.status_reason; }
+        return box;
+      }, sort: function (i) {
+        var target = entries[i].target;
+        return target && target.status in statusRank ? statusRank[target.status] : 9;
+      } },
+      { label: msg("targets.column.coverage", "Coverage"), width: "110px", cell: function (i) {
+        return entries[i].row ? targetStatus(rowOf(i).coverage_status) : "-";
+      }, sort: function (i) { return rowOf(i).coverage_status || ""; } },
+      { label: msg("targets.column.assets", "Assets (1P/3P)"), width: "118px", cell: function (i) {
+        return entries[i].row ? num(rowOf(i).assets_first_party || 0) + " / "
+          + num(rowOf(i).assets_third_party || 0) : "-";
+      }, sort: numeric("assets_total") },
+      { label: msg("targets.column.tiers", "P0 / P1 / P2"), width: "118px", cell: function (i) {
+        return entries[i].row ? tiers(i).map(num).join(" / ") : "-";
+      }, sort: function (i) { return tiers(i).map(padded).join(""); } },
+      { label: msg("kpi.review_needed", "Review needed"), width: "104px",
+        cell: count("effective_candidates"), sort: numeric("effective_candidates") },
+      { label: msg("targets.column.endpoints", "Endpoints"), width: "96px",
+        cell: count("endpoints_unique"), sort: numeric("endpoints_unique") },
+      { label: msg("targets.column.secret_groups", "Secret groups"), width: "104px",
+        cell: count("secrets_groups"), sort: numeric("secrets_groups") },
+      { label: msg("targets.column.shared", "Shared findings"), width: "110px",
+        cell: count("shared_findings"), sort: numeric("shared_findings") },
+      { label: msg("overview.duration", "Duration"), width: "96px", cell: function (i) {
+        var target = entries[i].target;
+        return target && typeof target.duration_seconds === "number" ? fmt.dur(target.duration_seconds) : "-";
+      }, sort: function (i) {
+        var target = entries[i].target;
+        return target && typeof target.duration_seconds === "number" ? target.duration_seconds : -1;
+      } },
     ];
-    function select(row) { openFilter({ target: row.ids }); }
-    section.appendChild(recordTable(msg("target.targets", "Targets"), records, columns, null, select));
-    if (groups.size) {
-      var groupRows = Array.from(groups, function (pair) {
-        return { group: pair[0], ids: pair[1], row: model.rollups_by_group[pair[0]] };
+    // Sorting reorders the targets inside each group; headers and the unattributed row stay put.
+    function sortRows(rows, keyOf, direction) {
+      var bySection = new Map(), tail = [], ordered = [];
+      rows.forEach(function (i) {
+        var entry = entries[i];
+        if (entry.kind === "unattributed") { tail.push(i); return; }
+        if (!bySection.has(entry.section)) { bySection.set(entry.section, { header: null, items: [] }); }
+        if (entry.kind === "group") { bySection.get(entry.section).header = i; }
+        else { bySection.get(entry.section).items.push(i); }
       });
-      section.appendChild(recordTable(msg("target.groups", "Target groups"), groupRows,
-        [columns[1]].concat(columns.slice(3)), null, select));
+      bySection.forEach(function (part) {
+        if (part.header != null) { ordered.push(part.header); }
+        part.items.sort(function (a, b) {
+          var ka = keyOf(a), kb = keyOf(b);
+          return ka < kb ? -direction : ka > kb ? direction : a - b;
+        });
+        Array.prototype.push.apply(ordered, part.items);
+      });
+      return ordered.concat(tail);
     }
+    function visibleRows() {
+      return entries.map(function (_, i) { return i; }).filter(function (i) {
+        return entries[i].kind !== "target" || !state.collapsedGroups.has(entries[i].section);
+      });
+    }
+    var vt = BI.vtable.create({
+      columns: columns, rowHeight: 48, height: 580, minWidth: "1330px", printAll: state.printing,
+      virtualizeAbove: TARGET_PAGE_VIRTUAL_ROWS, sortRows: sortRows,
+      label: msg("targets.title", "Targets"),
+      empty: msg("targets.search_empty", "No targets match."),
+      rowLabel: function (i) {
+        var entry = entries[i];
+        return BI.i18n.value(entry.kind === "group"
+          ? msg("aria.toggle_target_group", "Show or hide group {group}",
+            { group: entry.name || BI.i18n.value(msg("targets.ungrouped", "No group")) })
+          : msg("aria.open_target", "Show target {target}", { target: targetLabel(entry.id) }));
+      },
+      decorateRow: function (row, i) {
+        var entry = entries[i];
+        row.classList.add("bi-target-row");
+        row.setAttribute("data-target-row", entry.kind === "group" ? "group" : entry.id);
+        if (entry.kind === "group") {
+          row.classList.add("bi-target-group-row");
+          row.setAttribute("aria-expanded", state.collapsedGroups.has(entry.section) ? "false" : "true");
+        }
+      },
+      onRowClick: function (i) {
+        var entry = entries[i];
+        if (entry.kind !== "group") { setScope({ kind: "target", id: entry.id }, "overview"); return; }
+        if (state.collapsedGroups.has(entry.section)) { state.collapsedGroups.delete(entry.section); }
+        else { state.collapsedGroups.add(entry.section); }
+        vt.setRows(visibleRows(), true);
+      },
+    });
+    vt.element._biDestroy = vt.destroy;
+    vt.element.classList.add("bi-targets-grid");
+    vt.element.setAttribute("data-testid", "targets-table");
+    section.appendChild(vt.element);
+    vt.setRows(visibleRows());
+    var note = el("p", "bi-note bi-targets-note", msg("targets.shared_note",
+      "Per-target totals can add up to more than the whole run: a finding or asset shared by several targets counts toward each of them."));
+    note.setAttribute("data-testid", "targets-shared-note");
+    section.appendChild(note);
     return section;
+  }
+
+  // Information line for a scoped Overview: the target (or group) the page is showing.
+  function renderScopeInfo() {
+    var strip = el("div", "bi-meta bi-scope-info"), rollup = scopeRollup() || {}, pairs;
+    strip.setAttribute("data-testid", "scope-info");
+    if (state.scope.kind === "group") {
+      pairs = [[msg("targets.column.group", "Group"), state.scope.id],
+        [msg("targets.title", "Targets"), (scopeData.groups.get(state.scope.id) || []).map(function (id) {
+          return BI.i18n.value(targetLabel(id));
+        }).join(", ")],
+        [msg("targets.column.coverage", "Coverage"), targetStatus(rollup.coverage_status)]];
+    } else {
+      var target = scopeData.byId.get(state.scope.id) || {};
+      pairs = [[msg("overview.target", "Target"), targetLabel(state.scope.id)],
+        [msg("targets.entry_urls", "Entry URLs"), (target.entry_urls || []).join(", ") || "-"],
+        [msg("targets.final_urls", "Final URLs"), (target.final_urls || []).join(", ") || "-"],
+        [msg("table.status", "Status"), target.status ? targetStatus(target.status) : "-"],
+        [msg("overview.duration", "Duration"), typeof target.duration_seconds === "number"
+          ? fmt.dur(target.duration_seconds) : "-"]];
+    }
+    pairs.push([msg("overview.js_files", "JS files"), num(rollup.assets_total || 0)]);
+    pairs.forEach(function (pair) {
+      var cell = el("div"); cell.appendChild(el("div", "k", pair[0]));
+      cell.appendChild(el("div", "v", pair[1])); strip.appendChild(cell);
+    });
+    return strip;
+  }
+
+  // Severity split of the findings in scope, computed like the run-wide rollups.severity_split.
+  function scopedSeveritySplit() {
+    var rows = {};
+    report.findings.forEach(function (finding, index) {
+      if (!inScope(index)) { return; }
+      var sev = effectiveSeverity(finding);
+      var row = rows[sev] || (rows[sev] = { sev: sev, primary: 0, demoted: 0, total: 0 });
+      if (noiseOf(finding)) { row.demoted += 1; } else { row.primary += 1; }
+      row.total += 1;
+    });
+    return Object.keys(SEV_ORDER).filter(function (sev) { return rows[sev]; })
+      .map(function (sev) { return rows[sev]; });
+  }
+
+  // Effective-tier counts of the findings in scope, read from the same facet the findings filter
+  // uses, so a tier KPI opens exactly the findings it counts.
+  function scopedFacetCounts(name) {
+    var facet = (model.facets || {})[name] || {}, counts = {};
+    Object.keys(facet).forEach(function (value) {
+      counts[value] = (facet[value] || []).filter(inScope).length;
+    });
+    return counts;
   }
 
   function renderOverview() {
@@ -740,13 +1483,22 @@
       : (typeof occurrences.review_needed_occurrences === "number"
         ? occurrences.review_needed_occurrences
         : Math.max(0, rawOccurrences - confirmedOccurrences - demotedOccurrences));
+    var scoped = scopeActive(), scopeRow = scopeRollup() || {};
+    if (scoped) {
+      rawOccurrences = scopeRow.findings_total || 0;
+      confirmedOccurrences = scopeRow.confirmed || 0;
+      demotedOccurrences = scopeRow.demoted || 0;
+      effectiveCandidateOccurrences = scopeRow.effective_candidates || 0;
+    }
     var overview = el("section", "bi-section");
     overview.appendChild(el("h2", "bi-section-title", msg("overview.heading", "Scan Overview")));
+    if (scoped) { overview.appendChild(renderScopeInfo()); }
     var strip = el("div", "bi-meta");
     [[msg("overview.ai_analysis_reference", "AI analysis reference"), meta.ai_analysis_ref || "-"],
       [msg("overview.report", "Report"), report.id || meta.report_id || "-"],
       [msg("overview.job", "Job"), report.job_id || "-"],
-      [msg("overview.target", "Target"), meta.target || (report.seed_urls && report.seed_urls[0]) || "-"],
+      [msg("overview.target", "Target"), scopeData ? scopeLabel(allScope())
+        : meta.target || (report.seed_urls && report.seed_urls[0]) || "-"],
       [msg("overview.created", "Created"), fmt.date(report.created_at)],
       [msg("overview.completed", "Completed"), fmt.date(report.completed_at)],
       [msg("overview.seeds", "Seeds"), (report.seed_urls || []).join(", ") || "-"],
@@ -757,11 +1509,11 @@
         cell.appendChild(el("div", "v", pair[1])); strip.appendChild(cell);
       });
     overview.appendChild(strip); fragment.appendChild(overview);
-    if (model.targets) { fragment.appendChild(targetOverview()); }
 
     var risk = el("section", "bi-section");
     risk.appendChild(el("h3", "bi-sub", msg("overview.risk_posture", "Risk posture")));
-    var tiers = rollups.by_tier || {};
+    var tiers = scoped ? scopedFacetCounts(model.facets.risk_tier ? "risk_tier" : "tier")
+      : (rollups.by_tier || {});
     var kpis = el("div", "bi-kpis");
     kpis.appendChild(ui.kpi(msg("kpi.review_needed", "Review needed"),
       effectiveCandidateOccurrences, false,
@@ -769,11 +1521,16 @@
     kpis.appendChild(ui.kpi(msg("table.confirmed", "Static flow"),
       confirmedOccurrences, false,
       function () { openFilter({ review_state: ["confirmed_signal"] }); }));
-    if (typeof occurrences.unique_public_values === "number") {
+    if (scoped) {
+      kpis.appendChild(ui.kpi(msg("targets.kpi.endpoints", "Unique endpoints"),
+        scopeRow.endpoints_unique || 0));
+      kpis.appendChild(ui.kpi(msg("kpi.secret_value_groups", "Secret value groups"),
+        scopeRow.secrets_groups || 0));
+    } else if (typeof occurrences.unique_public_values === "number") {
       kpis.appendChild(ui.kpi(msg("kpi.unique_public_values", "Unique public values"),
         occurrences.unique_public_values));
     }
-    if (typeof occurrences.secret_value_groups === "number") {
+    if (!scoped && typeof occurrences.secret_value_groups === "number") {
       kpis.appendChild(ui.kpi(msg("kpi.secret_value_groups", "Secret value groups"),
         occurrences.secret_value_groups));
     }
@@ -794,7 +1551,8 @@
     var cols = el("div", "bi-cols"); cols.style.marginTop = "16px";
     var severityBox = el("div");
     severityBox.appendChild(el("div", "bi-section-title", msg("overview.severity", "Severity")));
-    var severityRows = (rollups.severity_split || []).map(function (row) {
+    var severitySplit = scoped ? scopedSeveritySplit() : (rollups.severity_split || []);
+    var severityRows = severitySplit.map(function (row) {
       var focused = typeof row.primary === "number" ? row.primary : row.first_party;
       return [ui.sevLabel(row.sev), num(focused), num(row.demoted), num(row.total)];
     });
@@ -803,12 +1561,12 @@
       msg("table.demoted", "Demoted"), msg("table.total", "Total")], severityRows,
     msg("empty.no_findings", "No findings."), {
       label: msg("aria.findings_by_severity", "Findings by severity"),
-      onRowClick: function (_, i) { openFilter({ severity: [rollups.severity_split[i].sev] }); },
+      onRowClick: function (_, i) { openFilter({ severity: [severitySplit[i].sev] }); },
     }));
     cols.appendChild(severityBox);
     var charts = el("div");
     charts.appendChild(el("div", "bi-section-title", msg("overview.by_category", "By category")));
-    var byCategory = rollups.by_category || {};
+    var byCategory = scoped ? (scopeRow.findings_by_category || {}) : (rollups.by_category || {});
     var categoryRows = Object.keys(byCategory).filter(function (key) { return byCategory[key] > 0; })
       .sort(function (a, b) { return byCategory[b] - byCategory[a]; })
       .map(function (key) { return { label: key, value: byCategory[key] }; });
@@ -882,24 +1640,27 @@
   function renderAttackExtras() {
     var box = el("div"), catalogs = model.catalogs || {}, realtime = catalogs.realtime || {};
     box.appendChild(el("h3", "bi-sub", msg("attack.api_map", "Reconstructed API map")));
-    box.appendChild(BI.flow.apiTree(model.api_map || {}, function (route) {
+    box.appendChild(BI.flow.apiTree(scopedApiMap(model.api_map), function (route) {
       var index = findingIndexForRoute(route); if (index >= 0) { openFinding(index); }
     }));
+    box.appendChild(BI.request.endpointTable(report, model));
+    var baseUrls = BI.request.baseUrlTable(model);
+    if (baseUrls) { box.appendChild(baseUrls); }
     box.appendChild(recordTable(msg("attack.routes_frameworks", "Routes & frameworks"),
-      catalogs.routes || [], [
+      scopedRecords(catalogs.routes), [
         { label: msg("table.path", "Path"), value: function (r) { return r.path || r.raw_path || "-"; } },
         { label: msg("table.framework", "Framework"), value: function (r) { return r.framework || "-"; } },
         { label: msg("table.component", "Component"), value: function (r) { return r.component || r.chunk || "-"; } },
         { label: msg("table.kind", "Kind"), value: function (r) { return r.kind || "route"; } },
       ], msg("empty.no_routes", "No framework routes identified.")));
     box.appendChild(recordTable(msg("attack.graphql", "GraphQL operations"),
-      realtime.graphql || [], [
+      scopedRecords(realtime.graphql), [
         { label: msg("table.operation", "Operation"), value: function (r) { return r.operation_name || "anonymous"; } },
         { label: msg("table.type", "Type"), value: function (r) { return r.operation_type || "-"; } },
         { label: msg("table.fields", "Fields"), value: function (r) { return (r.fields || []).join(", ") || "-"; } },
         { label: msg("table.source", "Source"), value: function (r) { return r.source || "-"; } },
       ], msg("empty.no_graphql", "No GraphQL operations identified.")));
-    var websocket = (realtime.websocket_endpoints || []).concat(realtime.websocket_messages || []);
+    var websocket = scopedRecords((realtime.websocket_endpoints || []).concat(realtime.websocket_messages || []));
     box.appendChild(recordTable(msg("attack.websocket", "WebSocket endpoints & messages"), websocket, [
       { label: msg("table.endpoint_key", "Endpoint / key"), value: function (r) { return r.url || r.message_key || "-"; } },
       { label: msg("table.transport", "Transport"), value: function (r) { return r.transport || "websocket"; } },
@@ -926,7 +1687,7 @@
     }
     var combined = [];
     ["both", "declared_only", "observed_only", "not_measured"].forEach(function (status) {
-      (reconciliation[status] || []).forEach(function (item) {
+      scopedRuntimeItems(reconciliation, status).forEach(function (item) {
         var copy = Object.assign({ reconciliation_status: status }, item); combined.push(copy);
       });
     });
@@ -938,7 +1699,7 @@
     ], msg("empty.no_reconciliation", "No static/runtime reconciliation entries.")));
     var access = catalogs.access_control || {}, accessRows = [];
     ["gated", "dormant", "runtime"].forEach(function (status) {
-      (access[status] || []).forEach(function (item) {
+      scopedRecords(access[status]).forEach(function (item) {
         accessRows.push(Object.assign({ access_status: status }, item));
       });
     });
@@ -948,7 +1709,7 @@
       { label: msg("table.guard", "Guard"), value: function (r) { return r.guard_kind || r.guard_expr || "-"; } },
       { label: msg("table.reason", "Reason"), value: function (r) { return r.dormancy_reason || "-"; } },
     ], msg("empty.no_access_control", "No access-control or dormant surfaces identified.")));
-    box.appendChild(recordTable(msg("attack.debug_surfaces", "Debug surfaces"), catalogs.debug || [], [
+    box.appendChild(recordTable(msg("attack.debug_surfaces", "Debug surfaces"), scopedRecords(catalogs.debug), [
       { label: msg("table.type", "Type"), value: function (r) { return r.value_type || "-"; } },
       { label: msg("table.title", "Title"), value: function (r) { return r.title || "-"; } },
       { label: msg("table.value", "Value"), value: function (r) { return r.value || "-"; } },
@@ -961,7 +1722,7 @@
   function renderSecretExtras() {
     var data = model.secrets || {}, groups = data.provider_groups || {}, providerRows = [];
     Object.keys(groups).sort().forEach(function (group) {
-      (groups[group] || []).forEach(function (item) {
+      scopedRecords(groups[group]).forEach(function (item) {
         var copy = Object.assign({ provider_group: group }, item); providerRows.push(copy);
       });
     });
@@ -973,13 +1734,13 @@
       { label: msg("table.masked_value", "Value"), value: function (r) { return r.extracted_value != null ? r.extracted_value : (r.masked_value || "-"); } },
       { label: msg("table.location", "Location"), value: function (r) { return (r.file || "-") + (r.line ? ":" + r.line : ""); } },
     ], msg("empty.no_provider_credentials", "No provider-specific credentials identified.")));
-    box.appendChild(recordTable(msg("secrets.generic_contextual", "Generic & contextual"), data.generic || [], [
+    box.appendChild(recordTable(msg("secrets.generic_contextual", "Generic & contextual"), scopedRecords(data.generic), [
       { label: msg("table.type", "Type"), value: function (r) { return r.value_type || "-"; } },
       { label: msg("table.severity", "Severity"), value: function (r) { return r.severity || "-"; } },
       { label: msg("table.masked_value", "Value"), value: function (r) { return r.extracted_value != null ? r.extracted_value : (r.masked_value || "-"); } },
       { label: msg("table.location", "Location"), value: function (r) { return (r.file || "-") + (r.line ? ":" + r.line : ""); } },
     ], msg("empty.no_generic_credentials", "No generic or contextual credentials identified.")));
-    var entropy = data.entropy || [];
+    var entropy = scopedRecords(data.entropy);
     box.appendChild(recordTable(msg("secrets.entropy_candidates", "Entropy candidates"), entropy, [
       { label: msg("table.type", "Type"), value: function (r) { return r.value_type || "-"; } },
       { label: msg("table.entropy", "Entropy"), value: function (r) { return r.entropy != null ? String(r.entropy) : "-"; } },
@@ -992,7 +1753,7 @@
   function renderInfraExtras() {
     var infra = model.infrastructure || {}, records = [];
     ["internal", "private", "cloud_metadata", "buckets", "config"].forEach(function (bucket) {
-      (infra[bucket] || []).forEach(function (item) {
+      scopedRecords(infra[bucket]).forEach(function (item) {
         var copy = Object.assign({ infra_bucket: bucket }, item); records.push(copy);
       });
     });
@@ -1007,7 +1768,12 @@
   function renderClientExtras() {
     var box = el("div");
     box.appendChild(el("h3", "bi-sub", msg("flow.heading", "Source -> sink taint flows")));
-    box.appendChild(BI.flow.diagram(model.chains || [], function (chain) {
+    var chains = (model.chains || []).filter(function (chain) {
+      if (!scopeActive()) { return true; }
+      var index = findingIndexForChain(chain);
+      return index >= 0 && inScope(index);
+    });
+    box.appendChild(BI.flow.diagram(chains, function (chain) {
       var index = findingIndexForChain(chain); if (index >= 0) { openFinding(index); }
     }));
     return box;
@@ -1016,7 +1782,8 @@
   function renderAssetSearchMatches(section) {
     if (!state.query) { return; }
     var indexes = report.assets.map(function (_, i) { return i; }).filter(function (i) {
-      return matchesQuery("asset", i) && (!state.firstPartyOnly || report.assets[i].is_first_party !== false);
+      return assetInScope(i) && matchesQuery("asset", i)
+        && (!state.firstPartyOnly || report.assets[i].is_first_party !== false);
     });
     if (!indexes.length) { return; }
     section.appendChild(recordTable(msg("assets.matching", "Matching assets"), indexes.map(function (i) {
@@ -1034,9 +1801,10 @@
     options = options || {};
     var findings = report.findings || [], facetMap = model.facets || {}, fragments = model.fragments || {};
     var allIndexes = findings.map(function (_, i) { return i; });
-    var rawBase = options.categories ? allIndexes.filter(function (i) {
-      return options.categories.indexOf(findings[i].category) >= 0;
-    }) : allIndexes;
+    // scopedBase: the category base narrowed to the findings of the targets in scope.
+    var rawBase = allIndexes.filter(function (i) {
+      return (!options.categories || options.categories.indexOf(findings[i].category) >= 0) && inScope(i);
+    });
     var baseIndexes = rawBase.filter(function (i) { return focusAllows(findings[i]); });
     var baseSet = new Set(baseIndexes);
     var fragment = document.createDocumentFragment(), section = el("section", "bi-section bi-findings-section");
@@ -1123,8 +1891,19 @@
         return (findings[i].metadata || {}).confirmed ? ui.tag("yes", "bi-ok") : "-";
       }, sort: function (i) { return (findings[i].metadata || {}).confirmed ? 0 : 1; } },
     ];
+    // Which targets a finding belongs to, while more than one target is in view.
+    var targetColumn = !!scopeData && state.scope.kind !== "target";
+    if (targetColumn) {
+      columns.push({ label: msg("field.targets", "Targets"), width: "160px", cell: function (i) {
+        return targetChips(knownTargets(findings[i].target_ids));
+      }, sort: function (i) {
+        var ids = knownTargets(findings[i].target_ids);
+        return ids.length ? BI.i18n.value(targetLabel(ids[0])).toLowerCase() : "￿";
+      } });
+    }
     var vt = BI.vtable.create({
-      columns: columns, rowHeight: 42, height: 580, minWidth: "976px", printAll: state.printing,
+      columns: columns, rowHeight: 42, height: 580, minWidth: targetColumn ? "1136px" : "976px",
+      printAll: state.printing,
       label: viewTitle, empty: state.query
         ? msg("empty.no_search_filter_findings", "No findings match the current search and filters.")
         : msg("empty.no_filter_findings", "No findings match the current filters."),
@@ -1135,6 +1914,7 @@
       onRowClick: function (i) { BI.drawer.open(findings[i], fragments[String(i)]); },
     });
     vt.element._biDestroy = vt.destroy;
+    if (targetColumn) { vt.element.classList.add("bi-findings-targets"); }
 
     var facetRows = baseIndexes.slice();
     function recompute() {
@@ -1161,10 +1941,8 @@
     ];
     var dimensions = dimensionCandidates.filter(function (pair) { return !!facetMap[pair[0]]; })
       .map(function (pair) { return { key: pair[0], label: pair[1] }; });
-    if (facetMap.target) {
-      var labels = new Map(model.targets.map(function (t) { return [t.id, t.label]; }));
-      dimensions.unshift({ key: "target", label: msg("overview.target", "Target"),
-        valueLabel: function (id) { return labels.get(id) || msg("target.unattributed", "Unattributed"); } });
+    if (scopeData && state.scope.kind !== "target") {
+      dimensions.unshift({ key: "target", label: msg("field.targets", "Targets"), valueLabel: targetLabel });
     }
     var engine = BI.facets.engine(findings.length, facetMap, baseIndexes);
     var initial = state.pendingFacets || {};
@@ -1205,9 +1983,32 @@
     createGraph(container);
   }
 
+  // Graph nodes in scope, and only the edges whose two ends are both in scope.
+  function scopedGraph(graph, nodeInScope) {
+    if (!scopeActive()) { return graph; }
+    var nodes = (graph.nodes || []).filter(nodeInScope);
+    var kept = new Set(nodes.map(function (node) { return node.index; }));
+    return Object.assign({}, graph, { nodes: nodes, edges: (graph.edges || []).filter(function (edge) {
+      return kept.has(edge.source) && kept.has(edge.target);
+    }) });
+  }
+
+  function scopedClusters(clusters) {
+    if (!scopeActive()) { return clusters; }
+    return clusters.map(function (cluster) {
+      var indexes = (cluster.finding_indexes || []).filter(inScope);
+      return Object.assign({}, cluster, { finding_indexes: indexes, size: indexes.length });
+    }).filter(function (cluster) { return cluster.finding_indexes.length > 0; });
+  }
+
   function renderCorrelation() {
-    var graph = model.graph || { nodes: [], edges: [], clusters: [] };
-    var fileGraph = model.file_graph || { nodes: [], edges: [] };
+    var graph = scopedGraph(model.graph || { nodes: [], edges: [], clusters: [] }, function (node) {
+      return inScope(node.index);
+    });
+    var fileGraph = scopedGraph(model.file_graph || { nodes: [], edges: [] }, function (node) {
+      return (node.finding_indexes || []).some(inScope)
+        || (node.asset_indexes || []).some(assetInScope);
+    });
     var section = el("section", "bi-section");
     section.appendChild(el("h2", "bi-section-title", msg("graph.heading", "Correlation & Graph")));
     var tabs = el("div", "bi-graph-tabs"); tabs.setAttribute("role", "tablist");
@@ -1266,7 +2067,9 @@
       tabs.appendChild(tab);
     });
     section.appendChild(tabs); section.appendChild(panel); activate(mode, false);
-    var clusters = (graph.clusters || []).slice().sort(function (a, b) { return (b.size || 0) - (a.size || 0); });
+    var clusters = scopedClusters(graph.clusters || []).slice().sort(function (a, b) {
+      return (b.size || 0) - (a.size || 0);
+    });
     section.appendChild(el("h3", "bi-sub", msg("graph.clusters", "Clusters")));
     section.appendChild(ui.table([msg("table.cluster", "Cluster"), msg("table.findings", "Findings")],
       clusters.map(function (cluster) {
@@ -1282,6 +2085,21 @@
     return section;
   }
 
+  // Records of one projected kind that belong to the scope (the run-wide count when unscoped).
+  function scopedKindCount(kind) {
+    if (!scopeActive()) { return kind.count; }
+    var masks = scopeMasks();
+    if (kind.kind === "findings") {
+      return report.findings.filter(function (_, index) { return masks.mask[index] === 1; }).length;
+    }
+    if (kind.kind === "assets") {
+      return report.assets.filter(function (_, index) { return masks.assetMask[index] === 1; }).length;
+    }
+    if (kind.kind === "correlations") { return report.correlations.filter(correlationInScope).length; }
+    if (kind.kind === "clusters") { return scopedClusters((model.graph || {}).clusters || []).length; }
+    return kind.count;
+  }
+
   function renderAccess() {
     var access = model.access_scope || { available: false, kinds: [], transforms: [], withheld_classes: [] };
     var fragment = document.createDocumentFragment(), section = el("section", "bi-section");
@@ -1292,7 +2110,7 @@
       fragment.appendChild(section); return fragment;
     }
     var kpis = el("div", "bi-kpis");
-    access.kinds.forEach(function (kind) { kpis.appendChild(ui.kpi(kind.kind, kind.count)); });
+    access.kinds.forEach(function (kind) { kpis.appendChild(ui.kpi(kind.kind, scopedKindCount(kind))); });
     section.appendChild(kpis);
     var grid = el("div", "bi-cols"); grid.style.marginTop = "16px";
     function tagList(fields, cls) {
@@ -1308,7 +2126,8 @@
     }
     access.kinds.forEach(function (kind) {
       var card = el("div", "bi-access-card"), head = el("div", "bi-access-head");
-      head.appendChild(el("span", "bi-access-kind", kind.kind)); head.appendChild(el("span", "bi-num", num(kind.count)));
+      head.appendChild(el("span", "bi-access-kind", kind.kind));
+      head.appendChild(el("span", "bi-num", num(scopedKindCount(kind))));
       card.appendChild(head);
       card.appendChild(el("div", "bi-access-legend bi-access-ok", msg("access.exposed", "Exposed")));
       card.appendChild(tagList(kind.public_fields, "bi-ok"));
@@ -1355,6 +2174,7 @@
   }
 
   function sectionContent() {
+    if (state.active === "targets" && scopeData) { return renderTargetsPage(); }
     if (state.active === "overview") { return renderOverview(); }
     if (state.active === "findings") {
       return renderFindingsView({ title: msg("nav.findings", "Findings") });
@@ -1383,7 +2203,16 @@
     if (!main) { return; }
     if (BI.drawer && BI.drawer.close) { BI.drawer.close(); }
     destroyMain(); main.innerHTML = ""; main.appendChild(sectionContent());
-    updateRail(); updateTopControls();
+    updateRail(); updateTopControls(); writeHash();
+  }
+
+  // A link edited in place (or opened with another hash) moves the dashboard to that scope/view.
+  function onHashChange() {
+    var next = stateFromHash(), view = next.view || state.active;
+    if (next.scope.kind === state.scope.kind && next.scope.id === state.scope.id && view === state.active) {
+      return;
+    }
+    setScope(next.scope, view);
   }
 
   async function boot() {
@@ -1403,9 +2232,18 @@
     BI.report = report; BI.model = model;
     if (BI.i18n && BI.i18n.init) { BI.i18n.init(model.i18n, report.id); }
     buildSearchLookup();
+    scopeData = buildScopeData();
     var dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
     state = { active: "overview", query: "", firstPartyOnly: true, railOpen: true,
-      compact: false, dark: dark, printing: false, pendingFacets: null };
+      compact: false, dark: dark, printing: false, pendingFacets: null,
+      scope: allScope(), collapsedGroups: new Set() };
+    if (scopeData) {
+      // Two or more targets open on the Targets page unless the link names a scope or view.
+      var linked = stateFromHash();
+      state.scope = linked.scope;
+      state.active = linked.view || "targets";
+      window.addEventListener("hashchange", onHashChange);
+    }
     document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
     document.documentElement.setAttribute("data-density", "comfortable");
     root.innerHTML = "";

@@ -14,6 +14,8 @@ import json
 import logging
 import sqlite3
 import sys
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -120,6 +122,21 @@ def _decrypt_chromium_value(encrypted: bytes, key: bytes | None) -> str | None:
         return None
 
 
+def _present_columns(cursor: sqlite3.Cursor, table: str, wanted: tuple[str, ...]) -> list[str]:
+    """Of ``wanted``, the columns this cookie table actually has.
+
+    Cookie-database schemas differ across browser versions, so naming an absent column in the
+    SELECT fails the whole import rather than losing one attribute. Probing keeps a cookie jar
+    readable on an older or variant profile and simply omits what it cannot describe.
+    """
+    try:
+        cursor.execute(f"PRAGMA table_info({table})")
+        available = {str(row[1]) for row in cursor.fetchall()}
+    except sqlite3.Error:
+        return []
+    return [name for name in wanted if name in available]
+
+
 def _copy_db_with_sidecars(db_path: Path, tmp_dir: Path) -> Path:
     """Copy an SQLite DB plus its ``-wal`` / ``-shm`` sidecars into ``tmp_dir`` and
     return the copied main-DB path.
@@ -143,6 +160,54 @@ def _copy_db_with_sidecars(db_path: Path, tmp_dir: Path) -> Path:
     return dst
 
 
+@dataclass(frozen=True, slots=True)
+class ImportedCookie:
+    """One cookie with the host information the jar recorded for it.
+
+    The flat ``dict[str, str]`` the legacy helpers return cannot say which site a cookie belongs
+    to, so a multi-target run has no way to send each site only its own session. Importing
+    records keeps that attribution available; ``flatten_cookies`` reproduces the legacy shape.
+    """
+
+    name: str
+    value: str
+    domain: str = ""
+    path: str = "/"
+    secure: bool = False
+    host_only: bool = False
+
+    def applies_to_host(self, host: str) -> bool:
+        """RFC 6265 domain matching, used to attribute a cookie to a target host.
+
+        A host-only cookie matches its host exactly; a domain cookie also matches subdomains.
+        A record with no recorded domain (a bare ``Cookie:`` header has none) matches nothing
+        here, so the caller decides explicitly where an unattributed cookie goes.
+        """
+        target = (host or "").strip().lower().rstrip(".")
+        owner = (self.domain or "").strip().lower().lstrip(".").rstrip(".")
+        if not target or not owner:
+            return False
+        if target == owner:
+            return True
+        return not self.host_only and target.endswith(f".{owner}")
+
+
+def flatten_cookies(records: Iterable[ImportedCookie]) -> dict[str, str]:
+    """Collapse records to the legacy ``name -> value`` mapping, last occurrence winning."""
+    return {record.name: record.value for record in records}
+
+
+def cookies_for_host(records: Iterable[ImportedCookie], host: str) -> dict[str, str]:
+    """The cookies a jar holds for one host, as a ``name -> value`` mapping.
+
+    Ordered so that a more specific (host-only) record wins over a domain-wide one of the same
+    name, which is what a browser would send.
+    """
+    matched = [record for record in records if record.applies_to_host(host)]
+    matched.sort(key=lambda record: (record.host_only, len(record.domain)))
+    return flatten_cookies(matched)
+
+
 def import_cookies(source: str, domain: str = "") -> dict[str, str]:
     """
     Import cookies from various sources.
@@ -156,17 +221,27 @@ def import_cookies(source: str, domain: str = "") -> dict[str, str]:
     Returns:
         Dict of cookie name → value
     """
+    return flatten_cookies(import_cookie_records(source, domain))
+
+
+def import_cookie_records(source: str, domain: str = "") -> tuple[ImportedCookie, ...]:
+    """Import cookies while keeping the host each one is scoped to.
+
+    Same sources and auto-detection as :func:`import_cookies`; the records carry the attribution
+    a multi-target run needs to send each site only its own jar. A bare cookie-header string has
+    no host of its own, so ``domain`` is taken as the host it is being attributed to.
+    """
     # Check if it's a file path
     path = Path(source)
     if path.exists() and path.is_file():
-        return import_cookies_from_file(path, domain)
+        return import_cookie_records_from_file(path, domain)
 
     # Check if it's a browser name
     if source.lower() in ("chrome", "firefox", "edge", "chromium"):
-        return import_cookies_from_browser(source.lower(), domain)
+        return import_cookie_records_from_browser(source.lower(), domain)
 
     # Treat as cookie header string: "name1=val1; name2=val2"
-    return parse_cookie_header(source)
+    return parse_cookie_header_records(source, domain)
 
 
 def import_cookies_from_file(
@@ -174,6 +249,14 @@ def import_cookies_from_file(
     domain: str = "",
 ) -> dict[str, str]:
     """Import cookies from a file (auto-detect format)."""
+    return flatten_cookies(import_cookie_records_from_file(path, domain))
+
+
+def import_cookie_records_from_file(
+    path: Path,
+    domain: str = "",
+) -> tuple[ImportedCookie, ...]:
+    """Import cookies from a file, keeping the host each one is scoped to."""
     # utf-8-sig strips a UTF-8 BOM; a BOM survives .strip() (U+FEFF is not whitespace) and
     # would defeat the JSON '['/'{' format sniff below, silently dropping every cookie.
     content = path.read_text(encoding="utf-8-sig", errors="replace")
@@ -181,7 +264,7 @@ def import_cookies_from_file(
 
     # JSON array format
     if stripped.startswith("["):
-        return parse_json_cookies(stripped, domain)
+        return parse_json_cookie_records(stripped, domain)
 
     # JSON object format - could be a single cookie or a wrapper
     if stripped.startswith("{"):
@@ -191,11 +274,11 @@ def import_cookies_from_file(
             if isinstance(data, dict):
                 for key in ("cookies", "cookie", "data"):
                     if key in data and isinstance(data[key], list):
-                        return parse_json_cookies(json.dumps(data[key]), domain)
+                        return parse_json_cookie_records(json.dumps(data[key]), domain)
             # Otherwise treat as single cookie object
-            return parse_json_cookies(f"[{stripped}]", domain)
+            return parse_json_cookie_records(f"[{stripped}]", domain)
         except json.JSONDecodeError:
-            return parse_json_cookies(f"[{stripped}]", domain)
+            return parse_json_cookie_records(f"[{stripped}]", domain)
 
     # Netscape cookie file format
     has_netscape_header = "# Netscape HTTP Cookie File" in content
@@ -205,14 +288,14 @@ def import_cookies_from_file(
         if (row := _strip_httponly_marker(line.strip())) and not row.startswith("#")
     )
     if has_netscape_header or has_tab_fields:
-        return parse_netscape_cookies(content, domain)
+        return parse_netscape_cookie_records(content, domain)
 
     # Header string format: name=value; name2=value2 (or single cookie without semicolon)
     if "=" in content:
-        return parse_cookie_header(content)
+        return parse_cookie_header_records(content, domain)
 
     logger.warning(f"Could not detect cookie file format: {path}")
-    return {}
+    return ()
 
 
 def parse_json_cookies(
@@ -227,13 +310,21 @@ def parse_json_cookies(
     - Simple format: [{"name": "x", "value": "y"}]
     - Cookie-Editor format: [{"name": "x", "value": "y", "domain": ".example.com"}]
     """
+    return flatten_cookies(parse_json_cookie_records(content, domain))
+
+
+def parse_json_cookie_records(
+    content: str,
+    domain: str = "",
+) -> tuple[ImportedCookie, ...]:
+    """Parse JSON cookie exports, keeping each cookie's recorded host."""
     try:
         data = json.loads(content)
     except json.JSONDecodeError as e:
         logger.warning(f"Invalid JSON cookie data: {e}")
-        return {}
+        return ()
 
-    cookies = {}
+    records: list[ImportedCookie] = []
 
     for item in data:
         if not isinstance(item, dict):
@@ -245,15 +336,30 @@ def parse_json_cookies(
         if not name:
             continue
 
+        cookie_domain = item.get("domain", "")
+        if not isinstance(cookie_domain, str):
+            cookie_domain = ""
+
         # Filter by domain if specified
-        if domain:
-            cookie_domain = item.get("domain", "")
-            if cookie_domain and not _domain_matches(cookie_domain, domain):
-                continue
+        if domain and cookie_domain and not _domain_matches(cookie_domain, domain):
+            continue
 
-        cookies[name] = value
+        # `hostOnly` is what the browser extensions export; a leading dot is the older
+        # serialization of "this domain and its subdomains".
+        host_only = item.get("hostOnly")
+        if not isinstance(host_only, bool):
+            host_only = bool(cookie_domain) and not cookie_domain.startswith(".")
+        path = item.get("path")
+        records.append(ImportedCookie(
+            name=name,
+            value=value if isinstance(value, str) else "",
+            domain=cookie_domain,
+            path=path if isinstance(path, str) and path else "/",
+            secure=bool(item.get("secure")),
+            host_only=host_only,
+        ))
 
-    return cookies
+    return tuple(records)
 
 
 def _strip_httponly_marker(line: str) -> str:
@@ -270,13 +376,25 @@ def parse_netscape_cookies(
     """
     Parse Netscape/curl cookie file format.
 
-    Format: domain\\tinclude_subdomains\\tpath\\tsecure\\texpiry\\tname\\tvalue
+    Format: domain\tinclude_subdomains\tpath\tsecure\texpiry\tname\tvalue
     Lines starting with # are comments.
     """
-    cookies = {}
+    return flatten_cookies(parse_netscape_cookie_records(content, domain))
 
-    for line in content.split("\n"):
-        line = _strip_httponly_marker(line.strip())
+
+def parse_netscape_cookie_records(
+    content: str,
+    domain: str = "",
+) -> tuple[ImportedCookie, ...]:
+    """Parse a Netscape/curl cookie file, keeping each cookie's host and flags.
+
+    Field 2 of the format is the jar's own subdomain marker: ``TRUE`` means the cookie is sent to
+    subdomains as well, ``FALSE`` means that exact host only.
+    """
+    records: list[ImportedCookie] = []
+
+    for raw in content.split("\n"):
+        line = _strip_httponly_marker(raw.strip())
 
         # Skip comments and empty lines
         if not line or line.startswith("#"):
@@ -297,9 +415,17 @@ def parse_netscape_cookies(
         if domain and not _domain_matches(cookie_domain, domain):
             continue
 
-        cookies[name] = value
+        include_subdomains = parts[1].strip().upper() == "TRUE"
+        records.append(ImportedCookie(
+            name=name,
+            value=value,
+            domain=cookie_domain,
+            path=parts[2] or "/",
+            secure=parts[3].strip().upper() == "TRUE",
+            host_only=not include_subdomains and not cookie_domain.startswith("."),
+        ))
 
-    return cookies
+    return tuple(records)
 
 
 def parse_cookie_header(header: str) -> dict[str, str]:
@@ -308,7 +434,17 @@ def parse_cookie_header(header: str) -> dict[str, str]:
 
     Format: "name1=value1; name2=value2"
     """
-    cookies = {}
+    return flatten_cookies(parse_cookie_header_records(header))
+
+
+def parse_cookie_header_records(header: str, domain: str = "") -> tuple[ImportedCookie, ...]:
+    """Parse a ``Cookie:`` header string.
+
+    A header carries no host information, so ``domain`` is the host the caller attributes these
+    cookies to. Left empty, the records match no host and the caller must place them explicitly:
+    a bare header is exactly the case where only the operator knows which site it belongs to.
+    """
+    records: list[ImportedCookie] = []
 
     # Clean up multiline
     header = header.strip().replace("\n", "").replace("\r", "")
@@ -327,9 +463,11 @@ def parse_cookie_header(header: str) -> dict[str, str]:
         value = value.strip()
 
         if name:
-            cookies[name] = value
+            records.append(ImportedCookie(
+                name=name, value=value, domain=domain, host_only=bool(domain),
+            ))
 
-    return cookies
+    return tuple(records)
 
 
 def import_cookies_from_browser(
@@ -350,18 +488,25 @@ def import_cookies_from_browser(
     Returns:
         Dict of cookie name → value
     """
+    return flatten_cookies(import_cookie_records_from_browser(browser, domain))
+
+
+def import_cookie_records_from_browser(
+    browser: str,
+    domain: str = "",
+) -> tuple[ImportedCookie, ...]:
+    """Import browser cookies while keeping the host each one is scoped to."""
     db_path = _find_cookie_db(browser)
     if not db_path:
         logger.warning(
             f"Could not find {browser} cookie database. "
             f"Export cookies using a browser extension instead."
         )
-        return {}
+        return ()
 
     if browser == "firefox":
-        return _read_firefox_cookies(db_path, domain)
-    else:
-        return _read_chromium_cookies(db_path, domain)
+        return _read_firefox_cookie_records(db_path, domain)
+    return _read_chromium_cookie_records(db_path, domain)
 
 
 def _find_cookie_db(browser: str) -> Path | None:
@@ -440,7 +585,15 @@ def _read_firefox_cookies(
     domain: str = "",
 ) -> dict[str, str]:
     """Read cookies from Firefox SQLite database."""
-    cookies = {}
+    return flatten_cookies(_read_firefox_cookie_records(db_path, domain))
+
+
+def _read_firefox_cookie_records(
+    db_path: Path,
+    domain: str = "",
+) -> tuple[ImportedCookie, ...]:
+    """Read Firefox cookies with the host each one is scoped to."""
+    records: list[ImportedCookie] = []
 
     import shutil
     import tempfile
@@ -454,17 +607,32 @@ def _read_firefox_cookies(
         conn = sqlite3.connect(str(db_copy))
         cursor = conn.cursor()
 
-        if domain:
+        # `host` keeps the jar's own scope marker: a leading dot means the cookie is sent to
+        # subdomains too, no dot means that exact host. Without it a multi-target run cannot tell
+        # which site a cookie belongs to.
+        selected = _present_columns(
+            cursor, "moz_cookies", ("name", "value", "host", "path", "isSecure"),
+        )
+        columns = ", ".join(selected)
+        if domain and "host" in selected:
             cursor.execute(
-                "SELECT name, value FROM moz_cookies WHERE host LIKE ?",
+                f"SELECT {columns} FROM moz_cookies WHERE host LIKE ?",
                 (f"%{domain}%",)
             )
         else:
-            cursor.execute("SELECT name, value FROM moz_cookies")
+            cursor.execute(f"SELECT {columns} FROM moz_cookies")
 
-        for name, value in cursor.fetchall():
-            if name:
-                cookies[name] = value or ""
+        for row in cursor.fetchall():
+            fields = dict(zip(selected, row, strict=True))
+            name = fields.get("name")
+            if not name:
+                continue
+            host = fields.get("host") or ""
+            records.append(ImportedCookie(
+                name=name, value=fields.get("value") or "", domain=host,
+                path=fields.get("path") or "/", secure=bool(fields.get("isSecure")),
+                host_only=bool(host) and not host.startswith("."),
+            ))
 
     except sqlite3.Error as e:
         logger.warning(
@@ -478,7 +646,7 @@ def _read_firefox_cookies(
             conn.close()
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    return cookies
+    return tuple(records)
 
 
 def _read_chromium_cookies(
@@ -492,7 +660,15 @@ def _read_chromium_cookies(
     unencrypted values only (value column). For encrypted values,
     use a browser extension to export cookies as JSON.
     """
-    cookies = {}
+    return flatten_cookies(_read_chromium_cookie_records(db_path, domain))
+
+
+def _read_chromium_cookie_records(
+    db_path: Path,
+    domain: str = "",
+) -> tuple[ImportedCookie, ...]:
+    """Read Chromium cookies with the host each one is scoped to."""
+    records: list[ImportedCookie] = []
 
     try:
         # Copy DB (+ WAL sidecars) into a temp dir to avoid Windows lock errors and to
@@ -513,29 +689,48 @@ def _read_chromium_cookies(
                 # Recover the DPAPI master key once so encrypted values can be decrypted.
                 master_key = _chromium_master_key(db_path)
 
-                if domain:
+                # `host_key` keeps the jar's own scope marker (a leading dot means subdomains
+                # too), which is what lets a multi-target run send each site only its own jar.
+                selected = _present_columns(cursor, "cookies", (
+                    "name", "value", "encrypted_value", "host_key", "path", "is_secure",
+                ))
+                columns = ", ".join(selected)
+                if domain and "host_key" in selected:
                     cursor.execute(
-                        "SELECT name, value, encrypted_value FROM cookies WHERE host_key LIKE ?",
+                        f"SELECT {columns} FROM cookies WHERE host_key LIKE ?",
                         (f"%{domain}%",)
                     )
                 else:
-                    cursor.execute("SELECT name, value, encrypted_value FROM cookies")
+                    cursor.execute(f"SELECT {columns} FROM cookies")
+
+                def _record(name: str, value: str, fields: dict[str, object]) -> None:
+                    host = str(fields.get("host_key") or "")
+                    records.append(ImportedCookie(
+                        name=name, value=value, domain=host,
+                        path=str(fields.get("path") or "/"),
+                        secure=bool(fields.get("is_secure")),
+                        host_only=bool(host) and not host.startswith("."),
+                    ))
 
                 undecryptable = False
-                for name, value, encrypted_value in cursor.fetchall():
+                for row in cursor.fetchall():
+                    fields = dict(zip(selected, row, strict=True))
+                    name = fields.get("name")
                     if not name:
                         continue
+                    value = fields.get("value")
                     if value:
-                        cookies[name] = value
+                        _record(str(name), str(value), fields)
                         continue
+                    encrypted_value = fields.get("encrypted_value")
                     if encrypted_value:
-                        decrypted = _decrypt_chromium_value(encrypted_value, master_key)
+                        decrypted = _decrypt_chromium_value(bytes(encrypted_value), master_key)
                         if decrypted is not None:
-                            cookies[name] = decrypted
+                            _record(str(name), decrypted, fields)
                         else:
                             undecryptable = True
 
-                if undecryptable and not cookies:
+                if undecryptable and not records:
                     logger.info(
                         "Chrome cookies are encrypted and could not be decrypted "
                         "(install the optional 'cryptography' package, or the profile uses "
@@ -554,7 +749,7 @@ def _read_chromium_cookies(
     except Exception as e:
         logger.warning(f"Could not read Chromium cookies: {e}")
 
-    return cookies
+    return tuple(records)
 
 
 def _domain_matches(cookie_domain: str, target_domain: str) -> bool:

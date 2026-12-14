@@ -383,6 +383,8 @@ async def test_referenced_bytes_are_admitted_even_with_observer_wrapper(tmp_path
     config.performance.worker_reserve_mib = 1
     config.performance.job_memory_mib = 3
     config.performance.input_memory_multiplier = 32
+    # F-05 §10: a first-party asset over the budget runs alone by default; this pins the refusal.
+    config.crawler.first_party_unbounded = False
     owner = orchestration.Orchestrator(config)
     asset = _asset(content=b"/*" + b"x" * 100_000 + b"*/const value = 1;")
     assert await owner._persist_asset(asset)

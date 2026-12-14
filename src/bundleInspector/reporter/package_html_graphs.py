@@ -73,7 +73,7 @@ def _component(
         return empty
 
 
-def _api_map(index: HTMLIndex, records: Records) -> Mapping[str, Any]:
+def _api_map(index: HTMLIndex, header: Any, records: Records) -> Mapping[str, Any]:
     _schema(index,
         "CREATE TABLE hg_api_domains (domain BLOB PRIMARY KEY, base BLOB NOT NULL) WITHOUT ROWID",
         "CREATE TABLE hg_api_nodes (id INTEGER PRIMARY KEY, domain BLOB NOT NULL, parent INTEGER NOT NULL, "
@@ -81,51 +81,55 @@ def _api_map(index: HTMLIndex, records: Records) -> Mapping[str, Any]:
         "CREATE TABLE hg_api_methods (node INTEGER, value BLOB, PRIMARY KEY(node,value)) WITHOUT ROWID",
         "CREATE TABLE hg_api_sources (node INTEGER, value BLOB, PRIMARY KEY(node,value)) WITHOUT ROWID",
         "CREATE TABLE hg_api_findings (node INTEGER, ordinal INTEGER, PRIMARY KEY(node,ordinal)) WITHOUT ROWID",
+        "CREATE TABLE hg_api_targets (node INTEGER, value BLOB, PRIMARY KEY(node,value)) WITHOUT ROWID",
         "CREATE TABLE hg_api_params (node INTEGER, name BLOB, sequence INTEGER, payload BLOB, "
         "PRIMARY KEY(node,name)) WITHOUT ROWID",
         "CREATE INDEX hg_api_param_order ON hg_api_params(node,sequence)",
     )
     builder = APIMapBuilder(include_finding_indexes=True)
+    builder.bind_targets(header)
     sequence = 0
     max_depth = 0
     for ordinal, finding in enumerate(records("findings")):
         if not native.is_replayable_http_finding(finding) or not finding.extracted_value:
             continue
-        domain, path, query = builder._parse_endpoint(finding.extracted_value)
-        if not path:
-            continue
-        domain_key = index.key(domain)
-        _exec(index, "INSERT OR IGNORE INTO hg_api_domains VALUES (?,?)", (
-            domain_key, index.key(f"https://{domain}" if domain != "(relative)" else ""),
-        ))
-        normalized = builder._normalize_path(path)
-        segments = [segment for segment in normalized.split("/") if segment]
-        max_depth = max(max_depth, len(segments))
-        if not segments:
-            continue
-        parent = 0
-        for segment in segments:
-            segment_key = index.key(segment)
-            _exec(index, "INSERT OR IGNORE INTO hg_api_nodes(domain,parent,segment) VALUES (?,?,?)",
-                  (domain_key, parent, segment_key))
-            parent = index.scalar("SELECT id FROM hg_api_nodes WHERE domain=? AND parent=? AND segment=?",
-                                  (domain_key, parent, segment_key))
-        route = APIRoute(path=normalized)
-        route.add_method((finding.metadata or {}).get("method", "GET"))
-        method = next(iter(route.methods))
-        _exec(index, "INSERT OR IGNORE INTO hg_api_methods VALUES (?,?)", (parent, index.key(method)))
-        _exec(index, "INSERT OR IGNORE INTO hg_api_findings VALUES (?,?)", (parent, ordinal))
-        _exec(index, "INSERT OR IGNORE INTO hg_api_sources VALUES (?,?)",
-              (parent, index.key(finding.evidence.file_url)))
-        builder._extract_parameters(route, normalized, query, finding)
-        for parameter in route.parameters:
-            value = {"name": parameter.name, "in": parameter.location}
-            if parameter.example:
-                value["example"] = parameter.example
-            _exec(index, "INSERT OR IGNORE INTO hg_api_params VALUES (?,?,?,?)", (
-                parent, index.key(parameter.name), sequence, index.dump(value),
+        for location in builder.endpoint_locations(finding):
+            if not location.path:
+                continue
+            domain_key = index.key(location.domain)
+            _exec(index, "INSERT OR IGNORE INTO hg_api_domains VALUES (?,?)", (
+                domain_key, index.key(location.base_url),
             ))
-            sequence += 1
+            normalized = builder._normalize_path(location.path)
+            segments = [segment for segment in normalized.split("/") if segment]
+            max_depth = max(max_depth, len(segments))
+            if not segments:
+                continue
+            parent = 0
+            for segment in segments:
+                segment_key = index.key(segment)
+                _exec(index, "INSERT OR IGNORE INTO hg_api_nodes(domain,parent,segment) VALUES (?,?,?)",
+                      (domain_key, parent, segment_key))
+                parent = index.scalar("SELECT id FROM hg_api_nodes WHERE domain=? AND parent=? AND segment=?",
+                                      (domain_key, parent, segment_key))
+            route = APIRoute(path=normalized)
+            route.add_method((finding.metadata or {}).get("method", "GET"))
+            method = next(iter(route.methods))
+            _exec(index, "INSERT OR IGNORE INTO hg_api_methods VALUES (?,?)", (parent, index.key(method)))
+            _exec(index, "INSERT OR IGNORE INTO hg_api_findings VALUES (?,?)", (parent, ordinal))
+            _exec(index, "INSERT OR IGNORE INTO hg_api_sources VALUES (?,?)",
+                  (parent, index.key(finding.evidence.file_url)))
+            for target_id in location.target_ids:
+                _exec(index, "INSERT OR IGNORE INTO hg_api_targets VALUES (?,?)", (parent, index.key(target_id)))
+            builder._extract_parameters(route, normalized, location.query, finding)
+            for parameter in route.parameters:
+                value = {"name": parameter.name, "in": parameter.location}
+                if parameter.example:
+                    value["example"] = parameter.example
+                _exec(index, "INSERT OR IGNORE INTO hg_api_params VALUES (?,?,?,?)", (
+                    parent, index.key(parameter.name), sequence, index.dump(value),
+                ))
+                sequence += 1
 
     def routes(domain: bytes, parent: int) -> Mapping[str, Any]:
         def project(row: tuple[Any, ...]) -> tuple[str, dict[str, Any]]:
@@ -137,6 +141,9 @@ def _api_map(index: HTMLIndex, records: Records) -> Mapping[str, Any]:
             findings = _integers(index, "SELECT ordinal FROM hg_api_findings WHERE node=? ORDER BY ordinal", (node,))
             if findings:
                 result["finding_indexes"] = findings
+            target_ids = _strings(index, "SELECT value FROM hg_api_targets WHERE node=? ORDER BY value", (node,))
+            if target_ids:
+                result["target_ids"] = target_ids
             parameters = index.array("SELECT payload FROM hg_api_params WHERE node=? ORDER BY sequence",
                                      (node,), project=lambda item: index.load(item[0]))
             if parameters:
@@ -577,8 +584,14 @@ def _runtime_empty(header: Any) -> dict:
     observation = ({name: marker[name] for name in ("state", "reason_code", "observed_request_count")}
                    if marker is not None else {"state": "unavailable", "reason_code": "runtime_observation_marker_missing",
                                                "observed_request_count": None})
-    return {"observation": observation, "declared_only": [], "observed_only": [], "both": [], "not_measured": [],
-            "counts": dict.fromkeys(("declared_only", "observed_only", "both", "not_measured"), 0)}
+    result: dict[str, Any] = {
+        "observation": observation, "declared_only": [], "observed_only": [], "both": [], "not_measured": [],
+        "counts": dict.fromkeys(("declared_only", "observed_only", "both", "not_measured"), 0),
+    }
+    target_hosts = native._runtime_target_hosts(header)
+    if target_hosts is not None:
+        result["target_hosts"] = target_hosts
+    return result
 
 
 def _static_runtime(index: HTMLIndex, header: Any, records: Records, result: dict) -> dict:
@@ -587,8 +600,13 @@ def _static_runtime(index: HTMLIndex, header: Any, records: Records, result: dic
         "declared INTEGER DEFAULT 0,runtime INTEGER DEFAULT 0,unmeasured INTEGER DEFAULT 0,UNIQUE(method,host,path))",
         "CREATE INDEX hg_runtime_order ON hg_runtime(bucket,identity,id)",
         "CREATE TABLE hg_runtime_indexes (id INTEGER,kind TEXT,ordinal INTEGER,PRIMARY KEY(id,kind,ordinal)) WITHOUT ROWID",
+        "CREATE TABLE hg_runtime_targets (id INTEGER,value BLOB,PRIMARY KEY(id,value)) WITHOUT ROWID",
     )
     primary_hosts = native._primary_hosts(header)
+    attributed = "target_hosts" in result
+    target_origins = native.report_target_origins(header)
+    # Row ids record first-seen order, which breaks identity ties exactly like the native stable sort.
+    sequence = 0
     for ordinal, finding in enumerate(records("findings")):
         if not native.is_replayable_http_finding(finding):
             continue
@@ -601,12 +619,10 @@ def _static_runtime(index: HTMLIndex, header: Any, records: Records, result: dic
         except (TypeError, ValueError):
             parts = native._endpoint_parts(value)
             host, path = parts["host"], parts["path"]
-        host = "" if not host or host in primary_hosts else host
-        identity = f"{method} {host}{path}" if host else f"{method} {path}"
-        keys = index.key(method), index.key(host), index.key(path)
-        _exec(index, "INSERT OR IGNORE INTO hg_runtime(id,method,host,path,identity,bucket) VALUES (?,?,?,?,?,'')",
-              (ordinal, *keys, index.key(identity)))
-        group = index.scalar("SELECT id FROM hg_runtime WHERE method=? AND host=? AND path=?", keys)
+        placements: list[tuple[str, str, list[str]]] = (
+            native._runtime_placements(target_origins, finding, value, host, path)
+            if attributed else [("" if not host or host in primary_hosts else host, path, [])]
+        )
         categories = []
         if native._is_runtime_only(finding):
             categories.append("runtime")
@@ -617,9 +633,18 @@ def _static_runtime(index: HTMLIndex, header: Any, records: Records, result: dic
                 categories.append("runtime")
             elif observed is not False:
                 categories.append("unmeasured")
-        for category in categories:
-            _exec(index, "INSERT INTO hg_runtime_indexes VALUES (?,?,?)", (group, category, ordinal))
-            _exec(index, f"UPDATE hg_runtime SET {category}={category}+1 WHERE id=?", (group,))
+        for host, path, target_ids in placements:
+            identity = f"{method} {host}{path}" if host else f"{method} {path}"
+            keys = index.key(method), index.key(host), index.key(path)
+            _exec(index, "INSERT OR IGNORE INTO hg_runtime(id,method,host,path,identity,bucket) VALUES (?,?,?,?,?,'')",
+                  (sequence, *keys, index.key(identity)))
+            sequence += 1
+            group = index.scalar("SELECT id FROM hg_runtime WHERE method=? AND host=? AND path=?", keys)
+            for target_id in target_ids:
+                _exec(index, "INSERT OR IGNORE INTO hg_runtime_targets VALUES (?,?)", (group, index.key(target_id)))
+            for category in categories:
+                _exec(index, "INSERT INTO hg_runtime_indexes VALUES (?,?,?)", (group, category, ordinal))
+                _exec(index, f"UPDATE hg_runtime SET {category}={category}+1 WHERE id=?", (group,))
     _exec(index, "UPDATE hg_runtime SET bucket=CASE WHEN declared>0 AND runtime>0 THEN 'both' "
           "WHEN runtime>0 THEN 'observed_only' WHEN unmeasured>0 THEN 'not_measured' ELSE 'declared_only' END")
 
@@ -627,9 +652,14 @@ def _static_runtime(index: HTMLIndex, header: Any, records: Records, result: dic
         group, method, host, path, identity = row
         def values(kind: str) -> list[int]:
             return _integers(index, "SELECT ordinal FROM hg_runtime_indexes WHERE id=? AND kind=? ORDER BY ordinal", (group, kind))
-        return {"identity": _text(identity), "method": _text(method), "host": _text(host), "path": _text(path),
-                "declared_indexes": values("declared"), "runtime_indexes": values("runtime"),
-                "not_measured_indexes": values("unmeasured")}
+        item: dict[str, Any] = {"identity": _text(identity), "method": _text(method), "host": _text(host),
+                                "path": _text(path)}
+        if attributed:
+            item["target_ids"] = _strings(index, "SELECT value FROM hg_runtime_targets WHERE id=? ORDER BY value",
+                                          (group,))
+        item.update({"declared_indexes": values("declared"), "runtime_indexes": values("runtime"),
+                     "not_measured_indexes": values("unmeasured")})
+        return item
     for bucket in ("declared_only", "observed_only", "both", "not_measured"):
         result[bucket] = index.array("SELECT id,method,host,path,identity FROM hg_runtime WHERE bucket=? "
                                      "ORDER BY identity,id", (bucket,), project=project)
@@ -674,7 +704,7 @@ def build_graphs(
     graph: dict[str, Any] = _component(index, "correlation_graph", errors, lambda: _correlation_graph(index, records),
                        {"nodes": [], "edges": [], "clusters": []})
     file_graph: dict[str, Any] = _component(index, "file_graph", errors, lambda: _file_graph(index, records), {"nodes": [], "edges": []})
-    api_map: Mapping[str, Any] = _component(index, "api_map", errors, lambda: _api_map(index, records), {})
+    api_map: Mapping[str, Any] = _component(index, "api_map", errors, lambda: _api_map(index, header, records), {})
     chain_data: list[dict[str, Any]] = _component(index, "chains", errors, lambda: _taint_chains(index, records), [])
     return {"api_map": api_map, "chains": chain_data, "graph": graph, "file_graph": file_graph,
             "static_runtime": runtime, "fuzzing": fuzzing, "derived_errors": errors}

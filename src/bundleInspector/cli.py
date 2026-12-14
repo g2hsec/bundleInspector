@@ -35,19 +35,27 @@ from bundleInspector.collector.local import LocalCollector
 from bundleInspector.config import (
     Config,
     CrawlerConfig,
+    CredentialSet,
     LogLevel,
     OutputFormat,
     normalize_output_locale,
+    origin_key,
 )
 from bundleInspector.core.asset_analysis import _build_analyzer
 from bundleInspector.core.asset_analyzer import _virtual_event_summary
 from bundleInspector.core.checkpoint_schedule import DurableCheckpointSchedule
+from bundleInspector.core.collection_limits import BYPASS_NOTE_CODE, CollectionLimitPolicy
 from bundleInspector.core.completeness_semantics import (
     CHECKPOINT_PERSISTENCE_FAILED_CODE,
     COVERAGE_PRESERVED_KEY,
     confidence_threshold_summary,
     coverage_signal,
     merge_coverage_preserved,
+)
+from bundleInspector.core.cookie_import import (
+    ImportedCookie,
+    cookies_for_host,
+    flatten_cookies,
 )
 from bundleInspector.core.correlation_quality import (
     correlation_quality_marker,
@@ -67,6 +75,7 @@ from bundleInspector.core.isolated_sourcemap import (
     supports_local_sourcemap_worker,
 )
 from bundleInspector.core.local_asset_execution import asset_aggregate_issue_details
+from bundleInspector.core.multi_target import MAX_TARGET_CONCURRENCY, validate_parent_job_id
 from bundleInspector.core.orchestrator import (
     BundleInspector,
     _checkpoint_journal_records,
@@ -102,6 +111,7 @@ from bundleInspector.core.report_finalizer import (
     is_canonical_report,
     mark_report_presentation_only,
 )
+from bundleInspector.core.report_merge import SubJobOutcome
 from bundleInspector.core.resume_policy import (
     build_local_resume_signature,
     build_stage_state_with_resume_signature,
@@ -112,6 +122,16 @@ from bundleInspector.core.resume_policy import (
 from bundleInspector.core.runtime_observation import (
     mark_runtime_observation,
     runtime_observation_marker,
+)
+from bundleInspector.core.safe_http import normalized_origin
+from bundleInspector.core.targets import (
+    TARGET_MODES,
+    TargetInputError,
+    TargetMode,
+    TargetPlan,
+    TargetSpec,
+    build_targets,
+    read_targets_file,
 )
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.core.triage import (
@@ -493,10 +513,11 @@ def _print_runtime_context(
     if mode == "Remote scan":
         rows.update(
             {
-                "max_pages": str(config.crawler.max_pages),
-                "max_js_files": str(config.crawler.max_js_files),
+                "max_pages": _limit_label(config.crawler.max_pages),
+                "max_js_files": _limit_label(config.crawler.max_js_files),
                 "explore_routes": str(config.crawler.explore_routes).lower(),
-                "max_route_exploration": str(config.crawler.max_route_exploration),
+                "max_route_exploration": _limit_label(config.crawler.max_route_exploration),
+                "max_asset_size": f"{config.crawler.max_file_size // (1024 * 1024)} MiB",
             }
         )
     if extra_fields:
@@ -588,7 +609,7 @@ def _normalize_locale_option(
 
 @main.command()
 @click.pass_context
-@click.argument("urls", nargs=-1, required=True)
+@click.argument("urls", nargs=-1, required=False)
 @click.option(
     "--config",
     "config_file",
@@ -614,6 +635,46 @@ def _normalize_locale_option(
     "--depth", "-d",
     default=3,
     help="Crawl depth (default: 3)",
+)
+@click.option(
+    "--max-pages",
+    type=int,
+    default=None,
+    help="Pages to visit (default: 100). Use --no-collection-limits to lift it.",
+)
+@click.option(
+    "--max-js-files",
+    type=int,
+    default=None,
+    help="JavaScript assets to collect (default: 1000). "
+         "Use --no-collection-limits to lift it.",
+)
+@click.option(
+    "--max-routes",
+    type=int,
+    default=None,
+    help="Client routes to explore (default: 20; 0 disables exploration). "
+         "Use --no-collection-limits to lift it.",
+)
+@click.option(
+    "--max-asset-size",
+    type=int,
+    default=None,
+    help="Largest third-party or out-of-scope asset to collect, in MiB (default: 10, ceiling 64). "
+         "First-party, in-scope assets are collected up to the storage ceiling instead; "
+         "--bounded-first-party applies this bound to them too.",
+)
+@click.option(
+    "--no-collection-limits",
+    is_flag=True,
+    help="Lift the page, asset and route counts for this scan. The captured-body queue and the "
+         "third-party per-asset size bound stay in place.",
+)
+@click.option(
+    "--bounded-first-party",
+    is_flag=True,
+    help="Apply the redirect, size and request-spacing limits to first-party, in-scope URLs as "
+         "well (crawler.first_party_unbounded: false). By default they are collected without them.",
 )
 @click.option(
     "--rate-limit", "-r",
@@ -700,6 +761,48 @@ def _normalize_locale_option(
     help="Import cookies from browser",
 )
 @click.option(
+    "--share-credentials-across-targets",
+    is_flag=True,
+    help=(
+        "Send credentials that carry no host (--cookie, --header, --bearer-token, --basic-auth) "
+        "to every target. Off by default: one session is normally valid for one site, so sharing "
+        "hands each target the others' session. Use it only when the credentials genuinely span "
+        "the targets, such as a single SSO cookie."
+    ),
+)
+@click.option(
+    "--targets-file",
+    "targets_file",
+    default=None,
+    help=(
+        "Read targets from a file ('-' reads standard input) and add them to any URL arguments: "
+        "one URL per line with optional TAB-separated label and group, or YAML/JSON "
+        "'targets: [{urls, label, group, auth}]'."
+    ),
+)
+@click.option(
+    "--target-mode",
+    type=click.Choice(list(TARGET_MODES)),
+    default="origin",
+    show_default=True,
+    help=(
+        "How URLs become targets: one per origin, one per URL, or 'single' to scan every URL as "
+        "one job. Two or more targets are scanned one sub-job each and merged into one report."
+    ),
+)
+@click.option(
+    "--target-concurrency",
+    type=click.IntRange(1, MAX_TARGET_CONCURRENCY),
+    default=1,
+    show_default=True,
+    help="Targets scanned at the same time. Each runs its own crawler, so memory grows with it.",
+)
+@click.option(
+    "--target-group",
+    default=None,
+    help="Group name given to the targets passed as URL arguments.",
+)
+@click.option(
     "--resume",
     is_flag=True,
     help="Reuse the latest stored report for the selected job id when available",
@@ -751,6 +854,12 @@ def scan(
     cookie: tuple[str],
     header: tuple[str],
     depth: int,
+    max_pages: int | None,
+    max_js_files: int | None,
+    max_routes: int | None,
+    max_asset_size: int | None,
+    no_collection_limits: bool,
+    bounded_first_party: bool,
     rate_limit: float,
     no_headless: bool,
     output: str | None,
@@ -768,6 +877,11 @@ def scan(
     user_agent: str | None,
     cookies_file: str | None,
     cookies_from: str | None,
+    share_credentials_across_targets: bool,
+    targets_file: str | None,
+    target_mode: TargetMode,
+    target_concurrency: int,
+    target_group: str | None,
     resume: bool,
     job_id: str | None,
     rules_file: str | None,
@@ -785,12 +899,21 @@ def scan(
         bundleInspector scan https://example.com --scope "*.example.com"
 
         bundleInspector scan https://example.com -c "session=abc123" -o report.json
+
+        bundleInspector scan https://a.example https://b.example --target-concurrency 2
+
+        bundleInspector scan --targets-file targets.txt
     """
+    plan = _scan_target_plan(urls, targets_file, target_mode, target_group)
+    multi_target = plan.uses_runner()
+    # Without a targets file, one target (or `--target-mode single`) scans exactly as before.
+    scan_urls = list(urls) if targets_file is None and not multi_target else plan.seed_urls
+
     base_config = _load_cli_config(config_file)
     effective_quiet = _resolve_base_flag(ctx, base_config, "quiet", quiet)
 
     # Import cookies from file or browser
-    imported_cookies = _import_cookies(cookies_file, cookies_from, effective_quiet, target_urls=list(urls))
+    imported_cookies = _import_cookies(cookies_file, cookies_from, effective_quiet, target_urls=scan_urls)
 
     # Import headers from file
     imported_headers = _load_headers_file(headers_file) if headers_file else {}
@@ -798,13 +921,18 @@ def scan(
     # Build config
     config = _build_config(
         ctx=ctx,
-        urls=list(urls),
+        urls=scan_urls,
         scope_domains=list(scope),
         cookies=list(cookie),
         headers=list(header),
         depth=depth,
         rate_limit=rate_limit,
         headless=not no_headless,
+        max_pages=max_pages,
+        max_js_files=max_js_files,
+        max_routes=max_routes,
+        max_asset_size=max_asset_size,
+        no_collection_limits=no_collection_limits,
         output_format=format,
         output_file=output,
         verbose=verbose,
@@ -812,6 +940,7 @@ def scan(
         quiet=quiet,
         extra_cookies=imported_cookies,
         extra_headers=imported_headers,
+        share_credentials_across_targets=share_credentials_across_targets,
         bearer_token=bearer_token,
         basic_auth=basic_auth,
         user_agent=user_agent,
@@ -820,7 +949,16 @@ def scan(
         job_id=job_id,
         rules_file=rules_file,
         locale=locale,
+        # Each target's sub-job adds its own seed domains (F01 §8.2).
+        add_seed_scope=not multi_target,
     )
+    if multi_target and config.job_id:
+        try:
+            validate_parent_job_id(config.job_id)
+        except ValueError as error:
+            raise click.BadParameter(str(error), param_hint="'--job-id'") from error
+    if bounded_first_party:
+        config.crawler.first_party_unbounded = False
 
     quiet = config.quiet
     verbose = config.verbose
@@ -835,10 +973,12 @@ def scan(
     if not quiet:
         _print_runtime_context(
             mode="Remote scan",
-            target_count=len(urls),
+            target_count=len(plan.targets) if multi_target else len(scan_urls),
             config=config,
             debug=debug,
         )
+        for warning in plan.warnings:
+            console.print(f"[yellow]{escape(warning)}[/yellow]")
 
     # Display configured headers in verbose mode
     if (verbose or debug) and not quiet:
@@ -848,7 +988,13 @@ def scan(
     try:
         reporter = _build_reporter(config)
         with journal_command_output(_command_can_retain_journal(config, reporter) and not chains):
-            report = asyncio.run(_run_scan(list(urls), config, quiet, verbose=verbose, debug=debug))
+            report: Report | JournalCommandReport
+            if multi_target:
+                report = asyncio.run(_run_multi_target_scan(
+                    plan, config, quiet, concurrency=target_concurrency, verbose=verbose, debug=debug,
+                ))
+            else:
+                report = asyncio.run(_run_scan(scan_urls, config, quiet, verbose=verbose, debug=debug))
         record_analysis_terminal(report)
         with observe_cli_output():
             masking_warning = _apply_legacy_masking_notice(report)
@@ -897,6 +1043,107 @@ def scan(
         if verbose:
             raise
         sys.exit(1)
+
+
+def _scan_target_plan(
+    urls: tuple[str, ...],
+    targets_file: str | None,
+    target_mode: TargetMode,
+    target_group: str | None,
+) -> TargetPlan:
+    """The scan's targets (F01 §7): URL arguments first, then the targets file."""
+    if not urls and targets_file is None:
+        raise click.UsageError("Missing argument 'URLS...' (or give --targets-file).")
+    try:
+        rows = (
+            read_targets_file(targets_file, stdin=click.get_binary_stream("stdin"))
+            if targets_file is not None else []
+        )
+        plan = build_targets(list(urls), rows, mode=target_mode, group=target_group)
+    except TargetInputError as error:
+        raise click.UsageError(str(error)) from error
+    if not plan.runnable:
+        raise click.UsageError("No valid http(s) target URL was given.")
+    return plan
+
+
+async def _run_multi_target_scan(
+    plan: TargetPlan,
+    config: Config,
+    quiet: bool,
+    *,
+    concurrency: int,
+    verbose: bool = False,
+    debug: bool = False,
+) -> Report:
+    """Run one sub-job per target and merge them (F01 §8), with per-target progress."""
+    from bundleInspector.core.multi_target import MultiTargetRunner
+
+    if quiet:
+        return await MultiTargetRunner(plan, config, concurrency=concurrency).run()
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.fields[stage_label]}"),
+        BarColumn(),
+        TextColumn("{task.completed}/{task.total} targets"),
+        TextColumn("{task.fields[detail]}"),
+        TimeElapsedColumn(),
+        console=console,
+    ) as progress:
+        task = progress.add_task(
+            "targets", total=len(plan.runnable), stage_label="Targets", detail="",
+        )
+
+        def prefix(spec: TargetSpec) -> str:
+            return escape(f"[{spec.label}]")
+
+        def on_target_start(spec: TargetSpec) -> None:
+            progress.update(task, detail=escape(spec.label))
+            progress.console.print(f"[cyan]→ {prefix(spec)}[/cyan] scanning")
+
+        def on_target_complete(spec: TargetSpec, outcome: SubJobOutcome) -> None:
+            progress.advance(task)
+            if outcome.status == "failed":
+                progress.console.print(
+                    f"[red]✗ {prefix(spec)}[/red] failed ({escape(outcome.status_reason or '')})"
+                )
+            else:
+                progress.console.print(f"[green]✓ {prefix(spec)}[/green] {outcome.status}")
+
+        def inspector(sub_config: Config, spec: TargetSpec) -> BundleInspector:
+            label = prefix(spec)
+
+            def on_stage_start(stage: PipelineStage) -> None:
+                if verbose or debug:
+                    progress.console.print(f"[dim]{label}[/dim] [cyan]→ {_stage_label(stage)}[/cyan]")
+
+            def on_stage_detail(stage: PipelineStage, detail: str) -> None:
+                if debug:
+                    progress.console.print(f"[dim]{label} {_stage_label(stage)}[/dim] {detail}")
+
+            def on_resume(report: Report) -> None:
+                progress.console.print(f"[yellow]{label} Resumed stored report[/yellow]")
+
+            return BundleInspector(
+                config=sub_config,
+                on_stage_start=on_stage_start,
+                on_stage_detail=on_stage_detail,
+                on_resume=on_resume,
+            )
+
+        report = await MultiTargetRunner(
+            plan,
+            config,
+            concurrency=concurrency,
+            inspector_factory=inspector,
+            on_target_start=on_target_start,
+            on_target_complete=on_target_complete,
+        ).run()
+        progress.update(
+            task, stage_label="Complete", detail=f"{report.summary.total_findings} findings",
+        )
+        return report
 
 
 async def _run_scan(
@@ -1093,8 +1340,14 @@ def _build_config(
     verbose: bool,
     debug: bool,
     quiet: bool,
-    extra_cookies: dict[str, str] | None = None,
+    max_pages: int | None = None,
+    max_js_files: int | None = None,
+    max_routes: int | None = None,
+    max_asset_size: int | None = None,
+    no_collection_limits: bool = False,
+    extra_cookies: tuple[ImportedCookie, ...] = (),
     extra_headers: dict[str, str] | None = None,
+    share_credentials_across_targets: bool = False,
     bearer_token: str | None = None,
     basic_auth: str | None = None,
     user_agent: str | None = None,
@@ -1103,8 +1356,13 @@ def _build_config(
     job_id: str | None = None,
     rules_file: str | None = None,
     locale: str | None = None,
+    add_seed_scope: bool = True,
 ) -> Config:
-    """Build configuration from CLI options."""
+    """Build configuration from CLI options.
+
+    ``add_seed_scope=False`` (a multi-target run) keeps ``scope.allowed_domains`` to the user's
+    patterns: each target's sub-job adds its own seed domains.
+    """
     config = base_config.model_copy(deep=True) if base_config else Config()
 
     # Parse cookies
@@ -1114,9 +1372,13 @@ def _build_config(
             name, value = c.split("=", 1)
             cookie_dict[name.strip()] = value.strip()
 
-    # Merge imported cookies (CLI -c flags take priority)
-    if extra_cookies:
-        merged = dict(extra_cookies)
+    # An imported cookie that records its own host is attributed to that site; one that does not
+    # (a bare `Cookie:` header has no host) is operator-supplied, exactly like a `-c` flag, and
+    # joins the run-wide jar. `-c` keeps priority over both.
+    attributed_cookies = tuple(record for record in extra_cookies if record.domain)
+    unattributed_cookies = tuple(record for record in extra_cookies if not record.domain)
+    if unattributed_cookies:
+        merged = flatten_cookies(unattributed_cookies)
         merged.update(cookie_dict)
         cookie_dict = merged
 
@@ -1147,12 +1409,35 @@ def _build_config(
 
     if _param_supplied(ctx, "scope"):
         config.scope.allowed_domains = list(scope_domains)
+    seed_origins = _distinct_seed_origins(urls)
+    single_site = len(seed_origins) <= 1
+    if single_site and attributed_cookies:
+        # One target: the imported jar is unambiguous, so it behaves exactly as before and
+        # merges into the run-wide cookies alongside any `-c` flag.
+        host = seed_origins[0][1] if seed_origins else ""
+        merged = cookies_for_host(attributed_cookies, host) if host else flatten_cookies(attributed_cookies)
+        merged.update(cookie_dict)
+        cookie_dict = merged
     if _param_supplied(ctx, "cookie") or extra_cookies:
         config.auth.cookies = cookie_dict
     if _param_supplied(ctx, "header") or extra_headers:
         config.auth.headers = header_dict
     if _param_supplied(ctx, "depth"):
         config.crawler.max_depth = depth
+    # An explicit count wins over the blanket lift, so `--no-collection-limits --max-pages 500`
+    # means "lift what I did not pin".
+    if no_collection_limits:
+        config.crawler.max_pages = None
+        config.crawler.max_js_files = None
+        config.crawler.max_route_exploration = None
+    if max_pages is not None:
+        config.crawler.max_pages = max_pages
+    if max_js_files is not None:
+        config.crawler.max_js_files = max_js_files
+    if max_routes is not None:
+        config.crawler.max_route_exploration = max_routes
+    if max_asset_size is not None:
+        config.crawler.max_file_size = max_asset_size * 1024 * 1024
     if _param_supplied(ctx, "rate_limit"):
         config.crawler.rate_limit = rate_limit
     if _param_supplied(ctx, "no_headless"):
@@ -1186,11 +1471,107 @@ def _build_config(
     if _param_supplied(ctx, "rules_file") and rules_file:
         config.rules.custom_rules_file = Path(rules_file)
 
+    if not single_site:
+        _apply_per_target_credentials(
+            config,
+            seed_origins,
+            attributed_cookies,
+            share=share_credentials_across_targets,
+            quiet=quiet,
+        )
+
     # Add scope from URLs
-    for url in urls:
-        config.scope.add_seed_domain(url)
+    if add_seed_scope:
+        for url in urls:
+            try:
+                config.scope.add_seed_domain(url)
+            except ValueError as error:
+                raise click.UsageError(str(error)) from error
 
     return config
+
+
+def _distinct_seed_origins(urls: list[str]) -> list[tuple[str, str, int]]:
+    """Each target URL's exact origin, in order, without duplicates."""
+    origins: list[tuple[str, str, int]] = []
+    for url in urls:
+        origin = normalized_origin(url)
+        if origin is not None and origin not in origins:
+            origins.append(origin)
+    return origins
+
+
+def _apply_per_target_credentials(
+    config: Config,
+    seed_origins: list[tuple[str, str, int]],
+    attributed_cookies: tuple[ImportedCookie, ...],
+    *,
+    share: bool,
+    quiet: bool,
+) -> None:
+    """Bind one credential set per target origin for a multi-site run.
+
+    A single cookie jar is normally valid for a single site, so collecting several authenticated
+    sites in one run must keep their sessions apart: each origin is sent the cookies the jar
+    recorded for it and nothing else. Credentials the operator supplied directly (``-c``, ``-H``,
+    ``--bearer-token``, ``--basic-auth``) carry no host, so they cannot be attributed; sending
+    them to every target would hand each site the others' session, and the run is refused rather
+    than guessing. ``--share-credentials-across-targets`` is the explicit way to say that those
+    credentials really do span the targets, such as one SSO cookie.
+    """
+    per_origin: dict[str, CredentialSet] = {}
+    for origin in seed_origins:
+        cookies = cookies_for_host(attributed_cookies, origin[1])
+        if share:
+            cookies.update(config.auth.cookies)
+        entry = CredentialSet(
+            cookies=cookies,
+            headers=dict(config.auth.headers) if share else {},
+            bearer_token=config.auth.bearer_token if share else None,
+            basic_auth=config.auth.basic_auth if share else None,
+        )
+        if not entry.is_empty():
+            per_origin[origin_key(origin)] = entry
+
+    unattributable = CredentialSet(
+        cookies=config.auth.cookies, headers=config.auth.headers,
+        bearer_token=config.auth.bearer_token, basic_auth=config.auth.basic_auth,
+    )
+    if not share and not unattributable.is_empty():
+        named = ", ".join(
+            name for name, present in (
+                ("--cookie", bool(config.auth.cookies)),
+                ("--header", bool(config.auth.headers)),
+                ("--bearer-token", bool(config.auth.bearer_token)),
+                ("--basic-auth", bool(config.auth.basic_auth)),
+            ) if present
+        )
+        targets = ", ".join(origin_key(origin) for origin in seed_origins)
+        example_origin = origin_key(seed_origins[0])
+        raise click.UsageError(chr(10).join([
+            f"{named} cannot be attributed to one of several targets ({targets}), and "
+            "sending the same credentials to every target would hand each site the "
+            "others' session.",
+            "Either scan one target at a time, or supply the credentials per origin under "
+            "`auth.per_origin` in a config file, for example:",
+            "  auth:",
+            "    per_origin:",
+            f"      {example_origin}:",
+            "        cookies: {session: ...}",
+            "If the credentials genuinely span every target (a single SSO cookie, say), "
+            "pass --share-credentials-across-targets to say so explicitly.",
+        ]))
+
+    if per_origin:
+        config.auth.per_origin = {**config.auth.per_origin, **per_origin}
+    if share:
+        config.auth.share_across_targets = True
+    if not quiet and per_origin:
+        attributed = sum(len(entry.cookies) for entry in per_origin.values())
+        console.print(
+            f"[green]Bound {attributed} cookies to {len(per_origin)} targets "
+            f"({'shared credentials included' if share else 'per site'})[/green]"
+        )
 
 
 def _build_local_config(
@@ -1235,6 +1616,11 @@ def _build_local_config(
         config.rules.custom_rules_file = Path(rules_file)
 
     return config
+
+
+def _limit_label(value: int | None) -> str:
+    """Render a collection bound for the run summary; `None` means the bound was lifted."""
+    return "unlimited" if value is None else str(value)
 
 
 def _param_supplied(ctx: click.Context, name: str) -> bool:
@@ -1918,10 +2304,17 @@ def _format_cli_finding_line(finding: Finding) -> str:
 @performance_receipt_options
 @report_source_session()
 @click.option("--base-url", metavar="URL", help="Document URL for resolving paths in local JavaScript.")
+@click.option(
+    "--bounded-first-party",
+    is_flag=True,
+    help="Apply crawler.max_file_size to the local input files as well "
+         "(crawler.first_party_unbounded: false). By default local input is collected up to the storage ceiling.",
+)
 def analyze(
     ctx: click.Context,
     paths: tuple[str],
     base_url: str | None,
+    bounded_first_party: bool,
     config_file: str | None,
     recursive: bool,
     include_json: bool,
@@ -1978,6 +2371,8 @@ def analyze(
             config.parser.local_base_url = base_url
         except ValueError as exc:
             raise click.BadParameter("expected an absolute HTTP(S) page URL", param_hint="--base-url") from exc
+    if bounded_first_party:
+        config.crawler.first_party_unbounded = False
     quiet = config.quiet
     verbose = config.verbose
     debug = config.log_level == LogLevel.DEBUG
@@ -2115,6 +2510,16 @@ async def _run_local_analysis(
         new_cross_module_flows,
     )
     from bundleInspector.correlator.graph import Correlator
+    from bundleInspector.correlator.member_path_linker import (
+        MemberPathApplier,
+        plan_member_path_links,
+    )
+    from bundleInspector.correlator.module_export_linker import (
+        MODULE_EXPORT_STATE_KEY,
+        LinkApplier,
+        ModuleExportSummaries,
+        plan_module_export_links,
+    )
     from bundleInspector.normalizer.beautify import Beautifier, NormalizationLevel
     from bundleInspector.normalizer.line_mapping import LineMapper
     from bundleInspector.normalizer.sourcemap import SourceMapInfo, SourceMapResolver
@@ -2247,6 +2652,9 @@ async def _run_local_analysis(
     retry_barriers: set[str] = set()
     completeness_issues: list[CompletenessIssue] = []
     rehydrated_issue_keys: set[tuple[str, str, str]] = set()
+    # F-05: local input is first-party; it is collected up to the storage ceiling unless
+    # `--bounded-first-party` (crawler.first_party_unbounded = false) keeps max_file_size.
+    local_limits = CollectionLimitPolicy.for_local(analysis_config.crawler)
 
     def _asset_key(asset: JSAsset) -> str:
         """Stable per-local-source key; content hashes are not unique analysis identities."""
@@ -2343,6 +2751,59 @@ async def _run_local_analysis(
     # Keyword through which an isolated executor accepts the callback that receives the
     # cross-module summary of each worker result.
     cross_module_summary_option = "record_cross_module_summary"
+    # Bundler module exports (F02-5): each analyzed file's summary, kept in each checkpoint and
+    # linked across chunks before correlation.
+    module_export_summaries = ModuleExportSummaries()
+    module_export_summary_option = "record_module_export_summary"
+
+    def _link_module_exports(
+        findings: list[Finding] | JournalFindings,
+    ) -> list[Finding] | JournalFindings:
+        """Resolve module-export references across the analyzed files, before correlation.
+
+        A journal is transformed into its next generation, a list in place; linking findings a
+        resumed job restored again changes nothing.
+        """
+        if not len(module_export_summaries):
+            return findings
+        plan = plan_module_export_links(module_export_summaries)
+        if plan.rewrites:
+            applier = LinkApplier(plan)
+            if type(findings) is JournalFindings:
+                from bundleInspector.correlator.journal import transform_journal
+
+                findings = transform_journal(findings, applier)
+            else:
+                for finding in findings:
+                    applier(finding)
+        _promote_analysis_events(list(plan.events))
+        return findings
+
+    def _link_member_paths(
+        findings: list[Finding] | JournalFindings,
+    ) -> list[Finding] | JournalFindings:
+        """Resolve global member paths across the analyzed files, after module exports.
+
+        Local files share a global namespace only as the scripts of the page ``--base-url``
+        names (F-03 §9.1 item 4): only then do their link summaries carry member-path summaries,
+        so without ``--base-url`` nothing is linked. A journal is transformed into its next
+        generation, a list in place; linking findings a resumed job restored again changes
+        nothing.
+        """
+        if not len(module_export_summaries):
+            return findings
+        plan = plan_member_path_links(module_export_summaries.to_state())
+        if plan.rewrites or plan.readers:
+            applier = MemberPathApplier(plan)
+            if type(findings) is JournalFindings:
+                from bundleInspector.correlator.journal import transform_journal
+
+                findings = transform_journal(findings, applier)
+            else:
+                for finding in findings:
+                    applier(finding)
+        _promote_analysis_events(list(plan.events))
+        return findings
 
     async def _link_cross_module_flows(findings: list[Finding] | JournalFindings) -> None:
         """Append the DOM flows that connect two analyzed ES modules, before correlation.
@@ -2434,13 +2895,29 @@ async def _run_local_analysis(
 
     def _completeness() -> AnalysisCompleteness:
         _fold_journal_degradation()
+        issues = [issue for issue in completeness_issues if issue.code != BYPASS_NOTE_CODE]
+        # A restored note is the bypass baseline of the restored collection; the ledger
+        # replaces (never adds to) its baseline, so building this view again cannot double count.
+        for restored in completeness_issues:
+            if restored.code == BYPASS_NOTE_CODE:
+                local_limits.ledger.restore(restored.details)
+        bypass_details = local_limits.ledger.note_details()
+        if bypass_details is not None:
+            issues.append(CompletenessIssue(
+                code=BYPASS_NOTE_CODE,
+                stage="collect",
+                message="First-party local input was collected beyond the default size limit",
+                retryable=False,
+                affected_count=1,
+                details=bypass_details,
+            ))
         return AnalysisCompleteness(
             # The confidence-threshold note informs; it makes no analysis partial (R3-06).
             status=(
-                CompletenessStatus.PARTIAL if status_issues(completeness_issues)
+                CompletenessStatus.PARTIAL if status_issues(issues)
                 else CompletenessStatus.COMPLETE
             ),
-            issues=list(completeness_issues),
+            issues=issues,
         )
 
     def _checkpoint_stage(stage: str) -> str:
@@ -2657,6 +3134,7 @@ async def _run_local_analysis(
                     restored_findings = await finding_store.get_checkpoint_findings(checkpoint)
                 checkpoint = await _without_cross_module_flows(checkpoint)
                 cross_module_summaries.restore(checkpoint.stage_state.get(SUMMARY_STATE_KEY))
+                module_export_summaries.restore(checkpoint.stage_state.get(MODULE_EXPORT_STATE_KEY))
                 for stored_issue in checkpoint.completeness.issues:
                     restored = stored_issue.model_copy(deep=True)
                     key = (restored.code, restored.stage, restored.message)
@@ -2717,6 +3195,10 @@ async def _run_local_analysis(
             merged_state[SUMMARY_STATE_KEY] = cross_module_summaries.to_state()
         else:
             merged_state.pop(SUMMARY_STATE_KEY, None)
+        if len(module_export_summaries):
+            merged_state[MODULE_EXPORT_STATE_KEY] = module_export_summaries.to_state()
+        else:
+            merged_state.pop(MODULE_EXPORT_STATE_KEY, None)
         if cross_module_linked:
             merged_state[FLOW_COUNT_STATE_KEY] = cross_module_linked
         else:
@@ -2963,6 +3445,7 @@ async def _run_local_analysis(
         include_json=include_json,
         include_source_maps=analysis_config.parser.resolve_sourcemaps,
         max_file_size_mb=analysis_config.crawler.max_file_size / (1024 * 1024),
+        limits=local_limits,
     )
 
     line_mappers = {}
@@ -3035,6 +3518,11 @@ async def _run_local_analysis(
             retry_barriers.clear()
     if assets is None:
         assets = []
+        # A fresh collection counts every bypass again: a restored note no longer applies.
+        completeness_issues[:] = [
+            issue for issue in completeness_issues if issue.code != BYPASS_NOTE_CODE
+        ]
+        local_limits.ledger.restore({})
         local_paths: list[str | Path] = list(paths)
         collected_assets = collector.collect(local_paths)
         try:
@@ -3083,11 +3571,15 @@ async def _run_local_analysis(
             force=True,
         )
 
+    def local_sourcemap_limit() -> int:
+        """The size limit of a local source map (the resolver's bound unless lifted, F-05 §7.1)."""
+        return local_limits.max_local_sourcemap_bytes(SourceMapResolver.MAX_SOURCEMAP_BYTES)
+
     async def _parse_local_sourcemap(asset: JSAsset) -> None:
         if not analysis_config.parser.resolve_sourcemaps:
             return
 
-        resolver = SourceMapResolver()
+        resolver = SourceMapResolver(max_sourcemap_bytes=local_sourcemap_limit())
         source = decode_js_bytes(asset.content, encoding=asset_text_encoding(asset))
         sourcemap = None
         failure_reason: str | None = None
@@ -3250,7 +3742,7 @@ async def _run_local_analysis(
             await run_local_sourcemap_preparation(
                 assets, config=analysis_config, artifact_path=artifact_store.base_path,
                 source_references=source_references, sourcemap_references=sourcemap_references,
-                on_result=accept_sourcemap,
+                on_result=accept_sourcemap, max_sourcemap_bytes=local_sourcemap_limit(),
             )
         else:
             for asset in assets:
@@ -3754,12 +4246,14 @@ async def _run_local_analysis(
             } if finding_journal is not None else {})
             # The worker result carries each asset's cross-module summary on its findings
             # (`AssetFindings`); an executor that hands it on receives the registry.
+            executor_parameters = inspect.signature(run_local_isolated_analysis).parameters
             summary_options: dict[str, Any] = (
                 {cross_module_summary_option: cross_module_summaries.add}
-                if cross_module_summary_option
-                in inspect.signature(run_local_isolated_analysis).parameters
+                if cross_module_summary_option in executor_parameters
                 else {}
             )
+            if module_export_summary_option in executor_parameters:
+                summary_options[module_export_summary_option] = module_export_summaries.add
             findings = await run_local_isolated_analysis(
                 assets, config=analysis_config,
                 artifact_path=artifact_store.base_path if artifact_store else None,
@@ -3841,6 +4335,9 @@ async def _run_local_analysis(
                     )
                     cross_module_summaries.add(
                         getattr(file_findings, "cross_module_summary", None)
+                    )
+                    module_export_summaries.add(
+                        getattr(file_findings, "module_export_summary", None)
                     )
                     asset_errors_added = False
                     aggregate_contributions: list[str] = []
@@ -3929,6 +4426,8 @@ async def _run_local_analysis(
 
         # Correlate
         _announce_stage("Correlate")
+        findings = _link_module_exports(findings)
+        findings = _link_member_paths(findings)
         await _link_cross_module_flows(findings)
         _update(85, "Correlate", f"{len(findings)} findings")
         correlator = Correlator()
@@ -4579,6 +5078,89 @@ def render(
 
 
 @main.command()
+@click.option("--job-id", required=True, help="Local-owned job containing the stored report")
+@click.option("--report-id", default=None, help="Exact stored report ID; defaults to the latest commit")
+@click.option(
+    "--cache-dir", type=click.Path(path_type=Path, file_okay=False), default=None,
+    help="Existing cache directory; defaults to the standard BundleInspector cache",
+)
+@click.option(
+    "--output", "-o", required=True, type=click.Path(path_type=Path, dir_okay=True, file_okay=False),
+    help="Directory for the generated material, outside the cache directory",
+)
+@click.option("--quiet", "-q", is_flag=True, help="Suppress the successful output message")
+@report_source_session()
+def replay(
+    job_id: str,
+    report_id: str | None,
+    cache_dir: Path | None,
+    output: Path,
+    quiet: bool,
+) -> None:
+    """Generate bulk replay material for a stored report's requests, one file per target.
+
+    Reads an authenticated stored report and writes shell material; it starts no collection and
+    sends no request. The scanner deliberately has no bulk runner: firing a report's requests
+    back at a live site is the operator's decision, made against a target they are authorized to
+    test. No credential value is written -- a session is referenced through BI_REPLAY_COOKIE and
+    BI_REPLAY_TOKEN, which the operator exports before running anything.
+    """
+    from bundleInspector.reporter.replay_bundle import build_replay_bundle
+    from bundleInspector.reporter.stored_output import (
+        load_stored_report,
+        validate_stored_output_target,
+    )
+
+    cache_root = cache_dir if cache_dir is not None else Config().cache_dir
+    if cache_root.is_dir():
+        _configure_report_spools(cache_root)
+    try:
+        # `validate_stored_output_target` is the containment check `render` applies, and it is
+        # file-oriented: it rejects a directory outright. So every material file is validated by
+        # its own path, which also catches a directory inside the cache before anything is
+        # created -- `output / name` resolves through `output`'s parent whether or not it exists.
+        snapshot = asyncio.run(load_stored_report(cache_root, job_id, report_id))
+        files = build_replay_bundle(snapshot.report)
+        if not files:
+            raise click.ClickException(
+                "The stored report holds no replayable request contract, so there is no "
+                "material to generate."
+            )
+        targets = {
+            name: validate_stored_output_target(cache_root, output / name)
+            for name in sorted(files)
+        }
+        output.mkdir(parents=True, exist_ok=True)
+        for name, text in sorted(files.items()):
+            # Re-checked per file, as `render` re-checks at its writer boundary: the destination
+            # must not have been swapped while material was being written.
+            if validate_stored_output_target(cache_root, output / name) != targets[name]:
+                raise ValueError("replay output target changed during generation")
+            # Bytes, not text mode: shell material must keep LF endings on every platform.
+            targets[name].write_bytes(text.encode("utf-8"))
+    except click.ClickException:
+        raise
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        raise click.ClickException("Replay material generation was cancelled.") from None
+    except Exception:
+        # Validation/decoder errors can carry persisted source text; do not echo those values.
+        raise click.ClickException(
+            "Replay material generation failed. Check the job, authenticated storage, "
+            "and an output path outside the cache directory."
+        ) from None
+    if not quiet:
+        written = len(files) - 1
+        console.print(
+            f"[green]Replay material for {written} "
+            f"{'group' if written == 1 else 'groups'} written to: {escape(str(output))}[/green]"
+        )
+        console.print(
+            f"[yellow]Export {escape('BI_REPLAY_COOKIE')} and {escape('BI_REPLAY_TOKEN')} before "
+            "running any of it; nothing in it is run by the scanner.[/yellow]"
+        )
+
+
+@main.command()
 @click.argument("report_file", type=click.Path(exists=True))
 @click.option(
     "--format", "-f",
@@ -4755,40 +5337,66 @@ def _import_cookies(
     cookies_from: str | None,
     quiet: bool,
     target_urls: list[str] | None = None,
-) -> dict[str, str]:
-    """Import cookies from file or browser."""
-    cookies: dict[str, str] = {}
+) -> tuple[ImportedCookie, ...]:
+    """Import cookies from file or browser, keeping each cookie's host.
 
+    Records rather than a flat ``name -> value`` mapping, because a run collecting several
+    authenticated sites has to send each site only its own session, and two sites commonly use
+    the same cookie name (``sid``, ``session``) -- in a flat mapping one simply overwrites the
+    other. :func:`_build_config` turns these records into per-origin credentials.
+    """
     if cookies_file and cookies_from:
         raise click.UsageError("Cannot specify both --cookies-file and --cookies-from")
 
-    if cookies_file or cookies_from:
-        from bundleInspector.core.cookie_import import import_cookies
+    if not (cookies_file or cookies_from):
+        return ()
 
-        source = cookies_file or cookies_from
-        assert source is not None
+    from bundleInspector.core.cookie_import import import_cookie_records
 
-        # Extract domain from target URLs for browser cookie filtering
-        domain = ""
-        if cookies_from and target_urls:
-            from urllib.parse import urlparse as _urlparse
-            for url in target_urls:
-                parsed = _urlparse(url)
-                if parsed.hostname:
-                    domain = parsed.hostname
-                    break
+    source = cookies_file or cookies_from
+    assert source is not None
 
-        try:
-            cookies = import_cookies(source, domain=domain)
-            if not quiet:
-                console.print(
-                    f"[green]Imported {len(cookies)} cookies from "
-                    f"{cookies_file or cookies_from}[/green]"
-                )
-        except Exception as e:
-            console.print(f"[yellow]Cookie import warning: {e}[/yellow]")
+    records: tuple[ImportedCookie, ...] = ()
+    try:
+        if cookies_from:
+            # Query the browser database once per target host instead of reading the whole jar:
+            # every target is covered, and cookies for the operator's unrelated sites are never
+            # loaded. The previous single-domain filter stopped at the first URL, so a second
+            # target silently received none of its own cookies.
+            hosts = _distinct_target_hosts(target_urls or [])
+            if hosts:
+                collected: dict[tuple[str, str, str, str], ImportedCookie] = {}
+                for host in hosts:
+                    for record in import_cookie_records(source, domain=host):
+                        collected[(record.name, record.value, record.domain, record.path)] = record
+                records = tuple(collected.values())
+            else:
+                records = import_cookie_records(source)
+        else:
+            records = import_cookie_records(source)
+        if not quiet:
+            hosts_seen = len({record.domain for record in records if record.domain})
+            attribution = f" across {hosts_seen} hosts" if hosts_seen > 1 else ""
+            console.print(
+                f"[green]Imported {len(records)} cookies{attribution} from "
+                f"{cookies_file or cookies_from}[/green]"
+            )
+    except Exception as e:
+        console.print(f"[yellow]Cookie import warning: {e}[/yellow]")
 
-    return cookies
+    return records
+
+
+def _distinct_target_hosts(urls: list[str]) -> list[str]:
+    """Each target URL's hostname, in order, without duplicates."""
+    from urllib.parse import urlparse as _urlparse
+
+    hosts: list[str] = []
+    for url in urls:
+        host = (_urlparse(url).hostname or "").lower()
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
 
 
 def _generate_wordlist(

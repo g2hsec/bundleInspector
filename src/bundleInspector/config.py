@@ -7,6 +7,7 @@ Provides configuration classes for all aspects of the tool.
 from __future__ import annotations
 
 import math
+from collections.abc import Collection
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -89,8 +90,34 @@ _ROUTE_PLACEHOLDER_CHARACTERS = frozenset(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._~-"
 )
 # Options serialized only when non-default (see `_omit_default_valued_fields`).
-_SPARSE_CRAWLER_OPTIONS = frozenset({"route_param_placeholder", "probe_chunk_directories"})
-_SPARSE_PARSER_OPTIONS = frozenset({"probe_sourcemaps", "analysis_worker_timeout_per_mib", "local_base_url"})
+_SPARSE_CRAWLER_OPTIONS = frozenset(
+    {
+        "route_param_placeholder", "probe_chunk_directories", "excluded_page_hosts",
+        "first_party_unbounded",
+    }
+)
+# Options a run derives for itself; a user configuration file must not set them.
+_INTERNAL_CRAWLER_OPTIONS = frozenset({"excluded_page_hosts"})
+# The most domain patterns one scope list may hold; `ScopePolicy.MAX_PATTERNS` compiles this many.
+MAX_SCOPE_PATTERNS = 100
+# `host[:port]` of an excluded page host: an IDNA/ASCII hostname or a bracketed IPv6 literal.
+_PAGE_HOST_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-_:[]")
+_SPARSE_PARSER_OPTIONS = frozenset({
+    "probe_sourcemaps", "analysis_worker_timeout_per_mib", "local_base_url",
+    "first_party_analysis_timeout_ceiling",
+})
+_SPARSE_AUTH_OPTIONS = frozenset({"per_origin", "share_across_targets"})
+
+
+def origin_key(origin: tuple[str, str, int]) -> str:
+    """Render a normalized origin tuple as the canonical ``auth.per_origin`` key.
+
+    The default port is left implicit so the key a user writes by hand
+    (``https://app.example.com``) matches the one derived from a request URL.
+    """
+    scheme, host, port = origin
+    default = 443 if scheme == "https" else 80
+    return f"{scheme}://{host}" if port == default else f"{scheme}://{host}:{port}"
 
 
 def _omit_default_valued_fields(model: BaseModel, data: Any, names: frozenset[str]) -> Any:
@@ -105,7 +132,13 @@ def _omit_default_valued_fields(model: BaseModel, data: Any, names: frozenset[st
     if isinstance(data, dict):
         fields = type(model).model_fields
         for name in names:
-            if name in data and getattr(model, name) == fields[name].default:
+            if name not in data:
+                continue
+            field = fields[name]
+            # A field declared with ``default_factory`` has no ``default``; compare against a
+            # freshly built one so a container option can be sparse too.
+            default = field.default_factory() if field.default_factory is not None else field.default  # type: ignore[call-arg]
+            if getattr(model, name) == default:
                 del data[name]
     return data
 
@@ -165,8 +198,10 @@ class ScopeConfig(StrictConfigModel):
     @field_validator("allowed_domains", "denied_domains", "cdn_patterns")
     @classmethod
     def _validate_domain_patterns(cls, values: list[str], info: Any) -> list[str]:
-        if len(values) > 100:
-            raise ValueError(f"{info.field_name} supports at most 100 patterns")
+        if len(values) > MAX_SCOPE_PATTERNS:
+            raise ValueError(
+                f"{info.field_name} supports at most {MAX_SCOPE_PATTERNS} patterns"
+            )
         for value in values:
             if not isinstance(value, str) or not value or len(value) > 256:
                 raise ValueError(f"invalid domain pattern in {info.field_name}")
@@ -175,32 +210,53 @@ class ScopeConfig(StrictConfigModel):
         return values
 
     def add_seed_domain(self, url: str) -> None:
-        """Add domain from seed URL to allowed list."""
+        """Add domain from seed URL to allowed list.
+
+        The list is extended in place (the field validator does not run), so the pattern limit
+        is enforced here: a seed whose patterns would push ``allowed_domains`` past
+        ``MAX_SCOPE_PATTERNS`` raises ``ValueError`` and adds nothing. ``ScopePolicy`` compiles
+        only that many patterns, so letting the list grow would silently drop later seeds'
+        domains from scope and from first-party status.
+        """
         from urllib.parse import urlparse
         parsed = urlparse(url)
         # Use hostname (without port) for domain matching, but also add
         # the full netloc (with port) so URLs with ports match too
         domain = parsed.hostname or parsed.netloc
+        additions: list[str] = []
         if domain:
             # Always add wildcard for subdomains (even if exact domain already present)
             if self.include_subdomains:
-                wildcard = f"*.{domain}"
-                if wildcard not in self.allowed_domains:
-                    self.allowed_domains.append(wildcard)
-            if domain not in self.allowed_domains:
-                self.allowed_domains.append(domain)
+                additions.append(f"*.{domain}")
+            additions.append(domain)
         # Always check and add netloc with port if different (even if hostname already added)
         netloc = parsed.netloc.lower() if parsed.netloc else ""
-        if netloc and netloc != domain and netloc not in self.allowed_domains:
-            self.allowed_domains.append(netloc)
+        if netloc and netloc != domain:
+            additions.append(netloc)
+        new = [
+            pattern
+            for pattern in dict.fromkeys(additions)
+            if pattern not in self.allowed_domains
+        ]
+        if len(self.allowed_domains) + len(new) > MAX_SCOPE_PATTERNS:
+            raise ValueError(
+                f"scope.allowed_domains would exceed {MAX_SCOPE_PATTERNS} patterns when adding "
+                f"the seed domain {domain or netloc!r}; scan the sites as separate targets "
+                "(--target-mode origin) or reduce --scope patterns"
+            )
+        self.allowed_domains.extend(new)
 
 
 # =============================================================================
 # Authentication Configuration
 # =============================================================================
 
-class AuthConfig(StrictConfigModel):
-    """Authentication configuration."""
+class CredentialSet(StrictConfigModel):
+    """One site's credentials: the cookie jar, custom headers and a bearer / basic token.
+
+    Shared by the run-wide :class:`AuthConfig` and by each entry of its ``per_origin`` map so a
+    per-origin credential set is validated exactly like a run-wide one.
+    """
     # Cookies
     cookies: dict[str, str] = Field(default_factory=dict)
 
@@ -260,6 +316,99 @@ class AuthConfig(StrictConfigModel):
 
         return headers
 
+    def is_empty(self) -> bool:
+        """True when this set carries nothing that could authenticate a request."""
+        return not (self.cookies or self.headers or self.bearer_token or self.basic_auth)
+
+
+class AuthConfig(CredentialSet):
+    """Run-wide credentials, plus an optional credential set per target origin.
+
+    The flat fields inherited from :class:`CredentialSet` describe a single site. ``per_origin``
+    binds a distinct credential set to each origin so one run can collect several authenticated
+    sites without a credential ever crossing between them; see :meth:`credentials_for`.
+    """
+
+    # Credentials bound to one exact origin each, keyed by ``scheme://host[:port]``. The key is
+    # normalized on validation, so ``HTTPS://Example.test:443`` and ``https://example.test`` are
+    # the same entry and a duplicate is rejected rather than silently shadowed.
+    per_origin: dict[str, CredentialSet] = Field(default_factory=dict)
+
+    # Opt in to sending the flat credentials to every seed origin of a multi-target run. Off by
+    # default: one cookie jar is normally valid for one site, and broadcasting it hands each site
+    # the others' session. Set it only for credentials that genuinely span the targets, such as a
+    # single SSO cookie, and the run's resolved configuration will record that it was used.
+    share_across_targets: bool = False
+
+    @field_validator("per_origin")
+    @classmethod
+    def validate_per_origin(cls, values: dict[str, CredentialSet]) -> dict[str, CredentialSet]:
+        """Normalize each origin key and reject anything that is not an exact http(s) origin."""
+        from bundleInspector.core.safe_http import normalized_origin
+
+        if len(values) > 256:
+            raise ValueError("auth.per_origin supports at most 256 origins")
+        normalized: dict[str, CredentialSet] = {}
+        for key, credentials in values.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("auth.per_origin keys must be non-empty origin strings")
+            origin = normalized_origin(key if "//" in key else f"https://{key}")
+            if origin is None:
+                raise ValueError(
+                    f"auth.per_origin key is not an http(s) origin: {key!r} "
+                    "(expected e.g. 'https://app.example.com')"
+                )
+            canonical = origin_key(origin)
+            if canonical in normalized:
+                raise ValueError(f"duplicate auth.per_origin origin: {canonical}")
+            normalized[canonical] = credentials
+        return normalized
+
+    @model_serializer(mode="wrap")
+    def _serialize_pinned_shape(self, handler: SerializerFunctionWrapHandler) -> Any:
+        return _omit_default_valued_fields(self, handler(self), _SPARSE_AUTH_OPTIONS)
+
+    def credentials_for(
+        self,
+        origin: tuple[str, str, int],
+        *,
+        fallback_origins: Collection[tuple[str, str, int]] = (),
+    ) -> CredentialSet | None:
+        """The credential set to apply to ``origin``, or ``None`` to send nothing.
+
+        An exact ``per_origin`` entry wins outright and is never merged with the flat fields:
+        ``auth.*`` values are credentials, and merging them is precisely how one site's header
+        reaches another. The flat fields are used only for an origin in ``fallback_origins``,
+        which the caller populates with the origins those credentials were established for.
+        """
+        entry = self.per_origin.get(origin_key(origin))
+        if entry is not None:
+            return entry
+        if origin in fallback_origins and not CredentialSet.is_empty(self):
+            return self
+        return None
+
+    def collector_credentials_for(
+        self,
+        origin: tuple[str, str, int],
+        *,
+        flat_origins: Collection[tuple[str, str, int]] | None = None,
+    ) -> CredentialSet | None:
+        """Resolve one origin's credentials for a collector lane.
+
+        A collector visits one target origin at a time, so it needs the same per-origin resolution
+        the request path performs -- otherwise a run configured with ``per_origin`` credentials
+        crawls every site unauthenticated, because the flat fields it reads instead are empty.
+
+        ``flat_origins=None`` means the caller has not scoped the run-wide flat credentials, so
+        they apply to this origin exactly as they always have. A caller that passes the run's scope
+        gets the same withholding :meth:`credentials_for` performs on the request path.
+        """
+        return self.credentials_for(
+            origin,
+            fallback_origins=frozenset({origin}) if flat_origins is None else flat_origins,
+        )
+
 
 # =============================================================================
 # Crawler Configuration
@@ -269,8 +418,12 @@ class CrawlerConfig(StrictConfigModel):
     """Crawler configuration."""
     # Crawling behavior
     max_depth: int = 3
-    max_pages: int = 100
-    max_js_files: int = 1000
+    # `None` lifts the bound; the numeric defaults are unchanged. `0` cannot mean "no limit" for
+    # these: `max_pages = 0` already stops the crawl at once (the guard is `visited >= max_pages`)
+    # and `max_route_exploration <= 0` already means route exploration is off. Use the
+    # `admits_*` helpers below rather than comparing these fields directly.
+    max_pages: int | None = 100
+    max_js_files: int | None = 1000
 
     # Rate limiting
     rate_limit: float = 1.0  # Seconds between requests
@@ -297,7 +450,7 @@ class CrawlerConfig(StrictConfigModel):
     use_headless: bool = True
     headless_wait_time: float = 2.0  # Wait after page load
     explore_routes: bool = True
-    max_route_exploration: int = 20
+    max_route_exploration: int | None = 20
     # Route exploration also visits client routes found in the collected bundles (router
     # records, Next.js page keys). A parameterized route (`/reports/:id`, `/users/[id]`) is
     # skipped unless this single path segment is configured to stand in for every parameter.
@@ -307,6 +460,12 @@ class CrawlerConfig(StrictConfigModel):
     # directories (`/static/js/`, `/assets/`, ...) hoping for a directory listing. These are
     # blind probes; disable them to send fewer speculative requests.
     probe_chunk_directories: bool = True
+
+    # Internal to a multi-target run: the page hosts (``host[:port]``, the port only when it is
+    # not the scheme's default) of the *other* targets. Static and headless page-link following
+    # does not enter them, so one target's crawl never collects another target's pages. Script
+    # loading is not affected. A user configuration file cannot set it (`Config.from_file`).
+    excluded_page_hosts: list[str] = Field(default_factory=list)
 
     # Interactive UI exploration: clicking buttons/tabs/role elements to trigger lazy-loaded
     # JS chunks. OFF by default -- such clicks are the highest-risk way to drive the app to
@@ -333,8 +492,15 @@ class CrawlerConfig(StrictConfigModel):
         "Chrome/120.0.0.0 Safari/537.36"
     )
 
-    # File limits
+    # File limits. `max_file_size` bounds third-party and out-of-scope bodies; a first-party, in-scope
+    # body is bounded only by the storage ceiling while `first_party_unbounded` is on.
     max_file_size: int = 10 * 1024 * 1024  # 10MB
+
+    # F-05: collect first-party, in-scope URLs (`ScopePolicy.is_allowed` and `is_first_party`)
+    # without the redirect-count, body-size and request-spacing limits. Redirect loops, the
+    # 20-hop browser ceiling, timeouts, server-directed retries and `max_concurrent` still apply.
+    # `false` (CLI `--bounded-first-party`) reproduces the bounded behaviour exactly.
+    first_party_unbounded: bool = True
 
     @model_serializer(mode="wrap")
     def _serialize_pinned_shape(self, handler: SerializerFunctionWrapHandler) -> Any:
@@ -357,6 +523,35 @@ class CrawlerConfig(StrictConfigModel):
             )
         return value
 
+    @field_validator("excluded_page_hosts")
+    @classmethod
+    def _validate_excluded_page_hosts(cls, values: list[str]) -> list[str]:
+        """Normalize to sorted lowercase ``host[:port]`` entries; reject anything URL-like."""
+        normalized: set[str] = set()
+        for value in values:
+            if not isinstance(value, str):
+                raise ValueError("excluded_page_hosts entries must be strings")
+            host = value.strip().lower()
+            if (
+                not 1 <= len(host) <= 262
+                or any(char not in _PAGE_HOST_CHARACTERS for char in host)
+                or host.startswith((".", ":"))
+            ):
+                raise ValueError(
+                    f"excluded_page_hosts entry must be host[:port], got {value!r}"
+                )
+            normalized.add(host)
+        return sorted(normalized)
+
+    def page_host_excluded(self, url: str) -> bool:
+        """Whether page-link following must not enter ``url`` (another target's page host)."""
+        if not self.excluded_page_hosts:
+            return False
+        from bundleInspector.core.url_utils import page_host_key
+
+        host = page_host_key(url)
+        return host is not None and host in self.excluded_page_hosts
+
     # DQ-O07: fail CLOSED on out-of-range limits instead of silently producing a degenerate crawl.
     @field_validator("max_depth", "max_pages", "max_js_files", "max_redirects",
                      "max_route_exploration", "max_retries", "max_file_size")
@@ -365,6 +560,28 @@ class CrawlerConfig(StrictConfigModel):
         if isinstance(v, int) and v < 0:
             raise ValueError(f"{info.field_name} must be >= 0, got {v}")
         return v
+
+    def admits_page(self, visited: int) -> bool:
+        """Whether another page may be visited, given how many already were."""
+        return self.max_pages is None or visited < self.max_pages
+
+    def admits_asset(self, admitted: int) -> bool:
+        """Whether another JavaScript asset may be admitted."""
+        return self.max_js_files is None or admitted < self.max_js_files
+
+    def admits_route(self, explored: int) -> bool:
+        """Whether another client route may be explored.
+
+        `admits_route(0)` is false exactly when exploration is disabled, which is what a
+        `max_route_exploration` of 0 has always meant.
+        """
+        return self.max_route_exploration is None or explored < self.max_route_exploration
+
+    def clamp_route_count(self, explored: int) -> int:
+        """Clamp a resumed route count to the configured budget, or pass it through if lifted."""
+        if self.max_route_exploration is None:
+            return max(0, explored)
+        return min(max(0, explored), max(0, self.max_route_exploration))
 
     @field_validator("max_file_size")
     @classmethod
@@ -428,6 +645,10 @@ class ParserConfig(StrictConfigModel):
     # Size allowance of that window: every MiB of input adds this many seconds, bounded by
     # min(600, 4 x analysis_worker_timeout). 0 keeps one flat window for every asset.
     analysis_worker_timeout_per_mib: float = 90.0
+    # Upper bound of that window for a first-party asset collected without limits
+    # (`crawler.first_party_unbounded`): the 4 x base and 600 s terms do not apply to it, so a
+    # large first-party bundle gets base + per_mib x MiB seconds up to this ceiling.
+    first_party_analysis_timeout_ceiling: float = 1800.0
 
     @model_serializer(mode="wrap")
     def _serialize_pinned_shape(self, handler: SerializerFunctionWrapHandler) -> Any:
@@ -467,13 +688,23 @@ class ParserConfig(StrictConfigModel):
             raise ValueError("analysis_worker_timeout_per_mib must be finite and in [0, 600]")
         return value
 
+    @field_validator("first_party_analysis_timeout_ceiling")
+    @classmethod
+    def _validate_first_party_timeout_ceiling(cls, value: float) -> float:
+        if not math.isfinite(value) or not 30 <= value <= 7200:
+            raise ValueError("first_party_analysis_timeout_ceiling must be finite and in [30, 7200]")
+        return value
+
 
 # =============================================================================
 # Rule Configuration
 # =============================================================================
 
 class Base64RescanConfig(StrictConfigModel):
-    """Resource limits for static inspection of encoded text in local source files."""
+    """Resource limits for static inspection of base64-encoded text in every analyzed script (F04).
+
+    A first-party asset gets four times the candidate and decoded-byte caps (F04 §10.2).
+    """
 
     enabled: bool = True
     min_length: int = Field(default=16, ge=1)
@@ -790,6 +1021,14 @@ class Config(StrictConfigModel):
         else:
             data = json.loads(content)
 
+        crawler = data.get("crawler") if isinstance(data, dict) else None
+        if isinstance(crawler, dict):
+            internal = sorted(_INTERNAL_CRAWLER_OPTIONS.intersection(crawler))
+            if internal:
+                raise ValueError(
+                    "crawler options set by the scan itself cannot be configured: "
+                    + ", ".join(f"crawler.{name}" for name in internal)
+                )
         return cls.model_validate(data)
 
     def to_dict(self) -> dict[str, Any]:

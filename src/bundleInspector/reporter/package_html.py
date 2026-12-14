@@ -37,7 +37,7 @@ _FIELD_ORDER = (
     "api_map", "chains", "graph", "file_graph", "access_scope", "catalogs",
     "secrets", "infrastructure", "static_runtime", "fuzzing", "search_index",
     "coverage", "correlation_quality", "derived_errors", "meta", "rollups",
-    "targets", "rollups_by_target", "rollups_by_group", "coverage_by_target",
+    "targets", "rollups_by_target", "rollups_by_group", "coverage_by_target", "coverage_run_wide",
 )
 
 

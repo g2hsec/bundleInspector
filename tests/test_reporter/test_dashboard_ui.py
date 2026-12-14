@@ -33,6 +33,7 @@ from bundleInspector.storage.models import (
     JSAsset,
     Report,
     RiskTier,
+    ScanTarget,
     Severity,
 )
 
@@ -247,6 +248,39 @@ def _rich_report() -> Report:
     )
 
 
+_MAIN, _ADMIN, _DOCS = "t-0000000000a1", "t-0000000000a2", "t-0000000000a3"
+
+
+def _multi_target_report() -> Report:
+    """The rich two-seed fixture split across three recorded targets; two share the "Acme" group."""
+    report = _rich_report()
+    report.targets = [
+        ScanTarget(id=_MAIN, key="https://target.example", label="Main app", group="Acme",
+                   status="complete", origin="https://target.example",
+                   entry_urls=["https://target.example"], final_urls=["https://target.example/home"],
+                   duration_seconds=8.0),
+        ScanTarget(id=_ADMIN, key="https://admin.target.example", label="Admin app", group="Acme",
+                   status="partial", status_reason="page budget reached",
+                   origin="https://admin.target.example", entry_urls=["https://admin.target.example/app"],
+                   duration_seconds=3.5),
+        ScanTarget(id=_DOCS, key="https://docs.example", label="Docs", status="failed",
+                   origin="https://docs.example", entry_urls=["https://docs.example/"], duration_seconds=1.0),
+    ]
+    # endpoint (shared), secret, generic secret, vendor noise, confirmed vendor, internal, private,
+    # config endpoint, route
+    owners = [[_MAIN, _ADMIN], [_MAIN], [_ADMIN], [_MAIN], [_MAIN], [_DOCS], [_DOCS], [_ADMIN], [_MAIN]]
+    for finding, target_ids in zip(report.findings, owners, strict=True):
+        finding.target_ids = target_ids
+    report.assets[0].target_ids = [_MAIN, _ADMIN]
+    report.assets[0].first_party_target_ids = [_MAIN, _ADMIN]
+    report.assets[1].target_ids = [_MAIN]
+    report.completeness.issues[0].details = {"target_id": _ADMIN}
+    report.completeness.issues.append(CompletenessIssue(
+        code="RUN_WIDE_FIXTURE", stage="report", message="Run-wide fixture issue.", affected_count=0,
+    ))
+    return report
+
+
 def _write_dashboard(path: Path, report: Report, *, locale: str = "en") -> Path:
     path.write_text(DashboardReporter(locale=locale).generate(report), encoding="utf-8")
     return path
@@ -325,12 +359,207 @@ def test_target_group_opens_shared_findings_once_offline(browser: Browser, tmp_p
     page = browser.new_page()
     errors, requests = _observe_page(page)
     page.goto(artifact.as_uri(), wait_until="load")
-    table = page.get_by_role("table", name="대상 그룹", exact=True)
-    row = table.locator("tbody tr")
-    expect(row.locator("td").nth(2)).to_have_text("2")
-    row.press("Enter")
-    expect(page.locator('button[data-dimension="target"][aria-pressed="true"]')).to_have_count(2)
-    expect(page.locator(".bi-result-count")).to_contain_text("2")
+    # F01 §12.3 item 2: the Targets page replaced the Overview target/group tables. The group header
+    # row carries the group rollup, which counts the finding both members share once.
+    group = page.get_by_test_id("targets-table").locator(".bi-vt-row[data-target-row='group']")
+    expect(group).to_contain_text("Docs")
+    expect(group.locator(".bi-vt-cell").nth(9)).to_have_text("1")
+    page.get_by_role("combobox", name="범위").click()
+    page.get_by_role("option", name="그룹: Docs (2)").click()
+    page.locator(".bi-nav[data-section='findings']").click()
+    page.get_by_test_id("first-party-toggle").click()
+    expect(page.locator('button[data-dimension="target"]')).to_have_count(2)
+    expect(page.locator(".bi-result-count")).to_have_text("총 2건 중 2건 표시")
+    assert not errors and requests == [artifact.as_uri()]
+
+
+def test_multi_target_scope_rescopes_rail_kpis_and_tables(browser: Browser, tmp_path: Path) -> None:
+    artifact = _write_dashboard(tmp_path / "multi-target.html", _multi_target_report())
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+
+    # Two or more targets open on the Targets page, first in the rail.
+    expect(page.locator(".bi-nav").first).to_have_attribute("data-section", "targets")
+    expect(page.locator(".bi-nav[data-section='targets']")).to_have_attribute("aria-current", "page")
+    expect(page.locator(".bi-nav[data-section='targets'] .bi-nav-count")).to_have_text("3")
+    expect(page.locator(".bi-nav[data-section='overview'] .bi-nav-count")).to_have_text("9")
+    expect(page.locator(".bi-target")).to_have_count(0)
+    combo = page.get_by_role("combobox", name="Scope")
+    expect(combo).to_have_text("All targets (3)v")
+    expect(combo).to_have_attribute("aria-expanded", "false")
+    rows = page.get_by_test_id("targets-table").locator(".bi-vt-row")
+    expect(rows).to_have_count(5)
+    assert rows.evaluate_all("rows => rows.map(row => row.dataset.targetRow)") == [
+        "group", _MAIN, _ADMIN, "group", _DOCS,
+    ]
+    expect(rows.nth(1)).to_contain_text("https://target.example")
+    expect(rows.nth(2)).to_contain_text("Partial")
+    expect(rows.nth(4)).to_contain_text("Failed")
+    expect(page.get_by_test_id("targets-shared-note")).to_contain_text("shared by several targets")
+
+    # Group headers fold their targets; sorting keeps each target inside its group.
+    rows.nth(0).click()
+    expect(rows).to_have_count(3)
+    expect(rows.nth(0)).to_have_attribute("aria-expanded", "false")
+    rows.nth(0).press("Enter")
+    expect(rows).to_have_count(5)
+    page.get_by_role("columnheader", name="Target / URL").click()
+    assert rows.evaluate_all("rows => rows.map(row => row.dataset.targetRow)") == [
+        "group", _ADMIN, _MAIN, "group", _DOCS,
+    ]
+
+    # A target row scopes the dashboard to that target and opens its Overview.
+    page.get_by_test_id("targets-table").locator(f".bi-vt-row[data-target-row='{_DOCS}']").click()
+    expect(page.locator(".bi-nav[data-section='overview']")).to_have_attribute("aria-current", "page")
+    expect(combo).to_have_text("Docsv")
+    assert page.evaluate("location.hash") == f"#scope={_DOCS}&view=overview"
+    expect(page.get_by_test_id("scope-info")).to_contain_text("https://docs.example/")
+    expect(page.get_by_test_id("scope-info")).to_contain_text("Failed")
+    for section, count in (("targets", "1"), ("overview", "2"), ("findings", "2"), ("infra", "2"),
+                           ("attack", "0"), ("secrets", "0"), ("correlation", "0")):
+        expect(page.locator(f".bi-nav[data-section='{section}'] .bi-nav-count")).to_have_text(count)
+    expect(page.get_by_role("button", name="Review needed: 2")).to_be_visible()
+    expect(page.get_by_text("No JS files were collected.")).to_be_visible()
+    expect(page.get_by_text("No issues were recorded for this scope.")).to_be_visible()
+    expect(page.get_by_role("table", name="Run-wide issues")).to_contain_text("RUN_WIDE_FIXTURE")
+
+    page.locator(".bi-nav[data-section='findings']").click()
+    expect(page.get_by_test_id("result-count")).to_have_text("Showing 2 of 2 (First-party focus)")
+    expect(page.get_by_role("columnheader", name="Targets")).to_have_count(0)
+
+    # The combobox works from the keyboard: arrows open it, Home/Enter pick "All targets".
+    combo.focus()
+    page.keyboard.press("ArrowDown")
+    expect(combo).to_have_attribute("aria-expanded", "true")
+    expect(page.get_by_role("listbox", name="Scope").get_by_role("option")).to_have_count(5)
+    expect(page.get_by_test_id("scope-search")).to_have_count(0)
+    page.keyboard.press("Home")
+    page.keyboard.press("Enter")
+    expect(combo).to_have_attribute("aria-expanded", "false")
+    expect(combo).to_have_text("All targets (3)v")
+    expect(page.get_by_test_id("result-count")).to_have_text("Showing 8 of 9 (First-party focus)")
+    expect(page.get_by_role("columnheader", name="Targets")).to_have_count(1)
+    shared_row = page.locator(".bi-vt-row").filter(has_text="Create user endpoint")
+    expect(shared_row.locator(".bi-target-chip")).to_have_count(2)
+    expect(page.locator('button[data-dimension="target"]')).to_have_count(3)
+    page.locator(f'button[data-dimension="target"][data-value="{_DOCS}"]').click()
+    expect(page.get_by_test_id("result-count")).to_have_text("Showing 2 of 9 (First-party focus)")
+
+    # A group scope narrows the correlation graph to edges with both ends in the group.
+    page.get_by_role("combobox", name="Scope").click()
+    page.get_by_role("option", name="Group: Acme (2)").click()
+    expect(page.locator(".bi-nav[data-section='overview'] .bi-nav-count")).to_have_text("7")
+    expect(page.locator(".bi-nav[data-section='correlation'] .bi-nav-count")).to_have_text("2")
+    assert not errors
+    assert all(url == artifact.as_uri() for url in requests)
+
+
+def test_multi_target_drawer_lists_targets_and_shared_badge(browser: Browser, tmp_path: Path) -> None:
+    artifact = _write_dashboard(tmp_path / "multi-target-ko.html", _multi_target_report(), locale="ko")
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri() + "#scope=all&view=findings", wait_until="load")
+    page.locator(".bi-vt-row").filter(has_text="Create user endpoint").click()
+    dialog = page.get_by_role("dialog")
+    targets = dialog.get_by_test_id("drawer-targets")
+    expect(targets).to_contain_text("대상")
+    expect(targets.locator(".bi-target-chip")).to_have_text(["Main app", "Admin app"])
+    expect(dialog.get_by_test_id("drawer-shared-badge")).to_have_text("공유됨 (2)")
+    page.keyboard.press("Escape")
+    page.locator(".bi-vt-row").filter(has_text="AWS credential").click()
+    expect(dialog.get_by_test_id("drawer-targets").locator(".bi-target-chip")).to_have_text(["Main app"])
+    expect(dialog.get_by_test_id("drawer-shared-badge")).to_have_count(0)
+    assert not errors
+    assert all(url == artifact.as_uri() for url in requests)
+
+
+def test_multi_target_hash_state_and_scope_accessor(browser: Browser, tmp_path: Path) -> None:
+    artifact = _write_dashboard(tmp_path / "multi-target-hash.html", _multi_target_report())
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri() + f"#scope={_ADMIN}&view=findings", wait_until="load")
+    combo = page.get_by_role("combobox", name="Scope")
+    expect(page.locator(".bi-nav[data-section='findings']")).to_have_attribute("aria-current", "page")
+    expect(combo).to_have_text("Admin appv")
+    expect(page.get_by_test_id("result-count")).to_have_text("Showing 3 of 3 (First-party focus)")
+    assert page.evaluate("BI.scope.targetIds()") == [_ADMIN]
+    page.evaluate("""() => {
+      window.__scopes = [];
+      document.addEventListener("bundleinspector:scopechange", (event) => window.__scopes.push(event.detail));
+    }""")
+    combo.click()
+    page.get_by_role("option", name="Group: Acme (2)").click()
+    assert page.evaluate("location.hash") == "#scope=group%3AAcme&view=findings"
+    assert page.evaluate("window.__scopes") == [{"kind": "group", "id": "Acme"}]
+    assert sorted(page.evaluate("BI.scope.targetIds()")) == sorted([_MAIN, _ADMIN])
+    expect(page.get_by_test_id("result-count")).to_have_text("Showing 6 of 7 (First-party focus)")
+
+    # Editing the hash in place moves the open dashboard; an unknown scope falls back to all.
+    page.evaluate(f"location.hash = '#scope={_DOCS}&view=overview'")
+    expect(page.locator(".bi-nav[data-section='overview']")).to_have_attribute("aria-current", "page")
+    expect(combo).to_have_text("Docsv")
+    page.evaluate("location.hash = '#scope=t-ffffffffffff&view=unknown'")
+    expect(combo).to_have_text("All targets (3)v")
+    expect(page.locator(".bi-nav[data-section='overview']")).to_have_attribute("aria-current", "page")
+    assert page.evaluate("BI.scope.targetIds()") == []
+    assert not errors
+    assert all(url == artifact.as_uri() for url in requests)
+
+
+def test_legacy_report_opens_the_single_target_dashboard(browser: Browser, tmp_path: Path) -> None:
+    artifact = _write_dashboard(tmp_path / "legacy.html", _rich_report())
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    expect(page.locator(".bi-nav[data-section='overview']")).to_have_attribute("aria-current", "page")
+    expect(page.locator(".bi-nav[data-section='targets']")).to_have_count(0)
+    expect(page.get_by_test_id("scope-selector")).to_have_count(0)
+    expect(page.locator(".bi-target")).to_have_text("target.example")
+    page.locator(".bi-nav[data-section='findings']").click()
+    expect(page.get_by_role("columnheader", name="Targets")).to_have_count(0)
+    expect(page.locator('button[data-dimension="target"]')).to_have_count(0)
+    assert page.evaluate("location.hash") == ""
+    assert page.evaluate("BI.scope.targetIds()") == []
+    assert not errors and requests == [artifact.as_uri()]
+
+
+def test_large_runs_search_the_scope_list_and_virtualize_the_targets_page(
+    browser: Browser, tmp_path: Path,
+) -> None:
+    count = 205
+    targets = [
+        ScanTarget(id=f"t-{index:012x}", key=f"https://s{index}.example", label=f"Site {index:03d}",
+                   status="complete", origin=f"https://s{index}.example",
+                   entry_urls=[f"https://s{index}.example/"])
+        for index in range(count)
+    ]
+    finding = _finding("Large run endpoint", value="https://s0.example/api/one")
+    finding.target_ids = [targets[0].id]
+    report = Report(id="large-targets", job_id="job", targets=targets, findings=[finding])
+    artifact = _write_dashboard(tmp_path / "many-targets.html", report)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    grid = page.get_by_test_id("targets-table")
+    expect(grid).to_have_attribute("aria-rowcount", str(count + 1))
+    rendered = grid.locator(".bi-vt-row").count()
+    assert 0 < rendered < count
+    combo = page.get_by_role("combobox", name="Scope")
+    combo.click()
+    search = page.get_by_test_id("scope-search")
+    expect(search).to_be_focused()
+    search.fill("site 204")
+    expect(page.get_by_role("listbox", name="Scope").get_by_role("option")).to_have_count(1)
+    page.keyboard.press("Enter")
+    expect(combo).to_have_text("Site 204v")
+    expect(grid.locator(".bi-vt-row")).to_have_count(1)
+    combo.click()
+    search.fill("no such target")
+    expect(page.get_by_role("listbox", name="Scope").get_by_role("option")).to_have_count(0)
+    expect(page.get_by_role("banner").get_by_text("No targets match.")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(combo).to_have_attribute("aria-expanded", "false")
     assert not errors and requests == [artifact.as_uri()]
 
 
@@ -915,6 +1144,48 @@ def test_drawer_uses_canonical_meaning(
     page.close()
 
 
+def test_drawer_lists_evidence_limits_and_source_contexts_as_labels(
+    browser: Browser, tmp_path: Path,
+) -> None:
+    # Each label of a list row is its own translated element: joining the message objects printed
+    # "[object Object]", and a locale switch re-renders every item.
+    report = Report(findings=[_finding(
+        "Session token", category=Category.SECRET, severity=Severity.HIGH,
+        value_type="generic_secret", value="token-value",
+        metadata={"source_context": [
+            {"basis": "syntax", "role": "session"}, {"basis": "syntax", "role": "csrf"},
+        ]},
+    )])
+    artifact = _write_dashboard(tmp_path / "meaning-lists.html", report)
+    html = artifact.read_text(encoding="utf-8")
+    embedded = json.loads(html.split(_REPORT_MARKER, 1)[1].split("</script>", 1)[0])
+    meaning = embedded["findings"][0]["meaning"]
+    assert meaning["source_context_roles"] == ["csrf", "session"]
+    assert meaning["limitations"] == ["credential_validity_unverified", "exploitability_unverified"]
+    page = browser.new_page()
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    page.get_by_role("button", name="Findings", exact=True).click()
+    page.locator(".bi-vt-row").first.click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+    limits = page.locator(".bi-dr-meta", has_text="Evidence limits").locator(".v")
+    contexts = page.locator(".bi-dr-meta", has_text="Declared source context").locator(".v")
+    expect(limits).to_have_text(
+        "Credential validity has not been checked; Exploitability has not been verified",
+    )
+    expect(contexts).to_have_text("CSRF field, Session field")
+    page.evaluate("window.BI.i18n.setLocale('ko')")
+    expect(page.locator(".bi-dr-meta", has_text="근거의 한계").locator(".v")).to_have_text(
+        "자격증명 유효성을 확인하지 않았습니다; 악용 가능성을 확인하지 않았습니다",
+    )
+    expect(page.locator(".bi-dr-meta", has_text="소스에 나타난 사용 문맥").locator(".v")).to_have_text(
+        "CSRF 필드, 세션 필드",
+    )
+    assert "[object Object]" not in page.get_by_role("dialog").inner_text()
+    assert errors == [] and requests == [artifact.as_uri()]
+    page.close()
+
+
 def test_large_dashboard_budget_and_virtualized_dom(browser: Browser, tmp_path: Path) -> None:
     findings = [
         _finding(
@@ -1067,3 +1338,377 @@ def test_original_secret_is_visible_as_text_in_table_and_drawer(
     assert errors == []
     assert requests == [artifact.as_uri()]
     page.close()
+
+
+# --- F02 §15.6 / F03 §12 / F04 §11: the request views, copy and export ---------------------------
+
+
+def _request_page(
+    browser: Browser,
+    tmp_path: Path,
+    name: str,
+    *,
+    locale: str = "en",
+    report: Report | None = None,
+    init_script: str | None = None,
+    clipboard: bool = True,
+) -> tuple[Report, Path, Page, list[str], list[str]]:
+    from tests.test_reporter.test_dashboard_reporter import request_surface_report
+
+    report = report or request_surface_report()
+    artifact = _write_dashboard(tmp_path / name, report, locale=locale)
+    context = browser.new_context(
+        viewport={"width": 1440, "height": 1000},
+        permissions=["clipboard-read", "clipboard-write"] if clipboard else [],
+        accept_downloads=True,
+    )
+    # Record every text handed to the Clipboard API: the operating system may rewrite line breaks
+    # on the way back (Windows reads CRLF), so the exact copied bytes are asserted from here.
+    context.add_init_script(
+        "window.__biCopied = []; if (navigator.clipboard) { const write = navigator.clipboard.writeText"
+        ".bind(navigator.clipboard); navigator.clipboard.writeText = (text) => "
+        "{ window.__biCopied.push(text); return write(text); }; }"
+    )
+    if init_script:
+        context.add_init_script(init_script)
+    page = context.new_page()
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    return report, artifact, page, errors, requests
+
+
+def _clipboard_text(page: Page, ready=lambda text: True) -> str:
+    """The system clipboard once ``ready`` accepts it, with the platform's CRLF read back as LF."""
+    deadline = time.monotonic() + 5
+    while True:
+        text = page.evaluate("navigator.clipboard.readText()").replace("\r\n", "\n")
+        if ready(text) or time.monotonic() > deadline:
+            return text
+        page.wait_for_timeout(50)
+
+
+def _wait_for_clipboard(page: Page, expected: str) -> None:
+    assert _clipboard_text(page, lambda text: text == expected) == expected
+
+
+def _open_finding(page: Page, title: str) -> None:
+    page.get_by_role("button", name="Findings", exact=True).click()
+    page.locator(".bi-vt-row", has_text=title).click()
+    expect(page.get_by_role("dialog")).to_be_visible()
+
+
+def test_request_drawer_shows_the_request_and_copies_each_format(browser: Browser, tmp_path: Path) -> None:
+    from bundleInspector.reporter.dashboard_viewmodel import build_view_model
+    from bundleInspector.reporter.poc import restyle_rendered
+
+    report, artifact, page, errors, requests = _request_page(browser, tmp_path, "request-drawer.html")
+    fragment = build_view_model(report)["fragments"]["0"]["request"]
+    tokens = [item["token"] for item in fragment["placeholders"]]
+    _open_finding(page, "Request 0")
+    dialog = page.get_by_role("dialog")
+    section = dialog.get_by_test_id("request-section")
+    expect(section.get_by_test_id("request-method")).to_have_text("POST")
+    expect(section.get_by_test_id("request-url")).to_have_text("https://api.example.test/v1/prompt001A03")
+    expect(section.get_by_test_id("request-basis")).to_contain_text("Static binding")
+    expect(section.get_by_test_id("request-basis")).to_contain_text("1:10234")
+    expect(section.get_by_test_id("request-template")).to_have_text("{{ue}}/prompt001A03")
+    expect(section.get_by_test_id("request-confidence")).to_contain_text("Body Medium")
+    expect(section.get_by_role("table", name="Headers")).to_contain_text("Group-Seq")
+    expect(section.get_by_role("table", name="Headers")).to_contain_text("group-7")
+    expect(section.get_by_test_id("request-body")).to_have_text('{"page":1,"title":["{{e}}"]}')
+    expect(section).to_contain_text("Parameter 1 of Oe (the caller supplies it)")
+
+    # Body variants are tabs that name their caller location.
+    section.get_by_role("tab", name="Caller 9:2").click()
+    expect(section.get_by_test_id("request-body")).to_have_text('{"page":2}')
+    section.get_by_role("tab", name="Analyzed body").click()
+
+    # Each format tab shows its pre-rendered text, and Copy copies exactly that text.
+    status = dialog.get_by_test_id("live-status")
+    formats = fragment["urls"][0]["formats"]
+    for label, fmt in (("HTTP", "http"), ("curl", "curl"), ("fetch", "fetch"), ("PowerShell", "powershell")):
+        tab = section.get_by_role("tab", name=label, exact=True)
+        tab.click()
+        expect(tab).to_have_attribute("aria-selected", "true")
+        expect(section.get_by_test_id("request-text")).to_have_text(formats[fmt])
+        section.get_by_test_id("request-copy").click()
+        _wait_for_clipboard(page, formats[fmt])
+        assert page.evaluate("window.__biCopied[window.__biCopied.length - 1]") == formats[fmt]
+        expect(status).to_have_text("Copied to the clipboard.")
+    section.get_by_role("tab", name="PowerShell", exact=True).press("Home")
+    expect(section.get_by_role("tab", name="HTTP", exact=True)).to_be_focused()
+    expect(section.get_by_role("tab", name="HTTP", exact=True)).to_have_attribute("aria-selected", "true")
+
+    # The placeholder style applies to the shown and the copied text alike.
+    for style in ("fuzz", "angle"):
+        section.get_by_test_id("request-style").select_option(style)
+        for label, fmt in (("curl", "curl"), ("fetch", "fetch")):
+            section.get_by_role("tab", name=label, exact=True).click()
+            styled = restyle_rendered(formats[fmt], fmt, tokens, style)
+            expect(section.get_by_test_id("request-text")).to_have_text(styled)
+            section.get_by_test_id("request-copy").click()
+            _wait_for_clipboard(page, styled)
+    expect(section.get_by_test_id("request-body")).to_have_text('{"page":1,"title":["<e>"]}')
+    section.get_by_test_id("request-style").select_option("braces")
+
+    # The estimated candidate is selectable, labelled, and copies its own URL.
+    section.get_by_test_id("request-url-choice").select_option("1")
+    expect(section.get_by_test_id("request-url")).to_have_text("https://www.example.test/prompt001A03")
+    expect(section.get_by_test_id("request-basis")).to_contain_text("Estimated, not established")
+    section.get_by_test_id("request-copy-url").click()
+    _wait_for_clipboard(page, "https://www.example.test/prompt001A03")
+    section.get_by_test_id("request-url-choice").select_option("-1")
+    section.get_by_role("tab", name="curl", exact=True).click()
+    expect(section.get_by_test_id("request-text")).to_have_text(fragment["formats_template"]["curl"])
+    for button in section.get_by_role("button").all():
+        assert button.get_attribute("aria-label")
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_oversized_and_unresolved_requests_explain_what_the_drawer_holds(
+    browser: Browser, tmp_path: Path,
+) -> None:
+    _, artifact, page, errors, requests = _request_page(browser, tmp_path, "request-limits.html")
+    _open_finding(page, "Request 2")
+    section = page.get_by_role("dialog").get_by_test_id("request-section")
+    expect(section).to_contain_text("over the dashboard size limit; the report JSON holds the complete request")
+    expect(section.get_by_test_id("request-text")).to_be_hidden()
+    expect(section.get_by_test_id("request-copy")).to_be_disabled()
+    page.keyboard.press("Escape")
+    _open_finding(page, "Request 1")
+    section = page.get_by_role("dialog").get_by_test_id("request-section")
+    expect(section.get_by_test_id("request-url")).to_have_text("https://api.example.test/v1/users/{{id}}?page={{page}}")
+    expect(section).to_contain_text("A dynamic URL segment")
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_copy_falls_back_to_exec_command_then_to_a_selected_text(browser: Browser, tmp_path: Path) -> None:
+    from bundleInspector.reporter.dashboard_viewmodel import build_view_model
+
+    reject = "navigator.clipboard.writeText = () => Promise.reject(new Error('blocked'));"
+    report, artifact, page, errors, requests = _request_page(
+        browser, tmp_path, "copy-command.html", init_script=reject,
+    )
+    expected = build_view_model(report)["fragments"]["0"]["request"]["urls"][0]["formats"]["curl"]
+    _open_finding(page, "Request 0")
+    section = page.get_by_role("dialog").get_by_test_id("request-section")
+    section.get_by_role("tab", name="curl", exact=True).click()
+    section.get_by_test_id("request-copy").click()
+    _wait_for_clipboard(page, expected)
+    expect(page.get_by_role("dialog").get_by_test_id("live-status")).to_have_text("Copied to the clipboard.")
+    expect(page.get_by_test_id("manual-copy")).to_have_count(0)
+    expect(section.get_by_test_id("request-copy")).to_be_focused()
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+    blocked = reject + " document.execCommand = () => false;"
+    _, artifact, page, errors, requests = _request_page(
+        browser, tmp_path, "copy-manual.html", init_script=blocked, clipboard=False,
+    )
+    _open_finding(page, "Request 0")
+    dialog = page.get_by_role("dialog")
+    section = dialog.get_by_test_id("request-section")
+    section.get_by_role("tab", name="curl", exact=True).click()
+    section.get_by_test_id("request-copy").click()
+    manual = dialog.get_by_test_id("manual-copy")
+    expect(manual).to_be_visible()
+    area = manual.get_by_role("textbox", name="Text to copy")
+    expect(area).to_have_value(expected)
+    expect(area).to_be_focused()
+    assert area.evaluate("node => [node.selectionStart, node.selectionEnd]") == [0, len(expected)]
+    expect(dialog.get_by_test_id("live-status")).to_have_text(
+        "Copying failed. The text is shown selected for a manual copy."
+    )
+    manual.get_by_role("button", name="Close the text to copy").click()
+    expect(dialog.get_by_test_id("manual-copy")).to_have_count(0)
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_endpoint_table_lists_requests_and_exports_the_visible_ones(browser: Browser, tmp_path: Path) -> None:
+    from bundleInspector.reporter.dashboard_viewmodel import build_view_model
+
+    report, artifact, page, errors, requests = _request_page(browser, tmp_path, "request-table.html")
+    model = build_view_model(report)
+    page.get_by_role("button", name="Attack Surface", exact=True).click()
+    block = page.get_by_test_id("request-table")
+    table = block.get_by_role("table", name="Reconstructed requests")
+    expect(table.locator("tbody tr")).to_have_count(3)
+    first = table.locator("tbody tr").nth(0)
+    expect(first).to_contain_text("POST")
+    expect(first).to_contain_text("https://api.example.test/v1/prompt001A03")
+    expect(first).to_contain_text("JSON")
+    expect(first).to_contain_text("Medium")
+    expect(first).to_contain_text("t-aaaaaaaaaaaa")
+    expect(block.get_by_test_id("request-count")).to_have_text("3 requests")
+
+    first.get_by_role("button", name="Copy curl for Request 0").click()
+    _wait_for_clipboard(page, model["fragments"]["0"]["request"]["urls"][0]["formats"]["curl"])
+    expect(page.locator("body > .bi-live")).to_have_text("Copied to the clipboard.")
+
+    block.get_by_test_id("request-filter").fill("users")
+    expect(table.locator("tbody tr")).to_have_count(1)
+    expect(block.get_by_test_id("request-count")).to_have_text("1 request")
+    block.get_by_test_id("request-export-format").select_option("json")
+    block.get_by_test_id("request-export-copy").click()
+    exported = json.loads(_clipboard_text(page, lambda text: text.startswith("[")))
+    assert [(item["method"], item["url"]) for item in exported] == [
+        ("GET", "https://api.example.test/v1/users/{{id}}?page={{page}}"),
+    ]
+    assert exported[0]["headers"] == [{"name": "Authorization", "value": "Bearer {{token}}"}]
+    with page.expect_download() as download_info:
+        block.get_by_test_id("request-export-save").click()
+    download = download_info.value
+    assert download.suggested_filename == "bundleinspector-requests.json"
+    assert json.loads(Path(download.path()).read_text(encoding="utf-8")) == exported
+
+    block.get_by_test_id("request-filter").fill("")
+    block.get_by_test_id("request-export-format").select_option("curl")
+    block.get_by_test_id("request-table-style").select_option("fuzz")
+    expect(table.locator("tbody tr").nth(1)).to_contain_text("https://api.example.test/v1/users/FUZZ?page=FUZZ")
+    with page.expect_download() as download_info:
+        block.get_by_test_id("request-export-save").click()
+    download = download_info.value
+    assert download.suggested_filename == "bundleinspector-requests.sh"
+    script = Path(download.path()).read_text(encoding="utf-8")
+    assert script.startswith("#!/bin/sh\n# BundleInspector reconstructed requests: 3\n")
+    assert "curl -H 'Authorization: Bearer FUZZ' --globoff 'https://api.example.test/v1/users/FUZZ?page=FUZZ'" in script
+    assert "# request text omitted: over the dashboard size limit; the report JSON holds it" in script
+    block.get_by_test_id("request-export-format").select_option("http")
+    block.get_by_test_id("request-table-style").select_option("braces")
+    block.get_by_test_id("request-export-copy").click()
+    http = _clipboard_text(page, lambda text: text.startswith("# BundleInspector"))
+    assert http == page.evaluate("window.__biCopied[window.__biCopied.length - 1]")
+    assert "### [1] Request 0\n" in http
+    assert model["fragments"]["0"]["request"]["urls"][0]["formats"]["http"] in http
+
+    first.get_by_role("button", name="Open details for Request 0").click()
+    expect(page.get_by_role("dialog").get_by_test_id("request-section")).to_be_visible()
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_base_url_drawer_lists_variants_page_urls_and_readers(browser: Browser, tmp_path: Path) -> None:
+    _, artifact, page, errors, requests = _request_page(browser, tmp_path, "base-url.html")
+    page.get_by_role("button", name="Attack Surface", exact=True).click()
+    base_table = page.get_by_test_id("base-url-table")
+    expect(base_table).to_contain_text("NX.direct.api.PROVIDER_BASE_URL")
+    expect(base_table).to_contain_text("https://example.test/nexus/service/extdirect (2 total)")
+    base_table.locator("tbody tr").first.click()
+    dialog = page.get_by_role("dialog")
+    section = dialog.get_by_test_id("base-url-section")
+    expect(section).to_contain_text("NX.direct.api.PROVIDER_BASE_URL")
+    variants = section.get_by_role("table", name="URL variants")
+    expect(variants.locator("tbody tr")).to_have_count(2)
+    expect(variants).to_contain_text("pathname has a context path")
+    pages = section.get_by_role("table", name="URL per page")
+    expect(pages.locator("tbody tr")).to_have_count(2)
+    expect(pages.locator("tbody tr").nth(0)).to_contain_text("https://example.test/nexus/")
+    expect(pages.locator("tbody tr").nth(0)).to_contain_text("V1")
+    expect(pages.locator("tbody tr").nth(1)).to_contain_text("https://repo.example.test/service/extdirect")
+    expect(pages.locator("tbody tr").nth(1)).to_contain_text("V2")
+    pages.get_by_role("button", name="Copy the URL https://repo.example.test/service/extdirect").click()
+    _wait_for_clipboard(page, "https://repo.example.test/service/extdirect")
+    expect(dialog.get_by_test_id("request-section")).to_have_count(0)
+    section.get_by_role("button", name="Open the finding at 3:4").click()
+    expect(page.get_by_role("dialog")).to_contain_text("Request 2")
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_decoded_finding_highlights_its_match_and_is_filterable(browser: Browser, tmp_path: Path) -> None:
+    from tests.test_reporter.test_dashboard_reporter import request_surface_report
+
+    report = request_surface_report()
+    report.findings[4].tags = ["decoded-base64"]
+    report.findings[4].metadata["decoded_payload"]["decoded_snippet"] = "x=1;/api/hidden/path;y"
+    report.findings[4].metadata["decoded_payload"].update({"match_start": 40, "match_end": 56})
+    _, artifact, page, errors, requests = _request_page(browser, tmp_path, "decoded.html", report=report)
+    page.get_by_role("button", name="Findings", exact=True).click()
+    chip = page.locator(".bi-facet-chip", has_text="Found in decoded text")
+    chip.click()
+    expect(page.locator(".bi-vt-row")).to_have_count(1)
+    page.locator(".bi-vt-row").first.click()
+    section = page.get_by_role("dialog").get_by_test_id("decoded-section")
+    expect(section).to_contain_text("Base64 source")
+    expect(section).to_contain_text("4:2")
+    expect(section.locator("mark")).to_have_text("/api/hidden/path")
+    expect(section.get_by_test_id("decoded-snippet")).to_have_text("x=1;/api/hidden/path;y")
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_request_views_follow_the_korean_locale(browser: Browser, tmp_path: Path) -> None:
+    _, artifact, page, errors, requests = _request_page(browser, tmp_path, "request-ko.html", locale="ko")
+    page.locator(".bi-nav[data-section='attack']").click()
+    block = page.get_by_test_id("request-table")
+    expect(block.get_by_role("table", name="재구성한 요청")).to_be_visible()
+    expect(block.get_by_test_id("request-count")).to_have_text("요청 3개")
+    block.locator("tbody tr").first.get_by_role("button", name="열기").click()
+    section = page.get_by_role("dialog").get_by_test_id("request-section")
+    expect(section.locator(".bi-dr-h").first).to_have_text("요청")
+    section.get_by_test_id("request-copy").click()
+    expect(page.get_by_role("dialog").get_by_test_id("live-status")).to_have_text("클립보드에 복사했습니다.")
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_ext_direct_action_choice_fills_the_rpc_body(browser: Browser, tmp_path: Path) -> None:
+    from tests.test_reporter.test_dashboard_reporter import (
+        request_metadata,
+        request_reconstruction,
+        request_surface_report,
+    )
+
+    report = request_surface_report()
+    reconstruction = request_reconstruction('{"action":"{{action}}","method":"{{method}}","data":[],"tid":1}')
+    reconstruction["placeholders"] = [
+        {"token": "{{action}}", "expr": "action", "reason": "unresolved", "candidates": []},
+        {"token": "{{method}}", "expr": "method", "reason": "unresolved", "candidates": []},
+    ]
+    reconstruction["body"]["variants"] = []
+    report.findings[0].metadata = {
+        **request_metadata(reconstruction),
+        "rpc_actions": [{"action": "coreui_Repository", "method": "readReferences"}],
+    }
+    _, artifact, page, errors, requests = _request_page(browser, tmp_path, "rpc.html", report=report)
+    _open_finding(page, "Request 0")
+    section = page.get_by_role("dialog").get_by_test_id("request-section")
+    body = section.get_by_test_id("request-body")
+    expect(body).to_have_text('{"action":"{{action}}","method":"{{method}}","data":[],"tid":1}')
+    section.get_by_test_id("request-rpc-action").select_option("0")
+    filled = '{"action":"coreui_Repository","method":"readReferences","data":[],"tid":1}'
+    expect(body).to_have_text(filled)
+    section.get_by_role("tab", name="fetch", exact=True).click()
+    expect(section.get_by_test_id("request-text")).to_contain_text(json.dumps(filled))
+    section.get_by_test_id("request-style").select_option("fuzz")
+    expect(body).to_have_text(filled)
+    section.get_by_test_id("request-rpc-action").select_option("-1")
+    expect(body).to_have_text('{"action":"FUZZ","method":"FUZZ","data":[],"tid":1}')
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
+def test_export_comments_keep_report_values_on_one_line(browser: Browser, tmp_path: Path) -> None:
+    from tests.test_reporter.test_dashboard_reporter import request_surface_report
+
+    report = request_surface_report()
+    report.findings[1].title = "users\nrm -rf ~" + chr(0x2028) + "echo pwned"
+    _, artifact, page, errors, requests = _request_page(browser, tmp_path, "export-lines.html", report=report)
+    page.get_by_role("button", name="Attack Surface", exact=True).click()
+    block = page.get_by_test_id("request-table")
+    block.get_by_test_id("request-filter").fill("users")
+    block.get_by_test_id("request-export-format").select_option("curl")
+    with page.expect_download() as download_info:
+        block.get_by_test_id("request-export-save").click()
+    script = Path(download_info.value.path()).read_text(encoding="utf-8")
+    lines = script.split("\n")
+    assert "# [1] users rm -rf ~ echo pwned" in lines
+    assert not [line for line in lines if line.startswith(("rm ", "echo "))]
+    assert [line for line in lines if line and not line.startswith("#")] == [
+        "curl -H 'Authorization: Bearer {{token}}' --globoff 'https://api.example.test/v1/users/{{id}}?page={{page}}'",
+    ]
+    assert errors == []
+    assert requests == [artifact.as_uri()]

@@ -75,7 +75,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert len(cases) == EXPECTED_CASE_COUNT
     assert sum(len(case.labels) for case in cases) == EXPECTED_LABEL_COUNT
     assert tuple(shard.source_bytes for shard in shards) == EXPECTED_SHARD_BYTES
-    assert [len(shard.cases) for shard in shards] == [12, 14, 12, 15]
+    assert [len(shard.cases) for shard in shards] == [11, 16, 12, 14]
     assert sorted(case.case_id for shard in shards for case in shard.cases) == sorted(
         case.case_id for case in cases
     )
@@ -86,7 +86,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "d014f5e0d532d4a82ac5a0d8572f321a9d625af72ec09b4f9ebdbfc6ad01888c"
+        == "a2c129b37cb70c3c787adf06fe39ee81da16aecb3ca04744cbd3e0a4983bfb57"
     )
 
 
@@ -140,6 +140,7 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
                 "limit": 256,
             },
             implicit_event,
+            ambient_event,
         ),
         "route-category-negative": (member_event, expected_event),
         "flow-category-negative": (member_event,),
@@ -149,14 +150,21 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
         "flag-generic-method-negative": (ambient_event,),
         "upload-formdata-positive": (ambient_event,),
         "route-browser-router-positive": (endpoint_event("exposed_array_state_unresolved"),),
-        "modern-tsx-multidetector-positive": (ambient_event, member_event),
+        "modern-tsx-multidetector-positive": (member_event,),
         "minified-multidetector-positive": (ambient_event, member_event),
         "dom-sink-safe-attribute-negative": (ambient_event,),
         "typed-web-flow-positive": (ambient_event, member_event),
         "typed-web-flow-shadow-negative": (
             endpoint_event("escaped_callback_graph_unresolved"),
             member_event,
-            ambient_event,
+            {
+                "component": "location_urls",
+                "phase": "member_paths",
+                "reason": "member_path_budget_exhausted",
+                "partial_results": True,
+                "limit": 8,
+                "coverage_preserved": True,
+            },
         ),
     }
     shard = pipeline_module.PipelineShard(
@@ -471,7 +479,9 @@ def test_report_issue_comparison_preserves_exact_multiset(
         "EXPECTED_SHARD_UNADJUDICATED",
     ):
         monkeypatch.setattr(pipeline_module, field, (0, 0, 0, 0))
-    monkeypatch.setattr(pipeline_module, "_expected_analysis_issues", lambda shard: [analysis_issue])
+    monkeypatch.setattr(
+        pipeline_module, "_expected_analysis_issues", lambda shard, remote=False: [analysis_issue],
+    )
 
     async def persisted(report, config, failures, *, lane):
         return report
@@ -489,10 +499,79 @@ def test_report_issue_comparison_preserves_exact_multiset(
         assert failures.count == 0
 
 
+def test_remote_lane_adds_only_the_frozen_page_script_events() -> None:
+    # F03 §9.1 items 4 and 5: a page gives each script a member-path summary that keeps at most
+    # 8 writes per global path; these files write `target.innerHTML` more often.
+    budget_event = {
+        "component": "location_urls",
+        "phase": "member_paths",
+        "reason": "member_path_budget_exhausted",
+        "partial_results": True,
+        "limit": 8,
+        "coverage_preserved": True,
+    }
+    assert pipeline_module.EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE == dict.fromkeys(
+        (
+            "dom-sink-category-negative",
+            "flow-category-negative",
+            "flow-confirmed-positive",
+            "flow-probable-positive",
+            "typed-web-flow-positive",
+        ),
+        (budget_event,),
+    )
+    cases = {case.case_id: case for case in load_manifest(REPO_ROOT / "tests" / "corpus")}
+    message = "Rule analysis was incomplete (location_urls: member_path_budget_exhausted)"
+
+    def budget_counts(case_ids: tuple[str, ...], *, remote: bool) -> list[int]:
+        shard = pipeline_module.PipelineShard(
+            index=0, cases=tuple(cases[case_id] for case_id in case_ids), source_bytes=0,
+        )
+        return [
+            issue["affected_count"]
+            for issue in pipeline_module._expected_analysis_issues(shard, remote=remote)
+            if issue["message"] == message
+        ]
+
+    # A page-only event is expected on the remote lane alone.
+    assert budget_counts(("flow-confirmed-positive",), remote=False) == []
+    assert budget_counts(("flow-confirmed-positive",), remote=True) == [1]
+    # The in-file event of one case and the page event of another are one aggregated issue.
+    pair = ("typed-web-flow-shadow-negative", "flow-category-negative")
+    assert budget_counts(pair, remote=False) == [1]
+    assert budget_counts(pair, remote=True) == [2]
+    # A case without page events is the same on both lanes.
+    plain = ("route-category-negative",)
+    plain_shard = pipeline_module.PipelineShard(
+        index=0, cases=(cases[plain[0]],), source_bytes=0,
+    )
+    assert pipeline_module._expected_analysis_issues(
+        plain_shard, remote=True,
+    ) == pipeline_module._expected_analysis_issues(plain_shard)
+
+
+def test_page_script_events_must_name_corpus_cases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    corpus = tmp_path / "corpus"
+    build_corpus(corpus)
+    cases = load_manifest(corpus)
+    monkeypatch.setattr(
+        pipeline_module,
+        "EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE",
+        {**pipeline_module.EXPECTED_CASE_PAGE_ANALYSIS_INCOMPLETE, "no-such-case": ()},
+    )
+    with pytest.raises(
+        pipeline_module.PipelineCorpusError,
+        match="no-such-case: page-script incompleteness names an unknown case",
+    ):
+        pipeline_module._validate_frozen_profile(cases)
+
 def test_cap_oracle_projects_only_the_remote_runtime_pass() -> None:
     # CMP-02: the same-file clique cap of every shard is implied and never projected.
     assert EXPECTED_REMOTE_RUNTIME_CAP_PASSES == (1, 1, 1, 1)
-    assert EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN == (2, 4, 2, 4)
+    assert EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN == (2, 4, 4, 2)
 
     for shard_index, unknown in enumerate(EXPECTED_REMOTE_RUNTIME_CAP_UNKNOWN):
         assert pipeline_module._expected_cap_issue(shard_index, remote=False) is None
@@ -561,10 +640,10 @@ def test_cap_quality_projection_is_order_invariant_and_rejects_drift() -> None:
 
 
 def test_remote_cap_refresh_leaves_direct_and_local_semantic_oracles_unchanged() -> None:
-    assert EXPECTED_SHARD_FINDINGS == (991, 917, 588, 756)
-    assert EXPECTED_ALL_FINDING_COUNT == 3_252
+    assert EXPECTED_SHARD_FINDINGS == (712, 1_148, 549, 898)
+    assert EXPECTED_ALL_FINDING_COUNT == 3_307
     assert EXPECTED_DIRECT_SEMANTIC_SHA256 == (
-        "5f37c9d4060dda011be22e4c3740aec7d537fd409ef493df1d9c3a72c205524b"
+        "73e86bac80796ab46253bb7081829cffc9ddce1dea87d71e5a0dcc8309a48bca"
     )
 
 
@@ -780,6 +859,8 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
         "third_party_file",
         "triage_reasons",
         "triage_state",
+        # F02 §13.2: absolute URLs exist only where a lane knows the asset's pages.
+        "url_resolution",
         "virtual_source",
     }
     assert pipeline_module._LANE_DERIVED_METADATA_KEYS == expected_derived_keys
@@ -802,7 +883,8 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
     assert pipeline_module._profile_payload()["signature_excluded_metadata_keys"] == sorted(
         pipeline_module._LANE_DERIVED_METADATA_KEYS
     )
-    assert pipeline_module.PIPELINE_CANONICALIZER_VERSION == 3
+    # Canonicalizer 4 also leaves out page-derived absolute request URLs (F02 §13.2).
+    assert pipeline_module.PIPELINE_CANONICALIZER_VERSION == 4
 
 
 @pytest.mark.parametrize(
@@ -1326,3 +1408,31 @@ def test_pipeline_metrics_cli_emits_one_json_error_when_output_write_fails(
     assert payload["error_type"] == "output_error"
     assert payload["exception_type"] in {"FileExistsError", "NotADirectoryError"}
     assert captured.out.count("\n{") == 0
+
+
+def test_finding_signature_ignores_only_page_derived_request_urls() -> None:
+    """F02 §13.2: a remote scan's absolute URLs embed its pages, so lanes compare without them."""
+    finding = _minimal_report().findings[0]
+    finding.metadata["request_reconstruction"] = {
+        "method": "GET",
+        "url": {"template": "/api/items", "resolution": "page_relative"},
+    }
+    expected = pipeline_module._finding_signature(finding)
+
+    remote = finding.model_copy(deep=True)
+    remote.metadata["request_reconstruction"]["url"]["absolute"] = [
+        {"url": "http://127.0.0.1:54321/api/items", "basis": "page_relative"},
+    ]
+    remote.metadata["request_reconstruction"]["url"]["absolute_total"] = 1
+    remote.metadata["url_resolution"] = {"absolute": [], "absolute_total": 0}
+    assert pipeline_module._finding_signature(remote) == expected
+    assert finding.metadata["request_reconstruction"]["url"] == {
+        "template": "/api/items", "resolution": "page_relative",
+    }
+
+    changed = finding.model_copy(deep=True)
+    changed.metadata["request_reconstruction"]["url"]["template"] = "/api/other"
+    assert pipeline_module._finding_signature(changed) != expected
+    assert pipeline_module._profile_payload()["signature_excluded_request_url_fields"] == [
+        "absolute", "absolute_total",
+    ]

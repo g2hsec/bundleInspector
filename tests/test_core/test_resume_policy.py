@@ -184,3 +184,16 @@ def test_local_resume_signature_tracks_all_local_source_artifacts(tmp_path, suff
     assert before != added
     assert added != edited
     assert removed == before
+
+
+def test_single_target_resume_signature_is_unchanged_by_multi_target_support():
+    # F01 §16: `crawler.excluded_page_hosts` is sparse, so a single-target configuration --
+    # which never sets it -- serializes, and therefore signs, exactly as before.
+    cfg = Config()
+    assert "excluded_page_hosts" not in cfg.to_dict()["crawler"]
+    baseline = build_remote_resume_signature(cfg)
+    cfg.crawler.excluded_page_hosts = []
+    assert build_remote_resume_signature(cfg) == baseline
+    # A multi-target sub-job's crawl boundary is part of what its stored state is valid for.
+    cfg.crawler.excluded_page_hosts = ["other.example"]
+    assert build_remote_resume_signature(cfg) != baseline

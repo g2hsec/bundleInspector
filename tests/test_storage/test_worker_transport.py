@@ -1,11 +1,16 @@
 """Offline resource/authority checks; these are not performance benchmarks."""
 
+import os
+import tempfile
 from array import array
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
+from bundleInspector.storage import atomic
 from bundleInspector.storage import worker_transport as transport
+from bundleInspector.storage.atomic import STAGING_FILE_PREFIX, STAGING_FILE_SUFFIX
 from bundleInspector.storage.worker_transport import (
     Transport,
     TransportCleanupError,
@@ -181,6 +186,86 @@ def test_cleanup_rejects_unknown_files_without_recursion(channel):
         assert outside.read_text() == "preserve"
     finally:
         outside.unlink()
+
+
+def _staging_sibling(root):
+    descriptor, name = tempfile.mkstemp(prefix=STAGING_FILE_PREFIX, suffix=STAGING_FILE_SUFFIX, dir=root)
+    os.close(descriptor)
+    return Path(name)
+
+
+def test_owner_cleanup_leaves_another_slots_write_in_flight(channel, monkeypatch):
+    # Slot `a` settles and cleans up while slot `b` has a chunk staged by the real atomic writer.
+    raw = bounded_dumps(b"x" * 20000, 65536)
+    channel.pack(raw, "a" * 32, "input")
+    assert any(path.name.startswith("a" * 32) for path in channel.root.iterdir())
+    original = atomic._replace_path
+    staged = []
+
+    def replace_after_cleanup(source, destination):
+        if not staged:
+            staged.append(Path(source))
+            assert transport._STAGING_FILE.fullmatch(Path(source).name)
+            channel.cleanup("a" * 32)
+            assert Path(source).exists()
+        original(source, destination)
+
+    monkeypatch.setattr(atomic, "_replace_path", replace_after_cleanup)
+    other = channel.pack(raw, "b" * 32, "output")
+    assert staged and not staged[0].exists()
+    assert sorted(path.name for path in channel.root.iterdir()) == [
+        f"{'b' * 32}.output.{index:04d}.chunk" for index in range(3)
+    ]
+    assert channel.unpack(other, "b" * 32, "output") == b"x" * 20000
+
+
+def test_whole_cleanup_removes_a_staging_sibling_a_killed_worker_left(channel):
+    channel.pack(bounded_dumps(b"x" * 20000, 65536), "a" * 32, "output")
+    abandoned = _staging_sibling(channel.root)
+    channel.cleanup("a" * 32)
+    assert list(channel.root.iterdir()) == [abandoned]
+    channel.cleanup()
+    assert not channel.root.exists()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ".bi-.tmp",
+        ".bi-abc.tmp.txt",
+        "x.bi-abc.tmp",
+        ".bi-a.b.tmp",
+        ".bi-" + "a" * 65 + ".tmp",
+        # The former owner-named staging form is no longer written by any transport writer.
+        "a" * 32 + ".output.0000.chunk.abc.tmp",
+    ],
+)
+def test_cleanup_rejects_names_that_only_resemble_a_staging_sibling(channel, name):
+    lookalike = channel.root / name
+    lookalike.write_text("preserve")
+    try:
+        with pytest.raises(TransportCleanupError):
+            channel.cleanup("a" * 32)
+        with pytest.raises(TransportCleanupError):
+            channel.cleanup()
+        assert lookalike.read_text() == "preserve"
+    finally:
+        lookalike.unlink()
+
+
+def test_a_staging_name_that_is_not_a_regular_file_fails_the_whole_cleanup_closed(channel):
+    planted = channel.root / (STAGING_FILE_PREFIX + "planted" + STAGING_FILE_SUFFIX)
+    planted.mkdir()
+    (planted / "preserve").write_text("untouched")
+    try:
+        # An owner's cleanup never opens a staging entry; the whole cleanup checks it.
+        channel.cleanup("a" * 32)
+        with pytest.raises(TransportCleanupError):
+            channel.cleanup()
+        assert (planted / "preserve").read_text() == "untouched"
+    finally:
+        (planted / "preserve").unlink()
+        planted.rmdir()
 
 
 def test_replaced_directory_is_not_read_or_deleted(tmp_path):

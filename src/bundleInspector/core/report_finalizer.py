@@ -50,6 +50,14 @@ REPORT_MCP_PUBLICATION_UNAVAILABLE_CODE = "report_mcp_publication_unavailable"
 REPORT_MCP_PUBLICATION_UNAVAILABLE_MESSAGE = (
     "MCP publication is unavailable for ownerless report storage"
 )
+# Coverage loss of a multi-target scan's merged report (F01 §9.5): one target's sub-job failed,
+# or its input could not be scanned at all. Each issue names its target in `details.target_id`.
+MULTI_TARGET_TARGET_FAILED_CODE = "multi_target_target_failed"
+MULTI_TARGET_TARGET_BLOCKED_CODE = "multi_target_target_blocked"
+MULTI_TARGET_ISSUE_CODES = frozenset({
+    MULTI_TARGET_TARGET_FAILED_CODE,
+    MULTI_TARGET_TARGET_BLOCKED_CODE,
+})
 _CLASSIFIER_METADATA_KEYS = ("third_party_file", "likely_fp", "fp_reason", "fp_reason_code")
 _MAX_COLLECTOR_COUNTER = MAX_COMPLETENESS_COUNTER
 _MAX_COLLECTOR_RAW_CODE_CHARS = 4096
@@ -82,6 +90,7 @@ BUILTIN_COLLECTOR_CAP_CODES = frozenset({
     "headless_max_pages_reached",
     "headless_page_link_limit",
     "headless_browser_link_limit",
+    "headless_response_body_admission_cap",
     HEADLESS_RUNTIME_OBSERVATION_LIMIT_CODE,
     "crawl_cap_reached",
     "collector_cap_invalid",
@@ -94,6 +103,11 @@ _SAFE_TERMINAL_CODES = frozenset({
     "collector_telemetry_invalid",
 })
 _EXTERNAL_CAP_CODE = re.compile(r"^collector_cap_external_[0-9a-f]{64}$")
+# A multi-target merge stamps every sub-job issue with the target it came from (F01 §9.5). The
+# exact producer shapes below accept that one extra key, and issues of different targets never
+# consolidate into one row.
+TARGET_ID_DETAIL_KEY = "target_id"
+_TARGET_ID_RE = re.compile(r"t-[0-9a-f]{12}\Z")
 
 # OUT-01: raw-value retention is a deliberate product decision (2026-11-20); the legacy masking
 # options stay accepted for configuration compatibility but must never be silently ignored.
@@ -284,6 +298,7 @@ _CAP_DETAIL_KEYS = frozenset({
     "truncated",
     "truncated_candidates_lower_bound",
     "truncated_candidates_unknown",
+    TARGET_ID_DETAIL_KEY,
 })
 _CAP_REQUIRED_DETAIL_KEYS = frozenset({
     "phase",
@@ -332,6 +347,21 @@ def _bounded_sum(first: int, second: int) -> int:
     return min(_MAX_COLLECTOR_COUNTER, max(0, first) + max(0, second))
 
 
+def _detail_target_id(details: dict[str, Any]) -> tuple[bool, str | None]:
+    """``(valid, target id)`` of the optional ``details.target_id`` a multi-target merge adds."""
+    if TARGET_ID_DETAIL_KEY not in details:
+        return True, None
+    value = details[TARGET_ID_DETAIL_KEY]
+    if isinstance(value, str) and _TARGET_ID_RE.fullmatch(value):
+        return True, value
+    return False, None
+
+
+def _producer_detail_keys(details: dict[str, Any]) -> set[str]:
+    """The detail keys a collector producer wrote: all but a merge-stamped target id."""
+    return set(details) - {TARGET_ID_DETAIL_KEY}
+
+
 def is_closed_runtime_observation_limit_issue(issue: object) -> bool:
     """Return whether *issue* is exactly the trusted runtime-loss producer shape."""
     details = getattr(issue, "details", None)
@@ -345,7 +375,8 @@ def is_closed_runtime_observation_limit_issue(issue: object) -> bool:
         and not isinstance(affected_count, bool)
         and 1 <= affected_count <= MAX_COMPLETENESS_COUNTER
         and isinstance(details, dict)
-        and set(details) == _RUNTIME_OBSERVATION_LIMIT_DETAIL_KEYS
+        and _detail_target_id(details)[0]
+        and _producer_detail_keys(details) == _RUNTIME_OBSERVATION_LIMIT_DETAIL_KEYS
         and details.get("request_limit") == MAX_HEADLESS_RUNTIME_REQUEST_OBSERVATIONS
         and not isinstance(details.get("request_limit"), bool)
         and details.get("websocket_limit")
@@ -383,21 +414,24 @@ def _terminal_issue_projection(issue: CompletenessIssue) -> CompletenessIssue | 
     details = issue.details
     phase = details.get("phase")
     affected = _bounded_nonnegative_int(issue.affected_count)
+    target_valid, target_id = _detail_target_id(details)
     if (
         issue.stage != "crawl"
         or issue.retryable
         or phase not in _COLLECTOR_PHASES
         or affected is None
         or affected == 0
+        or not target_valid
     ):
         return None
+    producer_keys = _producer_detail_keys(details)
 
     current_message = (
         f"Crawl phase {phase!r} lost coverage because one or more requests "
         "were terminally rejected"
     )
     statuses: list[int]
-    if set(details) == {"phase", "failure_count", "status_codes"}:
+    if producer_keys == {"phase", "failure_count", "status_codes"}:
         failure_count = _bounded_nonnegative_int(details.get("failure_count"))
         raw_statuses = details.get("status_codes")
         if (
@@ -413,7 +447,7 @@ def _terminal_issue_projection(issue: CompletenessIssue) -> CompletenessIssue | 
             if status is None:
                 return None
             statuses.append(status)
-    elif set(details) == {"phase", "reason"}:
+    elif producer_keys == {"phase", "reason"}:
         reason = details.get("reason")
         legacy_message = (
             f"Crawl phase {phase!r} lost coverage because a request was "
@@ -431,17 +465,20 @@ def _terminal_issue_projection(issue: CompletenessIssue) -> CompletenessIssue | 
         return None
 
     code = canonical_collector_terminal_code(issue.code)
+    projected_details: dict[str, Any] = {
+        "phase": phase,
+        "failure_count": affected,
+        "status_codes": sorted(set(statuses)),
+    }
+    if target_id is not None:
+        projected_details[TARGET_ID_DETAIL_KEY] = target_id
     return CompletenessIssue(
         code=code or "collector_telemetry_invalid",
         stage="crawl",
         message=current_message,
         retryable=False,
         affected_count=affected,
-        details={
-            "phase": phase,
-            "failure_count": affected,
-            "status_codes": sorted(set(statuses)),
-        },
+        details=projected_details,
     )
 
 
@@ -450,14 +487,14 @@ def normalize_collector_terminal_issues(
 ) -> list[CompletenessIssue]:
     """Canonicalize exact terminal producer shapes and merge privacy-preserving fan-in."""
     normalized: list[CompletenessIssue] = []
-    terminal_indexes: dict[tuple[str, str], int] = {}
+    terminal_indexes: dict[tuple[str, str, str], int] = {}
     for issue in issues:
         candidate = _terminal_issue_projection(issue)
         if candidate is None:
             normalized.append(issue.model_copy(deep=True))
             continue
         phase = str(candidate.details["phase"])
-        key = (candidate.code, phase)
+        key = (candidate.code, phase, str(candidate.details.get(TARGET_ID_DETAIL_KEY, "")))
         existing_index = terminal_indexes.get(key)
         if existing_index is None:
             terminal_indexes[key] = len(normalized)
@@ -480,6 +517,7 @@ def _cap_issue_shape(issue: CompletenessIssue) -> tuple[str, str] | None:
         issue.stage != "crawl"
         or not _CAP_REQUIRED_DETAIL_KEYS.issubset(details)
         or not set(details).issubset(_CAP_DETAIL_KEYS)
+        or not _detail_target_id(details)[0]
     ):
         return None
     phase = details.get("phase")
@@ -566,7 +604,7 @@ def normalize_report_completeness_issues(
     """Return the canonical output view while retaining private cap identity internally."""
     terminal_safe = normalize_collector_terminal_issues(issues)
     normalized: list[CompletenessIssue] = []
-    cap_indexes: dict[tuple[str, str, str, bool], int] = {}
+    cap_indexes: dict[tuple[str, str, str, bool, str], int] = {}
     for issue in terminal_safe:
         if (
             issue.code == HEADLESS_RUNTIME_OBSERVATION_LIMIT_CODE
@@ -582,7 +620,13 @@ def normalize_report_completeness_issues(
             continue
         candidate.details.pop(_CAP_CODE_VERSION_KEY, None)
         phase, recovery_class = cap_shape
-        key = (candidate.code, phase, recovery_class, candidate.retryable)
+        key = (
+            candidate.code,
+            phase,
+            recovery_class,
+            candidate.retryable,
+            str(candidate.details.get(TARGET_ID_DETAIL_KEY, "")),
+        )
         existing_index = cap_indexes.get(key)
         if existing_index is None:
             cap_indexes[key] = len(normalized)

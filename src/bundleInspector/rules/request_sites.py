@@ -21,12 +21,18 @@ Nothing here executes code, proves reachability, or produces a replayable contra
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from bundleInspector.reporter.redaction import redact_url_query_values
 from bundleInspector.rules.base import AnalysisContext, RuleResult
+from bundleInspector.rules.client_urls import (
+    DYNAMIC_TEXT,
+    ky_join_text,
+    ufo_has_protocol,
+    ufo_with_base,
+)
 from bundleInspector.rules.request_trace import Node, RequestRelations, trace_description
 from bundleInspector.rules.source_syntax import (
     LIBERAL_ONLY_ASSUMPTIONS,
@@ -40,6 +46,7 @@ from bundleInspector.rules.source_syntax import (
     record_syntax_incomplete,
     syntax_index,
 )
+from bundleInspector.rules.string_ops import js_array_index
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -110,6 +117,28 @@ _SWR_HOOKS = {
     "useSWR": "GET", "useSWRImmutable": "GET", "useSWRInfinite": "GET", "useSWRMutation": "UNKNOWN",
 }
 _NUXT_FETCH = frozenset({"useFetch", "useLazyFetch"})
+# A call of a client that an import from the library's own module binds (`import ky from "ky"`).
+MODULE_IMPORT_BASIS = "module_import"
+_OFETCH_MODULES = frozenset({"ofetch", "ohmyfetch"})
+_OFETCH_EXPORTS = frozenset({"ofetch", "$fetch"})
+_KY_MODULES = frozenset({"ky", "ky-universal"})
+# Modules Nuxt's `useFetch`/`useLazyFetch` are imported from.
+_NUXT_APP_MODULES = frozenset({"#app", "#imports", "nuxt/app"})
+# The module newer Nuxt client code imports `$fetch` from (its client build sets no global).
+_NUXT_FETCH_MODULES = frozenset({"#build/fetch"})
+# Nuxt creates its `$fetch` with `defaults: {baseURL: app.baseURL}`: a target without a scheme is
+# joined with the app base URL, which code outside the file configures (`/` by default).
+NUXT_APP_BASE_ASSUMPTION = "nuxt_app_base_url_is_root"
+# `create` / `extend` calls between an instance and its client that the analysis follows.
+_MAX_CLIENT_CHAIN = 8
+# ky's verb shortcuts (`ky.query`, the QUERY method, is no verb the request lanes report).
+_KY_VERBS = {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE", "head": "HEAD"}
+# Verbs fetch refuses to send with a body.
+_BODYLESS_METHODS = frozenset({"GET", "HEAD"})
+# How a client joins its base option with the call's target: ``(target, base is unknown)`` to
+# ``(joined text, base text applied)``, or None when the client's versions join them differently
+# or the client refuses the pair.
+ClientJoin = Callable[[str, bool], "tuple[str, str] | None"]
 _GRAPHQL_HTTP_CLIENTS = frozenset({
     "ApolloClient", "HttpLink", "BatchHttpLink", "GraphQLClient", "createHttpLink", "createUploadLink",
 })
@@ -199,6 +228,15 @@ class RequestSite:
     # one site is recorded per combination, all at this call's location.
     target_alternatives: int = 1
     method_alternatives: int = 1
+    # A call of the Fetch API (the global `fetch`, a ponyfill): its init object has no member
+    # that adds to the query.
+    fetch_api: bool = False
+    # Defaults of the client instance the call goes through (`ky.create(d)`, `$fetch.create(d)`),
+    # oldest layer first: the static objects of the `create` / `extend` calls that apply.
+    client_defaults: tuple[Node, ...] = ()
+    # Callee bases whose identity the request rests on when there are several (`useFetch` sending
+    # through an instance of Nuxt's global `$fetch`); empty: `callee_basis` alone.
+    identity_bases: tuple[str, ...] = ()
 
     @property
     def location(self) -> tuple[int, int]:
@@ -213,6 +251,20 @@ class RequestSite:
     def candidate_only_text(self) -> bool:
         """Whether the target text rests on an assumption that only the candidate lane accepts."""
         return bool(LIBERAL_ONLY_ASSUMPTIONS.intersection(self.assumptions))
+
+
+@dataclass(frozen=True)
+class _ClientChain:
+    """A ky or ofetch instance: its client and the defaults its calls merge (`_client_chain`)."""
+
+    kind: str
+    # The client is established and every reference and layer on the way is modeled.
+    established: bool
+    basis: str
+    evidence: str
+    layers: tuple[Node, ...]
+    # The client is Nuxt's `$fetch`, which joins a target with the app base URL.
+    nuxt: bool
 
 
 @dataclass(eq=False)
@@ -248,6 +300,51 @@ def _join(base: str, path: str) -> str:
     if not path:
         return base
     return f"{base.rstrip('/')}/{path.lstrip('/')}"
+
+
+def _exact_text(projection: StringProjection) -> bool:
+    """A literal text that relies on nothing: no fallback, branch, object state or assumption."""
+    return (
+        projection.shape_kind == "literal" and not projection.fallback and not projection.conditional
+        and not projection.heap_state and not projection.builtins and not projection.assumptions
+    )
+
+
+def _ofetch_join(base: StringProjection | None) -> ClientJoin | None:
+    """ofetch's `baseURL` join (`ufo_with_base`); an unresolved base is a leading slot."""
+    if base is None:
+        return None
+
+    def join(path: str, unknown_base: bool) -> tuple[str, str] | None:
+        text = DYNAMIC_TEXT if unknown_base or base.shape_kind == "dynamic" else base.value
+        return ufo_with_base(path, text)
+
+    return join
+
+
+def _ky_join(
+    prefix_url: StringProjection | None, prefix: StringProjection | None,
+    base_url: StringProjection | None,
+) -> ClientJoin | None:
+    """ky's base options (`ky_join_text`): `prefixUrl` (ky 1), `prefix` and `baseUrl` (ky 2)."""
+    if prefix_url is None and prefix is None and base_url is None:
+        return None
+
+    def text(projection: StringProjection | None, unknown: bool) -> str | None:
+        if projection is None:
+            return None
+        return DYNAMIC_TEXT if unknown or projection.shape_kind == "dynamic" else projection.value
+
+    def join(path: str, unknown_base: bool) -> tuple[str, str] | None:
+        return ky_join_text(
+            path, text(prefix_url, unknown_base), text(prefix, unknown_base), text(base_url, unknown_base),
+            exact=(
+                not unknown_base and (base_url is None or _exact_text(base_url))
+                and (prefix is None or _exact_text(prefix))
+            ),
+        )
+
+    return join
 
 
 def _path_prefix(written: tuple[str, ...], read: tuple[str, ...]) -> bool:
@@ -941,7 +1038,18 @@ class _Builder:
         relative: bool = False,
         constructed: bool = False,
         call_name: str = "",
+        fetch_api: bool = False,
+        client_join: ClientJoin | None = None,
+        client_defaults: tuple[Node, ...] = (),
+        identity_bases: tuple[str, ...] = (),
+        relative_assumption: str = "",
     ) -> None:
+        """Record one site per target expression and verb.
+
+        ``client_join`` joins the client's base option with the target the way the client does
+        (``base`` then only carries the base's assumptions); a pair the client does not join
+        uniformly keeps the target as written and the site is not assumable.
+        """
         facts = self.facts
         if evidence == "explicit" or target is None or target.get("type") == "SpreadElement":
             return
@@ -977,7 +1085,14 @@ class _Builder:
                 continue
             value = projected.value
             base_value = ""
-            if base is not None and base.shape_kind != "dynamic" and base.value:
+            joined_uniformly = True
+            if client_join is not None:
+                joined = client_join(value, False)
+                if joined is None:
+                    joined_uniformly = False
+                else:
+                    value, base_value = joined
+            elif base is not None and base.shape_kind != "dynamic" and base.value:
                 base_value = base.value
                 value = _join(base_value, value)
             if not value:
@@ -1005,6 +1120,9 @@ class _Builder:
             assumptions.extend(sorted(
                 projected.assumptions | (base.assumptions if base is not None else frozenset())
             ))
+            if relative_assumption and not ufo_has_protocol(value):
+                # A base that code outside the file sets is joined with a target without a scheme.
+                assumptions.append(relative_assumption)
             stable_value, stable_base = value, base_value
             heap_state = projected.heap_state or bool(base is not None and base.heap_state)
             if heap_state:
@@ -1018,8 +1136,19 @@ class _Builder:
                     facts.request_shape(alternative, stable=True) if projection is None
                     else UNKNOWN_STRING
                 )
-                stable_base = "" if base_liberal else base_value
-                stable_value = _join(stable_base, stable_target.value) if stable_base else stable_target.value
+                if client_join is not None:
+                    # A base the request lanes cannot rely on is an unresolved slot, not dropped.
+                    stable_joined = client_join(stable_target.value, base_liberal)
+                    if stable_joined is None:
+                        joined_uniformly = False
+                        stable_value, stable_base = stable_target.value, ""
+                    else:
+                        stable_value, stable_base = stable_joined
+                else:
+                    stable_base = "" if base_liberal else base_value
+                    stable_value = (
+                        _join(stable_base, stable_target.value) if stable_base else stable_target.value
+                    )
             for verb in methods:
                 identity = (verb, value, stable_value)
                 if identity in seen:
@@ -1033,13 +1162,14 @@ class _Builder:
                     callee_basis=basis,
                     assumable=(
                         bool(assumed_kind) and evidence in {"none", "guarded"} and not site_conditional
-                        and not facts.dynamic_scope
+                        and not facts.dynamic_scope and joined_uniformly
                     ),
                     assumed_kind=assumed_kind, assumptions=tuple(assumptions),
                     conditional=site_conditional,
                     guarded_factory=guarded_factory, options=options, body=body,
                     headers=headers, headers_incomplete=headers_incomplete, constructed=constructed,
-                    name=call_name, full_name=full_name,
+                    name=call_name, full_name=full_name, fetch_api=fetch_api,
+                    client_defaults=client_defaults, identity_bases=identity_bases,
                 ))
         target_count = len({row.value for row in rows})
         method_count = len({row.method for row in rows})
@@ -1052,8 +1182,9 @@ class _Builder:
 
     def _fetch(
         self, node: Node, reference: Node, arguments: list[Any], *, conditional: bool,
-        basis: str = "native_global", strong: bool = True,
+        basis: str = "native_global", strong: bool = True, fetch_api: bool = True,
     ) -> None:
+        """A `fetch(target, init)` call; ``fetch_api`` unless some object's `fetch` member."""
         facts = self.facts
         evidence = "none"
         if basis == "native_global":
@@ -1084,7 +1215,7 @@ class _Builder:
             node, "fetch", method, target, evidence=evidence, basis=basis,
             assumed_kind="fetch" if basis == "native_global" else "",
             conditional=conditional or method_conditional, options=options, body=fields.get("body"),
-            strong=strong, call_name="fetch",
+            strong=strong, call_name="fetch", fetch_api=fetch_api,
         )
 
     def _axios_base(self) -> StringProjection | None:
@@ -1171,6 +1302,10 @@ class _Builder:
         if factory_tail == "ky" or prefix_key:
             base = facts.request_shape(fields[prefix_key]) if prefix_key else None
             return "ky", "library_convention", None, base, "none"
+        if factory_tail in {"$fetch", "ofetch"}:
+            # An ofetch instance (`ofetch.create`, `$fetch.create`) that `_client_chain` does not model.
+            base = facts.request_shape(fields[base_key]) if base_key else None
+            return "ofetch", "library_convention", None, base, "none"
         # Compiled interop hides the module identity: `o().create`, `o.a.create`,
         # `(0, o.default).create`. A base-URL config or an axios-named factory keeps the
         # client shape as a convention, never as an authenticated transport.
@@ -1430,7 +1565,7 @@ class _Builder:
                 else:
                     self._fetch(
                         node, callee, arguments, conditional=projected, basis="library_convention",
-                        strong=False,
+                        strong=False, fetch_api=False,
                     )
             return
         if member in _JQUERY_ONLY_MEMBERS or (member in {"get", "post"} and owner_name in _JQUERY_NAMES):
@@ -1490,6 +1625,12 @@ class _Builder:
                 relative=True,
             )
             return
+        chain = self._client_chain(owner_node)
+        if chain is not None and chain.kind == "ky" and self._ky(
+            node, member, arguments, evidence=facts.callee_evidence(callee)[0], conditional=projected,
+            chain=chain,
+        ):
+            return
         instance = self._client_instance(owner_node)
         if instance is not None:
             family, basis, reference, base, evidence = instance
@@ -1502,9 +1643,14 @@ class _Builder:
                 conditional=projected, strong=True, relative=True,
             )
             return
+        ky_module, ky_imported = self._import(owner_node)
+        if ky_module in _KY_MODULES and ky_imported == "default" and self._ky(
+            node, member, arguments, evidence=facts.callee_evidence(callee)[0], conditional=projected,
+        ):
+            return
         if (
             owner_name == "ky" and not self._is_in_file_plain_value(owner_node, functions=False)
-        ) or self._import(owner_node)[0] in {"ky", "ky-universal"}:
+        ) or ky_module in _KY_MODULES:
             # An in-file write of the called member itself (`ky.get = ...`) decides the call.
             self._client_request(
                 node, "ky", member, arguments, basis="library_convention",
@@ -1547,16 +1693,312 @@ class _Builder:
             assumed_kind=assumed_kind, base=None, conditional=projected, strong=strong, relative=False,
         )
 
-    def _ofetch(self, node: Node, reference: Node, arguments: list[Any], *, conditional: bool) -> None:
-        evidence, guarded_factory = self.facts.callee_evidence(reference, factory_guards=True)
+    def _ofetch(
+        self, node: Node, reference: Node, arguments: list[Any], *, conditional: bool,
+        global_name: str = "$fetch", imported: bool = False, family: str = "ofetch",
+        call_name: str = "$fetch", chain: _ClientChain | None = None, nuxt: bool = False,
+    ) -> None:
+        """An ofetch call: the global `$fetch`/`ofetch`, an imported `ofetch`/`$fetch`, Nuxt's
+        imported `useFetch`/`useLazyFetch` (which pass their options to Nuxt's `$fetch`, or to the
+        client of their `$fetch` option), or an instance (``chain``).
+
+        Assumable (kind `ofetch`) only for an established client: the unbound `$fetch` global
+        Nuxt installs, with no in-file evidence against it, an import from the library's own
+        module (``nuxt``: Nuxt's `#build/fetch`), or an instance created from one with static
+        defaults. ofetch sends `{...defaults, ...options}`: a call that fetch refuses (GET or HEAD
+        with a body), whose `baseURL` join differs between ufo versions, or whose merge with the
+        defaults differs between ofetch versions (defaults that set a body; default `query` with
+        a call's `params`; a call's `undefined` or `null` for an option the defaults set) stays a
+        candidate. Nuxt's `$fetch` joins a target without a scheme with the app base URL: unless
+        the defaults or the call set `baseURL`, an assumable site states `NUXT_APP_BASE_ASSUMPTION`.
+        """
+        facts = self.facts
+        layers: tuple[Node, ...] = ()
+        identity_bases: tuple[str, ...] = ()
+        guarded_factory = False
+        if chain is not None:
+            evidence, basis, established = chain.evidence, chain.basis, chain.established
+            layers, nuxt = chain.layers, chain.nuxt
+        elif imported:
+            evidence, basis, established = "none", MODULE_IMPORT_BASIS, True
+            nuxt = nuxt or family == "nuxt_fetch"
+        else:
+            evidence, guarded_factory = facts.callee_evidence(reference, factory_guards=True)
+            basis = "native_global"
+            established = global_name == "$fetch" and evidence == "none"
+            nuxt = global_name == "$fetch"
         options = self._argument(arguments, 1)
-        method, method_conditional, fields = self._options_method(options, "GET")
-        self._add(
-            node, "ofetch", method, self._argument(arguments, 0), evidence=evidence,
-            basis="native_global", conditional=conditional or method_conditional,
-            guarded_factory=guarded_factory, options=options, body=fields.get("body"),
-            call_name="$fetch",
+        fields, uncertain = self._fields(options) if options is not None else ({}, False)
+        modeled = True
+        if family == "nuxt_fetch" and "$fetch" in fields:
+            # `useFetch(url, {$fetch: client})` sends through `client`.
+            sender = self._client_chain(fields["$fetch"], root_only=True)
+            if sender is None or sender.kind != "ofetch" or not sender.established:
+                modeled = False
+            else:
+                layers, nuxt = sender.layers, sender.nuxt
+                evidence = _strongest_evidence(evidence, sender.evidence)
+                identity_bases = tuple(dict.fromkeys((basis, sender.basis)))
+        defaults: dict[str, Node] = {}
+        for layer in layers:
+            # A later layer's option replaces the earlier one (ofetch merges defaults one level deep).
+            defaults.update(self._fields(layer)[0])
+        method, method_conditional = self._merged_method(options, fields, uncertain, defaults.get("method"))
+        target = self._argument(arguments, 0)
+        if family == "nuxt_fetch" and target is not None:
+            # `useFetch(() => url)`: the URL the function returns.
+            target = facts.function_return(target) or target
+        base_node = fields["baseURL"] if "baseURL" in fields else defaults.get("baseURL")
+        base = facts.request_shape(base_node) if base_node is not None else None
+        body = fields.get("body")
+        if "body" in defaults or ("query" in defaults and "params" in fields) or any(
+            key in defaults and not self._carries_body(node, null_is_body=False) for key, node in fields.items()
+        ):
+            # ofetch 1.3 and 1.4 merge these differently (an `undefined` or `null` option drops the
+            # default in one and keeps it in the other for headers and the query).
+            modeled = False
+        sends = not (
+            _BODYLESS_METHODS.intersection(method) and self._carries_body(body, null_is_body=False)
         )
+        assumed = established and modeled and sends
+        self._add(
+            node, family, method, target, evidence=evidence, basis=basis,
+            assumed_kind="ofetch" if assumed else "",
+            base=base, client_join=_ofetch_join(base),
+            conditional=conditional or method_conditional,
+            guarded_factory=guarded_factory, options=options, body=body,
+            relative=imported or chain is not None, call_name=call_name,
+            client_defaults=layers, identity_bases=identity_bases,
+            # Only a request published as Nuxt's own `$fetch` rests on its app base URL.
+            relative_assumption=NUXT_APP_BASE_ASSUMPTION if assumed and nuxt and base_node is None else "",
+        )
+
+    def _ky(
+        self, node: Node, member: str, arguments: list[Any], *, evidence: str, conditional: bool,
+        chain: _ClientChain | None = None, call_name: str = "",
+    ) -> bool:
+        """A call of ky's default import or of a ky instance (``chain``): `ky(input, options)` or
+        a verb shortcut.
+
+        ky's own option set decides the request: `json` (else `body`) is the body, and
+        `prefixUrl`/`prefix`/`baseUrl` the base (`_ky_join`). An instance's defaults are
+        deep-merged under the call's options (a scalar option is the call's, else the last
+        layer's). The call is assumable (kind `ky`) unless the client is not established, ky or
+        fetch refuses it (a body with GET or HEAD, a leading `/` under `prefixUrl`) or ky's
+        versions write it differently (`searchParams` with a query the input spells: ky 1
+        replaces it, ky 2 merges; `searchParams` of several layers that are not static objects
+        with distinct names; defaults that set a body; an option a later layer or the call
+        spells `undefined` or `null` over an earlier one). Returns False for a call this does not
+        describe (another member, an object input), which the convention handlers keep describing.
+        """
+        facts = self.facts
+        verb = _KY_VERBS.get(member, "") if member else ""
+        if member and not verb:
+            return False
+        target = self._argument(arguments, 0)
+        if target is None:
+            return True
+        if facts.value_node(target).get("type") == "ObjectExpression":
+            return False
+        options = self._argument(arguments, 1)
+        fields, uncertain = self._fields(options) if options is not None else ({}, False)
+        layers = [self._fields(layer)[0] for layer in chain.layers] if chain is not None else []
+        if chain is not None:
+            evidence = _strongest_evidence(evidence, chain.evidence)
+        merged: dict[str, Node] = {}
+        for layer in layers:
+            merged.update(layer)
+        merged.update(fields)
+        if verb:
+            methods: tuple[str, ...] = (verb,)
+            method_conditional = False
+        else:
+            default_method = next((layer["method"] for layer in reversed(layers) if "method" in layer), None)
+            methods, method_conditional = self._merged_method(options, fields, uncertain, default_method)
+        json_body = fields.get("json")
+        body = json_body if "json" in fields else fields.get("body")
+        carries = self._carries_body(json_body, null_is_body=True) or self._carries_body(
+            fields.get("body"), null_is_body=False,
+        )
+        sends = not (_BODYLESS_METHODS.intersection(methods) and carries)
+        search = [layer["searchParams"] for layer in layers if "searchParams" in layer]
+        if "searchParams" in fields:
+            search.append(fields["searchParams"])
+        if search and "?" in facts.request_shape(target).value.replace(DYNAMIC_TEXT, ""):
+            sends = False
+        # ky replaces an option that a later layer or the call spells `undefined` or `null` (and
+        # drops merged headers that way, until a later layer sets headers again).
+        overridden = False
+        spelled: set[str] = set()
+        for layer in [*layers, fields]:
+            overridden = overridden or any(
+                key in spelled and not self._carries_body(node, null_is_body=False) for key, node in layer.items()
+            )
+            spelled.update(layer)
+        modeled = not overridden and not any("json" in layer or "body" in layer for layer in layers) and (
+            len(search) < 2 or self._distinct_search_params(search)
+        )
+        established = chain.established if chain is not None else True
+        bases = [
+            facts.request_shape(merged[key]) if key in merged else None
+            for key in ("prefixUrl", "prefix", "baseUrl")
+        ]
+        primary = next((item for item in bases if item is not None), None)
+        self._add(
+            node, "ky", methods, target, evidence=evidence,
+            basis=chain.basis if chain is not None else MODULE_IMPORT_BASIS,
+            assumed_kind="ky" if sends and modeled and established else "", base=primary,
+            client_join=_ky_join(*bases), conditional=conditional or method_conditional, options=options,
+            body=body, relative=True, call_name=call_name or member or "ky",
+            client_defaults=chain.layers if chain is not None else (),
+        )
+        return True
+
+    def _merged_method(
+        self, options: Node | None, fields: dict[str, Node], uncertain: bool, default: Node | None,
+    ) -> tuple[tuple[str, ...], bool]:
+        """The verbs of a client call: its options' `method`, else the defaults' (``default``), else GET.
+
+        Options the analysis cannot read completely may set a method: UNKNOWN.
+        """
+        if "method" in fields:
+            return self._methods(fields["method"])
+        if options is not None and uncertain:
+            return ("UNKNOWN",), False
+        if default is not None:
+            return self._methods(default)
+        return ("GET",), False
+
+    def _distinct_search_params(self, nodes: list[Node]) -> bool:
+        """Whether ky's versions write the `searchParams` of several layers alike.
+
+        ky 1 merges the objects (a later name replaces the earlier one, array-index names first),
+        ky 2 accumulates the pairs: only static objects with distinct names that are no array
+        index give one query.
+        """
+        seen: set[str] = set()
+        for node in nodes:
+            value = self.facts.value_node(node)
+            if value.get("type") != "ObjectExpression":
+                return False
+            fields, uncertain = self._fields(value)
+            if uncertain:
+                return False
+            for key in fields:
+                if key in seen or js_array_index(key) is not None:
+                    return False
+                seen.add(key)
+        return True
+
+    def _client_root(self, node: Any) -> tuple[str, bool, str, str, bool] | None:
+        """(kind, established, basis, evidence, nuxt) of a ky or ofetch client expression.
+
+        Established: the default import of `ky`/`ky-universal`, an `ofetch`/`$fetch` import from
+        the library's own module or from Nuxt's `#build/fetch`, and the unbound `$fetch` global
+        with no in-file evidence against it. The unbound `ky` and `ofetch` are names only.
+        """
+        facts = self.facts
+        node = facts.unwrap(node)
+        if not isinstance(node, dict):
+            return None
+        module, imported = self._import(node)
+        if module:
+            if module in _KY_MODULES and imported == "default":
+                return "ky", True, MODULE_IMPORT_BASIS, "none", False
+            if module in _OFETCH_MODULES and imported in _OFETCH_EXPORTS:
+                return "ofetch", True, MODULE_IMPORT_BASIS, "none", False
+            if module in _NUXT_FETCH_MODULES and imported == "$fetch":
+                return "ofetch", True, MODULE_IMPORT_BASIS, "none", True
+            return None
+        global_name, _, reference = self._global(node)
+        if reference is None:
+            return None
+        if global_name == "ky":
+            return "ky", False, "library_convention", facts.callee_evidence(reference)[0], False
+        if global_name in {"$fetch", "ofetch"}:
+            evidence, guarded = facts.callee_evidence(reference, factory_guards=True)
+            nuxt = global_name == "$fetch"
+            return "ofetch", nuxt and evidence == "none" and not guarded, "native_global", evidence, nuxt
+        return None
+
+    def _client_chain(self, receiver: Any, *, root_only: bool = False) -> _ClientChain | None:
+        """The ky or ofetch instance a receiver is: its client and the defaults that apply.
+
+        Follows `create` / `extend` calls (`const api = ky.create(d)`, `api.extend(d2)`,
+        `$fetch.create(d)`) back to the client, at most `_MAX_CLIENT_CHAIN` deep. None when the
+        receiver is no instance of ky or ofetch (with ``root_only`` the client itself is a chain
+        without layers). The chain is established only when its client is (`_client_root`), every
+        reference on the way is an in-file binding nothing rewrites (or the call itself), no
+        `create` / `extend` member is written and every layer is a static object: ky's `extend`
+        may not take a function, ofetch's `create` no global options. ky's `create` on an
+        instance starts over; ofetch keeps every `create` layer (merged one level deep).
+        """
+        facts = self.facts
+        # (reference, create call, its callee, static layer, layer modeled, argument count)
+        hops: list[tuple[Any, Node, Node, Node | None, bool, int]] = []
+        current: Any = receiver
+        while True:
+            reference = facts.unwrap(current)
+            created = self._create_call(reference)
+            if created is None:
+                break
+            if len(hops) == _MAX_CLIENT_CHAIN:
+                return None
+            origin, factory = created
+            arguments = origin.get("arguments") or []
+            config = self._argument(arguments, 0)
+            layer: Node | None = None
+            modeled = not arguments
+            if config is not None:
+                value = facts.value_node(config)
+                if value.get("type") == "ObjectExpression" and not self._fields(value)[1]:
+                    layer, modeled = value, True
+            hops.append((reference, origin, facts.unwrap(origin.get("callee")), layer, modeled, len(arguments)))
+            current = factory
+        if not hops and not root_only:
+            return None
+        root = self._client_root(current)
+        if root is None:
+            return None
+        kind, established, basis, evidence, nuxt = root
+        # In-file writes are looked up only for a ky or ofetch chain (an axios instance is far more
+        # common): of every reference on the way and of every `create` / `extend` member.
+        bound = True
+        layers: list[Node] = []
+        modeled = True
+        for reference, origin, callee, layer, layer_modeled, count in reversed(hops):
+            if isinstance(reference, dict) and reference.get("type") == "Identifier":
+                evidence = _strongest_evidence(evidence, facts.callee_evidence(reference)[0])
+            elif reference is not origin:
+                bound = False
+            evidence = _strongest_evidence(evidence, facts.callee_evidence(callee)[0])
+            member = facts.member(callee)[1]
+            if kind == "ofetch" and (member != "create" or count > 1):
+                layer_modeled = False
+            modeled = modeled and layer_modeled
+            if kind == "ky" and member == "create":
+                layers = []
+            if layer is not None:
+                layers.append(layer)
+        return _ClientChain(
+            kind=kind, established=established and modeled and bound and evidence == "none",
+            basis=basis, evidence=evidence, layers=tuple(layers), nuxt=nuxt,
+        )
+
+    def _carries_body(self, node: Node | None, *, null_is_body: bool) -> bool:
+        """Whether an option gives fetch a body: anything but `undefined` (and, unless
+        ``null_is_body``, `null`)."""
+        if node is None:
+            return False
+        value = self.facts.unwrap(node)
+        if not isinstance(value, dict):
+            return True
+        kind = value.get("type")
+        if kind == "Identifier" and name(value) == "undefined":
+            return False
+        if kind == "UnaryExpression" and value.get("operator") == "void":
+            return False
+        return not (kind == "Literal" and value.get("raw") == "null" and not null_is_body)
 
     def _jquery(
         self, node: Node, callee: Node, owner: Node, member: str, arguments: list[Any], *,
@@ -1766,7 +2208,7 @@ class _Builder:
         owner_scope = scope.owner(identifier)
         if owner_scope is None:
             if identifier in {"$fetch", "ofetch"}:
-                self._ofetch(node, callee, arguments, conditional=False)
+                self._ofetch(node, callee, arguments, conditional=False, global_name=identifier)
             elif identifier == "fetch":
                 self._fetch(node, callee, arguments, conditional=False)
             elif identifier == "axios":
@@ -1792,21 +2234,25 @@ class _Builder:
                     node, "axios", arguments, basis="native_global", evidence="none",
                     assumed_kind="axios", base=self._axios_base(),
                 )
-            elif module in {"ky", "ky-universal"} and imported == "default":
-                self._callable_client(
-                    node, "ky", arguments, basis="library_convention", evidence="none",
-                    assumed_kind="", base=None,
-                )
+            elif module in _KY_MODULES and imported == "default":
+                if not self._ky(node, "", arguments, evidence="none", conditional=False):
+                    self._callable_client(
+                        node, "ky", arguments, basis="library_convention", evidence="none",
+                        assumed_kind="", base=None,
+                    )
             elif module == "socket.io-client" and imported in {"default", "io", "connect"}:
                 self._socket_io(node, callee, arguments)
             elif module in _FETCH_PONYFILLS and imported in {"default", "fetch"}:
                 self._fetch(node, callee, arguments, conditional=False, basis="library_convention")
-            elif module in {"ofetch", "ohmyfetch"} and imported in {"ofetch", "$fetch"}:
-                options = self._argument(arguments, 1)
-                method, method_conditional, fields = self._options_method(options, "GET")
-                self._add(
-                    node, "ofetch", method, self._argument(arguments, 0),
-                    conditional=method_conditional, options=options, body=fields.get("body"),
+            elif module in _OFETCH_MODULES and imported in _OFETCH_EXPORTS:
+                self._ofetch(node, callee, arguments, conditional=False, imported=True, call_name=identifier)
+            elif module in _NUXT_FETCH_MODULES and imported == "$fetch":
+                self._ofetch(
+                    node, callee, arguments, conditional=False, imported=True, call_name=identifier, nuxt=True,
+                )
+            elif module in _NUXT_APP_MODULES and imported in _NUXT_FETCH:
+                self._ofetch(
+                    node, callee, arguments, conditional=False, imported=True, family="nuxt_fetch",
                     call_name=identifier,
                 )
             else:
@@ -1832,6 +2278,13 @@ class _Builder:
             if self._required_module(callee) == "socket.io-client":
                 self._socket_io(node, callee, arguments)
                 return
+            chain = self._client_chain(callee)
+            if chain is not None:
+                if chain.kind == "ofetch":
+                    self._ofetch(node, callee, arguments, conditional=False, chain=chain, call_name=identifier)
+                    return
+                if self._ky(node, "", arguments, evidence="none", conditional=False, chain=chain, call_name=identifier):
+                    return
             instance = self._client_instance(callee)
             if instance is not None:
                 family, basis, _, base, evidence = instance
@@ -2157,6 +2610,10 @@ def request_site_inventory(
     return inventory
 
 
+# Header, query and body field names kept in a request shape (F02-7 §12.2.5).
+_SHAPE_NAME_LIMIT = 64
+
+
 def _body_shape(facts: SourceSyntax, node: Node) -> dict[str, object]:
     """Kind and key names of a request body expression, never its values."""
     value = facts.unwrap(node)
@@ -2165,7 +2622,7 @@ def _body_shape(facts: SourceSyntax, node: Node) -> dict[str, object]:
         arguments = value.get("arguments") or []
         if member == "stringify" and name(facts.unwrap(owner)) == "JSON" and arguments:
             fields, uncertain = facts.object_fields(arguments[0])
-            shape: dict[str, object] = {"kind": "json", "keys": sorted(fields)[:32]}
+            shape: dict[str, object] = {"kind": "json", "keys": sorted(fields)[:_SHAPE_NAME_LIMIT]}
             if uncertain:
                 shape["incomplete"] = True
             return shape
@@ -2173,7 +2630,7 @@ def _body_shape(facts: SourceSyntax, node: Node) -> dict[str, object]:
     kind = origin.get("type")
     if kind == "ObjectExpression":
         fields, uncertain = facts.object_fields(node)
-        shape = {"kind": "json", "keys": sorted(fields)[:32]}
+        shape = {"kind": "json", "keys": sorted(fields)[:_SHAPE_NAME_LIMIT]}
         if uncertain:
             shape["incomplete"] = True
         return shape
@@ -2202,20 +2659,23 @@ def request_shape(inventory: RequestSiteInventory, site: RequestSite) -> dict[st
         shape["base_url"] = redact_url_query_values(site.base)
     body = site.body
     if site.headers:
-        shape["headers"] = sorted(header_name for header_name, _ in site.headers)[:32]
+        shape["headers"] = sorted(header_name for header_name, _ in site.headers)[:_SHAPE_NAME_LIMIT]
     if site.headers_incomplete:
         shape["headers_incomplete"] = True
     if site.options is not None:
         fields, uncertain = facts.object_fields(site.options)
         if "headers" in fields:
             header_fields, header_uncertain = facts.object_fields(fields["headers"])
-            shape["headers"] = sorted(header_fields)[:32]
+            shape["headers"] = sorted(header_fields)[:_SHAPE_NAME_LIMIT]
             if header_uncertain:
                 shape["headers_incomplete"] = True
-        query = next((fields[key] for key in ("params", "query", "searchParams") if key in fields), None)
+        # The Fetch API's init object has no `params`, `query` or `searchParams`: none is sent.
+        query = None if site.fetch_api else next(
+            (fields[key] for key in ("params", "query", "searchParams") if key in fields), None,
+        )
         if query is not None:
             query_fields, query_uncertain = facts.object_fields(query)
-            shape["query_params"] = sorted(query_fields)[:32]
+            shape["query_params"] = sorted(query_fields)[:_SHAPE_NAME_LIMIT]
             if query_uncertain:
                 shape["query_params_incomplete"] = True
         if body is None:

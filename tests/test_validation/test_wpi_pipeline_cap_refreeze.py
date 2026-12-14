@@ -147,7 +147,9 @@ def test_a_shard_lane_without_expected_issues_expects_complete_status(
         "EXPECTED_SHARD_FINDINGS", "EXPECTED_SHARD_ADJUDICATED", "EXPECTED_SHARD_UNADJUDICATED",
     ):
         monkeypatch.setattr(pipeline_module, field, (0, 0, 0, 0))
-    monkeypatch.setattr(pipeline_module, "_expected_analysis_issues", lambda shard: [])
+    monkeypatch.setattr(
+        pipeline_module, "_expected_analysis_issues", lambda shard, remote=False: [],
+    )
 
     async def persisted(report: Report, config: Any, failures: Any, *, lane: str) -> Report:
         return report

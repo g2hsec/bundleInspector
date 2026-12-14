@@ -16,7 +16,7 @@ from collections.abc import Collection, Generator, Hashable, Iterable, Iterator,
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from decimal import Decimal
-from typing import Any, Literal, NoReturn, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, TypedDict, TypeVar, cast
 from urllib.parse import urljoin
 
 import structlog
@@ -61,6 +61,22 @@ from bundleInspector.rules.eval_projection import (
     _materialize_eval_region,
     _registered_eval_snapshot,
 )
+from bundleInspector.rules.string_ops import (
+    SAME_DOCUMENT_LOCATION,
+    UNDEFINED,
+    Hole,
+    LocationRead,
+    Operand,
+    apply_method,
+    has_location_token,
+    known_text,
+    location_free_text,
+    location_token,
+    normalize_location_text,
+    page_location_read,
+    string_method_call,
+    to_string,
+)
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -71,6 +87,9 @@ from bundleInspector.storage.models import (
     Severity,
     StringLiteral,
 )
+
+if TYPE_CHECKING:
+    from bundleInspector.rules.request_reconstruction import RequestReconstructor, RequestSite
 
 _BLOCKED_STRING = "__JSFINDER_BLOCKED__"
 _UNKNOWN_HTTP_METHOD = "UNKNOWN"
@@ -6540,7 +6559,12 @@ class EndpointDetector(BaseRule):
                     for start, end in source_ranges
                 )
         finding.metadata.pop("request_contract_variants", None)
-        return sanitize_finding_copy(finding)
+        sanitized = sanitize_finding_copy(finding)
+        if context.module_export_facts is not None:
+            from bundleInspector.rules.module_exports import bind_endpoint_finding
+
+            bind_endpoint_finding(context, result, sanitized)
+        return sanitized
 
     # HTTP client function names (exact match for short names)
     HTTP_FUNCTIONS_EXACT = {
@@ -6551,6 +6575,7 @@ class EndpointDetector(BaseRule):
     }
     # Spellings of the global object whose `fetch` member is the native fetch.
     _GLOBAL_OBJECT_ROOTS = frozenset({"window", "self", "globalThis"})
+    _GLOBAL_STRING_SPELLINGS = frozenset({"String", "window.String", "self.String", "globalThis.String"})
     _FLOW_GLOBAL_NATIVE_PROPERTIES = {
         "addEventListener": "deferred_callback",
         "axios": "axios_module",
@@ -6568,6 +6593,11 @@ class EndpointDetector(BaseRule):
         "XMLHttpRequest": "xhr_constructor",
         "WebSocket": "websocket_constructor",
     }
+    # Bare globals that name the page location or a frame holding it (F03 §5.2). They are
+    # not tracked natives: a read is the page's only while no scope (or `with`) binds the name.
+    _FLOW_PAGE_LOCATION_NAMES = frozenset({"location", "origin", "parent", "top"})
+    # Named assumptions a composed value carries from its page-location operands (F03 §5.2).
+    _FLOW_VALUE_ASSUMPTIONS = "value_assumptions"
     _FLOW_BROWSER_GLOBAL_SLOT = "\0browser-global"
     _FLOW_FUNCTION_PROTOTYPE_SLOT = "\0function-prototype"
     _FLOW_ARRAY_PROTOTYPE_SLOT = "\0array-prototype"
@@ -6625,12 +6655,18 @@ class EndpointDetector(BaseRule):
         "seal": "object_seal",
     }
     _FLOW_REFLECT_INTRINSIC_MEMBERS = {"apply": "reflect_apply", "set": "reflect_set"}
+    # `String.prototype` built-ins the walk runs through `rules.string_ops` (F02 §7.2).
+    _FLOW_STRING_NATIVE_METHODS = frozenset({
+        "concat", "toString", "valueOf", "trim", "trimStart", "trimEnd", "toLowerCase",
+        "toUpperCase", "slice", "substring", "replace", "replaceAll",
+    })
     _FLOW_NON_SNAPSHOT_PROPERTY_KINDS = frozenset(
         {"global_object", "native_document", "static_array", "static_object"}
     )
     _FLOW_DEFINITE_OBJECT_KINDS = frozenset(
         {
             "array_native_method",
+            "string_native_method",
             "async_promise",
             "atob",
             "atob_apply",
@@ -6709,6 +6745,8 @@ class EndpointDetector(BaseRule):
     })
     _FLOW_DEFINITE_NON_OBJECT_KINDS = frozenset(
         {
+            # A page-location string (F03 §5), as the location lane renders it.
+            "location_part",
             "missing",
             "opaque_bigint",
             "opaque_primitive",
@@ -6743,6 +6781,7 @@ class EndpointDetector(BaseRule):
             "class_instance",
             "function_instance",
             "legacy_function",
+            "location_part",
             "opaque_bigint",
             "static_array",
             "static_bool",
@@ -6757,6 +6796,7 @@ class EndpointDetector(BaseRule):
     _FLOW_CALLABLE_KINDS = frozenset(
         {
             "array_native_method",
+            "string_native_method",
             "atob",
             "atob_apply",
             "atob_bind",
@@ -6935,6 +6975,9 @@ class EndpointDetector(BaseRule):
         "snippet",
         "reference",
     }
+
+    # Characters on each side of a literal whose code `DOC_CONTEXT_HINTS` are matched in.
+    _DOC_CONTEXT_WINDOW = 200
 
     API_HOST_LABELS = {"api", "graphql", "rpc", "rest", "webhook", "socket", "ws"}
 
@@ -7779,6 +7822,12 @@ class EndpointDetector(BaseRule):
     # engine (`RuleEngine.register_defaults`), of a worker process or of a validation run;
     # `_forget_previous_file` removes all of it when the next `match` begins.
     _PER_FILE_STATE: tuple[str, ...] = (
+        # String built-in states of this file (`_string_builtin_state`).
+        "_string_builtin_source", "_string_builtin_states", "_string_builtins_assumed",
+        "_recovery_candidates", "_recovery_tracked_sites", "_recovery_candidate_ranges",
+        "_string_builtins_relied",
+        # Page-location assumptions the name-only resolver relied on (`_resolve_page_location`).
+        "_location_assumptions_relied",
         # Walk publications read by the lanes, and the walk's own counters and inputs.
         "_dead_endpoint_literal_locations", "_graphql_client_calls", "_graphql_flow_documents",
         "_graphql_tag_locations", "_websocket_constructor_confidence_caps",
@@ -7804,7 +7853,10 @@ class EndpointDetector(BaseRule):
         "_match_site_inventory", "_match_site_inventory_ready", "_node_cache",
         "_named_object_nodes", "_syntax_calls_by_location", "_function_return_kinds",
         "_pure_function_binding_summaries", "_resolve_depth", "_resolve_budget_hit",
-        "_doc_ctx_src", "_doc_ctx_lines", "_doc_ctx_cache",
+        "_doc_ctx_src", "_doc_ctx_lines", "_doc_ctx_cache", "_doc_ctx_masked",
+        # Request reconstruction (F02-7, F02-9): the file's scope, the sites its contracts
+        # came from, and the names the flat constant table must not answer for.
+        "_request_reconstructor", "_request_sites", "_duplicate_declared_names",
     )
 
     def _forget_previous_file(self) -> None:
@@ -7845,6 +7897,7 @@ class EndpointDetector(BaseRule):
         try:
             covered: set[tuple[int, int]] = set()
             for result in EndpointDetector._match_endpoints(self, ir, context):
+                EndpointDetector._attach_request_reconstruction(self, result)
                 if result.value_type in {"api_endpoint", "websocket_url"}:
                     covered.add((result.line, result.column))
                     for location in result.metadata.get("call_sites", ()):
@@ -7867,13 +7920,24 @@ class EndpointDetector(BaseRule):
                     view=state.get("_match_source_view", NOT_GIVEN),
                 )
             proven_sites = state.get("_proven_request_sites")
-            yield from request_site_candidates(
+            surfaced: set[tuple[int, int]] = set(covered)
+            for candidate in request_site_candidates(
                 ir,
                 context,
                 covered,
                 proven=proven_sites if isinstance(proven_sites, frozenset) else frozenset(),
                 inventory=inventory,
-            )
+            ):
+                # Every replayable request of any lane carries its reconstruction.
+                EndpointDetector._attach_request_reconstruction(self, candidate)
+                surfaced.add((candidate.line, candidate.column))
+                yield candidate
+            for result in state.get("_recovery_candidates") or ():
+                if (result.line, result.column) not in surfaced:
+                    surfaced.add((result.line, result.column))
+                    EndpointDetector._attach_request_reconstruction(self, result)
+                    yield result
+            self._record_unpublished_sites(state.get("_recovery_tracked_sites") or (), surfaced)
             self._finalize_coverage_preservation(context, inventory)
             lanes_completed = True
         finally:
@@ -7903,6 +7967,12 @@ class EndpointDetector(BaseRule):
                     "_match_site_inventory",
                     "_match_site_inventory_ready",
                     "_syntax_calls_by_location",
+                    "_request_reconstructor",
+                    "_request_sites",
+                    "_recovery_candidates",
+                    "_recovery_tracked_sites",
+                    "_string_builtin_source",
+                    "_string_builtin_states",
                 ):
                     state.pop(name, None)
                 state.pop("_endpoint_match_owner", None)
@@ -7923,6 +7993,10 @@ class EndpointDetector(BaseRule):
         static_analysis = public_static_analysis(ir, context)
         # Each lookup validates the analysis against the whole AST: later lanes reuse this one.
         self._match_static_analysis: Any = static_analysis
+        self._string_builtin_states: dict[tuple[str, str], str] = {}
+        self._string_builtin_source: tuple[Any, ...] | None = (
+            (syntax_ir, context, static_analysis) if static_analysis.source_binding_valid else None
+        )
         if not static_analysis.source_binding_valid:
             return
         source_view = source_bound_ir_view(ir, context, analysis=static_analysis)
@@ -7932,8 +8006,10 @@ class EndpointDetector(BaseRule):
             return
         if source_view.partial and self._source_view_ended_at_its_cap(source_view, context):
             # No validated call or literal is left to publish: a provenance walk would
-            # only spend its bound. The request-syntax lane reports the sites from the
-            # sealed source instead (see `match`).
+            # only spend its bound. The request sites of the sealed source are published
+            # under the recovery assumption, the rest by the request-syntax lane (see
+            # `match`): the cap stops work, it does not revoke the binding (F02 §9.2 item 6).
+            yield from self._publish_capped_view_sites(syntax_ir, context, static_analysis, source_view)
             return
         self._qualified_eval_ir = ir
         self._qualified_eval_snapshot = _registered_eval_snapshot(static_analysis, ir, context)
@@ -8056,6 +8132,7 @@ class EndpointDetector(BaseRule):
                 "identifiers": {
                     name: list(identifiers) for name, identifiers in source_view.identifiers.items()
                 },
+                "property_names": dict(source_view.property_names),
                 "imports": list(source_view.imports),
                 "raw_ast": raw_ast,
                 "partial": source_view.partial,
@@ -8232,6 +8309,24 @@ class EndpointDetector(BaseRule):
                 site_inventory,
                 provenance_occurrences,
             )
+        recovered_occurrences: list[tuple[FunctionCall, dict[str, Any]]] = []
+        # Collected by `_resolve_page_location` while a request target is resolved, else None.
+        self._location_assumptions_relied: set[str] | None = None
+        self._recovery_candidates: list[RuleResult] = []
+        self._recovery_candidate_ranges: set[tuple[int, int]] = set()
+        # Network call sites the walk left unverified; `match` reports those that no lane
+        # published (F02 §9.2 item 3).
+        self._recovery_tracked_sites: tuple[tuple[int, int], ...] = ()
+        if provenance_available and site_inventory is not None:
+            self._recovery_tracked_sites = self._unverified_network_sites(site_inventory)
+        elif provenance_available:
+            # No syntax index: the calls the walk left unverified are recovered from their
+            # own arguments (F02 §9.2) instead of disappearing with the request lanes.
+            recovered_occurrences = self._recover_unauthenticated_calls(
+                raw_ast, constants, bool_constants, xhr_clients,
+                # Only a view that validated the whole IR admits syntax read past the walk.
+                publish=not source_view.partial,
+            )
 
         # enh4: dedup on (method, url) for HTTP so distinct verbs on a path are preserved
         # (a hidden DELETE next to a benign GET must not collapse); `seen_urls` keeps today's
@@ -8247,6 +8342,8 @@ class EndpointDetector(BaseRule):
 
         # HTTP pass -- buffered so methods can be aggregated per path for method-flip hints.
         http_results: list[RuleResult] = []
+        # The call each HTTP result was produced for (module-export resolution reads its AST).
+        http_result_calls: dict[int, FunctionCall] = {}
         qualified_result_consumptions: dict[int, tuple[_FlowEvalConsumption, ...]] = {}
         calls_by_location = {
             (int(call.line or 0), int(call.column or 0)): call for call in ir.function_calls
@@ -8280,7 +8377,9 @@ class EndpointDetector(BaseRule):
         occurrence_offset = len(call_entries)
         call_entries.extend(
             (call, info, occurrence_offset + index)
-            for index, (call, info) in enumerate((*provenance_occurrences, *assumed_occurrences))
+            for index, (call, info) in enumerate(
+                (*provenance_occurrences, *assumed_occurrences, *recovered_occurrences)
+            )
         )
         call_entries.sort(
             key=lambda item: (
@@ -8300,6 +8399,9 @@ class EndpointDetector(BaseRule):
                 if (int(entry_call.line or 0), int(entry_call.column or 0)) not in reported:
                     yield entry_call, entry_override
 
+        self._request_reconstructor = self._new_request_reconstructor(
+            ir, context, constants, static_analysis=static_analysis, source_view=source_view,
+        )
         for call, call_info_override in http_entries():
             # Safety net: a pathological single call that still exhausts the recursion
             # budget must not discard the HTTP results already collected from other calls.
@@ -8319,7 +8421,10 @@ class EndpointDetector(BaseRule):
                 ):
                     http_results.append(result)
                     call_results.append(result)
+                    http_result_calls[id(result)] = call
                 if call_results:
+                    for result in call_results:
+                        self._attach_request_reconstruction(result)
                     qualified_consumptions = (
                         call_info_override.get("qualified_eval_consumptions", ())
                         if isinstance(call_info_override, dict) else ()
@@ -8349,6 +8454,14 @@ class EndpointDetector(BaseRule):
                 logger.debug("endpoint_http_call_recursion_skipped")
                 continue
 
+        # F02-5: request text that reads another bundler module's export is resolved before the
+        # results are grouped, so a resolved value takes part in the deduplication below. A
+        # reference the linker resolves later keeps its results apart from different ones.
+        from bundleInspector.rules.module_exports import resolve_endpoint_results
+
+        pending_exports = resolve_endpoint_results(
+            http_results, http_result_calls, self._http_url_expression_range, ir, context,
+        )
         methods_by_path: dict[str, set[str]] = {}
         for result in http_results:
             methods_by_path.setdefault(self._endpoint_path(result.extracted_value), set()).add(
@@ -8361,7 +8474,7 @@ class EndpointDetector(BaseRule):
         # request details remain separate findings.
         http_result_ordinals = {id(result): index for index, result in enumerate(http_results)}
         grouped_by_key: dict[
-            tuple[str, str, int | None, int | None],
+            tuple[str, str, int | None, int | None, tuple[tuple[str, tuple[str, ...]], ...]],
             list[RuleResult],
         ] = {}
         for result in http_results:
@@ -8374,6 +8487,7 @@ class EndpointDetector(BaseRule):
                 result.metadata.get("method", _UNKNOWN_HTTP_METHOD),
                 result.extracted_value,
                 *dynamic_location,
+                pending_exports.get(id(result), ()),
             )
             grouped_by_key.setdefault(key, []).append(result)
         selected_results: list[tuple[int, str, RuleResult]] = []
@@ -8565,6 +8679,9 @@ class EndpointDetector(BaseRule):
                     site_inventory, lane_a_sites, self._proven_request_sites,
                 ):
                     consumed_endpoint_expression_ranges.update(site.projection.origins)
+        elif self._reported(Confidence.LOW):
+            # The same rule for the candidates the recovery lane reports without an index.
+            consumed_endpoint_expression_ranges.update(self._recovery_candidate_ranges)
 
         route_path_literals, request_context_literals = self._request_context_literals(
             raw_ast,
@@ -8572,6 +8689,11 @@ class EndpointDetector(BaseRule):
             suppress_consumed=self._reported(Confidence.LOW),
         )
 
+        # A literal in the URL position of a network call is a path by that position alone
+        # (F02 §9.2 item 4), whatever its shape.
+        network_argument_literals = self._network_argument_literals(
+            source_view.function_calls, xhr_clients, site_inventory,
+        )
         # Check string literals for URL patterns (suppressed if an http/ws url already emitted).
         for literal in source_view.direct_string_literals:
             if self._literal_is_consumed_by_endpoint_expression(
@@ -8594,15 +8716,21 @@ class EndpointDetector(BaseRule):
                 # A client-route `path` is route inventory, not a configuration API path.
                 continue
             try:
-                for result in self._check_url_pattern(literal, context):
-                    if result.extracted_value in seen_urls:
-                        continue
-                    seen_urls.add(result.extracted_value)
-                    self._apply_idor(result)
-                    yield result
+                pattern_results = list(self._check_url_pattern(literal, context))
             except RecursionError:
                 logger.debug("endpoint_url_pattern_recursion_skipped")
                 continue
+            if not pattern_results and (
+                (int(literal.line or 0), int(literal.column or 0)) in network_argument_literals
+                and self._is_network_argument_path(literal.value)
+            ):
+                pattern_results = [self._network_argument_path_result(literal)]
+            for result in pattern_results:
+                if result.extracted_value in seen_urls:
+                    continue
+                seen_urls.add(result.extracted_value)
+                self._apply_idor(result)
+                yield result
 
         dead_literals: frozenset[tuple[int, int]] = getattr(
             self, "_dead_endpoint_literal_locations", frozenset(),
@@ -8660,6 +8788,84 @@ class EndpointDetector(BaseRule):
             return False
         value = node.get("value")
         return isinstance(value, str) and self._is_request_path_text(value)
+
+    _RE_NETWORK_ARGUMENT_PATH = re.compile(
+        r"^(?:\.{1,2}/|/)?(?![/.])[A-Za-z0-9_~.%:@{}$\-]{1,128}(?:/[A-Za-z0-9_~.%:@{}$\-]{0,128}){0,24}"
+        r"(?:\?[^\s]{0,512})?$"
+    )
+
+    def _is_network_argument_path(self, value: str) -> bool:
+        """A path in a network call's URL position: no leading `/` or API shape required."""
+        if len(value) > 640 or not any(character.isalpha() for character in value):
+            return False
+        if not self._RE_NETWORK_ARGUMENT_PATH.match(value) or self._is_static_asset_url(value):
+            return False
+        return not value.split("?", 1)[0].lower().endswith(self._NON_REQUEST_LITERAL_EXTENSIONS)
+
+    def _network_argument_path_result(self, literal: StringLiteral) -> RuleResult:
+        safe_value = redact_url_query_values(literal.value)
+        return RuleResult(
+            rule_id=self.id,
+            category=self.category,
+            severity=Severity.INFO,
+            confidence=Confidence.MEDIUM,
+            title=f"API Path: {safe_value[:50]}",
+            description=f"Request-context path literal (network_call_argument): {safe_value}",
+            extracted_value=safe_value,
+            value_type="api_path",
+            line=literal.line,
+            column=literal.column,
+            ast_node_type="Literal",
+            tags=["api_path", "request_context"],
+            metadata={"literal_context": "network_call_argument"},
+        )
+
+    def _network_argument_literals(
+        self, calls: Any, xhr_clients: set[str], inventory: Any,
+    ) -> frozenset[tuple[int, int]]:
+        """Locations of string literals in the URL position of network calls.
+
+        The URL position is the call's URL argument, or the `url` member of the settings
+        object that `$.ajax` and `axios` take first. A call the provenance walk proved
+        unreachable or non-network, and a bare `fetch` this file declares, are excluded.
+        """
+        call_info: dict[Any, dict[str, Any]] = getattr(self, "_http_call_info", {})
+        proven: frozenset[tuple[Any, ...]] = getattr(self, "_proven_request_sites", frozenset())
+        locations: set[tuple[int, int]] = set()
+        for call in calls:
+            family = self._network_call_family(call.full_name, constructed=False, xhr_clients=xhr_clients)
+            if family is None or len(call.arguments) <= family[2]:
+                continue
+            location = (int(call.line or 0), int(call.column or 0))
+            info = call_info.get(location)
+            if location in proven or (isinstance(info, dict) and info.get("blocked")):
+                continue
+            argument = call.arguments[family[2]]
+            if (
+                isinstance(argument, dict) and argument.get("type") == "ObjectExpression"
+                and family[1] in {"ajax", "axios"}
+            ):
+                argument = next(
+                    (
+                        prop.get("value") for prop in argument.get("properties") or ()
+                        if isinstance(prop, dict) and prop.get("type") == "Property"
+                        and not prop.get("computed") and self._endpoint_object_property_name(prop) == "url"
+                    ),
+                    None,
+                )
+            if not (
+                isinstance(argument, dict) and argument.get("type") == "Literal"
+                and isinstance(argument.get("value"), str)
+            ):
+                continue
+            if call.full_name == "fetch" and inventory is not None:
+                syntax_call = self._syntax_call_at(inventory.facts, location, list(call.arguments))
+                scope = inventory.facts.scopes.get(id(syntax_call)) if syntax_call is not None else None
+                if scope is None or scope.owner("fetch") is not None:
+                    continue
+            start = (argument.get("loc") or {}).get("start") or {}
+            locations.add((int(start.get("line") or 0), int(start.get("column") or 0)))
+        return frozenset(locations)
 
     def _is_request_path_text(self, value: str) -> bool:
         if len(value) > 640 or not any(ch.isalpha() for ch in value):
@@ -9083,6 +9289,7 @@ class EndpointDetector(BaseRule):
         return binding.get("kind") in {
             "class_instance",
             "function_instance",
+            "location_part",
             "missing",
             "native_document",
             "opaque_bigint",
@@ -10216,6 +10423,10 @@ class EndpointDetector(BaseRule):
             }
             return truthiness.pop() if len(truthiness) == 1 else None
         value = self._flow_static_value(binding)
+        if isinstance(value, str) and has_location_token(value):
+            # A page-location part can be empty (`search`, `hash`, `port`): only other text
+            # proves the composition non-empty.
+            return True if location_free_text(value) else None
         if value is not None or binding.get("kind") in {
             "static_bool",
             "static_null",
@@ -11654,6 +11865,38 @@ class EndpointDetector(BaseRule):
             return ("string", value)
         return None
 
+    def _flow_symbolic_concatenation(
+        self, left: dict[str, Any], right: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """`+` over a symbolic string (helper parameter, page location) and known text.
+
+        It concatenates only when one operand is a string: a helper parameter may be a
+        number, a page-location value never is.
+        """
+        left_value = self._flow_static_value(left)
+        right_value = self._flow_static_value(right)
+        left_symbolic = self._flow_symbolic_text(left)
+        right_symbolic = self._flow_symbolic_text(right)
+        left_text = left_symbolic if left_symbolic is not None else left_value
+        right_text = right_symbolic if right_symbolic is not None else right_value
+        if (
+            (left_symbolic is None and right_symbolic is None)
+            or not isinstance(left_text, str) or not isinstance(right_text, str)
+            or not (
+                isinstance(left_value, str) or isinstance(right_value, str)
+                or "location_part" in {left.get("kind"), right.get("kind")}
+            )
+        ):
+            return None
+        return self._flow_with_value_assumptions(
+            self._flow_static_string(
+                f"{left_text}{right_text}",
+                source_protection_ranges=self._merged_flow_source_protection_ranges(left, right),
+            ),
+            left,
+            right,
+        )
+
     def _flow_add_direct_primitives(
         self,
         left: dict[str, Any],
@@ -11693,10 +11936,14 @@ class EndpointDetector(BaseRule):
                     if key is None:
                         return None
                     parts.append(key.text)
-            return self._flow_static_string(
-                "".join(parts),
-                source_protection_ranges=self._merged_flow_source_protection_ranges(left, right),
-                value_conditional=bool(left.get("value_conditional") or right.get("value_conditional")),
+            return self._flow_with_value_assumptions(
+                self._flow_static_string(
+                    "".join(parts),
+                    source_protection_ranges=self._merged_flow_source_protection_ranges(left, right),
+                    value_conditional=bool(left.get("value_conditional") or right.get("value_conditional")),
+                ),
+                left,
+                right,
             )
         numbers: list[float] = []
         for kind, value in exact:
@@ -11946,7 +12193,7 @@ class EndpointDetector(BaseRule):
         """Retain known heap edges when an unmodeled property name hides their position."""
         primitive_kinds = {
             "static_number", "static_bool", "static_string", "static_null",
-            "static_undefined", "opaque_bigint", "missing",
+            "static_undefined", "opaque_bigint", "missing", "location_part",
         }
         values = (value for value in values if value.get("kind") not in primitive_kinds)
         first = next(values, None)
@@ -12018,7 +12265,7 @@ class EndpointDetector(BaseRule):
         self._flow_require_available_capture(binding)
         primitives = {
             "static_number", "static_bool", "static_string", "static_null",
-            "static_undefined", "missing", "opaque_bigint", "opaque_primitive",
+            "static_undefined", "missing", "opaque_bigint", "opaque_primitive", "location_part",
         }
         if binding.get("kind") in primitives:
             normal_env, normal_binding = self._flow_clone_env_with_binding(env, binding)
@@ -12456,6 +12703,9 @@ class EndpointDetector(BaseRule):
         if bigint is not None:
             return bigint
         result = self._flow_add_direct_primitives(left, right) if operator == "+" else None
+        if result is None and operator == "+" and "location_part" in {left.get("kind"), right.get("kind")}:
+            # `url += location.pathname`: a page-location value is a string (F03 §5).
+            result = self._flow_symbolic_concatenation(left, right)
         if operator != "+":
             left_numeric, right_numeric = self._flow_update_numeric_binding(left), self._flow_update_numeric_binding(right)
             if isinstance(left_numeric, dict) and isinstance(right_numeric, dict) and (
@@ -12885,6 +13135,131 @@ class EndpointDetector(BaseRule):
                 return None
             invocations.append((actual_receiver, tuple(actual_arguments)))
         return tuple(invocations)
+
+    def _flow_eval_string_method(
+        self, operation: str, receiver: dict[str, Any], argument_bindings: list[dict[str, Any]],
+        env: list[dict[str, dict[str, Any]]], flow: dict[str, Any], *, depth: int,
+        prefix_outcomes: frozenset[str],
+        optional_short_env: list[dict[str, dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Run a `String.prototype` built-in over its converted operands (F02 §7.2).
+
+        `this` and then every argument are converted in order, as the template literal
+        converts its substitutions; `rules.string_ops` decides the result, so this walk,
+        the name-only resolver and the syntax index agree.
+        """
+        fields = ("receiver", *(f"argument{index}" for index in range(len(argument_bindings))))
+        slot = f"{self._FLOW_UPDATE_RECEIVER_SLOT}:string-method:{depth}"
+        env[-1][slot] = self._flow_binding("update_reference", state={
+            "receiver": receiver,
+            **dict(zip(fields[1:], argument_bindings, strict=True)),
+            "previous": env[-1].get(slot),
+        })
+        numeric = operation in {"slice", "substring"}
+        pending = [_FlowExpressionExit("normal", receiver, env)]
+        completed: list[_FlowExpressionExit] = []
+        for field in fields:
+            if field == "receiver" and receiver.get("kind") in {"static_null", "static_undefined"}:
+                # RequireObjectCoercible(this) throws before any argument is converted.
+                completed.extend(
+                    _FlowExpressionExit("throw", self._flow_unknown(), current.env) for current in pending
+                )
+                pending = []
+                break
+            hint = "number" if numeric and field != "receiver" else "string"
+            next_pending: list[_FlowExpressionExit] = []
+            for current in pending:
+                pin = self._flow_update_pin(current.env, slot, *fields)
+                if pin is None:
+                    completed.extend(self._flow_update_uncertain_exits(current.env, flow, observable=True))
+                    continue
+                for exit in self._flow_update_to_primitive_exits(
+                    pin[field], current.env, flow, hint=hint, depth=depth + 1, implicit=True,
+                ):
+                    if exit.outcome != "normal":
+                        completed.append(exit)
+                        continue
+                    next_pin = self._flow_update_pin(exit.env, slot, *fields)
+                    if next_pin is None:
+                        completed.extend(self._flow_update_uncertain_exits(exit.env, flow, observable=True))
+                        continue
+                    next_pin[field] = exit.binding
+                    next_pending.append(exit)
+            pending = list(self._flow_bound_expression_exits(next_pending, flow))
+        for current in pending:
+            pin = self._flow_update_pin(current.env, slot, *fields)
+            value = (
+                self._flow_string_method_value(operation, [pin[field] for field in fields])
+                if pin is not None else None
+            )
+            if value is None:
+                self._record_endpoint_incomplete(
+                    phase="http_provenance", reason="native_string_method_value_unresolved", limit=0,
+                )
+                value = self._flow_blocked_array_element()
+            completed.append(_FlowExpressionExit("normal", value, current.env))
+        if optional_short_env is not None:
+            completed.append(_FlowExpressionExit(
+                "normal", self._flow_binding("static_undefined"), optional_short_env,
+            ))
+        if not completed:
+            self._flow_set_active_expression_outcomes(flow, prefix_outcomes)
+        return self._flow_finish_ordered_expression(completed, env, flow, slot=slot)
+
+    def _flow_string_operand_text(self, binding: dict[str, Any]) -> str:
+        """ToString of a converted primitive, as a template substitution renders it."""
+        symbolic = self._flow_symbolic_text(binding)
+        if symbolic is not None:
+            return symbolic
+        key = self._flow_property_key_from_binding(binding)
+        return key.text if key is not None else "${...}"
+
+    def _flow_string_operand(self, binding: dict[str, Any]) -> Operand:
+        """A converted primitive in the `rules.string_ops` model; unresolved text is a hole."""
+        kind = binding.get("kind")
+        if kind == "static_null":
+            return None
+        if kind in {"static_undefined", "missing"}:
+            return UNDEFINED
+        value = self._flow_static_value(binding)
+        if kind == "static_string" and isinstance(value, str):
+            return (Hole(),) if "${" in value else (value,)
+        if kind in {"static_number", "static_bool"} and isinstance(value, (bool, int, float)):
+            return value
+        return Hole()
+
+    def _flow_string_method_value(
+        self, operation: str, operands: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        receiver, arguments = operands[0], operands[1:]
+        protection = self._merged_flow_source_protection_ranges(*operands)
+        conditional = any(operand.get("value_conditional") for operand in operands)
+        if operation in {"concat", "toString", "valueOf"}:
+            # Each unresolved operand stays one placeholder piece, as in a template literal.
+            texts = [self._flow_string_operand_text(operand) for operand in (
+                operands if operation == "concat" else [receiver]
+            )]
+            return self._flow_with_value_assumptions(
+                self._flow_static_string(
+                    "".join(texts), source_protection_ranges=protection, value_conditional=conditional,
+                ),
+                *(operands if operation == "concat" else [receiver]),
+            )
+        receiver_operand = self._flow_string_operand(receiver)
+        if not isinstance(receiver_operand, tuple):
+            receiver_operand = (Hole(),)
+        computed = apply_method(
+            receiver_operand, operation, [self._flow_string_operand(argument) for argument in arguments],
+        )
+        if computed is None:
+            return None
+        text = known_text(computed)
+        # An unresolved operand leaves the whole result one placeholder (no partial result).
+        return self._flow_static_string(
+            "${...}" if text is None else text,
+            source_protection_ranges=protection if text is not None else (),
+            value_conditional=conditional,
+        )
 
     def _flow_eval_parse_int(
         self, argument_bindings: list[dict[str, Any]], env: list[dict[str, dict[str, Any]]],
@@ -13582,6 +13957,101 @@ class EndpointDetector(BaseRule):
             else self._flow_blocked_array_element()
         )
         return result, frozenset(outcomes)
+
+    @classmethod
+    def _flow_symbolic_text(cls, binding: dict[str, Any]) -> str | None:
+        """The placeholder text of a symbolic string: a helper parameter or a page-location value."""
+        if binding.get("kind") == "location_part":
+            state = binding.get("state")
+            part = state.get("part") if isinstance(state, dict) else None
+            return location_token(part) if isinstance(part, str) else None
+        return cls._flow_symbolic_parameter_value(binding)
+
+    @classmethod
+    def _flow_value_assumptions(cls, *bindings: dict[str, Any]) -> tuple[str, ...]:
+        """Named assumptions that composed operands carry (sorted, without duplicates)."""
+        names: set[str] = set()
+        for binding in bindings:
+            carried = binding.get(cls._FLOW_VALUE_ASSUMPTIONS)
+            if isinstance(carried, tuple):
+                names.update(name for name in carried if isinstance(name, str))
+            state = binding.get("state")
+            if binding.get("kind") == "location_part" and isinstance(state, dict):
+                names.update(name for name in state.get("assumptions") or () if isinstance(name, str))
+        return tuple(sorted(names))
+
+    @classmethod
+    def _flow_with_value_assumptions(
+        cls, result: dict[str, Any], *operands: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Carry the operands' named assumptions onto a composed string."""
+        assumptions = cls._flow_value_assumptions(*operands)
+        if assumptions:
+            result[cls._FLOW_VALUE_ASSUMPTIONS] = assumptions
+        return result
+
+    def _flow_name_is_unbound(self, env: list[dict[str, dict[str, Any]]], name: str) -> bool:
+        """Whether a bare name reaches the global object: no scope, `with` or barrier binds it."""
+        for scope in reversed(env):
+            tdz_binding = scope.get(self._FLOW_TDZ_SLOT)
+            tdz_state = tdz_binding.get("state") if isinstance(tdz_binding, dict) else None
+            tdz_names = tdz_state.get("names") if isinstance(tdz_state, dict) else None
+            if name in scope or self._FLOW_CAPTURE_BARRIER_SLOT in scope or (
+                isinstance(tdz_names, frozenset) and name in tdz_names
+            ):
+                return False
+        return True
+
+    def _flow_page_location_value(
+        self,
+        node: dict[str, Any],
+        env: list[dict[str, dict[str, Any]]],
+        flow: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """A page-location read (F03 §5.2) as a known symbolic string, or None.
+
+        The read is the page's only when every root is the global it names: a bare location
+        name no scope binds, the browser global object, the native document or `URL`
+        constructor. Its getters have no effects and its value is never an object, so the
+        read is a value, not an unresolved ambient read.
+        """
+        read = page_location_read(node)
+        if read is None or not env or not self._flow_page_location_roots(read, env):
+            return None
+        if read.string_methods and (
+            flow.get("string_native_methods_uncertain")
+            or flow.get("ordinary_primitive_prototype_uncertain")
+            or not all(
+                self._string_builtins_resolvable(method, "primitive")
+                for method in read.string_methods
+            )
+        ):
+            return None
+        for child in self._iter_nodes(node):
+            self._flow_mark_live_literal(child, flow)
+        return self._flow_binding(
+            "location_part",
+            state={"part": read.part, "assumptions": tuple(sorted(read.assumptions))},
+        )
+
+    def _flow_page_location_roots(
+        self, read: LocationRead, env: list[dict[str, dict[str, Any]]],
+    ) -> bool:
+        for global_name, _identifier in read.roots:
+            if global_name in self._FLOW_PAGE_LOCATION_NAMES:
+                if not self._flow_name_is_unbound(env, global_name):
+                    return False
+                continue
+            binding = self._flow_lookup(env, global_name)
+            expected = (
+                "global_object" if global_name in self._GLOBAL_OBJECT_ROOTS
+                else self._FLOW_GLOBAL_NATIVE_PROPERTIES.get(global_name)
+            )
+            if expected is None or binding.get("kind") != expected:
+                return False
+            if expected == "native_document" and not self._flow_is_native_document(binding, env):
+                return False
+        return True
 
     @staticmethod
     def _flow_symbolic_parameter_value(binding: dict[str, Any]) -> str | None:
@@ -22551,6 +23021,7 @@ class EndpointDetector(BaseRule):
             ]
             dynamic_names = {
                 *self._FLOW_GLOBAL_NATIVE_PROPERTIES,
+                *self._FLOW_PAGE_LOCATION_NAMES,
                 "Object",
                 "Reflect",
                 "ReconnectingWebSocket",
@@ -26113,15 +26584,19 @@ class EndpointDetector(BaseRule):
                         if converted.outcome != "normal":
                             completed.append(converted)
                             continue
-                        symbolic = self._flow_symbolic_parameter_value(converted.binding)
+                        symbolic = self._flow_symbolic_text(converted.binding)
                         key = self._flow_property_key_from_binding(converted.binding)
                         part = symbolic if symbolic is not None else key.text if key is not None else "${...}"
-                        value = self._flow_static_string(
-                            prefix + part + quasi_text(index + 1),
-                            source_protection_ranges=self._merged_flow_source_protection_ranges(
-                                current.binding, converted.binding,
+                        value = self._flow_with_value_assumptions(
+                            self._flow_static_string(
+                                prefix + part + quasi_text(index + 1),
+                                source_protection_ranges=self._merged_flow_source_protection_ranges(
+                                    current.binding, converted.binding,
+                                ),
+                                value_conditional=bool(current.binding.get("value_conditional") or converted.binding.get("value_conditional")),
                             ),
-                            value_conditional=bool(current.binding.get("value_conditional") or converted.binding.get("value_conditional")),
+                            current.binding,
+                            converted.binding,
                         )
                         following.append(_FlowExpressionExit("normal", value, converted.env))
             pending = list(self._flow_bound_expression_exits(following, flow))
@@ -26169,7 +26644,7 @@ class EndpointDetector(BaseRule):
             self._flow_require_available_capture(binding)
             expression_bindings.append(binding)
             value = self._flow_static_value(binding)
-            symbolic_value = self._flow_symbolic_parameter_value(binding)
+            symbolic_value = self._flow_symbolic_text(binding)
             if symbolic_value is not None:
                 parts.append(symbolic_value)
             elif not isinstance(value, (str, bool, int, float)):
@@ -26178,12 +26653,15 @@ class EndpointDetector(BaseRule):
                 parts.append(str(value))
                 protected_bindings.append(binding)
         self._flow_set_active_expression_outcomes(flow, outcomes)
-        result = self._flow_static_string(
-            "".join(parts),
-            source_protection_ranges=self._merged_flow_source_protection_ranges(
-                *protected_bindings
+        result = self._flow_with_value_assumptions(
+            self._flow_static_string(
+                "".join(parts),
+                source_protection_ranges=self._merged_flow_source_protection_ranges(
+                    *protected_bindings
+                ),
+                value_conditional=any(binding.get("value_conditional") for binding in expression_bindings),
             ),
-            value_conditional=any(binding.get("value_conditional") for binding in expression_bindings),
+            *expression_bindings,
         )
         result_state = result.get("state")
         if isinstance(result_state, dict):
@@ -26364,6 +26842,12 @@ class EndpointDetector(BaseRule):
                 native_state.pop("native_properties_exact", None)
             if not delete:
                 self._flow_retain_implicit_values(object_binding, (value_binding,))
+        if object_binding.get("kind") == "string_native_method":
+            # Every read of a String.prototype method is the same function object.
+            flow["string_native_methods_uncertain"] = True
+            if not delete:
+                self._flow_retain_implicit_values(object_binding, (value_binding,))
+            return
         if object_binding.get("kind") == "array_native_method":
             # All reads of Array.prototype.join refer to the same function.
             # Mutating its properties must also invalidate later method reads.
@@ -26689,6 +27173,12 @@ class EndpointDetector(BaseRule):
                 phase="http_provenance", reason="unsupported_expression_ast", limit=0,
             )
             raise _FlowExposureUnresolved
+        if node_type in {"Identifier", "MemberExpression", "CallExpression"}:
+            page_location = self._flow_page_location_value(node, env, flow)
+            if page_location is not None:
+                # Reading the page location runs no code and cannot throw (F03 §5).
+                self._flow_set_active_expression_outcomes(flow, frozenset({"normal"}))
+                return page_location
         if node_type == "Literal":
             self._flow_mark_live_literal(node, flow)
             if node.get("regex") is not None:
@@ -27000,7 +27490,11 @@ class EndpointDetector(BaseRule):
             if operator in {"===", "!=="}:
                 left_primitive = self._flow_exact_primitive_binding(left)
                 right_primitive = self._flow_exact_primitive_binding(right)
-                if left_primitive is None or right_primitive is None:
+                if left_primitive is None or right_primitive is None or any(
+                    isinstance(primitive[1], str) and has_location_token(primitive[1])
+                    for primitive in (left_primitive, right_primitive)
+                ):
+                    # Text composed from the page location differs on every page (F03 §5).
                     return self._flow_unknown()
                 left_type, left_exact_value = left_primitive
                 right_type, right_exact_value = right_primitive
@@ -27027,7 +27521,10 @@ class EndpointDetector(BaseRule):
                     ">": numeric_left > numeric_right,
                     ">=": numeric_left >= numeric_right,
                 }.get(str(operator))
-            elif isinstance(left_value, str) and isinstance(right_value, str):
+            elif (
+                isinstance(left_value, str) and isinstance(right_value, str)
+                and not has_location_token(left_value) and not has_location_token(right_value)
+            ):
                 # ECMAScript compares UTF-16 code units, including lone surrogates.
                 left_units = left_value.encode("utf-16-be", "surrogatepass")
                 right_units = right_value.encode("utf-16-be", "surrogatepass")
@@ -27041,19 +27538,9 @@ class EndpointDetector(BaseRule):
                 return self._flow_static_bool(comparison_result)
             if operator != "+":
                 return self._flow_unknown()
-            left_symbolic = self._flow_symbolic_parameter_value(left)
-            right_symbolic = self._flow_symbolic_parameter_value(right)
-            if (isinstance(left_value, str) and right_symbolic is not None) or (
-                left_symbolic is not None and isinstance(right_value, str)
-            ):
-                return self._flow_static_string(
-                    f"{left_symbolic if left_symbolic is not None else left_value}"
-                    f"{right_symbolic if right_symbolic is not None else right_value}",
-                    source_protection_ranges=self._merged_flow_source_protection_ranges(
-                        left,
-                        right,
-                    ),
-                )
+            symbolic_concatenation = self._flow_symbolic_concatenation(left, right)
+            if symbolic_concatenation is not None:
+                return symbolic_concatenation
             added = self._flow_add_direct_primitives(left, right)
             if added is not None:
                 return added
@@ -29068,6 +29555,24 @@ class EndpointDetector(BaseRule):
                 and not any(constructor_name in scope for scope in env)
             ):
                 return prototype
+        if kind in {"static_string", "location_part"} and member in {"__proto__", "constructor"}:
+            # `"".__proto__` and `"".constructor.prototype` reach %String.prototype% (F02 §8.1).
+            flow["ordinary_primitive_prototype_uncertain"] = True
+        elif kind in {"static_string", "location_part"} and member in self._FLOW_STRING_NATIVE_METHODS:
+            if flow.get("ordinary_primitive_prototype_uncertain") or flow.get("string_native_methods_uncertain"):
+                unresolved_method = self._flow_blocked_array_element()
+                unresolved_method[self._FLOW_OBSERVABLE_MEMBER_GET] = True
+                return unresolved_method
+            # A primitive's method is read from %String.prototype%, not the `String` binding.
+            return self._flow_binding("string_native_method", state={"operation": member}, declared=True)
+        if (
+            kind == "string_native_method" and member in {"call", "apply", "bind"}
+            and (
+                flow.get("string_native_methods_uncertain")
+                or flow.get("ordinary_primitive_prototype_uncertain")
+            )
+        ):
+            return self._flow_blocked_array_element()
         if member == "prototype" and kind == "unknown":
             # Includes Array.prototype and aliases of unsupported constructors.
             flow["ordinary_primitive_prototype_uncertain"] = True
@@ -29485,6 +29990,14 @@ class EndpointDetector(BaseRule):
             child.get("name") in lexical for child in self._flow_referenced_identifiers(node)
         )
 
+    def _flow_note_value_assumptions(
+        self, details: dict[str, Any], url: str, binding: dict[str, Any],
+    ) -> None:
+        """Name the assumptions of the page-location values a request target holds (F03 §5.2)."""
+        assumptions = self._flow_value_assumptions(binding) if has_location_token(url) else ()
+        if assumptions:
+            details["analysis_assumptions"] = list(assumptions)
+
     def _flow_url_details(
         self,
         argument: Any,
@@ -29499,6 +30012,7 @@ class EndpointDetector(BaseRule):
             source_ranges = self._flow_source_protection_ranges(binding)
             if source_ranges:
                 details[self._RESULT_SOURCE_PROTECTION_METADATA] = source_ranges
+            self._flow_note_value_assumptions(details, value, binding)
             return details
         if binding.get("kind") in {"request", "url", "url_value"}:
             state = binding.get("state")
@@ -35538,6 +36052,27 @@ class EndpointDetector(BaseRule):
                 ),
                 prefix_outcomes=call_prefix_outcomes,
             )
+        if callee_kind == "string_native_method":
+            string_receiver = (
+                wrapper_this if isinstance(wrapper_this, dict)
+                else object_binding if callee.get("type") == "MemberExpression"
+                else self._flow_binding("static_undefined")
+            )
+            if opaque_apply_arguments or any(
+                isinstance(argument, dict) and argument.get("type") == "SpreadElement" for argument in arguments
+            ):
+                exits = list(self._flow_update_uncertain_exits(env, flow, observable=True))
+                if optional_normal_alternative and optional_short_env is not None:
+                    exits.append(_FlowExpressionExit(
+                        "normal", self._flow_binding("static_undefined"), optional_short_env,
+                    ))
+                return self._flow_finish_ordered_expression(exits, env, flow)
+            return self._flow_eval_string_method(
+                str(callee_state.get("operation")) if isinstance(callee_state, dict) else "",
+                string_receiver, argument_bindings, env, flow, depth=depth + 1,
+                prefix_outcomes=call_prefix_outcomes,
+                optional_short_env=optional_short_env if optional_normal_alternative else None,
+            )
         if callee_kind == "parse_int":
             unresolved_arguments = bool(
                 opaque_apply_arguments
@@ -36497,11 +37032,12 @@ class EndpointDetector(BaseRule):
             if conversions:
                 # The init dictionary's members convert in lexicographic order, so user code
                 # reached while converting `body` or `headers` runs before `method` is read.
-                # The verb the init holds as it enters that conversion is what the request
-                # uses, under the explicit projection assumption that the conversion of its
-                # other members leaves `method` as it is. A fresh init literal is unreachable
-                # from the URL's own conversion, so its verb is also the one before both.
-                preserved_method: str | None = _UNKNOWN_HTTP_METHOD
+                # The members the init holds as it enters that conversion (its verb, headers,
+                # body and options) are what the request uses, under the explicit projection
+                # assumption that the conversion leaves them as they are (F02-7 §12.2.1). A
+                # fresh init literal is unreachable from the URL's own conversion, so its
+                # members are also the ones before both.
+                preserved_init: dict[str, Any] | None = None
                 init_argument = effective_arguments[1] if len(effective_arguments) > 1 else None
                 if any(operation == "request_init" for _, operation in conversions) and (
                     all(operation == "request_init" for _, operation in conversions)
@@ -36510,7 +37046,7 @@ class EndpointDetector(BaseRule):
                         and init_argument.get("type") == "ObjectExpression"
                     )
                 ):
-                    preserved_method = self._flow_init_literal_method(effective_bindings[1], flow)
+                    preserved_init = self._flow_init_snapshot(effective_bindings[1], flow)
                 completed: list[_FlowExpressionExit] = []
                 for native_exit in self._flow_native_argument_exits(
                     effective_bindings, tuple(conversions), env, flow, depth=depth + 1,
@@ -36519,7 +37055,7 @@ class EndpointDetector(BaseRule):
                         self._flow_register_fetch_call(
                             node, effective_arguments, list(native_exit.arguments), flow,
                             conditional=conditional_http_transport,
-                            preserved_method=preserved_method,
+                            preserved_init=preserved_init,
                         )
                     # Fetch converts a Web IDL argument exception into a rejected
                     # promise. Its synchronous conversion effects still survive.
@@ -38553,6 +39089,13 @@ class EndpointDetector(BaseRule):
             and base.startswith(("http://", "https://", "ws://", "wss://"))
         ):
             url = urljoin(base, resource)
+        elif (
+            isinstance(resource, str) and "${" not in resource
+            and len(argument_bindings) > 1 and argument_bindings[1].get("kind") == "location_part"
+        ):
+            # A reference resolved against the page's own URL (F03 §5) is shown as written,
+            # as the location lane renders it; the page supplies the rest.
+            url = resource
         else:
             lexical_argument = next(
                 (
@@ -38750,13 +39293,13 @@ class EndpointDetector(BaseRule):
         *,
         conditional: bool,
         target_conditional: bool = False,
-        preserved_method: str | None = _UNKNOWN_HTTP_METHOD,
+        preserved_init: dict[str, Any] | None = None,
     ) -> None:
         """Register one fetch request.
 
-        ``preserved_method`` is the init's verb before the conversion of its members
-        (`_flow_init_literal_method`; ``None`` for a proven omission, `UNKNOWN` when not
-        applicable); it replaces a verb that only that conversion left unresolved.
+        ``preserved_init`` is the init's snapshot before the conversion of its members
+        (`_flow_init_snapshot`; ``None`` when not applicable); it replaces the members that
+        only that conversion left unresolved.
         """
         first = bindings[0] if bindings else None
         state = first.get("state") if isinstance(first, dict) else None
@@ -38780,10 +39323,10 @@ class EndpointDetector(BaseRule):
                 self._flow_register_fetch_call(
                     node, arguments, [value, *bindings[1:]], flow,
                     conditional=conditional, target_conditional=True,
-                    preserved_method=preserved_method,
+                    preserved_init=preserved_init,
                 )
             return
-        details = self._flow_fetch_details(arguments, bindings, flow, preserved_method=preserved_method)
+        details = self._flow_fetch_details(arguments, bindings, flow, preserved_init=preserved_init)
         if not details.get("suppress_endpoint"):
             claims = self._flow_qualified_eval_claims(node, arguments, bindings, flow)
             if claims:
@@ -38808,47 +39351,87 @@ class EndpointDetector(BaseRule):
                 node, flow, self._flow_graphql_documents_from_bindings(bindings), source="query_property",
             )
 
-    _INIT_METHOD_ASSUMPTION = "init_member_conversion_preserves_method"
+    _INIT_MEMBERS_ASSUMPTION = "init_member_conversion_preserves_members"
+    # Nesting of plain objects (`headers: {...}`) the conversion judgement descends into.
+    _MAX_INIT_SNAPSHOT_DEPTH = 8
 
-    def _flow_init_literal_method(self, binding: dict[str, Any], flow: dict[str, Any]) -> str | None:
-        """The verb a fetch init holds by itself: a literal verb, None (omitted) or UNKNOWN.
+    def _flow_init_snapshot(
+        self, binding: dict[str, Any], flow: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """The members a fetch init holds by itself, before the conversion of its members.
 
-        Only a materialized init whose own `method` is a literal HTTP verb, or which proves
-        that it has no `method` at all (`_flow_config_method_state`), qualifies, and only
-        when the code its conversion may run is not this file's: no accessor property on the
-        init, and every other member either inert (`_flow_request_init_is_inert`) or a value
-        the walk holds as opaque (a parameter, a global, an external result). An in-file
-        object, function or accessor among the members may rewrite `method` while it
-        converts, which is in-file evidence, not an external assumption.
+        The snapshot is the init's materialized object (a partial object: members the walk
+        could not materialize keep their unresolvable value node) with the init's own verb
+        in the config-method slot: a literal verb, None (omitted) or UNKNOWN. It exists only
+        when the code the conversion may run is not this file's (`_flow_init_member_is_external_or_inert`):
+        no accessor property on the init, and every member other than `method` either inert,
+        a value the walk holds as opaque (a parameter, a global, an external result), or a
+        plain object whose members are themselves such values. An in-file object, function
+        or accessor among the members may rewrite any member while it converts, which is
+        in-file evidence, not an external assumption. A spread whose source stays unknown
+        keeps only the members after it (`_flow_eval_object`).
         """
         node = self._flow_object_node(binding)
         state = binding.get("state")
         if node is None or not isinstance(state, dict):
-            return _UNKNOWN_HTTP_METHOD
-        if any(
-            not isinstance(prop, dict) or prop.get("kind", "init") != "init"
-            for prop in node.get("properties") or []
-            if not isinstance(prop, dict) or prop.get("type") != "SpreadElement"
-        ):
-            return _UNKNOWN_HTTP_METHOD
+            return None
+        if self._flow_object_has_accessor(node):
+            return None
         members = state.get("evaluated_property_bindings")
         if not isinstance(members, dict):
-            return _UNKNOWN_HTTP_METHOD
+            return None
         for key, member in members.items():
             if key == "method":
                 continue
-            if not isinstance(member, dict):
-                return _UNKNOWN_HTTP_METHOD
-            # A parameter's caller supplies it (`symbolic_parameter`), like any opaque value.
-            opaque = member.get("kind") == "symbolic_parameter" or (
-                member.get("kind") == "unknown" and member.get("state") is None
-            )
-            if not opaque and not self._flow_request_init_is_inert(member, flow):
-                return _UNKNOWN_HTTP_METHOD
+            if not isinstance(member, dict) or not self._flow_init_member_is_external_or_inert(
+                member, flow, depth=0,
+            ):
+                return None
         method = self._flow_config_method_state(binding)
-        if method is None or method in self._ASSUMED_HTTP_METHODS:
-            return method
-        return _UNKNOWN_HTTP_METHOD
+        if method is not None and method not in self._ASSUMED_HTTP_METHODS:
+            method = _UNKNOWN_HTTP_METHOD
+        return {**_clone_flow_graph(node), self._FLOW_CONFIG_METHOD_SLOT: method}
+
+    @staticmethod
+    def _flow_object_has_accessor(node: dict[str, Any]) -> bool:
+        return any(
+            not isinstance(prop, dict) or prop.get("kind", "init") != "init"
+            for prop in node.get("properties") or []
+            if not isinstance(prop, dict) or prop.get("type") != "SpreadElement"
+        )
+
+    def _flow_init_member_is_external_or_inert(
+        self, member: dict[str, Any], flow: dict[str, Any], *, depth: int,
+    ) -> bool:
+        """Whether converting one init member can run only code outside this file.
+
+        A parameter's caller supplies it (`symbolic_parameter`), like any opaque value. A
+        plain object (`headers: {"X-T": token}`) qualifies when each of its members does;
+        any function, accessor or in-file object below it does not. Spreads stay
+        conservative: a nested object with members the walk could not list (an unknown
+        spread or computed key, `uncertain_properties`) keeps the snapshot out.
+        """
+        if member.get("kind") == "symbolic_parameter" or (
+            member.get("kind") == "unknown" and member.get("state") is None
+        ):
+            return True
+        if self._flow_request_init_is_inert(member, flow):
+            return True
+        node = self._flow_object_node(member)
+        state = member.get("state")
+        if (
+            node is None or not isinstance(state, dict) or depth >= self._MAX_INIT_SNAPSHOT_DEPTH
+            or flow.get("ordinary_primitive_prototype_uncertain")
+            or state.get("uncertain_properties")
+            or self._flow_object_has_accessor(node)
+        ):
+            return False
+        children = state.get("evaluated_property_bindings")
+        return isinstance(children, dict) and all(
+            isinstance(child, dict)
+            and self._flow_init_member_is_external_or_inert(child, flow, depth=depth + 1)
+            for child in children.values()
+        )
 
     def _flow_fetch_details(
         self,
@@ -38856,7 +39439,7 @@ class EndpointDetector(BaseRule):
         argument_bindings: list[dict[str, Any]],
         flow: dict[str, Any],
         *,
-        preserved_method: str | None = _UNKNOWN_HTTP_METHOD,
+        preserved_init: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         details: dict[str, Any] = {
             "provenance": "global_fetch",
@@ -38886,6 +39469,7 @@ class EndpointDetector(BaseRule):
         elif first_binding.get("kind") == "static_string":
             url = str(state.get("value") or "")
             details["url_confidence"] = "medium" if "${" in url else "high"
+            self._flow_note_value_assumptions(details, url, first_binding)
         elif first_binding.get("block_flat_resolution"):
             url = "${dynamic}"
             details["url_confidence"] = "low"
@@ -38926,20 +39510,40 @@ class EndpointDetector(BaseRule):
         call_config = (
             self._flow_config_node(arguments[1], config_binding) if len(arguments) > 1 else None
         )
-        if (
-            preserved_method != _UNKNOWN_HTTP_METHOD
-            and isinstance(call_config, dict)
-            and call_config.get(self._FLOW_CONFIG_METHOD_SLOT) == _UNKNOWN_HTTP_METHOD
+        if isinstance(preserved_init, dict) and isinstance(call_config, dict) and (
+            self._flow_init_lost_members(call_config, preserved_init)
         ):
-            # Only the conversion of the init's other members left the verb unresolved.
-            call_config = {**call_config, self._FLOW_CONFIG_METHOD_SLOT: preserved_method}
-            details["projection_assumptions"] = [self._INIT_METHOD_ASSUMPTION]
+            # Only the conversion of the init's members left them unresolved: the request
+            # uses the members the init held as it entered that conversion.
+            call_config = _clone_flow_graph(preserved_init)
+            details["projection_assumptions"] = [self._INIT_MEMBERS_ASSUMPTION]
             details["notes"] = [
                 *list(details.get("notes") or []),
-                "HTTP method is the init's own; converting its other members is assumed not to change it",
+                "Request init members are the init's own; converting them is assumed not to change them",
             ]
         details["config_node"] = self._merge_config_nodes(base_config, call_config)
         return details
+
+    def _flow_init_lost_members(
+        self, converted: dict[str, Any], snapshot: dict[str, Any],
+    ) -> bool:
+        """Whether the converted init lacks a member or verb that its snapshot holds."""
+        snapshot_method = snapshot.get(self._FLOW_CONFIG_METHOD_SLOT, _UNKNOWN_HTTP_METHOD)
+        if (
+            converted.get(self._FLOW_CONFIG_METHOD_SLOT) == _UNKNOWN_HTTP_METHOD
+            and snapshot_method != _UNKNOWN_HTTP_METHOD
+        ):
+            return True
+        converted_names = {
+            self._extract_property_name(prop.get("key"))
+            for prop in converted.get("properties") or []
+            if isinstance(prop, dict) and prop.get("type") != "SpreadElement"
+        }
+        return any(
+            isinstance(prop, dict) and prop.get("type") != "SpreadElement"
+            and self._extract_property_name(prop.get("key")) not in converted_names
+            for prop in snapshot.get("properties") or []
+        )
 
     def _merge_config_nodes(self, base: Any, override: Any) -> dict[str, Any] | None:
         """Merge Request init objects by property, with the later init taking precedence."""
@@ -39478,7 +40082,8 @@ class EndpointDetector(BaseRule):
         """Record one site state without weakening a stronger recorded meaning.
 
         An authenticated request, a proven negative and an unauthenticated mark are
-        final for their site. Only a tentative fail-closed marker can be replaced.
+        final for their site. Only a tentative fail-closed marker can be replaced. An
+        unvisited mark is an unauthenticated mark of a call the walk never evaluated.
         """
         call_info = flow["call_info"]
         existing = call_info.get(key)
@@ -39498,6 +40103,8 @@ class EndpointDetector(BaseRule):
                 call_info[key] = {"blocked": True, "declared_callee": True}
             elif state == "replaced_callee":
                 call_info[key] = {"blocked": True, "replaced_callee": True}
+            elif state == "unvisited":
+                call_info[key] = {"unauthenticated": True, "unvisited": True}
             else:
                 call_info[key] = {"unauthenticated": True}
 
@@ -39688,13 +40295,17 @@ class EndpointDetector(BaseRule):
         node: Any,
         flow: dict[str, Any],
     ) -> None:
-        """Release a subtree that the provenance walk abandoned without a proof."""
+        """Release a subtree that the provenance walk abandoned without a proof.
+
+        Its calls were never evaluated: they are marked unvisited, which the request lanes
+        name as the `request_site_unverified` assumption (F02 §9.2).
+        """
         if not isinstance(node, dict):
             return
         for candidate in self._iter_nodes(node):
             candidate_type = candidate.get("type")
             if candidate_type in {"CallExpression", "NewExpression"}:
-                self._flow_unauthenticate_http_call(candidate, flow)
+                self._flow_mark_site(flow, self._flow_site_key(candidate), "unvisited")
             elif candidate_type in {"Literal", "TemplateLiteral"}:
                 start = (candidate.get("loc") or {}).get("start") or {}
                 flow["dead_literal_locations"].discard(
@@ -39930,8 +40541,17 @@ class EndpointDetector(BaseRule):
             )
         return calls
 
+    # A leading page-location URL (F03 §5.3) that the rest of a request target extends.
+    _PAGE_LOCATION_URL_PREFIX = re.compile(
+        r"^\$\{(?:location\.(?:origin|href|documentUrl)|document\.baseURI)\}"
+    )
+
     def _endpoint_path(self, url: str) -> str:
-        """Path portion of an endpoint url (query/fragment stripped)."""
+        """Path portion of an endpoint url (query/fragment stripped).
+
+        A page-location prefix is the URL the path extends, as the location lane reads it.
+        """
+        url = self._PAGE_LOCATION_URL_PREFIX.sub("", url, count=1)
         if url.startswith(("http://", "https://", "ws://", "wss://")):
             return str(urlsplit(url).path)
         if url.startswith("//"):
@@ -40113,6 +40733,20 @@ class EndpointDetector(BaseRule):
             if self._is_identifier_param_name(name) or previous in self._IDOR_ENTITY_SEGMENTS:
                 candidates.append(param)
         return candidates
+
+    def refresh_path_parameters(self, result: RuleResult) -> None:
+        """Derive path parameters and IDOR evidence again after the URL text changed.
+
+        The module-export linker (F02-5) resolves a placeholder after the finding exists: what
+        `_apply_idor` derived from the former text is removed first. ``result.severity`` is the
+        severity before path parameters were applied.
+        """
+        for tag in ("path_parameter", "idor_candidate"):
+            while tag in result.tags:
+                result.tags.remove(tag)
+        for key in ("path_params", "path_parameter_inferred_type", "idor_params", "idor_inferred_type"):
+            result.metadata.pop(key, None)
+        self._apply_idor(result)
 
     def _apply_idor(self, result: RuleResult) -> None:
         """Record path parameters and promote only object-selector evidence to IDOR."""
@@ -41389,8 +42023,17 @@ class EndpointDetector(BaseRule):
         is_xhr_open: bool,
         config_override: Any | None = None,
         body_override: Any | None = None,
+        client: str = "",
     ) -> tuple[Any | None, Any | None]:
         args = call.arguments or []
+        if client:
+            # `$fetch(url, options)`, `useFetch(url, options)`, `ky(url, options)`,
+            # `ky.post(url, options)`: one options object; ky's `json` wins over `body`.
+            config = self._resolve_config_node(args[1]) if len(args) > 1 else None
+            json_node = self._object_prop_node(config, "json") if client == "ky" else None
+            if json_node is not None and not self._is_undefined_node(json_node):
+                return config, json_node
+            return config, self._object_prop_node(config, "body")
         if isinstance(config_override, dict):
             config = self._resolve_config_node(config_override)
             body = (
@@ -41537,7 +42180,17 @@ class EndpointDetector(BaseRule):
         constants: dict[str, str],
         bool_constants: dict[str, bool],
         function_returns: dict[str, dict[str, Any]],
+        client: str = "",
+        defaults: tuple[Any, ...] = (),
     ) -> dict[str, Any]:
+        """The URL's query pairs, then the query option of the client (``client``).
+
+        axios and other clients: `params`. ofetch: `params`, then `query` (`{...params, ...query}`);
+        an `undefined` member removes the name, also from the URL. ky: `searchParams` as an
+        object or as query text. The defaults of a client instance (``defaults``, oldest first)
+        come before the call's options: ofetch's last `params` and last `query` layer (its
+        defaults merge one level deep), every ky layer's `searchParams`.
+        """
         params: dict[str, Any] = {}
         if "?" in url:
             for pair in urlsplit(url).query.split("&"):
@@ -41548,14 +42201,43 @@ class EndpointDetector(BaseRule):
                     params[k] = v
                 else:
                     params[pair] = ""
-        pnode = self._object_prop_node(config_node, "params")
-        if isinstance(pnode, dict) and pnode.get("type") == "ObjectExpression":
+        sources: list[tuple[Any, str]]
+        if client == "ofetch":
+            sources = [
+                *(
+                    (next((layer for layer in reversed(defaults) if self._object_prop_node(layer, key) is not None), None), key)
+                    for key in ("params", "query")
+                ),
+                (config_node, "params"), (config_node, "query"),
+            ]
+        elif client == "ky":
+            sources = [*((layer, "searchParams") for layer in defaults), (config_node, "searchParams")]
+        else:
+            sources = [(config_node, "params")]
+        for source, key in sources:
+            pnode = self._object_prop_node(source, key) if source is not None else None
+            if client == "ky" and isinstance(pnode, dict) and pnode.get("type") in {"Literal", "TemplateLiteral"}:
+                text = self._resolve_string_expr(
+                    pnode, constants, bool_constants, function_returns, allow_placeholders=True,
+                )
+                if text and text != _BLOCKED_STRING:
+                    for pair in text.removeprefix("?").split("&"):
+                        if pair:
+                            k, _, v = pair.partition("=")
+                            params[k] = v
+                continue
+            if not isinstance(pnode, dict) or pnode.get("type") != "ObjectExpression":
+                continue
             for prop in pnode.get("properties", []):
                 name = self._extract_property_name(prop.get("key", {}))
                 if not name:
                     continue
+                value_node = prop.get("value", {})
+                if client == "ofetch" and self._is_undefined_node(value_node):
+                    params.pop(name, None)
+                    continue
                 val = self._resolve_string_expr(
-                    prop.get("value", {}),
+                    value_node,
                     constants,
                     bool_constants,
                     function_returns,
@@ -41564,9 +42246,177 @@ class EndpointDetector(BaseRule):
                 params[name] = (
                     val
                     if (val and val != _BLOCKED_STRING)
-                    else self._ast_value_type(prop.get("value", {}))
+                    else self._ast_value_type(value_node)
                 )
         return params
+
+    @staticmethod
+    def _is_undefined_node(node: Any) -> bool:
+        """`undefined` or `void <expr>` spelled at this place."""
+        return isinstance(node, dict) and (
+            (node.get("type") == "Identifier" and node.get("name") == "undefined")
+            or (node.get("type") == "UnaryExpression" and node.get("operator") == "void")
+        )
+
+    def _json_serializable_node(
+        self,
+        node: Any,
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        function_returns: dict[str, dict[str, Any]],
+    ) -> bool | None:
+        """Whether ofetch serializes a body expression (a truthy `isJSONSerializable` value).
+
+        Object and array literals and truthy strings, numbers and booleans are; ofetch leaves a
+        falsy body (`""`, `0`, `false`) alone, and `FormData`, `URLSearchParams`, `Blob` and other
+        constructed values are not serializable. None when it is not known.
+        """
+        resolved = self._resolve_config_node(node)
+        if not isinstance(resolved, dict):
+            return None
+        kind = resolved.get("type")
+        if kind in {"ObjectExpression", "ArrayExpression"}:
+            return True
+        if kind == "Literal":
+            value = resolved.get("value")
+            if resolved.get("raw") == "null" or "regex" in resolved or "bigint" in resolved:
+                return None
+            return bool(value) if isinstance(value, (str, int, float, bool)) else None
+        if kind == "NewExpression":
+            return False
+        if kind == "CallExpression":
+            return self._extract_member_path(resolved.get("callee", {})).endswith("JSON.stringify") or None
+        text = self._resolve_string_expr(
+            resolved, constants, bool_constants, function_returns, allow_placeholders=False,
+        )
+        return True if text and text != _BLOCKED_STRING else None
+
+    def _client_default_headers(
+        self,
+        client: str,
+        method: str,
+        config_node: Any,
+        body_node: Any,
+        call_headers: dict[str, str],
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        function_returns: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        """Headers the client adds itself when the call does not set them.
+
+        ofetch: `content-type` and `accept: application/json` for a JSON-serializable body of a
+        payload method (an unknown verb counts as one). ky: `content-type: application/json`
+        for a `json` option.
+        """
+        named = {name.lower() for name in call_headers}
+        if client == "ky":
+            if body_node is None or body_node is not self._object_prop_node(config_node, "json"):
+                return {}
+            defaults = self._KY_JSON_HEADERS
+        else:
+            if (
+                method not in self._OFETCH_PAYLOAD_METHODS or body_node is None
+                or self._json_serializable_node(body_node, constants, bool_constants, function_returns)
+                is not True
+            ):
+                return {}
+            defaults = self._OFETCH_JSON_HEADERS
+        return {name: value for name, value in defaults.items() if name not in named}
+
+    def _client_layer_headers(
+        self,
+        client: str,
+        defaults: tuple[Any, ...],
+        config_node: Any,
+        call_headers: dict[str, str],
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        function_returns: dict[str, dict[str, Any]],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """The headers of a client instance's defaults, and the call's headers that are sent.
+
+        ofetch takes the `headers` of its last defaults layer (defaults merge one level deep) and
+        sets the call's headers over them. ky merges every layer's headers and then the call's;
+        a header whose value is `undefined` is not sent and deletes the one of an earlier layer.
+        """
+        if client == "ofetch":
+            layer = next(
+                (item for item in reversed(defaults) if self._object_prop_node(item, "headers") is not None), None,
+            )
+            instance = (
+                self._extract_headers(layer, constants, bool_constants, function_returns)
+                if layer is not None else {}
+            )
+            return instance, call_headers
+        instance = {}
+        for layer in defaults:
+            removed = self._undefined_header_names(layer)
+            instance = self._merge_header_maps(
+                {name: value for name, value in instance.items() if name.lower() not in removed},
+                self._extract_headers(layer, constants, bool_constants, function_returns),
+            )
+            instance = {name: value for name, value in instance.items() if name.lower() not in removed}
+        removed = self._undefined_header_names(config_node)
+        return (
+            {name: value for name, value in instance.items() if name.lower() not in removed},
+            {name: value for name, value in call_headers.items() if name.lower() not in removed},
+        )
+
+    def _undefined_header_names(self, config_node: Any) -> set[str]:
+        """Lower-cased names of a config's `headers` members whose value is `undefined`."""
+        hdr = self._object_prop_node(config_node, "headers")
+        if not isinstance(hdr, dict) or hdr.get("type") != "ObjectExpression":
+            return set()
+        names: set[str] = set()
+        for prop in hdr.get("properties", []):
+            if not isinstance(prop, dict) or prop.get("type") == "SpreadElement":
+                continue
+            name = self._extract_property_name(prop.get("key", {}))
+            if name and self._is_undefined_node(prop.get("value")):
+                names.add(name.lower())
+        return names
+
+    def _client_body(
+        self,
+        client: str,
+        method: str,
+        config_node: Any,
+        body_node: Any,
+        body: dict[str, Any],
+        call_headers: dict[str, str],
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        function_returns: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """The contract body as the client sends it.
+
+        ky's `json` is JSON text whatever its value. ofetch writes an object or array body as JSON
+        only for a payload method, and its versions differ on one under an
+        `application/x-www-form-urlencoded` content type, which an unknown content type may be: each
+        is an unknown body.
+        """
+        if body.get("kind") in {"none", "unknown"}:
+            return body
+        if client == "ky":
+            if self._object_prop_node(config_node, "json") is body_node:
+                return {**body, "kind": "json"}
+            return body
+        serializable = self._json_serializable_node(body_node, constants, bool_constants, function_returns)
+        resolved = self._resolve_config_node(body_node)
+        structured = isinstance(resolved, dict) and resolved.get("type") in {"ObjectExpression", "ArrayExpression"}
+        content_type = next(
+            (value.lower() for name, value in call_headers.items() if name.lower() == "content-type"), "",
+        )
+        if structured and (
+            method not in self._OFETCH_PAYLOAD_METHODS
+            or content_type.startswith("application/x-www-form-urlencoded")
+            # A content type the analysis does not know may be the urlencoded one.
+            or "${" in content_type
+        ):
+            return {"kind": "unknown", "shape": {}, "raw_preview": None}
+        if serializable is True and structured:
+            return {**body, "kind": "json"}
+        return body
 
     def _redact_sensitive(self, name: str, value: Any) -> str:
         """Keep extracted header and parameter values unchanged."""
@@ -41618,9 +42468,17 @@ class EndpointDetector(BaseRule):
         query_overrides: dict[str, Any] | None = None,
         notes_override: list[str] | None = None,
         confidence_cap: str | None = None,
+        client: str = "",
+        client_defaults: tuple[Any, ...] = (),
     ) -> dict[str, Any]:
         """Assemble a replayable request contract (method/headers/auth/body-shape/query) for an
-        HTTP call finding. Reuses the static resolver, so it never changes which endpoints are found."""
+        HTTP call finding. Reuses the static resolver, so it never changes which endpoints are found.
+
+        ``client`` (`ofetch`, `ky`) reads that client's options: its query option, its body option
+        and the headers it adds itself (`_client_default_headers`). ``client_defaults`` are the
+        static defaults of the client instance the call goes through, oldest first: their headers
+        are the call's default headers and their query options come before the call's.
+        """
         config_node, body_node = self._locate_config_and_body_args(
             call,
             is_fetch,
@@ -41628,21 +42486,47 @@ class EndpointDetector(BaseRule):
             is_xhr_open,
             config_override=config_override,
             body_override=body_override,
+            client=client,
         )
         notes = list(notes_override or [])
         if is_xhr_open and not notes:
             notes.append("XHR headers/body set via setRequestHeader/send (not statically linked)")
+        call_headers: dict[str, str] = {}
+        sent_headers: dict[str, str] = {}
         if self.extract_headers:
+            call_headers = self._extract_headers(config_node, constants, bool_constants, function_returns)
+            instance_headers: dict[str, str] = {}
+            if client:
+                instance_headers, call_headers = self._client_layer_headers(
+                    client, client_defaults, config_node, call_headers, constants, bool_constants,
+                    function_returns,
+                )
+            sent_headers = self._merge_header_maps(instance_headers, call_headers)
+            # Headers the client adds itself follow the ones the call sets, as the client adds them.
+            client_headers = (
+                self._client_default_headers(
+                    client, method, config_node, body_node, sent_headers, constants,
+                    bool_constants, function_returns,
+                )
+                if client else {}
+            )
+            if instance_headers:
+                base_headers = self._merge_header_maps(base_headers or {}, instance_headers)
             headers_raw = self._merge_header_maps(
                 base_headers or {},
                 extra_headers or {},
-                self._extract_headers(config_node, constants, bool_constants, function_returns),
+                call_headers,
+                client_headers,
             )
+            if client_headers:
+                base_headers = self._merge_header_maps(base_headers or {}, client_headers)
         else:
             headers_raw = {}
         query_params = (
             self._extract_query_params(
-                url, config_node, constants, bool_constants, function_returns
+                # `fetch` has no `params` option: its init object's `params` is never sent.
+                url, None if is_fetch else config_node, constants, bool_constants, function_returns,
+                client=client, defaults=client_defaults,
             )
             if self.extract_parameters
             else {}
@@ -41651,6 +42535,11 @@ class EndpointDetector(BaseRule):
             query_params.update(query_overrides)
         auth = self._classify_auth(headers_raw, query_params)  # classify BEFORE redaction
         body = self._extract_body(body_node, constants, bool_constants, function_returns)
+        if client:
+            body = self._client_body(
+                client, method, config_node, body_node, body, sent_headers, constants,
+                bool_constants, function_returns,
+            )
         raw_content_type = next(
             (v for k, v in headers_raw.items() if k.lower() == "content-type"), None
         )
@@ -41680,7 +42569,28 @@ class EndpointDetector(BaseRule):
             and confidence_order[confidence] > confidence_order[confidence_cap]
         ):
             confidence = confidence_cap
-        return {
+        site = self._request_site(
+            call,
+            is_fetch=is_fetch,
+            is_axios=is_axios,
+            is_xhr_open=is_xhr_open,
+            url=url,
+            method=method,
+            headers=headers_raw,
+            base_headers=base_headers or {},
+            query_params=query_params,
+            config_node=config_node,
+            body_node=body_node,
+            client=client,
+            client_defaults=client_defaults,
+        )
+        preview, preview_truncated = site.body_preview()
+        if preview is not None and body.get("kind") not in {"none", "unknown"}:
+            # F02-7 §12.2.5: the restored body text, bounded like every raw preview.
+            body = {**body, "raw_preview": preview}
+            if preview_truncated:
+                body["raw_preview_truncated"] = True
+        contract = {
             "method": method,
             "url": redact_url_query_values(url),
             "headers": headers,
@@ -41691,6 +42601,198 @@ class EndpointDetector(BaseRule):
             "confidence": confidence,
             "notes": notes,
         }
+        sites = getattr(self, "_request_sites", None)
+        if not isinstance(sites, dict):
+            sites = {}
+            self._request_sites = sites
+        sites[id(contract)] = (contract, site)
+        return contract
+
+    def _new_request_reconstructor(
+        self,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+        constants: dict[str, str],
+        *,
+        static_analysis: Any,
+        source_view: Any,
+    ) -> RequestReconstructor:
+        """The file's request reconstruction scope over its own syntax-index session."""
+        # Imported here like the other syntax-index consumers: `source_syntax` imports this
+        # detector package, so a module-level import would make the import order matter.
+        from bundleInspector.rules.request_reconstruction import RequestReconstructor
+        from bundleInspector.rules.source_syntax import syntax_index
+
+        syntax = syntax_index(ir, context, analysis=static_analysis, view=source_view)
+        session = syntax.session() if syntax is not None else None
+        root = session.root if session is not None else ir.raw_ast
+        return RequestReconstructor(
+            root=root if isinstance(root, dict) else None,
+            syntax=session,
+            source=context.source_content,
+            constants=self._reconstruction_constants(constants),
+            ambiguous_names=self._ambiguous_constant_names(),
+            url_literal_filter=self._is_base_candidate_literal,
+        )
+
+    def _reconstruction_scope(self) -> RequestReconstructor:
+        """The file's reconstruction scope; a contract built outside `match` has a flat one."""
+        from bundleInspector.rules.request_reconstruction import RequestReconstructor
+
+        scope = getattr(self, "_request_reconstructor", None)
+        if not isinstance(scope, RequestReconstructor):
+            scope = RequestReconstructor(
+                root=None,
+                syntax=None,
+                source=None,
+                constants={},
+                ambiguous_names=self._ambiguous_constant_names(),
+                url_literal_filter=self._is_base_candidate_literal,
+            )
+            self._request_reconstructor = scope
+        return scope
+
+    @staticmethod
+    def _reconstruction_constants(constants: Mapping[str, str]) -> dict[str, str]:
+        """Flat-table values that are whole strings (no blocked or placeholder text)."""
+        return {
+            name: value
+            for name, value in constants.items()
+            if isinstance(value, str) and value != _BLOCKED_STRING and "${" not in value
+        }
+
+    def _ambiguous_constant_names(self) -> frozenset[str]:
+        names = getattr(self, "_duplicate_declared_names", None)
+        return names if isinstance(names, frozenset) else frozenset()
+
+    def _is_base_candidate_literal(self, value: str) -> bool:
+        """A full URL literal the literal lane would report as an API clue (F02-6 rank 3)."""
+        if self._is_static_asset_url(value):
+            return False
+        parsed = urlsplit(value)
+        return self._standalone_api_confidence(
+            parsed,
+            (parsed.hostname or "").lower(),
+            (parsed.path or "/").lower(),
+            (parsed.query or "").lower(),
+        ) is not None
+
+    def _request_site(
+        self,
+        call: FunctionCall,
+        *,
+        is_fetch: bool,
+        is_axios: bool,
+        is_xhr_open: bool,
+        url: str,
+        method: str,
+        headers: Mapping[str, str],
+        base_headers: Mapping[str, str],
+        query_params: Mapping[str, Any],
+        config_node: Any,
+        body_node: Any,
+        client: str = "",
+        client_defaults: tuple[Any, ...] = (),
+    ) -> RequestSite:
+        """Reconstruct one request call site from its syntax and the detector's facts."""
+        from bundleInspector.rules.request_reconstruction import InterpreterFacts, RequestSite
+
+        return RequestSite(
+            self._reconstruction_scope(),
+            kind=(
+                client if client else "xhr" if is_xhr_open else "fetch" if is_fetch
+                else "axios" if is_axios else "other"
+            ),
+            name=str(call.name or ""),
+            line=int(call.line or 0),
+            column=int(call.column or 0),
+            arguments=list(call.arguments or []),
+            facts=InterpreterFacts(
+                url=url,
+                method=method,
+                headers=dict(headers),
+                base_headers=dict(base_headers),
+                query=dict(query_params),
+                config_node=config_node,
+                body_node=body_node,
+                unknown_method=_UNKNOWN_HTTP_METHOD,
+                extract_headers=bool(self.extract_headers),
+                extract_parameters=bool(self.extract_parameters),
+                client_defaults=tuple(client_defaults),
+            ),
+        )
+
+    def _attach_request_reconstruction(self, result: RuleResult) -> None:
+        """Add `metadata.request_reconstruction` to a replayable HTTP result that lacks one.
+
+        A contract this detector built carries the site it was reconstructed from. A contract
+        of another lane is reconstructed from its call site and the contract's own values.
+        """
+        from bundleInspector.rules.request_reconstruction import (
+            BUDGET_EXHAUSTED_REASON,
+            REQUEST_WORK_LIMIT,
+            InterpreterFacts,
+            RequestSite,
+        )
+
+        metadata = result.metadata
+        contract = metadata.get("request_contract")
+        if (
+            result.value_type != "api_endpoint" or not isinstance(contract, dict)
+            or "request_reconstruction" in metadata
+        ):
+            return
+        sites = getattr(self, "_request_sites", None)
+        stashed = sites.get(id(contract)) if isinstance(sites, dict) else None
+        if isinstance(stashed, tuple) and stashed[0] is contract:
+            site: RequestSite = stashed[1]
+        else:
+            function = str(metadata.get("function") or "")
+            name = function.rsplit(".", 1)[-1]
+            headers = contract.get("headers")
+            query = contract.get("query_params")
+            client = metadata.get("request_client")
+            site = RequestSite(
+                self._reconstruction_scope(),
+                kind=(
+                    client if client in self._CLIENT_KINDS
+                    else "xhr" if name == "open" else "fetch" if name in {"fetch", "EventSource"}
+                    else "axios" if "axios" in function else "other"
+                ),
+                name=name,
+                line=int(result.line or 0),
+                column=int(result.column or 0),
+                arguments=[],
+                facts=InterpreterFacts(
+                    url=str(contract.get("url") or result.extracted_value or ""),
+                    method=str(contract.get("method") or _UNKNOWN_HTTP_METHOD),
+                    headers={str(k): str(v) for k, v in headers.items()} if isinstance(headers, dict) else {},
+                    base_headers={},
+                    query=dict(query) if isinstance(query, dict) else {},
+                    config_node=None,
+                    body_node=None,
+                    unknown_method=_UNKNOWN_HTTP_METHOD,
+                    extract_headers=bool(self.extract_headers),
+                    extract_parameters=bool(self.extract_parameters),
+                ),
+            )
+        assumptions = [
+            item
+            for key in ("provenance_assumptions", "projection_assumptions")
+            for item in (metadata.get(key) or ())
+            if isinstance(item, str)
+        ]
+        metadata["request_reconstruction"] = site.as_metadata(
+            finding_confidence=result.confidence.value, assumptions=assumptions,
+        )
+        if site.scope.budget_exhausted:
+            # The finding and its contract are kept; values beyond the allowance stay
+            # named placeholders. A precision note, never coverage loss.
+            self._record_endpoint_incomplete(
+                phase="request_reconstruction",
+                reason=BUDGET_EXHAUSTED_REASON,
+                limit=REQUEST_WORK_LIMIT,
+            )
 
     def _merge_header_maps(self, *mappings: dict[str, str]) -> dict[str, str]:
         """Merge header layers case-insensitively; each later layer overrides."""
@@ -41711,10 +42813,37 @@ class EndpointDetector(BaseRule):
     # `rules.request_sites`: a module export whose in-file webpack module carries axios's signatures.
     _BUNDLED_MODULE_BASIS = "bundled_module_signatures"
     _BUNDLED_MODULE_IDENTITY_ASSUMPTION = "bundled_module_identity_by_signatures"
+    # `rules.request_sites`: clients whose request the syntax inventory establishes (kind
+    # `ofetch`: `$fetch`, `ofetch`, Nuxt `useFetch`; kind `ky`) and what the identity rests on.
+    _CLIENT_KINDS = frozenset({"ofetch", "ky"})
+    _NUXT_GLOBAL_FETCH_ASSUMPTION = "nuxt_global_fetch_is_ofetch"
+    _IMPORTED_LIBRARY_ASSUMPTION = "imported_module_is_named_library"
+    # ofetch stringifies a JSON-serializable body, and adds its JSON headers, for these verbs.
+    _OFETCH_PAYLOAD_METHODS = frozenset({"PATCH", "POST", "PUT", "DELETE", _UNKNOWN_HTTP_METHOD})
+    _OFETCH_JSON_HEADERS = {"content-type": "application/json", "accept": "application/json"}
+    _KY_JSON_HEADERS = {"content-type": "application/json"}
     # Assumptions behind a target that source syntax projected for an authenticated lane.
     _TARGET_PROJECTION_ASSUMPTIONS = frozenset({
         "env_override_possible", "builtin_operations_unmodified", "method_resolved_by_unique_name",
+        "string_builtins_preserved",
+        # Nuxt joins a relative `$fetch` target with the app base URL (`rules.request_sites`).
+        "nuxt_app_base_url_is_root",
     })
+    # Assumptions also listed as `analysis_assumptions` (modify_plan README §6, F-02).
+    _STRING_BUILTINS_ASSUMPTION = "string_builtins_preserved"
+    _REQUEST_SITE_UNVERIFIED_ASSUMPTION = "request_site_unverified"
+    _ANALYSIS_ASSUMPTIONS = frozenset({
+        _STRING_BUILTINS_ASSUMPTION, _REQUEST_SITE_UNVERIFIED_ASSUMPTION,
+        # `top.location` / `parent.location` read as this document's location (F03 §5.2).
+        SAME_DOCUMENT_LOCATION,
+    })
+    # Recovery lane bounds (F02 §9.2): call sites per file and AST units per site target.
+    _MAX_RECOVERY_SITES = 20_000
+    _MAX_RECOVERY_UNITS_PER_SITE = 2_000
+    _MAX_UNPUBLISHED_SAMPLES = 16
+    _RECOVERED_SITE_NOTE = (
+        "Request site recovered from source syntax; the provenance walk did not verify the call"
+    )
     _ASSUMED_HTTP_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
     _ASSUMED_PROVENANCE_NOTE = (
         "Callee authenticated under the assumption that external code preserves the network globals"
@@ -41744,6 +42873,412 @@ class EndpointDetector(BaseRule):
             "max_summary_depth": 0,
         }
 
+    def _publish_capped_view_sites(
+        self,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+        static_analysis: Any,
+        source_view: Any,
+    ) -> Iterator[RuleResult]:
+        """Assumed rows for the request sites of a sealed source whose IR view hit its cap.
+
+        No provenance walk runs, so every network-global site is unverified: the
+        recoverable ones become assumed rows (at most MEDIUM, `request_site_unverified`)
+        and the others stay with the candidate lane, which reuses this inventory.
+        """
+        from bundleInspector.rules.request_sites import request_site_inventory
+
+        inventory = request_site_inventory(ir, context, analysis=static_analysis, view=source_view)
+        self._match_site_inventory = inventory
+        self._match_site_inventory_ready = True
+        raw_ast = ir.raw_ast
+        if inventory is None or not isinstance(raw_ast, dict):
+            return
+        self._http_call_info = {}
+        self._recovery_tracked_sites = tuple(sorted({
+            site.location for site in inventory.sites
+            if site.assumed_kind or site.callee_basis == "native_global"
+        }))
+        occurrences, _ = self._assumed_request_occurrences(inventory, [], walked=False)
+        if not occurrences:
+            return
+        constants = self._literal_constants(raw_ast)
+        seen: set[tuple[Any, ...]] = set()
+        for call, override in occurrences:
+            try:
+                results = list(self._check_http_call(
+                    call, ir, context, constants, {}, {}, {}, set(), {},
+                    call_info_override=override,
+                ))
+            except RecursionError:
+                logger.debug("endpoint_http_call_recursion_skipped")
+                continue
+            for result in results:
+                identity = (
+                    result.metadata.get("method"), result.extracted_value, result.line, result.column,
+                )
+                if identity in seen:
+                    continue
+                seen.add(identity)
+                self._apply_idor(result)
+                yield result
+
+    def _literal_constants(self, ast: dict[str, Any]) -> dict[str, str]:
+        """String literals bound once to a name this file never writes again (one pass)."""
+        literals: dict[str, str] = {}
+        definitions: dict[str, int] = {}
+        written: set[str] = set()
+        for node in self._iter_nodes(ast):
+            node_type = node.get("type")
+            if node_type == "VariableDeclarator":
+                identifier = node.get("id")
+                name = identifier.get("name") if isinstance(identifier, dict) else None
+                if identifier is not None and not isinstance(name, str):
+                    written.update(
+                        inner["name"] for inner in self._iter_nodes_uncached(identifier)
+                        if inner.get("type") == "Identifier" and isinstance(inner.get("name"), str)
+                    )
+                    continue
+                if isinstance(name, str):
+                    definitions[name] = definitions.get(name, 0) + 1
+                    init = node.get("init")
+                    if (
+                        isinstance(init, dict) and init.get("type") == "Literal"
+                        and isinstance(init.get("value"), str)
+                    ):
+                        literals[name] = init["value"]
+            elif node_type in {"FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"}:
+                for parameter in node.get("params") or ():
+                    written.update(
+                        inner["name"] for inner in self._iter_nodes_uncached(parameter)
+                        if inner.get("type") == "Identifier" and isinstance(inner.get("name"), str)
+                    )
+            elif node_type == "CatchClause":
+                written.update(
+                    inner["name"] for inner in self._iter_nodes_uncached(node.get("param"))
+                    if inner.get("type") == "Identifier" and isinstance(inner.get("name"), str)
+                )
+            elif node_type in {"AssignmentExpression", "UpdateExpression", "ForInStatement", "ForOfStatement"}:
+                target = node.get("argument") if node_type == "UpdateExpression" else node.get("left")
+                if isinstance(target, dict) and target.get("type") == "VariableDeclaration":
+                    # Its declarators are counted as definitions.
+                    continue
+                root = self._extract_member_path(target).split(".", 1)[0]
+                if root:
+                    written.add(root)
+                else:
+                    # A destructuring target writes every name it binds.
+                    written.update(
+                        inner["name"] for inner in self._iter_nodes_uncached(target)
+                        if inner.get("type") == "Identifier" and isinstance(inner.get("name"), str)
+                    )
+        return {
+            name: value for name, value in literals.items()
+            if definitions.get(name) == 1 and name not in written
+        }
+
+    def _unverified_network_sites(self, inventory: Any) -> tuple[tuple[int, int], ...]:
+        """Network-global request sites the provenance walk left unauthenticated."""
+        call_info = self._http_call_info
+        tracked: set[tuple[int, int]] = set()
+        for site in inventory.sites:
+            if not site.assumed_kind and site.callee_basis != "native_global":
+                continue
+            info = call_info.get(("new", *site.location) if site.constructed else site.location)
+            if isinstance(info, dict) and info.get("unauthenticated") is True and not info.get("blocked"):
+                tracked.add(site.location)
+        return tuple(sorted(tracked))
+
+    def _record_unpublished_sites(
+        self, tracked: Any, surfaced: set[tuple[int, int]],
+    ) -> None:
+        """Disclose the unverified network call sites that no lane published (F02 §9.2)."""
+        unpublished = [location for location in tracked if location not in surfaced]
+        if not unpublished:
+            return
+        self._record_endpoint_incomplete(
+            phase="request_site_recovery", reason="request_sites_unpublished", limit=0,
+            details={
+                "affected_count": len(unpublished),
+                "sample_locations": [
+                    {"line": line, "column": column}
+                    for line, column in unpublished[: self._MAX_UNPUBLISHED_SAMPLES]
+                ],
+            },
+        )
+
+    _RECOVERY_FETCH_PATHS = frozenset({"fetch", "window.fetch", "self.fetch", "globalThis.fetch"})
+    _RECOVERY_AXIOS_MEMBERS = frozenset(
+        {"get", "post", "put", "patch", "delete", "head", "options", "request"}
+    )
+    _RECOVERY_CONSTRUCTORS = {"WebSocket": "websocket", "EventSource": "eventsource", "Request": "request"}
+    _RE_RECOVERY_PLACEHOLDER = re.compile(r"\$\{[^}]*\}")
+
+    def _recovery_family(
+        self, node: dict[str, Any], xhr_clients: set[str],
+    ) -> tuple[str, str, int, str] | None:
+        """(family, row kind, URL argument index, default verb) of a network call node."""
+        return self._network_call_family(
+            self._extract_member_path(node.get("callee")),
+            constructed=node.get("type") == "NewExpression", xhr_clients=xhr_clients,
+        )
+
+    def _network_call_family(
+        self, path: str, *, constructed: bool, xhr_clients: set[str],
+    ) -> tuple[str, str, int, str] | None:
+        """(family, row kind, URL argument index, default verb) of a network call path.
+
+        The F02 §9.2 network calls: `fetch`, `XMLHttpRequest#open`, `axios.*`,
+        `$.ajax/get/post`, `navigator.sendBeacon` and `new WebSocket/EventSource/Request`.
+        The row kind is "" for calls that only the candidate lane reports: their
+        arguments do not follow the fetch, axios, XHR or `$.ajax` conventions.
+        """
+        if not path:
+            return None
+        root, _, member = path.rpartition(".")
+        if constructed:
+            constructor = member if root in self._GLOBAL_OBJECT_ROOTS or not root else ""
+            family = self._RECOVERY_CONSTRUCTORS.get(constructor)
+            return (family, "", 0, _UNKNOWN_HTTP_METHOD) if family else None
+        if path in self._RECOVERY_FETCH_PATHS:
+            return "fetch", "fetch", 0, "GET"
+        if path == "axios" or (root == "axios" and member in self._RECOVERY_AXIOS_MEMBERS):
+            return "axios", "axios", 0, member.upper() if member in self.HTTP_METHOD_FUNCTIONS else "GET"
+        if root in {"$", "jQuery"} and member in {"ajax", "get", "post"}:
+            if member == "ajax":
+                return "jquery", "ajax", 0, "GET"
+            return "jquery", "", 0, member.upper()
+        if path in {"navigator.sendBeacon", "window.navigator.sendBeacon"}:
+            return "beacon", "", 0, "POST"
+        if member == "open" and root in xhr_clients:
+            return "xhr", "xhr", 1, _UNKNOWN_HTTP_METHOD
+        return None
+
+    def _single_definition_constants(
+        self, ast: dict[str, Any], constants: dict[str, str],
+    ) -> dict[str, str]:
+        """The constants whose root name this file binds once and never writes again.
+
+        The flat constant table is scope-blind; the recovery lane reads only names that
+        have one definition in the whole file (F02 §9.2: single-definition constants).
+        """
+        definitions: dict[str, int] = {}
+        written: set[str] = set()
+
+        def define(pattern: Any) -> None:
+            if not isinstance(pattern, dict):
+                return
+            if pattern.get("type") == "Identifier":
+                name = pattern.get("name")
+                if isinstance(name, str):
+                    definitions[name] = definitions.get(name, 0) + 1
+                return
+            for inner in self._iter_nodes_uncached(pattern):
+                if inner.get("type") == "Identifier" and isinstance(inner.get("name"), str):
+                    written.add(inner["name"])
+
+        for node in self._iter_nodes(ast):
+            node_type = node.get("type")
+            if node_type == "VariableDeclarator":
+                define(node.get("id"))
+            elif node_type in {"FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"}:
+                for parameter in node.get("params") or ():
+                    define(parameter)
+            elif node_type == "CatchClause":
+                define(node.get("param"))
+            elif node_type in {"AssignmentExpression", "ForInStatement", "ForOfStatement"}:
+                left = node.get("left")
+                if isinstance(left, dict) and left.get("type") == "VariableDeclaration":
+                    # Its declarators are counted as definitions.
+                    continue
+                root = self._extract_member_path(left).split(".", 1)[0]
+                if root:
+                    written.add(root)
+                else:
+                    # A destructuring target writes every name it binds.
+                    define(left)
+            elif node_type == "UpdateExpression":
+                root = self._extract_member_path(node.get("argument")).split(".", 1)[0]
+                if root:
+                    written.add(root)
+        return {
+            key: value for key, value in constants.items()
+            if definitions.get(key.split(".", 1)[0]) == 1 and key.split(".", 1)[0] not in written
+        }
+
+    def _subtree_exceeds(self, node: Any, limit: int) -> bool:
+        """Whether an expression has more than ``limit`` AST nodes (stops at ``limit + 1``).
+
+        A unit is one typed node; location records are not counted.
+        """
+        count = 0
+        for candidate in self._iter_nodes_uncached(node):
+            if "type" in candidate:
+                count += 1
+                if count > limit:
+                    return True
+        return False
+
+    def _recover_unauthenticated_calls(
+        self,
+        raw_ast: dict[str, Any],
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        xhr_clients: set[str],
+        *,
+        publish: bool = True,
+    ) -> list[tuple[FunctionCall, dict[str, Any]]]:
+        """Recover network calls the walk left unverified when no syntax index exists.
+
+        F02 §9.2: each call's own arguments are read with the string semantics of
+        `rules.string_ops` and the file's single-definition constants, never with function
+        return values. A resolved target becomes an assumed row (at most MEDIUM, with the
+        `request_site_unverified` assumption); an unresolved one, and every call whose
+        arguments follow no request convention this detector renders, becomes an
+        unverified candidate. Calls beyond the recovery bounds, and every call when
+        ``publish`` is false, stay unpublished and are reported by `match`.
+        """
+        call_info = self._http_call_info
+        if not raw_ast or not any(
+            isinstance(info, dict) and info.get("unauthenticated") is True
+            for info in call_info.values()
+        ):
+            return []
+        local_constants: dict[str, str] | None = None
+        tracked: list[tuple[int, int]] = []
+        occurrences: list[tuple[FunctionCall, dict[str, Any]]] = []
+        attempted = 0
+        for node in self._iter_nodes(raw_ast):
+            node_type = node.get("type")
+            if node_type not in {"CallExpression", "NewExpression"}:
+                continue
+            start = (node.get("loc") or {}).get("start") or {}
+            location = (int(start.get("line") or 0), int(start.get("column") or 0))
+            info = call_info.get(("new", *location) if node_type == "NewExpression" else location)
+            if not isinstance(info, dict) or info.get("unauthenticated") is not True or info.get("blocked"):
+                continue
+            classified = self._recovery_family(node, xhr_clients)
+            if classified is None:
+                continue
+            family, kind, url_index, default_method = classified
+            tracked.append(location)
+            if not publish:
+                continue
+            if attempted >= self._MAX_RECOVERY_SITES:
+                self._record_endpoint_incomplete(
+                    phase="request_site_recovery", reason="request_site_recovery_budget_exhausted",
+                    limit=self._MAX_RECOVERY_SITES,
+                )
+                continue
+            attempted += 1
+            arguments = list(node.get("arguments") or [])
+            target_arguments = arguments[url_index:]
+            if target_arguments and self._subtree_exceeds(
+                target_arguments[0], self._MAX_RECOVERY_UNITS_PER_SITE,
+            ):
+                self._record_endpoint_incomplete(
+                    phase="request_site_recovery", reason="request_site_recovery_budget_exhausted",
+                    limit=self._MAX_RECOVERY_UNITS_PER_SITE,
+                )
+                continue
+            if local_constants is None:
+                local_constants = self._single_definition_constants(raw_ast, constants)
+            path = self._extract_member_path(node.get("callee"))
+            call = FunctionCall(
+                name=path.rsplit(".", 1)[-1], full_name=path, arguments=arguments,
+                line=location[0], column=location[1],
+            )
+            self._string_builtins_assumed = True
+            self._string_builtins_relied = False
+            self._location_assumptions_relied = set()
+            try:
+                url = (
+                    self._extract_url_from_args(target_arguments, local_constants, bool_constants, {})[0]
+                    if target_arguments else ""
+                )
+                if kind == "xhr" and arguments:
+                    method = self._resolve_http_method_expr(
+                        arguments[0], local_constants, bool_constants, {},
+                    )
+                elif kind:
+                    method = self._extract_method(
+                        call, kind == "fetch", kind == "axios", local_constants, bool_constants, {},
+                    )
+                else:
+                    method = default_method
+            except RecursionError:
+                url, method = "", default_method
+            finally:
+                self._string_builtins_assumed = False
+            relied = self._string_builtins_relied
+            relied_location = self._location_assumptions_relied
+            self._location_assumptions_relied = None
+            if method not in self._ASSUMED_HTTP_METHODS:
+                method = default_method if kind in {"fetch", "axios", "ajax"} else _UNKNOWN_HTTP_METHOD
+            resolved = bool(url) and _BLOCKED_STRING not in url and any(
+                character.isalnum() for character in self._RE_RECOVERY_PLACEHOLDER.sub("", url)
+            )
+            if not resolved or not kind or info.get("unvisited") is not True:
+                # A call the walk evaluated and could not verify (in-file ambiguity) stays
+                # an unverified candidate, as with a syntax index, in its placeholder notation.
+                self._recovery_candidates.append(
+                    self._recovery_candidate(
+                        family, method,
+                        self._RE_RECOVERY_PLACEHOLDER.sub("${dynamic}", url) if resolved else "${dynamic}",
+                        location, node_type,
+                    )
+                )
+                target_range = self._exact_node_range(target_arguments[0]) if target_arguments else None
+                if target_range is not None:
+                    self._recovery_candidate_ranges.add(target_range)
+                continue
+            override: dict[str, Any] = {
+                "provenance_assumed": True,
+                "confidence_cap": "medium",
+                "url": url,
+                "url_confidence": "medium" if "${" in url else "high",
+                "notes": [self._RECOVERED_SITE_NOTE],
+                "analysis_assumptions": [
+                    self._REQUEST_SITE_UNVERIFIED_ASSUMPTION,
+                    *sorted(relied_location if relied_location and has_location_token(url) else ()),
+                ],
+            }
+            if relied:
+                override["projection_assumptions"] = [self._STRING_BUILTINS_ASSUMPTION]
+            if kind in {"fetch", "axios", "xhr"}:
+                override["kind"] = kind
+            if method != _UNKNOWN_HTTP_METHOD:
+                override["assumed_method"] = method
+            if kind == "xhr":
+                override["method"] = method
+            occurrences.append((call, override))
+        self._recovery_tracked_sites = tuple(sorted(set(tracked)))
+        return occurrences
+
+    def _recovery_candidate(
+        self, family: str, method: str, value: str, location: tuple[int, int], node_type: str,
+    ) -> RuleResult:
+        """An unverified request-site row for a call the recovery lane could not render."""
+        safe_value = redact_url_query_values(value)
+        label = family if method == _UNKNOWN_HTTP_METHOD else f"{family} {method}"
+        return RuleResult(
+            rule_id=self.id, category=self.category, severity=Severity.INFO,
+            confidence=Confidence.LOW, title=f"Unverified request site: {label} {safe_value[:80]}",
+            description=(
+                "Request-shaped source syntax. The called implementation, runtime execution, "
+                "and network delivery are unverified."
+            ),
+            extracted_value=safe_value, value_type="request_site_candidate",
+            line=location[0], column=location[1], ast_node_type=node_type,
+            tags=["request-site", "unverified"],
+            metadata={
+                "request_family": family, "expected_method": method,
+                "evidence_basis": "syntax", "request_target_status": "unresolved",
+                "request_callee_basis": "native_global",
+                "projection_assumptions": [self._REQUEST_SITE_UNVERIFIED_ASSUMPTION],
+            },
+        )
+
     @staticmethod
     def _assumed_target(value: str) -> tuple[str, str]:
         """Render a syntax projection in the endpoint lane's placeholder convention.
@@ -41762,6 +43297,8 @@ class EndpointDetector(BaseRule):
         self,
         inventory: Any,
         provenance_occurrences: list[tuple[FunctionCall, dict[str, Any]]],
+        *,
+        walked: bool = True,
     ) -> tuple[
         list[tuple[FunctionCall, dict[str, Any]]],
         list[tuple[FunctionCall, dict[str, Any]]],
@@ -41776,6 +43313,9 @@ class EndpointDetector(BaseRule):
 
         The first list holds sites the walk left unauthenticated. The second holds sites
         the walk never reached; they are published only if no existing owner reports them.
+        A site the walk abandoned unvisited, and without ``walked`` (no walk ran) every
+        site, also carries the `request_site_unverified` assumption (F02 §9.2): no walk
+        verified the call. A site with in-file ambiguity stays an unverified candidate.
         """
         call_info = self._http_call_info
         occurrence_states: dict[tuple[int, int], list[dict[str, Any]]] = {}
@@ -41790,9 +43330,22 @@ class EndpointDetector(BaseRule):
             self, "_websocket_constructor_locations", frozenset(),
         )
         decodes_base64: bool | None = None
+        recovered_count = 0
         for site in inventory.sites:
             if not site.assumable:
                 continue
+            recovered = not walked
+            if recovered:
+                if site.assumed_kind == "websocket":
+                    # No socket pass runs without the walk; the candidate lane reports it.
+                    continue
+                if recovered_count >= self._MAX_RECOVERY_SITES:
+                    # The site stays an unverified candidate; the bound is disclosed.
+                    self._record_endpoint_incomplete(
+                        phase="request_site_recovery", reason="request_site_recovery_budget_exhausted",
+                        limit=self._MAX_RECOVERY_SITES,
+                    )
+                    continue
             if self._assumed_target(site.stable_value)[0] == "${dynamic}":
                 if site.candidate_only_text:
                     # The candidate lane shows the text (what a URL builder was given);
@@ -41815,9 +43368,9 @@ class EndpointDetector(BaseRule):
                 continue
             # The inventory resolved this reference as not shadowed, so a callee the walk
             # only knows as a declared unknown lost its authentication, nothing more.
-            unauthenticated = site_info is not None and (
+            unauthenticated = not walked or (site_info is not None and (
                 site_info.get("unauthenticated") is True or site_info.get("declared_callee") is True
-            )
+            ))
             if site.assumed_kind == "websocket":
                 # No name-only owner exists for a socket construction.
                 if (unauthenticated or site_info is None) and location not in registered_websockets:
@@ -41839,6 +43392,11 @@ class EndpointDetector(BaseRule):
                 else:
                     continue
             url, url_confidence = self._assumed_target(site.stable_value)
+            if recovered:
+                if url == "${dynamic}":
+                    # Without a target the unverified candidate says more than a request row.
+                    continue
+                recovered_count += 1
             override: dict[str, Any] = {
                 "provenance_assumed": True,
                 "confidence_cap": "medium",
@@ -41853,6 +43411,10 @@ class EndpointDetector(BaseRule):
                 assumption for assumption in site.assumptions
                 if assumption in self._TARGET_PROJECTION_ASSUMPTIONS
             ]
+            if recovered or (site_info is not None and site_info.get("unvisited") is True):
+                # F02 §9.2: no walk verified this call; the row says so.
+                override["analysis_assumptions"] = [self._REQUEST_SITE_UNVERIFIED_ASSUMPTION]
+                override["notes"] = [*override["notes"], self._RECOVERED_SITE_NOTE]
             if target_assumptions and url != "${dynamic}":
                 override["projection_assumptions"] = target_assumptions
             if site.method != _UNKNOWN_HTTP_METHOD:
@@ -41876,6 +43438,19 @@ class EndpointDetector(BaseRule):
                 override["ast_node_type"] = "NewExpression"
                 # The second argument is EventSourceInit, not a fetch RequestInit.
                 arguments = arguments[:1]
+            elif site.assumed_kind in self._CLIENT_KINDS:
+                override["kind"] = site.assumed_kind
+                # The callee is the client because Nuxt installs the global, or because the
+                # import names the library's own module; `useFetch` sending through an
+                # instance rests on both identities.
+                override["identity_assumptions"] = list(dict.fromkeys(
+                    self._NUXT_GLOBAL_FETCH_ASSUMPTION if basis == "native_global"
+                    else self._IMPORTED_LIBRARY_ASSUMPTION
+                    for basis in (site.identity_bases or (site.callee_basis,))
+                ))
+                if site.client_defaults:
+                    # The instance defaults the client merges into the call, oldest first.
+                    override["client_defaults"] = site.client_defaults
             elif site.assumed_kind in {"fetch", "axios", "xhr"}:
                 override["kind"] = site.assumed_kind
                 if site.assumed_kind == "xhr":
@@ -42134,9 +43709,12 @@ class EndpointDetector(BaseRule):
             name_lower == "open" and object_name in xhr_clients
         )
         is_fetch = provenance_kind == "fetch" or (is_exact_http and name_lower == "fetch")
+        # A client whose own option set the contract and the reconstruction follow.
+        client = provenance_kind if provenance_kind in self._CLIENT_KINDS else ""
 
         if not (
             provenance_kind in {"fetch", "axios", "xhr"}
+            or client
             or is_exact_http
             or is_axios
             or is_method_call
@@ -42160,6 +43738,15 @@ class EndpointDetector(BaseRule):
                 # `cache.get(k)` on a `new Map()`, `svc.fetch(u)` on an object literal that
                 # defines it, `this.fetch(u)` in a class that defines it: provably no request.
                 return
+            if name_lower == "fetch" and call.full_name == call.name and inventory is not None:
+                # A bare `fetch` that this file declares is not the native one by name alone;
+                # the request-site inventory resolves what such a binding holds.
+                syntax_call = self._syntax_call_at(
+                    inventory.facts, (int(call.line or 0), int(call.column or 0)), list(call.arguments),
+                )
+                scope = inventory.facts.scopes.get(id(syntax_call)) if syntax_call is not None else None
+                if scope is not None and scope.owner(call.name) is not None:
+                    return
 
         # Extract URL from arguments
         if not call.arguments:
@@ -42177,6 +43764,7 @@ class EndpointDetector(BaseRule):
 
         # An XHR `open` whose provenance record carries a target but no verb keeps this.
         method = _UNKNOWN_HTTP_METHOD
+        self._location_assumptions_relied = set()
         info_url = call_info.get("url")
         if isinstance(info_url, str) and info_url:
             url = info_url
@@ -42225,6 +43813,15 @@ class EndpointDetector(BaseRule):
                     "notes",
                     ["URL remained dynamic after bounded static resolution"],
                 )
+        relied_location = self._location_assumptions_relied
+        self._location_assumptions_relied = None
+        if relied_location and has_location_token(url):
+            call_info = {
+                **call_info,
+                "analysis_assumptions": sorted(
+                    {*(call_info.get("analysis_assumptions") or ()), *relied_location}
+                ),
+            }
 
         if not url:
             return
@@ -42326,8 +43923,9 @@ class EndpointDetector(BaseRule):
         if base_url and url.startswith("/") and call_info.get("url_joined") is not True:
             url = self._join_url(base_url, url)
             confidence = max(confidence, Confidence.MEDIUM, key=self._confidence_rank)
-        url = redact_url_query_values(url)
-        base_url = redact_url_query_values(base_url or "")
+        # The display form of a page-location composition (F03 §5.3), as the location lane spells it.
+        url = normalize_location_text(redact_url_query_values(url))
+        base_url = normalize_location_text(redact_url_query_values(base_url or ""))
         finding_confidence_cap = {
             "low": Confidence.LOW,
             "medium": Confidence.MEDIUM,
@@ -42387,6 +43985,8 @@ class EndpointDetector(BaseRule):
             # Contract details cannot be more certain than the final URL after
             # all independent caps have been applied.
             confidence_cap=confidence.value,
+            client=client,
+            client_defaults=tuple(call_info.get("client_defaults") or ()) if client else (),
         )
 
         result_metadata: dict[str, Any] = {
@@ -42397,8 +43997,23 @@ class EndpointDetector(BaseRule):
         }
         if call_info.get("request_target_conditional") is True:
             result_metadata["request_target_conditional"] = True
+        if client:
+            result_metadata["request_client"] = client
         if projection_assumptions:
             result_metadata["projection_assumptions"] = projection_assumptions
+        analysis_assumptions = list(dict.fromkeys(
+            [
+                str(assumption) for assumption in call_info.get("analysis_assumptions") or ()
+                if assumption in self._ANALYSIS_ASSUMPTIONS
+            ] + [
+                assumption for assumption in projection_assumptions
+                if assumption in self._ANALYSIS_ASSUMPTIONS
+            ]
+        ))
+        if analysis_assumptions:
+            # F02 invariant 2: an assumed value is named and never above MEDIUM.
+            result_metadata["analysis_assumptions"] = analysis_assumptions
+            confidence = min(confidence, Confidence.MEDIUM, key=self._confidence_rank)
         source_ranges = self._normalize_source_protection_ranges(
             call_info.get(self._RESULT_SOURCE_PROTECTION_METADATA)
         )
@@ -42414,11 +44029,14 @@ class EndpointDetector(BaseRule):
             if self._confidence_rank(confidence) > self._confidence_rank(Confidence.MEDIUM):
                 confidence = Confidence.MEDIUM
             result_tags.append(self._PROVENANCE_ASSUMED_TAG)
+            identities = [
+                str(item) for item in call_info.get("identity_assumptions") or () if isinstance(item, str) and item
+            ]
             result_metadata["provenance_assumptions"] = (
                 # The callee is axios because the module this file bundles carries its signatures.
                 [self._BUNDLED_MODULE_IDENTITY_ASSUMPTION, self._EXTERNAL_PRESERVATION_ASSUMPTION]
                 if call_info.get("callee_basis") == self._BUNDLED_MODULE_BASIS
-                else [self._EXTERNAL_PRESERVATION_ASSUMPTION]
+                else [*identities, self._EXTERNAL_PRESERVATION_ASSUMPTION]
             )
             result_metadata["request_callee_basis"] = str(call_info.get("callee_basis") or "")
 
@@ -43134,6 +44752,7 @@ class EndpointDetector(BaseRule):
 
     def _record_endpoint_incomplete(
         self, *, phase: str, reason: str, limit: int, node: dict[str, Any] | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         """Append one stable, bounded detector incompleteness event."""
         context = getattr(self, "_analysis_context", None)
@@ -43167,6 +44786,8 @@ class EndpointDetector(BaseRule):
                 location["range"] = list(node_range)
             if location:
                 event["location"] = location
+        if details:
+            event.update(details)
         events = context.metadata.setdefault("analysis_incomplete", [])
         if isinstance(events, list) and event not in events:
             events.append(event)
@@ -43266,6 +44887,11 @@ class EndpointDetector(BaseRule):
         if node_type == "Literal" and isinstance(node.get("value"), str):
             literal_value = node.get("value")
             return literal_value if isinstance(literal_value, str) else ""
+
+        if allow_placeholders and node_type in {"Identifier", "MemberExpression", "CallExpression"}:
+            page_location = self._resolve_page_location(node, bindings)
+            if page_location is not None:
+                return page_location
 
         if node_type == "NewExpression":
             url_value = self._resolve_url_constructor(
@@ -43521,6 +45147,19 @@ class EndpointDetector(BaseRule):
                 return value if isinstance(value, str) else ""
             return ""
 
+        if node_type == "CallExpression":
+            string_value = self._resolve_string_method_call(
+                node,
+                constants,
+                bool_constants,
+                function_returns,
+                allow_placeholders=allow_placeholders,
+                seen=seen,
+                bindings=bindings,
+            )
+            if string_value is not None:
+                return string_value
+
         if node_type == "CallExpression" and not node.get("arguments"):
             callee = node.get("callee", {})
             if callee.get("type") == "MemberExpression":
@@ -43690,6 +45329,34 @@ class EndpointDetector(BaseRule):
             return ""
         return resource if self._looks_like_url(resource) else ""
 
+    def _resolve_page_location(self, node: dict[str, Any], bindings: dict[str, Any] | None) -> str | None:
+        """A page-location read (F03 §5.2) in the name-only resolver's placeholder notation.
+
+        This resolver has no scopes: a root that the file declares, binds or assigns anywhere
+        (`_flow_lexical_names`), or that a helper parameter binds, is never read as the page's,
+        nor is any read of a file whose syntax index saw `with` or direct `eval`, or that has
+        no index yet (the walk reads its own values).
+        """
+        read = page_location_read(node)
+        lexical = getattr(self, "_flow_lexical_names", None)
+        facts = getattr(getattr(self, "_match_site_inventory", None), "facts", None)
+        if (
+            read is None or not isinstance(lexical, frozenset)
+            or facts is None or getattr(facts, "dynamic_scope", True) is not False
+        ):
+            return None
+        roots = {global_name for global_name, _identifier in read.roots}
+        if roots & lexical or (bindings and roots & set(bindings)):
+            return None
+        if read.string_methods and not all(
+            self._string_builtins_resolvable(method, "primitive") for method in read.string_methods
+        ):
+            return None
+        relied = getattr(self, "_location_assumptions_relied", None)
+        if isinstance(relied, set):
+            relied.update(read.assumptions)
+        return read.token
+
     def _resolve_url_object_property(
         self,
         node: dict[str, Any],
@@ -43731,6 +45398,145 @@ class EndpointDetector(BaseRule):
         if property_name == "search":
             return f"?{parsed.query}" if parsed.query else ""
         return ""
+
+    def _resolve_string_method_call(
+        self,
+        node: dict[str, Any],
+        constants: dict[str, str],
+        bool_constants: dict[str, bool],
+        function_returns: dict[str, dict[str, Any]],
+        *,
+        allow_placeholders: bool,
+        seen: set[str] | None,
+        bindings: dict[str, Any] | None,
+    ) -> str | None:
+        """A `String.prototype` built-in in the name-only resolver (F02 §7.2).
+
+        `rules.string_ops` decides the result, so this resolver agrees with the provenance
+        walk and the syntax index. None leaves the call to the URL-object and helper
+        resolution below: the method is not a String built-in of a string, the file may
+        replace it (`SourceSyntax.builtin_method_state`), or an operand is outside the model.
+        """
+        call = string_method_call(node)
+        if call is None or call.method in {"toString", "valueOf"}:
+            return None
+        receiver_kind = "primitive"
+        if call.borrowed_from is not None:
+            borrowed = call.borrowed_from
+            spelling = (
+                borrowed.get("name") if isinstance(borrowed, dict) and borrowed.get("type") == "Identifier"
+                else self._extract_member_path(borrowed)
+            )
+            if spelling not in self._GLOBAL_STRING_SPELLINGS:
+                return None
+            receiver_kind = "global_binding"
+        if not self._string_builtins_resolvable(call.method, receiver_kind):
+            return None
+
+        def resolved_text(argument: Any) -> str | None:
+            value = self._resolve_string_expr(
+                argument,
+                constants,
+                bool_constants,
+                function_returns,
+                allow_placeholders=allow_placeholders,
+                seen=seen,
+                bindings=bindings,
+            )
+            return value if value and value != _BLOCKED_STRING else None
+
+        def operand(argument: Any) -> Operand:
+            # Anything the shared model does not convert stays one unresolved piece.
+            if not isinstance(argument, dict) or argument.get("type") == "SpreadElement":
+                return Hole()
+            if argument.get("type") == "Literal":
+                value = argument.get("value")
+                if isinstance(argument.get("regex"), dict) or "bigint" in argument:
+                    return Hole()
+                if isinstance(value, str):
+                    return (value,)
+                if isinstance(value, (bool, int, float)):
+                    return value
+                if value is None and argument.get("raw") == "null":
+                    return None
+            if argument.get("type") == "Identifier" and argument.get("name") == "undefined":
+                return UNDEFINED
+            text = resolved_text(argument)
+            return (text,) if text is not None and "${" not in text else Hole()
+
+        receiver = call.receiver
+        receiver_text: str | None
+        if isinstance(receiver, dict) and receiver.get("type") == "Literal" and isinstance(receiver.get("value"), str):
+            receiver_text = receiver["value"]
+        else:
+            receiver_text = resolved_text(receiver)
+            if receiver_text is None and call.borrowed_from is None:
+                # An unresolved receiver can be an array or another object.
+                return None
+        operands = [operand(argument) for argument in call.arguments]
+        if call.method == "concat":
+            pieces = [receiver_text if receiver_text is not None else "${...}"]
+            for argument, converted in zip(call.arguments, operands, strict=True):
+                if isinstance(converted, Hole):
+                    # Placeholder text of a partly resolved operand is kept as it is.
+                    pieces.append(resolved_text(argument) or "${...}")
+                    continue
+                text_parts = to_string(converted)
+                pieces.append(known_text(text_parts) or "" if text_parts is not None else "${...}")
+            joined = "".join(pieces)
+            return joined if allow_placeholders or "${" not in joined else ""
+        if receiver_text is None or "${" in receiver_text:
+            return "${...}" if allow_placeholders else ""
+        computed = apply_method((receiver_text,), call.method, operands)
+        result = known_text(computed) if computed is not None else None
+        if result is None:
+            # Never a partial result: an unknown operand leaves the whole value unknown.
+            return "${...}" if allow_placeholders else ""
+        return result
+
+    def _string_builtins_resolvable(self, method: str, receiver_kind: str) -> bool:
+        """Whether a String built-in may be computed: intact in this file, or assumed so.
+
+        The recovery lane assumes a built-in that this file may (not provably does) replace
+        and names the assumption on the row it publishes (F02 §8.2 item 2).
+        """
+        state = self._string_builtin_state(method, receiver_kind)
+        if state == "possible" and getattr(self, "_string_builtins_assumed", False) is True:
+            self._string_builtins_relied = True
+            return True
+        return state == "intact"
+
+    def _string_builtin_state(self, method: str, receiver_kind: str) -> str:
+        """`SourceSyntax.builtin_method_state` of `String.prototype.<method>` for this file."""
+        states: dict[tuple[str, str], str] = getattr(self, "_string_builtin_states", {})
+        key = (method, receiver_kind)
+        cached = states.get(key)
+        if cached is not None:
+            return cached
+        state = "possible"
+        source = getattr(self, "_string_builtin_source", None)
+        if isinstance(source, tuple) and len(source) == 3:
+            from bundleInspector.rules.source_syntax import (
+                SyntaxBudgetExceeded,
+                record_syntax_incomplete,
+                syntax_index,
+            )
+
+            ir, context, analysis = source
+            index = syntax_index(ir, context, analysis=analysis)
+            if index is not None:
+                facts = index.session()
+                try:
+                    with facts.request_allowance():
+                        state = facts.builtin_method_state(
+                            "String", method,
+                            receiver_kind="global_binding" if receiver_kind == "global_binding" else "primitive",
+                        )
+                except SyntaxBudgetExceeded as error:
+                    record_syntax_incomplete(context, str(error))
+            states[key] = state
+            self._string_builtin_states = states
+        return state
 
     def _resolve_url_member_call(
         self,
@@ -45654,12 +47460,23 @@ class EndpointDetector(BaseRule):
         # endpoint that mis-attributes the domain. Refuse to resolve such names (soundness over
         # recall for the genuinely ambiguous case; single-scope resolution is unaffected).
         literal_values_by_name: dict[str, set[str]] = {}
+        # Request reconstruction (F02-7 §12.2.2) asks this table only for names the file
+        # declares once: a name bound in several scopes resolves at its read's own scope.
+        declaration_counts: dict[str, int] = {}
         for node in self._iter_nodes(ast):
-            if node.get("type") != "VariableDeclarator":
+            node_type = node.get("type")
+            if node_type in {"FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"}:
+                for declared in (node.get("id"), *(node.get("params") or ())):
+                    if isinstance(declared, dict) and declared.get("type") == "Identifier":
+                        declared_name = str(declared.get("name") or "")
+                        declaration_counts[declared_name] = declaration_counts.get(declared_name, 0) + 1
+            if node_type != "VariableDeclarator":
                 continue
             ident = node.get("id", {})
             init = node.get("init", {})
             name = ident.get("name") if isinstance(ident, dict) else None
+            if name:
+                declaration_counts[name] = declaration_counts.get(name, 0) + 1
             if (
                 name
                 and isinstance(init, dict)
@@ -45668,6 +47485,9 @@ class EndpointDetector(BaseRule):
             ):
                 literal_values_by_name.setdefault(name, set()).add(init["value"])
         conflicting_names = {n for n, vals in literal_values_by_name.items() if len(vals) >= 2}
+        self._duplicate_declared_names = frozenset(
+            {name for name, count in declaration_counts.items() if count > 1} | conflicting_names
+        )
 
         for _ in range(5):
             changed = False
@@ -47140,27 +48960,41 @@ class EndpointDetector(BaseRule):
         if not context.source_content or literal.line <= 0:
             return False
 
-        # Memoize per (source, line): the result is a pure function of the finding's source line, but
-        # it was recomputed (split + mask + hint scan) for EVERY finding -> O(findings x line_len),
-        # quadratic on a single-line minified bundle (every finding shares line 1 = the whole file).
-        # Cache the split + per-line boolean for the current source_content.
+        # Memoize per (source, line): masking a line was recomputed (split + mask) for EVERY finding
+        # -> O(findings x line_len), quadratic on a single-line minified bundle (every finding shares
+        # line 1 = the whole file). Cache the split, each masked line, and the per-literal boolean
+        # for the current source_content.
         src = context.source_content
         if src is not getattr(self, "_doc_ctx_src", None):
             self._doc_ctx_src = src
             self._doc_ctx_lines = src.split("\n")
-            self._doc_ctx_cache: dict[int, bool] = {}
+            self._doc_ctx_cache: dict[tuple[int, int], bool] = {}
+            self._doc_ctx_masked: dict[int, str] = {}
         lines = self._doc_ctx_lines
         line_idx = literal.line - 1
         if line_idx < 0 or line_idx >= len(lines):
             return False
-        cached = self._doc_ctx_cache.get(line_idx)
+        key = (line_idx, max(0, int(literal.column or 0)))
+        cached = self._doc_ctx_cache.get(key)
         if cached is not None:
             return cached
 
-        # `[^\\]` (not bare `.`) keeps the non-escape branch DISJOINT from `\\.` -> linear, not the
-        # exponential Fibonacci backtracking an overlapping `.` causes on an unterminated quote +
-        # backslash run. Same match set for well-formed strings.
-        line = _DOC_MASK_RE.sub('""', lines[line_idx]).lower()
-        result = any(hint in line for hint in self.DOC_CONTEXT_HINTS)
-        self._doc_ctx_cache[line_idx] = result
+        masked = self._doc_ctx_masked.get(line_idx)
+        if masked is None:
+            # `[^\\]` (not bare `.`) keeps the non-escape branch DISJOINT from `\\.` -> linear, not
+            # the exponential Fibonacci backtracking an overlapping `.` causes on an unterminated
+            # quote + backslash run. String contents are blanked to the same length, so source
+            # columns still index the masked line.
+            masked = _DOC_MASK_RE.sub(
+                lambda match: match.group(1) + " " * (len(match.group(0)) - 2) + match.group(1),
+                lines[line_idx],
+            ).lower()
+            self._doc_ctx_masked[line_idx] = masked
+        # Only code within the documentation window around the literal counts (F02 §9.2 item 5):
+        # on a one-line bundle an unrelated word elsewhere on the line says nothing about it.
+        start = max(0, key[1] - self._DOC_CONTEXT_WINDOW)
+        end = key[1] + len(literal.value) + 2 + self._DOC_CONTEXT_WINDOW
+        window = masked[start:end]
+        result = any(hint in window for hint in self.DOC_CONTEXT_HINTS)
+        self._doc_ctx_cache[key] = result
         return result

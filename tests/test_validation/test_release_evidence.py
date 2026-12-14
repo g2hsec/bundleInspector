@@ -650,3 +650,29 @@ def test_installed_identity_rechecks_payload_after_import(tmp_path, monkeypatch)
     monkeypatch.setattr(release.importlib, "import_module", mutate_during_import)
     with pytest.raises(release.ReleaseEvidenceError, match="installed_package_payload_mismatch"):
         release.installed_runtime_identity(artifact)
+
+
+def test_admitted_optional_keys_match_the_config_sparse_registries() -> None:
+    """The two registries describe one fact and must not drift apart.
+
+    `Config.to_dict()` omits an option whose value equals its default, so a resolved section may
+    carry it and never has to. `release_evidence._OPTIONAL_RESOLVED_KEYS` is what the release gate
+    will tolerate in a resolved section. If an option is added to one registry and not the other,
+    every run that sets it fails release-evidence validation -- which is how
+    `auth.share_across_targets` shipped broken.
+
+    `rules` is absent here on purpose: `base64_rescan` is dropped by a whole-section
+    `exclude_defaults` dump in `Config.to_dict()` rather than by a sparse key set, so it has no
+    counterpart to compare against.
+    """
+    from bundleInspector import config as config_module
+    from bundleInspector.validation.release_evidence import _OPTIONAL_RESOLVED_KEYS
+
+    sparse_registries = {
+        "auth": config_module._SPARSE_AUTH_OPTIONS,
+        "crawler": config_module._SPARSE_CRAWLER_OPTIONS,
+        "parser": config_module._SPARSE_PARSER_OPTIONS,
+    }
+    for section, sparse in sparse_registries.items():
+        assert _OPTIONAL_RESOLVED_KEYS[section] == sparse, section
+    assert set(_OPTIONAL_RESOLVED_KEYS) == set(sparse_registries) | {"rules"}

@@ -59,6 +59,7 @@ def sanitize_journal_report(
         for finding in source.findings:
             if redaction.replayable_http_request_contract(finding) is None:
                 finding.metadata.pop("request_contract", None)
+                finding.metadata.pop("request_reconstruction", None)
             yield finding
 
     replacements = redaction._secret_replacements(

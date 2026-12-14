@@ -1,10 +1,13 @@
 """Offline native source-map preparation, policy parity and commit validation."""
 
+import ast
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import pickle
+import textwrap
 from dataclasses import replace
 from urllib.parse import quote_from_bytes
 
@@ -17,6 +20,8 @@ from bundleInspector.core.asset_executor import WorkerFailure
 from bundleInspector.core.orchestrator import Orchestrator
 from bundleInspector.core.progress import PipelineStage
 from bundleInspector.core.remote_asset_lifetime import RemoteAssetBodies, SourceMapSnapshotReference
+from bundleInspector.core.safe_http import RedirectChain
+from bundleInspector.normalizer import sourcemap as sourcemap_module
 from bundleInspector.normalizer.sourcemap import SourceMapInfo, SourceMapResolver
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.models import AssetProvenance, JSAsset
@@ -179,7 +184,10 @@ async def test_external_coordinator_keeps_policy_failures_and_supplemental_budge
     result = outcome.value
     assert result.url == "https://example.test/a0/app.js.map"
     assert result.supplemental_skipped == 1 and result.supplemental_bytes == 0
-    assert [failure.reason for failure in result.failures] == ["http_status"]
+    # A 429 / 503 is reported as `server_throttled` rather than the generic `http_status`, matching
+    # the download path (`orchestrator._download_js`) and the public projection. The response code
+    # itself stays on the diagnostic, so the relabel adds meaning without losing detail.
+    assert [failure.reason for failure in result.failures] == ["server_throttled"]
     assert [failure.http_status for failure in result.failures] == [503]
     assert requests == [
         "https://example.test/a0/app.js.map", "https://example.test/b0/app.js.map",
@@ -249,3 +257,40 @@ def test_result_identity_rejects_unrelated_snapshot():
     result = preparation.RemoteSourceMapResult(0, "unrelated", asset.content_hash, asset.content_hash, "not_found")
     with pytest.raises(WorkerFailure, match="sourcemap_result_identity_invalid"):
         preparation._validate_result(result, index=0, asset=asset, base_count=1, supplemental_limit=1)
+
+
+def _reason_literals(node):
+    """Reason strings a ``_record_failure`` / ``return`` expression can evaluate to."""
+    if isinstance(node, ast.Constant):
+        return {node.value} if isinstance(node.value, str) else set()
+    if isinstance(node, ast.IfExp):
+        return _reason_literals(node.body) | _reason_literals(node.orelse)
+    return set()
+
+
+def test_every_resolver_failure_reason_is_accepted_by_the_validator():
+    """The resolver and the worker validator must not drift apart.
+
+    ``_validate_result`` refuses a diagnostic whose reason is outside
+    ``_RESOLUTION_REASONS``, so a reason the resolver can emit but the set omits turns a
+    recorded policy failure into ``sourcemap_result_diagnostic_invalid``. The resolver both
+    names reasons directly and forwards whatever ``RedirectChain.admit`` returns, so both
+    sources are collected here instead of being restated by hand.
+    """
+    emitted = set()
+    resolver_tree = ast.parse(inspect.getsource(sourcemap_module))
+    for call in (node for node in ast.walk(resolver_tree) if isinstance(node, ast.Call)):
+        target = call.func
+        if isinstance(target, ast.Attribute) and target.attr == "_record_failure" and call.args:
+            emitted |= _reason_literals(call.args[0])
+    admit_tree = ast.parse(textwrap.dedent(inspect.getsource(RedirectChain.admit)))
+    for returned in (node for node in ast.walk(admit_tree) if isinstance(node, ast.Return)):
+        if returned.value is not None:
+            emitted |= _reason_literals(returned.value)
+
+    assert len(emitted) >= 8, f"reason extraction looks broken, found only {sorted(emitted)}"
+    assert {"url_invalid", "redirect_loop", "redirect_ceiling", "server_throttled"} <= emitted
+    assert emitted <= preparation._RESOLUTION_REASONS, (
+        "resolver reasons missing from _RESOLUTION_REASONS: "
+        f"{sorted(emitted - preparation._RESOLUTION_REASONS)}"
+    )

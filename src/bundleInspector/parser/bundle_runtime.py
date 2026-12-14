@@ -70,9 +70,11 @@ __all__ = [
     "analyze_parsed_bundle",
     "analyze_source_text",
     "chunk_filename_demand",
+    "chunk_global_name",
     "expand_route_pattern",
     "extract_route_paths",
     "is_parameterized_route",
+    "js_number_text",
     "resolve_runtime_urls",
 ]
 
@@ -377,7 +379,7 @@ def _chunk_id_sort_key(value: str) -> tuple[int, int, str]:
     return (1, 0, value)
 
 
-def _js_number_text(value: int | float) -> str:
+def js_number_text(value: int | float) -> str:
     """Spell a numeric literal the way JavaScript converts it to a property key / string."""
     if isinstance(value, float):
         if value != value:
@@ -401,7 +403,7 @@ def _literal_text(node: object) -> str | None:
         return value
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return _js_number_text(value)
+    return js_number_text(value)
 
 
 def _identifier_name(node: object) -> str | None:
@@ -1471,6 +1473,25 @@ def _visit_variable_declarator(collector: _RuntimeCollector, node: dict[str, Any
             _add_vite_dependencies(collector, dependencies)
 
 
+def chunk_global_name(node: object) -> str | None:
+    """The webpack chunk-loading global a member expression names, else ``None``.
+
+    ``self.webpackChunk<name>`` / ``window.webpackJsonp`` (also through ``globalThis``,
+    ``global`` or ``this``): every script of one build pushes its chunks onto the same global.
+    """
+    if type(node) is not dict or node.get("type") != "MemberExpression" or node.get("computed"):
+        return None
+    name = _identifier_name(node.get("property"))
+    if name is None or not name.startswith(_CHUNK_GLOBAL_PREFIXES) or len(name) > 128:
+        return None
+    owner = node.get("object")
+    if _identifier_name(owner) in _GLOBAL_OBJECT_NAMES or (
+        type(owner) is dict and owner.get("type") == "ThisExpression"
+    ):
+        return name
+    return None
+
+
 def _visit_member_expression(collector: _RuntimeCollector, node: dict[str, Any]) -> None:
     if node.get("computed"):
         return
@@ -1480,13 +1501,9 @@ def _visit_member_expression(collector: _RuntimeCollector, node: dict[str, Any])
     if name == "currentScript":
         collector.saw_current_script = True
         return
-    if name.startswith(_CHUNK_GLOBAL_PREFIXES) and len(name) <= 128:
-        owner = node.get("object")
-        if _identifier_name(owner) in _GLOBAL_OBJECT_NAMES or (
-            type(owner) is dict and owner.get("type") == "ThisExpression"
-        ):
-            if len(collector.chunk_globals) < 16:
-                collector.chunk_globals[name] = None
+    chunk_global = chunk_global_name(node)
+    if chunk_global is not None and len(collector.chunk_globals) < 16:
+        collector.chunk_globals[chunk_global] = None
 
 
 _FUNCTION_NODE_TYPES = frozenset({
@@ -1664,7 +1681,7 @@ class _TextExpressionParser:
             return None
         self.position = match.end()
         raw = match.group(0)
-        return _js_number_text(float(raw) if "." in raw else int(raw))
+        return js_number_text(float(raw) if "." in raw else int(raw))
 
     def _identifier(self) -> str | None:
         self._skip_space()

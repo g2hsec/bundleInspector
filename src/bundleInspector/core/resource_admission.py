@@ -181,6 +181,9 @@ class ReferencedPayload:
     source_bytes: int
     ast_nodes: int | None = None
     virtual_sources: int | None = None
+    # F-05 §10: an input over the memory budget is admitted to run alone instead of refused (a
+    # first-party asset collected without the default limits); the worker memory limit still holds.
+    solo: bool = False
 
 
 def initialize_bounded_worker(serialized: bytes, observe_initializer: bool = False) -> bool:
@@ -343,6 +346,11 @@ class SlotResources:
                 - self.policy.controller_bytes
                 - self.workers * self.policy.worker_bytes
             )
+            solo = type(payload) is ReferencedPayload and payload.solo is True and available > 0
+            if solo and memory > available:
+                # It reserves the whole budget, so it starts only when nothing else runs and
+                # nothing else starts beside it.
+                memory = available
             record_counter_observation(
                 "isolated_slots.admission", checks=1, rejections=int(memory > available),
             )
@@ -364,7 +372,7 @@ class SlotResources:
                         raise WorkerResourceError("asset_transport_unavailable")
                     if estimate.bucket is not None and self._bucket_floors.get(estimate.bucket, 0) > memory:
                         estimate = MemoryEstimate(self._bucket_floors[estimate.bucket], estimate.basis, estimate.bucket)
-                        memory = estimate.bytes
+                        memory = min(estimate.bytes, available) if solo else estimate.bytes
                         record_counter_observation(
                             "isolated_slots.admission", checks=1, rejections=int(memory > available),
                         )

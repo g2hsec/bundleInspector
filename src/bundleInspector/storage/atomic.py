@@ -21,6 +21,11 @@ if TYPE_CHECKING:
 
 _LOCK_SHARD_COUNT = 64
 _LOCK_FILE_PREFIX = ".bundleinspector-lock-"
+# A write stages its bytes in a unique sibling ``<prefix><random><suffix>`` (``tempfile.mkstemp``)
+# before replacing the destination. A directory that checks entry names while writes may be in
+# flight recognizes this name instead of reading it as an unknown file.
+STAGING_FILE_PREFIX = ".bi-"
+STAGING_FILE_SUFFIX = ".tmp"
 _MOVEFILE_REPLACE_EXISTING = 0x00000001
 _MOVEFILE_WRITE_THROUGH = 0x00000008
 # MoveFileExW last-error codes a scanner, indexer or backup agent causes while it briefly holds
@@ -135,16 +140,13 @@ class AtomicFileTransaction:
         handle without claiming that validation completed.
         """
         self._validate_child(path)
-        if type(max_bytes) is not int or max_bytes < 0:
-            raise ValueError("max_bytes must be a non-negative integer")
-        with _open_existing_regular_handle(path) as handle:
-            size = 0
-            while chunk := handle.read(min(64 * 1024, max_bytes - size + 1)):
-                size += len(chunk)
-                if size > max_bytes:
-                    _verify_regular_identity(path, handle.fileno())
-                    raise AtomicReadLimitError(path, max_bytes=max_bytes)
-                yield chunk
+        yield from _iter_existing_regular_bytes_bounded(path, max_bytes=max_bytes)
+
+    def refresh(self, path: Path) -> None:
+        """Mark one existing safe regular child as recently used without changing its bytes."""
+        self._validate_child(path)
+        with _open_existing_regular_handle(path, writable=True) as handle:
+            _touch_open_file(handle)
             _verify_regular_identity(path, handle.fileno())
 
     def write_bytes(self, path: Path, payload: bytes) -> None:
@@ -543,6 +545,26 @@ def _read_up_to(handle: BinaryIO, limit: int, expected_size: int) -> bytes:
     return payload
 
 
+def _iter_existing_regular_bytes_bounded(
+    path: Path, *, max_bytes: int,
+) -> Generator[bytes, None, None]:
+    """Read an existing regular file in bounded chunks; its identity is verified at the end.
+
+    A consumer uses the content as a validated snapshot only after exhausting the iterator.
+    """
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+    with _open_existing_regular_handle(path) as handle:
+        size = 0
+        while chunk := handle.read(min(64 * 1024, max_bytes - size + 1)):
+            size += len(chunk)
+            if size > max_bytes:
+                _verify_regular_identity(path, handle.fileno())
+                raise AtomicReadLimitError(path, max_bytes=max_bytes)
+            yield chunk
+        _verify_regular_identity(path, handle.fileno())
+
+
 def _read_existing_regular_bytes_bounded(path: Path, *, max_bytes: int) -> bytes:
     if max_bytes < 0:
         raise ValueError("max_bytes must be non-negative")
@@ -730,7 +752,9 @@ def _replace_with_writer(path: Path, writer: Callable[[BinaryIO], None]) -> None
             _validate_regular_stat(existing, path, kind="persistent file")
         # The destination may already be close to a path/component length limit.
         # A unique sibling only needs the destination's directory, not its name.
-        fd, tmp_name = tempfile.mkstemp(prefix=".bi-", suffix=".tmp", dir=path.parent)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=STAGING_FILE_PREFIX, suffix=STAGING_FILE_SUFFIX, dir=path.parent,
+        )
         with os.fdopen(fd, "wb") as handle:
             writer(handle)
             handle.flush()

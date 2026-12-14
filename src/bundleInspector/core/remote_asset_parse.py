@@ -24,6 +24,7 @@ from bundleInspector.core.asset_executor import (
     run_configured_asset_slots,
 )
 from bundleInspector.core.checkpoint_schedule import DurableCheckpointSchedule
+from bundleInspector.core.collection_limits import analysis_unbounded
 from bundleInspector.core.ir_cache_runtime import build_cached_ir
 from bundleInspector.core.parse_cache_runtime import (
     CachedWorkerParser,
@@ -449,6 +450,9 @@ async def run_remote_parse_stage(
         on_result=receive,
         retain_values=False,
         referenced_input_bytes=lambda request: request.source.size if request.source else 0,
+        unbounded=lambda request: analysis_unbounded(
+            owner.config.crawler, eligible[request.index].is_first_party,
+        ),
     )
     owner._parse_stage_state = {"parse_complete_hashes": sorted(processed)}
     if checkpoint_enabled and not pending:

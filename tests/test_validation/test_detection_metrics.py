@@ -1168,6 +1168,8 @@ def test_corpus_builder_freezes_step45_semantic_boundaries_without_new_cases(
     build_corpus(tmp_path)
     cases = {case.case_id: case for case in load_manifest(tmp_path)}
 
+    # F03 §5/§13: the page-location examples live inside the endpoint positive and
+    # negative cases, so the public partition keeps its 53 cases.
     assert len(cases) == 53
 
     endpoint_case = cases["endpoint-http-positive"]
@@ -1265,8 +1267,10 @@ def test_corpus_builder_freezes_step45_semantic_boundaries_without_new_cases(
     assert "atob.call=()=>'/not-api'" in endpoint_negative_source
     assert "atob.bind=()=>()=>'/not-api'" in endpoint_negative_source
     assert "values[0]='/assets/not-api.js'" in endpoint_negative_source
-    assert endpoint_negative_case.negative_opportunities["endpoint"] == 504
-    assert endpoint_negative_case.negative_opportunities["endpoint/api_endpoint"] == 504
+    # F03 §13: 350 page-location negatives follow the 504 static-asset and decoder lines.
+    assert endpoint_negative_case.negative_opportunities["endpoint"] == 854
+    assert endpoint_negative_case.negative_opportunities["endpoint/api_endpoint"] == 854
+    assert endpoint_negative_case.negative_opportunities["endpoint/base_url"] == 854
 
     sdk_cases = {
         "flag-sdk-positive": (

@@ -76,14 +76,18 @@ class RateLimiter:
             return f"{hostname}:{port}"
         return hostname
 
-    async def acquire(self, url: str = "") -> None:
+    async def acquire(self, url: str = "", *, paced: bool = True) -> None:
         """
         Acquire rate limit permission for a URL.
 
         Blocks until it's safe to make the request.
         Note: This method only handles timing, not concurrency.
         Use acquire_slot() for concurrent limiting.
+        ``paced=False`` (a first-party, in-scope request, F-05 §9) returns at once and leaves the
+        spacing of every other request unchanged.
         """
+        if not paced:
+            return
         key = self._get_domain(url) if self.per_domain else "__global__"
 
         while True:
@@ -147,8 +151,14 @@ class AdaptiveRateLimiter(RateLimiter):
         """Get current interval for a domain."""
         return self._current_intervals.get(key, self.base_interval)
 
-    async def acquire(self, url: str = "") -> None:
-        """Acquire with adaptive interval (timing only, no concurrency control)."""
+    async def acquire(self, url: str = "", *, paced: bool = True) -> None:
+        """Acquire with adaptive interval (timing only, no concurrency control).
+
+        ``paced=False`` returns at once (F-05 §9); the request still reports its outcome through
+        ``record_success`` / ``record_error``.
+        """
+        if not paced:
+            return
         key = self._get_domain(url) if self.per_domain else "__global__"
 
         while True:
@@ -236,8 +246,10 @@ class SlidingWindowRateLimiter:
             return f"{hostname}:{port}"
         return hostname
 
-    async def acquire(self, url: str = "") -> None:
-        """Acquire permission to make a request."""
+    async def acquire(self, url: str = "", *, paced: bool = True) -> None:
+        """Acquire permission to make a request (``paced=False`` returns at once, F-05 §9)."""
+        if not paced:
+            return
         key = self._get_domain(url) if self.per_domain else "__global__"
 
         while True:

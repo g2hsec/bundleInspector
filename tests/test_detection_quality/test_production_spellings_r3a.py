@@ -170,7 +170,8 @@ def test_r305_uploads_keep_their_literal_verb_in_the_strict_lane() -> None:
     }
     for value in ("/api/v2/users/me/avatar", "/api/v2/docs/${...}", "/api/v2/attachments/${...}"):
         metadata = _metadata("upload_init.js", value, "api_endpoint")
-        assert metadata["projection_assumptions"] == ["init_member_conversion_preserves_method"]
+        # F02-7 §12.2.1: the member-preservation assumption replaced the verb-only one.
+        assert metadata["projection_assumptions"] == ["init_member_conversion_preserves_members"]
         assert metadata["request_contract"]["method"] == metadata["method"]
 
 

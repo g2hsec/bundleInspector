@@ -44,6 +44,7 @@ from bundleInspector.rules.eval_projection import (
     OuterLiteralSliceV1,
     _registered_eval_snapshot,
 )
+from bundleInspector.rules.string_ops import js_array_index
 from bundleInspector.storage.models import (
     Category,
     DecodedSourceSpan,
@@ -6377,10 +6378,8 @@ class _SemanticEvidenceAnalyzer:
                     if key == segment:
                         selected = value
             else:
-                if not segment.isdigit():
-                    return None
-                element_index = int(segment)
-                if str(element_index) != segment:
+                element_index = js_array_index(segment)
+                if element_index is None:
                     return None
                 elements = current.get("elements")
                 if not isinstance(elements, list):
@@ -7830,10 +7829,11 @@ class _SemanticEvidenceAnalyzer:
                 argument_index != 1
                 or argument.get("type") != "ArrayExpression"
                 or len(member_path) != 1
-                or not member_path[0].isdigit()
             ):
                 return None
-            formal_index = int(member_path[0])
+            formal_index = js_array_index(member_path[0])
+            if formal_index is None:
+                return None
             elements = argument.get("elements")
             if (
                 not isinstance(elements, list)
@@ -9192,7 +9192,10 @@ def verified_flag_static_evidence(
             has_lexical_call_candidate = True
         if has_sdk_read_candidate and has_lexical_call_candidate:
             break
-    has_property_candidate = any(name in source_view.identifiers for name in property_names)
+    has_property_candidate = any(
+        name in source_view.property_names or name in source_view.identifiers
+        for name in property_names
+    )
     if not (has_sdk_read_candidate or has_lexical_call_candidate or has_property_candidate):
         return _empty_flag_static_evidence()
     if not analyzer.prepare():

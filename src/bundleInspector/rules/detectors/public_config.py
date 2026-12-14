@@ -64,6 +64,7 @@ from bundleInspector.rules.eval_projection import (
     _register_eval_snapshot,
     _registered_eval_snapshot,
 )
+from bundleInspector.rules.string_ops import js_array_index
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -401,6 +402,8 @@ class SourceBoundIRView:
     identifiers: Mapping[str, tuple[Identifier, ...]] = field(repr=False)
     imports: tuple[ImportDecl, ...] = field(repr=False)
     partial: bool
+    # Static property name -> occurrence count that the original and rebuilt IR agree on.
+    property_names: Mapping[str, int] = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -409,6 +412,8 @@ class _SourceBoundIRSignatures:
     function_calls: tuple[str | None, ...]
     identifiers: tuple[tuple[str, str | None], ...]
     imports: tuple[str | None, ...]
+    # `(name, count)` of each valid property-name entry, None for an invalid one.
+    property_names: tuple[tuple[str, int] | None, ...]
     fingerprint: str | None
     work: int
     reason: Literal["work_cap"] | None
@@ -11228,12 +11233,12 @@ class _StaticStringAnalyzer:
                     prototype_name = "Number"
             elif isinstance(owner, dict) and owner.get("type") == "ArrayExpression":
                 elements = owner.get("elements")
+                element_index = js_array_index(member_name) if member_name is not None else None
                 if member_name != "length" and not (
-                    member_name is not None
-                    and member_name.isdigit()
+                    element_index is not None
                     and isinstance(elements, list)
-                    and int(member_name) < len(elements)
-                    and elements[int(member_name)] is not None
+                    and element_index < len(elements)
+                    and elements[element_index] is not None
                 ):
                     prototype_name = "Array"
             elif isinstance(owner, dict) and owner.get("type") == "ObjectExpression":
@@ -18285,8 +18290,9 @@ class _StaticStringAnalyzer:
             )
             return selected is not None and not selected[2]
         if value.kind == "array" and value.complete:
+            element_index = js_array_index(member)
             return member == "length" or (
-                member.isdecimal() and int(member) < len(value.elements)
+                element_index is not None and element_index < len(value.elements)
             )
         return primitive is not None and not self._static_atob_primitive_nullishness(primitive)
 
@@ -21886,10 +21892,7 @@ class _StaticStringAnalyzer:
 
     @staticmethod
     def _static_argument_vector_index(key: str | None) -> int | None:
-        if key is None or not key.isdigit():
-            return None
-        index = int(key)
-        return index if str(index) == key and index < 2**32 - 1 else None
+        return None if key is None else js_array_index(key)
 
     def _apply_static_argument_vector_member_effect(
         self,
@@ -29987,6 +29990,12 @@ def _source_bound_ir_signatures(
         )
         for declaration in ir.imports
     )
+    property_name_signatures = tuple(
+        (name, count)
+        if type(name) is str and name and type(count) is int and count > 0
+        else None
+        for name, count in ir.property_names.items()
+    )
     fingerprint = (
         None
         if capped
@@ -30016,6 +30025,10 @@ def _source_bound_ir_signatures(
                     signature if signature is not None else f"invalid:{index}"
                     for index, signature in enumerate(import_signatures)
                 ],
+                "property_names": [
+                    list(item) if item is not None else f"invalid:{index}"
+                    for index, item in enumerate(property_name_signatures)
+                ],
             }
         )
     )
@@ -30024,6 +30037,7 @@ def _source_bound_ir_signatures(
         tuple(call_signatures),
         identifier_signatures,
         import_signatures,
+        property_name_signatures,
         fingerprint,
         work,
         "work_cap" if capped else None,
@@ -30032,7 +30046,10 @@ def _source_bound_ir_signatures(
 
 def _source_bound_ir_signature_state(ir: IntermediateRepresentation) -> tuple[object, ...]:
     """Everything ``_source_bound_ir_signatures`` reads from ``ir``: the graph its memo keys."""
-    return (ir.string_literals, ir.function_calls, ir.identifiers, ir.imports, ir.partial)
+    return (
+        ir.string_literals, ir.function_calls, ir.identifiers, ir.imports, ir.property_names,
+        ir.partial,
+    )
 
 
 def _empty_source_bound_ir_view() -> SourceBoundIRView:
@@ -30042,6 +30059,7 @@ def _empty_source_bound_ir_view() -> SourceBoundIRView:
         identifiers=MappingProxyType({}),
         imports=(),
         partial=True,
+        property_names=MappingProxyType({}),
     )
 
 
@@ -30180,6 +30198,13 @@ def source_bound_ir_view(
             identifier_index += 1
             if signature_item in original_identifier_signatures:
                 rebuilt_identifiers.setdefault(name, []).append(identifier)
+    original_property_counts = dict(
+        item for item in original_signatures.property_names if item is not None
+    )
+    rebuilt_property_names: dict[str, int] = {}
+    for item in rebuilt_signatures.property_names:
+        if item is not None and item[0] in original_property_counts:
+            rebuilt_property_names[item[0]] = min(item[1], original_property_counts[item[0]])
     original_import_signatures = {
         signature for signature in original_signatures.imports if signature is not None
     }
@@ -30269,6 +30294,7 @@ def source_bound_ir_view(
         ),
         imports=rebuilt_imports,
         partial=rebuilt.partial,
+        property_names=MappingProxyType(rebuilt_property_names),
     )
     context.__dict__["_source_bound_ir_view_cache"] = (
         id(ir),
@@ -30291,7 +30317,7 @@ def _sealed_view_token(
     ir: IntermediateRepresentation,
     raw_ast: dict[str, Any],
 ) -> tuple[object, ...]:
-    """O(#identifier names) identity of the IR containers a sealed view was built from."""
+    """O(#variable names) identity of the IR containers a sealed view was built from."""
     return (
         id(ir),
         id(raw_ast),
@@ -30306,6 +30332,8 @@ def _sealed_view_token(
         len(ir.imports),
         id(ir.identifiers),
         sum(len(identifiers) for identifiers in ir.identifiers.values()),
+        id(ir.property_names),
+        len(ir.property_names),
         _MAX_SOURCE_BOUND_IR_WORK,
     )
 

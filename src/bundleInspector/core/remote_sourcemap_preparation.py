@@ -48,6 +48,11 @@ _RESOLUTION_REASONS = {
     "client_unavailable", "out_of_scope_redirect", "out_of_scope_url", "unsafe_redirect",
     "unsafe_url", "redirect_limit", "redirect_not_followed", "redirect_missing_location",
     "invalid_redirect_url", "http_status", "response_too_large", "fetch_error",
+    # Reasons the resolver reports through the shared redirect chain
+    # (``safe_http.RedirectChain.admit``) and its throttling relabel. Omitting one makes
+    # ``_validate_result`` refuse a legitimate worker diagnostic;
+    # ``test_every_resolver_failure_reason_is_accepted`` pins the two sets together.
+    "url_invalid", "redirect_loop", "redirect_ceiling", "server_throttled",
 }
 _SNAPSHOT_HOOKS = dict(vars(SourceMapSnapshotReference))
 _MAP_INFO_HOOKS = {
@@ -62,6 +67,9 @@ class RemoteSourceMapRequest:
     source: SourceReference
     base_count: int
     supplemental_limit: int
+    # The size limit of an inline map of this asset, as the controller decided it (F-05 lifts it
+    # for a first-party asset); None keeps the resolver's own bound.
+    max_sourcemap_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -69,6 +77,9 @@ class RemoteMapCandidate:
     url: str | None = None
     raw: SourceMapReference | None = None
     failure: SourceMapDiagnostic | None = None
+    # The size limit the map was fetched under (its final URL's, F-05); None keeps the resolver's
+    # own bound.
+    max_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -493,6 +504,7 @@ def discover_remote_sourcemap_task(request: RemoteSourceMapRequest) -> RemoteSou
         return _result(request, "external", reference=reference)
     info = resolver._parse_inline_sourcemap(
         match.group("payload"), base64_encoded=bool(match.group("base64")),
+        max_bytes=request.max_sourcemap_bytes,
     )
     if info is None:
         failure = SourceMapDiagnostic(
@@ -515,7 +527,7 @@ def _load_candidate(asset: JSAsset, candidate: RemoteMapCandidate) -> tuple[Sour
         "sourcemap_content": None, "sourcemap_hash": candidate.raw.map_digest[:16],
     })
     body = asyncio.run(candidate.raw.load(_artifacts, bound))
-    resolver = SourceMapResolver()
+    resolver = SourceMapResolver(max_sourcemap_bytes=candidate.max_bytes)
     info = resolver.parse_content(body.decode("utf-8"), url=candidate.url, is_inline=False)
     return info, resolver.last_diagnostic
 
@@ -638,6 +650,7 @@ async def prepare_remote_sourcemaps(
     acquire: Callable[[Awaitable[tuple[str, str] | None], JSAsset, str], Awaitable[tuple[str, str] | None]],
     on_result: Callable[[str, SlotOutcome], None] | None = None,
     undeclared: UndeclaredSourceMapPolicy | None = None,
+    supplemental_limit_for: Callable[[JSAsset], int] | None = None,
 ) -> dict[str, SlotOutcome]:
     """Prepare native maps; one descriptor per idle slot, no map-body results.
 
@@ -645,9 +658,22 @@ async def prepare_remote_sourcemaps(
     carries no directive; without it those assets stay ``not_found`` exactly as before. Every
     map request - declared, header-linked or probed - follows redirects only as the crawler's
     redirect policy allows (and never further than the resolver's own bound).
+    ``supplemental_limit_for`` gives an asset's own supplemental-source budget (F-05 §10);
+    without it every asset has ``supplemental_limit``. The map size limits are the resolver's
+    (``SourceMapResolver.map_byte_limit``), carried to the workers in each request.
     """
     follow_redirects = config.crawler.follow_redirects
     max_redirects = config.crawler.max_redirects
+
+    def limit_of(asset: JSAsset) -> int:
+        return supplemental_limit if supplemental_limit_for is None else supplemental_limit_for(asset)
+
+    def discovery_request(index: int, asset: JSAsset) -> RemoteSourceMapRequest:
+        return RemoteSourceMapRequest(
+            index, asset, sources[asset.id], len(bases[index]), limit_of(asset),
+            resolver.map_byte_limit(asset.url),
+        )
+
     bases = [
         sorted({asset.url, *(entry.url for entry in asset.provenance if entry.url)})[:base_cap]
         for asset in assets
@@ -673,7 +699,7 @@ async def prepare_remote_sourcemaps(
         if outcome.error is None:
             value = _validate_result(
                 outcome.value, index=outcome.index, asset=asset,
-                base_count=len(bases[outcome.index]), supplemental_limit=supplemental_limit,
+                base_count=len(bases[outcome.index]), supplemental_limit=limit_of(asset),
             )
             if value.status == "external":
                 assert value.reference is not None
@@ -691,8 +717,7 @@ async def prepare_remote_sourcemaps(
 
     await run_configured_asset_slots(
         discover_remote_sourcemap_task,
-        (RemoteSourceMapRequest(index, asset, sources[asset.id], len(bases[index]), supplemental_limit)
-         for index, asset in enumerate(assets)),
+        (discovery_request(index, asset) for index, asset in enumerate(assets)),
         config=config, initializer=initialize_remote_sourcemap_worker, initargs=(store.base_path,),
         on_result=discovered, retain_values=False,
         referenced_input_bytes=lambda request: request.source.size,
@@ -775,7 +800,10 @@ async def prepare_remote_sourcemaps(
                     except Exception:
                         fallback = True
                     else:
-                        candidates.append(RemoteMapCandidate(url=final_url, raw=reference))
+                        candidates.append(RemoteMapCandidate(
+                            url=final_url, raw=reference,
+                            max_bytes=resolver.map_byte_limit(final_url),
+                        ))
                     del body, content, acquired
             for base, declared in references:
                 try:
@@ -808,12 +836,13 @@ async def prepare_remote_sourcemaps(
                 except Exception:
                     fallback = True
                     break
-                candidates.append(RemoteMapCandidate(url=final_url, raw=reference))
+                candidates.append(RemoteMapCandidate(
+                    url=final_url, raw=reference, max_bytes=resolver.map_byte_limit(final_url),
+                ))
                 del body, content, acquired
             if fallback:
                 completed(asset.id, SlotOutcome(index, value=_result(
-                    RemoteSourceMapRequest(index, asset, sources[asset.id], len(bases[index]), supplemental_limit),
-                    "fallback",
+                    discovery_request(index, asset), "fallback",
                 )))
                 # Keep the async stream's slot indices stable with an empty task.
                 candidates = []
@@ -827,7 +856,7 @@ async def prepare_remote_sourcemaps(
                 owed.setdefault(owed_entry[0], [0, 0])[owed_entry[1]] += 1
                 owed_by[index] = owed_entry
             yield RemoteMapParseRequest(
-                index, asset, tuple(candidates), supplemental_limit, probe=probe,
+                index, asset, tuple(candidates), limit_of(asset), probe=probe,
             )
             del candidates
 
@@ -844,7 +873,7 @@ async def prepare_remote_sourcemaps(
         if outcome.error is None:
             value = _validate_result(
                 outcome.value, index=index, asset=asset,
-                base_count=len(bases[index]), supplemental_limit=supplemental_limit,
+                base_count=len(bases[index]), supplemental_limit=limit_of(asset),
             )
             if value.status == "resolved" and not any(
                 candidate.raw == value.raw and candidate.url == value.url for candidate in candidates

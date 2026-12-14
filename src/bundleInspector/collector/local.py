@@ -14,6 +14,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from bundleInspector.core.collection_limits import STORAGE_CEILING_CODE, CollectionLimitPolicy
 from bundleInspector.core.security import is_path_safe
 from bundleInspector.core.text_decode import decode_js_bytes
 from bundleInspector.normalizer.sourcemap import SourceMapResolver
@@ -164,6 +165,7 @@ class LocalCollector:
         max_file_size_mb: float = 10.0,
         allowed_bases: list[Path] | None = None,
         allow_symlinks: bool = False,
+        limits: CollectionLimitPolicy | None = None,
     ):
         """
         Initialize local collector.
@@ -175,6 +177,10 @@ class LocalCollector:
             max_file_size_mb: Maximum file size to process
             allowed_bases: Base directories allowed for traversal (security)
             allow_symlinks: Whether to allow following symlinks
+            limits: The local collection-limit policy (F-05). When it lifts the bound, a file
+                (and its source map) is collected up to the storage ceiling instead of
+                ``max_file_size_mb``, and a file beyond the ceiling is reported as
+                ``first_party_asset_storage_ceiling``.
         """
         self.include_source_maps = include_source_maps
         self.include_json = include_json
@@ -182,7 +188,29 @@ class LocalCollector:
         self.max_file_size = int(max_file_size_mb * 1024 * 1024)
         self.allowed_bases = allowed_bases or []
         self.allow_symlinks = allow_symlinks
+        self.limits = limits
         self.diagnostics: list[LocalCollectionDiagnostic] = []
+
+    def _unbounded(self) -> bool:
+        return self.limits is not None and self.limits.local_unbounded()
+
+    def _file_size_limit(self) -> int:
+        """The largest local file collected."""
+        if self.limits is not None and self._unbounded():
+            return max(self.max_file_size, self.limits.storage_ceiling)
+        return self.max_file_size
+
+    def _record_oversized_file(self) -> None:
+        if self._unbounded():
+            self._record_diagnostic(STORAGE_CEILING_CODE, "storage_ceiling")
+        else:
+            self._record_diagnostic("local_file_oversized", "file_size_limit")
+
+    def _sourcemap_size_limit(self) -> int:
+        bounded = min(self.max_file_size, SourceMapResolver.MAX_SOURCEMAP_BYTES)
+        if self.limits is None:
+            return bounded
+        return self.limits.max_local_sourcemap_bytes(bounded)
 
     def _record_diagnostic(self, code: str, reason: str, *, affected_count: int = 1) -> None:
         """Aggregate diagnostics by stable reason while bounding unique diagnostic cardinality."""
@@ -400,7 +428,7 @@ class LocalCollector:
 
         try:
             map_size = map_path.stat().st_size
-            max_map_size = min(self.max_file_size, SourceMapResolver.MAX_SOURCEMAP_BYTES)
+            max_map_size = self._sourcemap_size_limit()
             if map_size > max_map_size:
                 self._record_diagnostic("local_sourcemap_oversized", "map_size_limit")
                 return
@@ -461,7 +489,7 @@ class LocalCollector:
 
         parser = _BoundedScriptParser(
             max_scripts=self.MAX_COMPONENT_SCRIPTS,
-            max_content_chars=self.max_file_size,
+            max_content_chars=self._file_size_limit(),
         )
         try:
             parser.feed(source)
@@ -489,7 +517,7 @@ class LocalCollector:
             candidates.append((script.content, script.start_line, hint, errors))
 
         assets: list[JSAsset] = []
-        remaining_bytes = self.max_file_size
+        remaining_bytes = self._file_size_limit()
         for index, (content, start_line, hint, errors) in enumerate(candidates, start=1):
             bounded, truncated = self._bounded_virtual_content(
                 content,
@@ -549,13 +577,16 @@ class LocalCollector:
             file_size = file_path.stat().st_size
             if not self._should_include(file_path):
                 return []
-            if file_size > self.max_file_size:
-                self._record_diagnostic("local_file_oversized", "file_size_limit")
+            file_limit = self._file_size_limit()
+            if file_size > file_limit:
+                self._record_oversized_file()
                 return []
             content_bytes = file_path.read_bytes()
-            if len(content_bytes) > self.max_file_size:
-                self._record_diagnostic("local_file_oversized", "file_size_limit")
+            if len(content_bytes) > file_limit:
+                self._record_oversized_file()
                 return []
+            if self.limits is not None:
+                self.limits.record_body_size(file_path.absolute().as_uri(), len(content_bytes))
 
             if file_path.suffix.lower() in self.COMPONENT_EXTENSIONS:
                 return self._collect_component_assets(

@@ -99,6 +99,7 @@ _LOAD_METHOD_VALUES = frozenset(
         "network_capture",
         "manifest",
         "local_file",
+        "worker",
     }
 )
 _MAX_SAFE_INTEGER = (1 << 53) - 1

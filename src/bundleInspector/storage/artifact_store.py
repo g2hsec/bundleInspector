@@ -12,18 +12,25 @@ import json
 import os
 import re
 import stat
+import struct
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX, AstStorageLimit
+from bundleInspector.core.source_limits import (
+    CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX,
+    SOURCE_ARTIFACT_CHUNK_BYTES,
+    SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX,
+    AstStorageLimit,
+)
 from bundleInspector.reporter.redaction import redact_tree
 from bundleInspector.storage.atomic import (
     AtomicCommitError,
@@ -32,6 +39,7 @@ from bundleInspector.storage.atomic import (
     AtomicRepairCancelledError,
     AtomicRepairValidationError,
     UnsafePathError,
+    _iter_existing_regular_bytes_bounded,
     _read_existing_regular_bytes_bounded,
     atomic_file_transaction,
     load_or_create_key,
@@ -44,7 +52,8 @@ from bundleInspector.storage.models import JSAsset
 # checkpoint hash like "../../../etc/hosts" can never traverse outside the cache directory.
 _SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 _DERIVED_HASH_RE = re.compile(r"[0-9a-f]{16}\Z")
-_JS_ARTIFACT_NAME_RE = re.compile(r"[0-9a-f]{64}\.js\Z")
+# ``<sha256>.js`` holds one sealed envelope; ``<sha256>.jsk`` a chunked artifact (F-05 §8).
+_JS_ARTIFACT_NAME_RE = re.compile(r"[0-9a-f]{64}\.jsk?\Z")
 _AST_ARTIFACT_NAME_RE = re.compile(r"[0-9a-f]{64}_[0-9a-f]{16}\.json\Z")
 _PARSE_CACHE_ARTIFACT_NAME_RE = re.compile(r"parse-v1-[0-9a-f]{64}\.pcache\Z")
 _AST_NAMESPACE_NAME_RE = re.compile(
@@ -57,6 +66,20 @@ _SEALED_MIN_SIZE = len(_SEALED_MAGIC) + 12 + 16
 _SEALED_OVERHEAD = _SEALED_MIN_SIZE
 _MAX_EXACT_JS_BYTES = SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 _MAX_LEGACY_ASSET_META_BYTES = 8 * 1024 * 1024
+# Chunked JavaScript artifacts (F-05 §8): a body above `_MAX_EXACT_JS_BYTES` is sealed as
+# ``BIK1 | total, chunk size, chunk count | sealed manifest | sealed chunk...``. The manifest holds
+# the SHA-256 digest of every plaintext chunk; each sealed part is authenticated with the artifact
+# name (its content hash), the header and its index, so no chunk can be moved, dropped, or reused.
+_CHUNKED_SUFFIX = ".jsk"
+_CHUNKED_MAGIC = b"BIK1"
+_CHUNKED_HEADER = struct.Struct(">QII")
+_CHUNKED_PREFIX_BYTES = len(_CHUNKED_MAGIC) + _CHUNKED_HEADER.size
+_CHUNK_INDEX = struct.Struct(">I")
+_NONCE_BYTES = 12
+_TAG_BYTES = 16
+_CHUNK_DIGEST_BYTES = 32
+_MAX_CHUNKED_JS_BYTES = CHUNKED_SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
+_CHUNK_BYTES = SOURCE_ARTIFACT_CHUNK_BYTES
 
 
 class ArtifactKeyUnavailableError(RuntimeError):
@@ -192,6 +215,188 @@ def _open_exact_js(
         raise ValueError(f"JS cache plaintext size mismatch: {path.name}")
     _validate_js_payload(path, content)
     return content
+
+
+def _valid_stored_js_request(content_hash: str, expected_size: int) -> bool:
+    """`_valid_exact_js_request` for a store that also holds chunked artifacts."""
+    return bool(
+        _safe_sha256(content_hash)
+        and not isinstance(expected_size, bool)
+        and isinstance(expected_size, int)
+        and 0 <= expected_size <= _MAX_CHUNKED_JS_BYTES
+    )
+
+
+def _chunk_count(total: int, chunk_bytes: int) -> int:
+    return -(-total // chunk_bytes)
+
+
+def _chunked_envelope_size(total: int, chunk_bytes: int) -> int:
+    """The exact file size of a chunked artifact of ``total`` plaintext bytes."""
+    count = _chunk_count(total, chunk_bytes)
+    return (
+        _CHUNKED_PREFIX_BYTES
+        + _NONCE_BYTES + count * _CHUNK_DIGEST_BYTES + _TAG_BYTES
+        + count * (_NONCE_BYTES + _TAG_BYTES)
+        + total
+    )
+
+
+def _chunked_aad(path: Path, prefix: bytes, part: bytes) -> bytes:
+    return path.name.encode() + b"\x00" + prefix + part
+
+
+def _seal_chunked_js(cipher: AESGCM, path: Path, content: bytes) -> Iterator[bytes]:
+    """The sealed parts of one chunked artifact, sealing one chunk at a time."""
+    total = len(content)
+    chunk_bytes = _CHUNK_BYTES
+    count = _chunk_count(total, chunk_bytes)
+    prefix = _CHUNKED_MAGIC + _CHUNKED_HEADER.pack(total, chunk_bytes, count)
+    view = memoryview(content)
+    digests = b"".join(
+        hashlib.sha256(view[offset:offset + chunk_bytes]).digest()
+        for offset in range(0, total, chunk_bytes)
+    )
+    nonce = os.urandom(_NONCE_BYTES)
+    yield prefix + nonce + cipher.encrypt(nonce, digests, _chunked_aad(path, prefix, b"manifest"))
+    for index, offset in enumerate(range(0, total, chunk_bytes)):
+        nonce = os.urandom(_NONCE_BYTES)
+        aad = _chunked_aad(path, prefix, b"chunk" + _CHUNK_INDEX.pack(index))
+        yield nonce
+        # Ciphertext and tag, as `_open_sealed_part` reads them.
+        yield cipher.encrypt(nonce, view[offset:offset + chunk_bytes], aad)
+
+
+class _ExactPieceReader:
+    """Exact-length reads over the bounded pieces of one file."""
+
+    def __init__(self, pieces: Iterable[bytes]) -> None:
+        self._pieces = iter(pieces)
+        self._pending = b""
+
+    def stream(self, size: int, path: Path) -> Iterator[bytes]:
+        """The next ``size`` bytes, in the file's own pieces."""
+        remaining = size
+        while remaining:
+            if not self._pending:
+                piece = next(self._pieces, None)
+                if not piece:
+                    raise ValueError(f"truncated chunked artifact: {path.name}")
+                self._pending = piece
+            part = self._pending[:remaining]
+            self._pending = self._pending[len(part):]
+            remaining -= len(part)
+            yield part
+
+    def read(self, size: int, path: Path) -> bytes:
+        return b"".join(self.stream(size, path))
+
+    def finish(self, path: Path) -> None:
+        """Require the end of the file (exhausting the pieces verifies the file's identity)."""
+        if self._pending or next(self._pieces, None) is not None:
+            raise ValueError(f"chunked artifact has trailing bytes: {path.name}")
+
+
+def _open_sealed_part(
+    key: bytes, reader: _ExactPieceReader, path: Path, size: int, aad: bytes,
+) -> Iterator[bytes]:
+    """Decrypt one sealed part (``nonce | ciphertext | tag``) of ``size`` plaintext bytes.
+
+    Decrypts piece by piece, so a chunk is never held whole; the tag is verified when the part is
+    exhausted, and a consumer discards everything it received if that raises ``InvalidTag``.
+    """
+    nonce = reader.read(_NONCE_BYTES, path)
+    decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).decryptor()
+    decryptor.authenticate_additional_data(aad)
+    for part in reader.stream(size, path):
+        yield decryptor.update(part)
+    decryptor.finalize_with_tag(reader.read(_TAG_BYTES, path))
+
+
+def _open_chunked_js(
+    key: bytes,
+    path: Path,
+    pieces: Iterable[bytes],
+    *,
+    expected_size: int | None,
+    output: io.BytesIO | None,
+) -> None:
+    """Authenticate one chunked artifact, writing its plaintext to ``output`` when given.
+
+    Every part is authenticated, every chunk is checked against the manifest's digest, and the
+    whole plaintext against the content hash the file is named by; ``output`` holds bytes that
+    are used only when all of that succeeds. It is sized once, so assembling holds the plaintext
+    once plus one file piece.
+    """
+    reader = _ExactPieceReader(pieces)
+    prefix = reader.read(_CHUNKED_PREFIX_BYTES, path)
+    total, chunk_bytes, count = _CHUNKED_HEADER.unpack(prefix[len(_CHUNKED_MAGIC):])
+    if (
+        not prefix.startswith(_CHUNKED_MAGIC)
+        or not _MAX_EXACT_JS_BYTES < total <= _MAX_CHUNKED_JS_BYTES
+        or chunk_bytes != _CHUNK_BYTES
+        or count != _chunk_count(total, chunk_bytes)
+        or (expected_size is not None and total != expected_size)
+    ):
+        raise ValueError(f"invalid chunked artifact envelope: {path.name}")
+    digests = b"".join(_open_sealed_part(
+        key, reader, path, count * _CHUNK_DIGEST_BYTES, _chunked_aad(path, prefix, b"manifest"),
+    ))
+    if output is not None:
+        output.seek(total - 1)
+        output.write(b"\x00")
+        output.seek(0)
+    whole = hashlib.sha256()
+    for index in range(count):
+        size = min(chunk_bytes, total - index * chunk_bytes)
+        chunk = hashlib.sha256()
+        for plaintext in _open_sealed_part(
+            key, reader, path, size, _chunked_aad(path, prefix, b"chunk" + _CHUNK_INDEX.pack(index)),
+        ):
+            chunk.update(plaintext)
+            whole.update(plaintext)
+            if output is not None:
+                output.write(plaintext)
+        digest = digests[index * _CHUNK_DIGEST_BYTES:(index + 1) * _CHUNK_DIGEST_BYTES]
+        if not hmac.compare_digest(chunk.digest(), digest):
+            raise ValueError(f"chunked artifact chunk digest mismatch: {path.name}")
+    reader.finish(path)
+    if not hmac.compare_digest(whole.hexdigest(), path.stem):
+        raise ValueError(f"JS cache content hash mismatch: {path.name}")
+
+
+def _assemble_chunked_js(
+    key: bytes, path: Path, pieces: Iterable[bytes], *, expected_size: int | None,
+) -> bytes:
+    with io.BytesIO() as output:
+        _open_chunked_js(key, path, pieces, expected_size=expected_size, output=output)
+        return output.getvalue()
+
+
+def _chunked_read_limit(expected_size: int | None) -> int:
+    """The largest file a chunked read admits: exact when the size is known."""
+    return _chunked_envelope_size(
+        _MAX_CHUNKED_JS_BYTES if expected_size is None else expected_size, _CHUNK_BYTES,
+    )
+
+
+async def _settled_store_work(function: Callable[[], bool]) -> bool:
+    """Run blocking store work in a thread; a cancelled caller first waits for it to finish, so
+    no write that still holds the generation lease is abandoned."""
+    work = asyncio.ensure_future(asyncio.to_thread(function))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()
+        raise
 
 
 def _decode_validated_ast(path: Path, payload: bytes) -> dict[str, Any]:
@@ -330,9 +535,29 @@ class ExistingArtifactReader:
         )
 
     def _read_js_exact_sync(self, file_path: Path, *, expected_size: int) -> bytes:
+        """Read ``<hash>.js`` exactly; a body above the single-envelope bound is the chunked
+        ``<hash>.jsk`` sibling (F-05 §8), read the same way from the existing store."""
+        if expected_size > _MAX_EXACT_JS_BYTES:
+            return self._read_chunked_exact_sync(
+                file_path.with_suffix(_CHUNKED_SUFFIX), expected_size=expected_size,
+            )
         envelope_size = _SEALED_OVERHEAD + expected_size
         payload = self._read_bounded_sync(file_path, max_bytes=envelope_size)
         return self._open_exact(file_path, payload, expected_size=expected_size)
+
+    def _read_chunked_exact_sync(self, file_path: Path, *, expected_size: int) -> bytes:
+        if not _MAX_EXACT_JS_BYTES < expected_size <= _MAX_CHUNKED_JS_BYTES:
+            raise ValueError(f"invalid chunked artifact size: {file_path.name}")
+        self._validate_directories(self._directories)
+        pieces = _iter_existing_regular_bytes_bounded(
+            file_path, max_bytes=_chunked_read_limit(expected_size),
+        )
+        with closing(pieces):
+            content = _assemble_chunked_js(
+                self._key, file_path, pieces, expected_size=expected_size,
+            )
+        self._validate_directories(self._directories)
+        return content
 
     async def get_js_exact(self, content_hash: str, expected_size: int) -> bytes | None:
         """Read one exact sealed JS entry under its authenticated plaintext-size bound."""
@@ -508,6 +733,9 @@ class ArtifactStore:
         # beside any protected-cache candidate whose provenance cannot be checked.
         if any(path.suffix.casefold() == ".pcache" for path in self._ast_path.iterdir()):
             raise ArtifactKeyUnavailableError()
+        # Chunked JS artifacts have no legacy plaintext form either.
+        if any(path.suffix.casefold() == _CHUNKED_SUFFIX for path in self._js_path.iterdir()):
+            raise ArtifactKeyUnavailableError()
         for directory, suffixes, validator, plaintext_limit in self._cache_kinds():
             for path in self._cache_candidates(directory, suffixes):
                 try:
@@ -650,9 +878,19 @@ class ArtifactStore:
 
         Returns:
             (content_hash, is_new)
+
+        A body above the 64 MiB single-envelope limit is stored as a chunked artifact, up to
+        the 1 GiB chunked storage limit (F-05 §8).
         """
         if len(content) > _MAX_EXACT_JS_BYTES:
-            raise ValueError("JS artifact plaintext exceeds the 64 MiB storage limit")
+            if len(content) > _MAX_CHUNKED_JS_BYTES:
+                raise ValueError("JS artifact plaintext exceeds the 1 GiB chunked storage limit")
+            content_hash = hashlib.sha256(content).hexdigest()
+            chunked_path = self._js_path / f"{content_hash}{_CHUNKED_SUFFIX}"
+            is_new = await _settled_store_work(
+                partial(self._store_chunked_js_sync, chunked_path, content),
+            )
+            return content_hash, is_new
         content_hash = hashlib.sha256(content).hexdigest()
         file_path = self._js_path / f"{content_hash}.js"
 
@@ -700,7 +938,62 @@ class ArtifactStore:
 
         return content_hash, is_new
 
+    def _store_chunked_js_sync(self, file_path: Path, content: bytes) -> bool:
+        """Create, refresh, or repair one chunked artifact; True only when it was missing.
+
+        An existing artifact that authenticates against ``content`` is kept (and marked recently
+        used); one that does not is replaced. Sealing proceeds one chunk at a time.
+        """
+        with self._generation_lease() as transaction:
+            self._validate_target_alias(file_path)
+            self._validate_current_key(transaction)
+            pieces = transaction.iter_bytes(
+                file_path, max_bytes=_chunked_read_limit(len(content)),
+            )
+            try:
+                with closing(pieces):
+                    _open_chunked_js(
+                        self._key, file_path, pieces, expected_size=len(content), output=None,
+                    )
+            except FileNotFoundError:
+                transaction.write_chunks(
+                    file_path, _seal_chunked_js(self._cipher, file_path, content),
+                )
+                return True
+            except (InvalidTag, ValueError):
+                transaction.write_chunks(
+                    file_path, _seal_chunked_js(self._cipher, file_path, content),
+                )
+                return False
+            transaction.refresh(file_path)
+            return False
+
+    def _read_chunked_js_sync(self, file_path: Path, *, expected_size: int | None) -> bytes:
+        """Authenticate and assemble one chunked artifact of the current key generation."""
+        with self._generation_lease(read_only_fallback=True) as transaction:
+            self._validate_target_alias(file_path)
+            self._validate_current_key(transaction)
+            pieces = transaction.iter_bytes(file_path, max_bytes=_chunked_read_limit(expected_size))
+            with closing(pieces):
+                return _assemble_chunked_js(
+                    self._key, file_path, pieces, expected_size=expected_size,
+                )
+
+    def _validate_chunked_js_sync(self, file_path: Path) -> None:
+        """Authenticate one chunked artifact without assembling its plaintext."""
+        with self._generation_lease(read_only_fallback=True) as transaction:
+            self._validate_target_alias(file_path)
+            self._validate_current_key(transaction)
+            pieces = transaction.iter_bytes(file_path, max_bytes=_chunked_read_limit(None))
+            with closing(pieces):
+                _open_chunked_js(self._key, file_path, pieces, expected_size=None, output=None)
+
     def _read_js_exact_sync(self, file_path: Path, *, expected_size: int) -> bytes:
+        if expected_size > _MAX_EXACT_JS_BYTES:
+            # F-05 §8: the body is the chunked ``<hash>.jsk`` sibling.
+            return self._read_chunked_js_sync(
+                file_path.with_suffix(_CHUNKED_SUFFIX), expected_size=expected_size,
+            )
         envelope_size = _SEALED_OVERHEAD + expected_size
         payload = self._read_current_generation(
             file_path,
@@ -715,7 +1008,7 @@ class ArtifactStore:
 
     def get_js_exact_sync(self, content_hash: str, expected_size: int) -> bytes | None:
         """Read one exact sealed JS entry from an existing background operation."""
-        if not _valid_exact_js_request(content_hash, expected_size):
+        if not _valid_stored_js_request(content_hash, expected_size):
             return None
         file_path = self._js_path / f"{content_hash}.js"
         try:
@@ -740,7 +1033,16 @@ class ArtifactStore:
                 max_bytes=_MAX_EXACT_JS_BYTES + _SEALED_OVERHEAD,
             )
         except FileNotFoundError:
-            return None
+            try:
+                return await asyncio.to_thread(
+                    partial(
+                        self._read_chunked_js_sync,
+                        file_path.with_suffix(_CHUNKED_SUFFIX),
+                        expected_size=None,
+                    )
+                )
+            except FileNotFoundError:
+                return None
         content = self._open(file_path, payload)
         _validate_js_payload(file_path, content)
         return content
@@ -943,6 +1245,17 @@ class ArtifactStore:
             _validate_js_payload(file_path, content)
         except ArtifactPathAliasError:
             raise
+        except FileNotFoundError:
+            return self._has_chunked_js(file_path.with_suffix(_CHUNKED_SUFFIX))
+        except (UnsafePathError, InvalidTag, ValueError):
+            return False
+        return True
+
+    def _has_chunked_js(self, file_path: Path) -> bool:
+        try:
+            self._validate_chunked_js_sync(file_path)
+        except ArtifactPathAliasError:
+            raise
         except (FileNotFoundError, UnsafePathError, InvalidTag, ValueError):
             return False
         return True
@@ -966,7 +1279,7 @@ class ArtifactStore:
     def _cleanup_sync(self, now: float, max_age: float) -> int:
         deleted = 0
         payload_suffixes = {
-            self._js_path: {".js"},
+            self._js_path: {".js", _CHUNKED_SUFFIX},
             self._ast_path: {".json"},
             self._sourcemap_path: {".map"},
             self._meta_path: {".json"},

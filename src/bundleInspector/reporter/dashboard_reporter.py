@@ -577,6 +577,7 @@ class DashboardReporter(BaseReporter):
             for finding in report.findings:
                 if replayable_http_request_contract(finding) is None and type(finding.metadata) is dict:
                     dict.pop(finding.metadata, "request_contract", None)
+                    dict.pop(finding.metadata, "request_reconstruction", None)
         else:
             source_context: AbstractContextManager[ReportSourceReader | None]
             if type(self) is DashboardReporter and self.ownership_migration_canary is None:

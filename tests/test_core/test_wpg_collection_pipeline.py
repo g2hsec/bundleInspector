@@ -179,8 +179,9 @@ async def test_static_scan_collects_every_script_and_the_header_linked_source_ma
     # Named only by the runtime chunk map (no manifest lists them).
     assert methods[f"{ORIGIN}/static/js/admin.1111aaaa.chunk.js"] == {LoadMethod.DYNAMIC_IMPORT}
     assert methods[f"{ORIGIN}/static/js/592.3333cccc.chunk.js"] == {LoadMethod.DYNAMIC_IMPORT}
-    assert LoadMethod.DYNAMIC_IMPORT in methods[f"{ORIGIN}/static/js/worker.7a7a.js"]
-    assert LoadMethod.DYNAMIC_IMPORT in methods[f"{ORIGIN}/sw.js"]
+    # Worker scripts load as LoadMethod.WORKER so their URLs resolve against themselves (F02 §13.2).
+    assert LoadMethod.WORKER in methods[f"{ORIGIN}/static/js/worker.7a7a.js"]
+    assert LoadMethod.WORKER in methods[f"{ORIGIN}/sw.js"]
 
     requests = Counter(site.requests)
     # Every script and the declared map travel over the wire exactly once.
@@ -252,3 +253,43 @@ async def test_default_probes_are_bounded_and_never_reported_as_lost_coverage(tm
     )
     assert all(count == 1 for count in requests.values())
     assert "sourcemap_resolution_failed" not in {issue.code for issue in report.completeness.issues}
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["legacy", "isolated"])
+async def test_request_urls_are_absolute_in_the_page_or_worker_that_ran_them(
+    tmp_path, monkeypatch, isolated: bool
+) -> None:
+    """F02 §13.2: a document script resolves against its page, a worker against itself."""
+    _MemorySite(monkeypatch)
+    owner = Orchestrator(_config(tmp_path, f"site-urls-{int(isolated)}", isolated=isolated))
+
+    report = await owner.run([f"{ORIGIN}/"])
+
+    # README §4.2 (C1): a request finding's absolute URLs live in `request_reconstruction.url`.
+    absolute = {
+        finding.extracted_value: [
+            (entry["url"], entry["basis"], entry["page_url"])
+            for entry in finding.metadata["request_reconstruction"]["url"]["absolute"]
+        ]
+        for finding in report.findings
+        if finding.value_type == "api_endpoint"
+        and finding.metadata.get("request_reconstruction", {}).get("url", {}).get("absolute")
+    }
+    assert absolute["/api/v1/me"] == [(f"{ORIGIN}/api/v1/me", "page_relative", f"{ORIGIN}/")]
+    assert absolute["/api/v1/admin/users/delete"] == [
+        (f"{ORIGIN}/api/v1/admin/users/delete", "page_relative", f"{ORIGIN}/"),
+    ]
+    worker = f"{ORIGIN}/static/js/worker.7a7a.js"
+    assert absolute["/api/v1/worker/compute"] == [
+        (f"{ORIGIN}/api/v1/worker/compute", "worker_relative", worker),
+    ]
+    assert absolute["/api/v1/sw/register"] == [
+        (f"{ORIGIN}/api/v1/sw/register", "worker_relative", f"{ORIGIN}/sw.js"),
+    ]
+    # Listed only by the build manifest: no document is known to run it, so nothing is guessed.
+    assert "/api/v1/billing/refund" not in absolute
+    assert all(
+        finding.extracted_value.startswith("/api/")
+        for finding in report.findings
+        if finding.value_type == "api_endpoint"
+    )

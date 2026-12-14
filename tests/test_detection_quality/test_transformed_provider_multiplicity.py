@@ -114,9 +114,11 @@ def test_mixed_provider_matches_preserve_type_and_span_identity() -> None:
         [finding.model_dump(mode="json") for finding in transformed],
         sort_keys=True,
     )
+    # Each credential is reported in its own finding's `decoded_credential`; the payload that
+    # joined them is not republished.
     assert decoded not in serialized
-    assert _AWS not in serialized
-    assert _GITHUB not in serialized
+    assert [finding.metadata["decoded_credential"] for finding in transformed] == [_AWS, _GITHUB]
+    assert _AWS in serialized and _GITHUB in serialized
 
 
 def test_context_filter_identity_is_bounded_and_transform_specific() -> None:
@@ -173,7 +175,8 @@ def test_generic_query_secrets_preserve_transformed_span_identity(
         sort_keys=True,
     )
     assert decoded not in serialized
-    assert all(value not in serialized for value in values.values())
+    assert {finding.metadata["decoded_credential"] for finding in transformed} == set(values.values())
+    assert all(value in serialized for value in values.values())
 
 
 def test_provider_and_generic_query_secret_spans_coexist() -> None:

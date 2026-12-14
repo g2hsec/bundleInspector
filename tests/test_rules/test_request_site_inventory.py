@@ -25,8 +25,6 @@ def findings(source):
 @pytest.mark.parametrize(("source", "url", "family"), [
     ('navigator.sendBeacon("/metrics", "body");', "/metrics", "beacon"),
     ('const url=`https://metrics-${region}.example.test/v1/events`;navigator.sendBeacon(url);', "https://metrics-${dynamic}.example.test/v1/events", "beacon"),
-    ('$fetch(`/_i18n/${locale}/messages.json`);', "/_i18n/${dynamic}/messages.json", "ofetch"),
-    ('globalThis.$fetch("/api/items");', "/api/items", "ofetch"),
 ])
 def test_supported_source_shapes_are_preserved_with_explicit_uncertainty(source, url, family):
     candidates = [row for row in findings(source) if row.value_type == "request_site_candidate"]
@@ -37,6 +35,26 @@ def test_supported_source_shapes_are_preserved_with_explicit_uncertainty(source,
     assert "request_contract" not in row.metadata
     assert row.meaning.kind == "request_site"
     assert "request_target_unresolved" in row.meaning.limitations
+
+
+@pytest.mark.parametrize(("source", "url"), [
+    ('$fetch(`/_i18n/${locale}/messages.json`);', "/_i18n/${...}/messages.json"),
+    ('globalThis.$fetch("/api/items");', "/api/items"),
+])
+def test_an_unbound_dollar_fetch_is_a_request_under_named_assumptions(source, url):
+    # Nuxt installs `$fetch` (an ofetch instance) as a global: with no in-file evidence against
+    # it, the call is an assumed request, not an unverified candidate (see
+    # test_ofetch_ky_request_findings.py for the client semantics).
+    rows = [row for row in findings(source) if row.value_type in {"api_endpoint", "request_site_candidate"}]
+    assert [(row.value_type, row.extracted_value) for row in rows] == [("api_endpoint", url)]
+    row = rows[0]
+    assert is_network_request_finding(row) and is_replayable_http_finding(row)
+    assert row.metadata["provenance_assumptions"] == [
+        "nuxt_global_fetch_is_ofetch", "external_code_preserves_network_globals",
+    ]
+    assert "provenance-assumed" in row.tags and row.confidence.value == "medium"
+    assert row.metadata["request_contract"]["method"] == "GET"
+    assert row.meaning.execution == "unverified"
 
 
 @pytest.mark.parametrize("source", [

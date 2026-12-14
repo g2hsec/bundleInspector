@@ -20,6 +20,7 @@ crawler:
   explore_routes: false
   max_route_exploration: 0
   probe_chunk_directories: false  # no blind chunk-directory listing requests
+  first_party_unbounded: false  # spacing, redirect and size limits cover the target's own requests too
   max_retries: 1
   retry_delay: 1.0
 

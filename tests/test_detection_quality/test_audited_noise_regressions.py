@@ -141,6 +141,8 @@ def test_public_corpus_baseline_matches_session_zero_snapshot() -> None:
 
     # Retain the historical session-zero snapshot. Only the separately reviewed
     # endpoint labels extend its denominator; its secret metrics remain exact.
+    # An extension holds every label of its case, or, when `appended`, the exact
+    # labels appended after the case's unchanged session-zero labels.
     extensions = manifest["public_corpus_reviewed_extensions"]
     assert isinstance(extensions, list)
     cases = {
@@ -150,11 +152,20 @@ def test_public_corpus_baseline_matches_session_zero_snapshot() -> None:
     }
     additional_labels = 0
     for extension in extensions:
+        assert set(extension) <= {"case_id", "reason", "labels", "appended"}
         assert extension["reason"]
-        assert all(label["category"] == "endpoint" for label in extension["labels"])
-        assert cases[extension["case_id"]]["labels"] == extension["labels"]
-        additional_labels += len(extension["labels"])
-    assert additional_labels == 22
+        labels = extension["labels"]
+        assert labels and all(label["category"] == "endpoint" for label in labels)
+        case_labels = cases[extension["case_id"]]["labels"]
+        if extension.get("appended", False) is True:
+            assert len(case_labels) > len(labels)
+            assert case_labels[-len(labels):] == labels
+        else:
+            assert "appended" not in extension
+            assert case_labels == labels
+        additional_labels += len(labels)
+    assert len({extension["case_id"] for extension in extensions}) == len(extensions)
+    assert additional_labels == 77
     for field in ("label_count", "prediction_count"):
         assert baseline[field] == expected[field] + additional_labels
 

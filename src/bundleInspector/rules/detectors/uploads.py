@@ -20,6 +20,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
+from bundleInspector.rules.string_ops import js_array_index
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -1054,9 +1055,9 @@ class FileUploadDetector(BaseRule):
                     seen=seen | {binding},
                 )
             if expression.get("type") == "ArrayExpression":
-                if not key.isdigit():
+                index = js_array_index(key)
+                if index is None:
                     return missing_value
-                index = int(key)
                 elements = expression.get("elements") or []
                 return (
                     elements[index]
@@ -2287,9 +2288,9 @@ class FileUploadDetector(BaseRule):
 
         def literal_child(expression: dict, key: str) -> object:
             if expression.get("type") == "ArrayExpression":
-                if not key.isdigit():
+                index = js_array_index(key)
+                if index is None:
                     return killed
-                index = int(key)
                 elements = expression.get("elements") or []
                 return elements[index] if 0 <= index < len(elements) else killed
             if expression.get("type") != "ObjectExpression":

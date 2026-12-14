@@ -36,7 +36,8 @@ from bundleInspector.storage.parse_cache import (
 )
 
 IR_CACHE_BACKEND = "bundleinspector-ir-facts-v1"
-IR_FACTS_SCHEMA = 1
+# 2: static property names are a separate `property_names` table, no longer `identifiers` items.
+IR_FACTS_SCHEMA = 2
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 _MODEL_LISTS: dict[str, type[BaseModel]] = {
     "function_defs": FunctionDef,
@@ -44,9 +45,18 @@ _MODEL_LISTS: dict[str, type[BaseModel]] = {
     "exports": ExportDecl,
     "guard_conditions": GuardCondition,
 }
-_FACT_FIELDS = frozenset({
-    "string_literals", "function_calls", "identifiers", "call_graph", *_MODEL_LISTS,
-})
+_MAPPING_FACTS = frozenset({"identifiers", "property_names", "call_graph"})
+_FACT_FIELDS = frozenset({"string_literals", "function_calls", *_MAPPING_FACTS, *_MODEL_LISTS})
+
+
+def _property_name_counts(value: object) -> dict[str, int]:
+    """An exact copy of a name -> positive occurrence count table, or ValueError."""
+    if type(value) is not dict or any(
+        type(name) is not str or not name or type(count) is not int or count <= 0
+        for name, count in value.items()
+    ):
+        raise ValueError("invalid IR property name table")
+    return dict(value)
 
 
 @dataclass(frozen=True)
@@ -182,6 +192,7 @@ def encode_ir_facts(ir: IntermediateRepresentation, graph: CurrentASTGraph) -> P
         name: [_record(value, Identifier) for value in values]
         for name, values in ir.identifiers.items()
     }
+    facts["property_names"] = _property_name_counts(ir.property_names)
     facts["call_graph"] = {name: list(targets) for name, targets in ir.call_graph.items()}
     return ParseResult(
         success=True,
@@ -212,7 +223,7 @@ def decode_ir_facts(
     facts = payload.ast["facts"]
     if type(facts) is not dict or set(facts) != _FACT_FIELDS:
         raise ValueError("invalid IR facts schema")
-    for name in _FACT_FIELDS - {"identifiers", "call_graph"}:
+    for name in _FACT_FIELDS - _MAPPING_FACTS:
         if type(facts[name]) is not list:
             raise ValueError("invalid IR fact sequence")
     rebound: dict[str, Any] = {}
@@ -249,6 +260,7 @@ def decode_ir_facts(
         name: [_restore_record(value, Identifier) for value in values]
         for name, values in facts["identifiers"].items()
     }
+    rebound["property_names"] = _property_name_counts(facts["property_names"])
     if any(type(target) is not str for targets in facts["call_graph"].values() for target in targets):
         raise ValueError("invalid IR call graph")
     rebound["call_graph"] = {name: list(targets) for name, targets in facts["call_graph"].items()}

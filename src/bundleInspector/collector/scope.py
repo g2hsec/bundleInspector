@@ -9,7 +9,7 @@ import unicodedata
 from typing import Any
 from urllib.parse import unquote, urljoin, urlunparse
 
-from bundleInspector.config import ScopeConfig, ThirdPartyPolicy
+from bundleInspector.config import MAX_SCOPE_PATTERNS, ScopeConfig, ThirdPartyPolicy
 from bundleInspector.core.text_decode import usv_text
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 
@@ -30,7 +30,7 @@ class ScopePolicy:
     # groups / possessive quantifiers).
     MAX_PATTERN_LENGTH = 256
     MAX_WILDCARDS_PER_PATTERN = 2
-    MAX_PATTERNS = 100
+    MAX_PATTERNS = MAX_SCOPE_PATTERNS
     MAX_MATCH_INPUT_LENGTH = 255  # a DNS hostname is <=253 chars; longer inputs are invalid
 
     def __init__(self, config: ScopeConfig):

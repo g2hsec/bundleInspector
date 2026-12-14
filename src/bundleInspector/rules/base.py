@@ -25,6 +25,7 @@ if TYPE_CHECKING:
         SecretSuppressionCanaryRequestV1,
     )
     from bundleInspector.core.semantic_sarg import SargMaterialization
+    from bundleInspector.rules.module_exports import ModuleExportFacts
 
 
 @dataclass
@@ -46,6 +47,13 @@ class AnalysisContext:
     canary_report_id: str | None = field(default=None, repr=False, compare=False)
     canary_report_revision: str | None = field(default=None, repr=False, compare=False)
     semantic_sarg_materialization: SargMaterialization | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    # Bundler module exports of this input and the endpoint rewrites waiting for the linker
+    # (`rules.module_exports`); built on first use, never part of Finding metadata.
+    module_export_facts: ModuleExportFacts | None = field(
         default=None,
         repr=False,
         compare=False,

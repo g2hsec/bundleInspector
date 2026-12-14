@@ -1,7 +1,7 @@
 {
   "canonicalizer_version": 2,
   "case_count": 53,
-  "corpus_fingerprint": "8baa048881f8cab030a9380030c3007ac8accd7c23e76fe713523e88d213495e",
+  "corpus_fingerprint": "5e55aa9b3d462d375c1920cbe59a9cc7765debdbd3467b1195191d337dec34fa",
   "gate_profile_fingerprint": "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a",
   "graph_observations": {
     "modern-tsx-multidetector-positive": {
@@ -21,7 +21,7 @@
     "invariance_failure_count": 0,
     "parser_failure_count": 0
   },
-  "label_count": 2815,
+  "label_count": 2870,
   "metrics": {
     "config": {
       "f1": 1.0,
@@ -235,17 +235,17 @@
     },
     "contract/method": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9855498128932358,
+      "f1_wilson_lower": 0.9872309526893241,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 0,
       "positive_case_count": 8,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9855498128932358,
+      "precision_wilson_lower": 0.9872309526893241,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9855498128932358,
+      "recall_wilson_lower": 0.9872309526893241,
       "tn": 0,
-      "tp": 262
+      "tp": 297
     },
     "contract/query_params": {
       "f1": 1.0,
@@ -291,31 +291,31 @@
     },
     "endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9930514277476791,
+      "f1_wilson_lower": 0.9936801631988922,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 6,
       "positive_case_count": 13,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9930514277476791,
+      "precision_wilson_lower": 0.9936801631988922,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9930514277476791,
-      "tn": 1569,
-      "tp": 549
+      "recall_wilson_lower": 0.9936801631988922,
+      "tn": 1919,
+      "tp": 604
     },
     "endpoint/api_endpoint": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9765538048284949,
+      "f1_wilson_lower": 0.980680795426279,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 2,
       "positive_case_count": 6,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9765538048284949,
+      "precision_wilson_lower": 0.980680795426279,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9765538048284949,
-      "tn": 505,
-      "tp": 160
+      "recall_wilson_lower": 0.980680795426279,
+      "tn": 855,
+      "tp": 195
     },
     "endpoint/client_route": {
       "f1": 1.0,
@@ -361,17 +361,17 @@
     },
     "location": {
       "f1": 1.0,
-      "f1_wilson_lower": 0.9986372206891332,
+      "f1_wilson_lower": 0.9986633017597739,
       "fn": 0,
       "fp": 0,
       "negative_case_count": 0,
       "positive_case_count": 37,
       "precision": 1.0,
-      "precision_wilson_lower": 0.9986372206891332,
+      "precision_wilson_lower": 0.9986633017597739,
       "recall": 1.0,
-      "recall_wilson_lower": 0.9986372206891332,
+      "recall_wilson_lower": 0.9986633017597739,
       "tn": 0,
-      "tp": 2815
+      "tp": 2870
     },
     "secret": {
       "f1": 1.0,
@@ -486,7 +486,7 @@
       "tp": 50
     }
   },
-  "prediction_count": 2815,
+  "prediction_count": 2870,
   "profile": "bundleinspector-detection-release-v1",
   "required_gate_keys": [
     "config",

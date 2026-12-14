@@ -678,8 +678,15 @@ def test_ep02_already_supported_callback_shapes_control(probe: str) -> None:
     ],
 )
 def test_ep02_esm_exported_request_functions_surface(pattern: str, method: str) -> None:
-    # Exported functions run only when unknown importers call them: section 2.1 P3.
-    _assert_request(_fixture("vite_esm_members.js"), "EP-02", pattern, method, assumed=True)
+    # Exported functions run only when unknown importers call them. F03 §5: the module's one
+    # ambient read, `window.location.origin`, is a known page-location value that runs no code,
+    # so no external-code uncertainty is left and the walk verifies these requests exactly as it
+    # verifies the same module with a literal URL base.
+    hits = _assert_request(_fixture("vite_esm_members.js"), "EP-02", pattern, method)
+    for finding in hits:
+        assert finding.value_type == LANE_A_HTTP, _describe([finding])
+        assert "provenance-assumed" not in finding.tags, finding.tags
+        assert not (finding.metadata or {}).get("provenance_assumptions"), _describe([finding])
 
 
 # =============================================================================================

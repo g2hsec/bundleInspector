@@ -25,7 +25,11 @@ positions, pseudo-statement and Program range/loc); every other digest is unchan
 ``property`` identifiers of ``new.target`` / ``import.meta`` span their own tokens, as in esprima,
 instead of the whole meta property) and added the ``modern_export_default_specifiers``,
 ``modern_reexport_default_and_string_names`` and ``modern_namespace_export_default`` snippets (36
-new digests; ``default`` / string module export names parse completely). Digests
+new digests; ``default`` / string module export names parse completely). F02-1 (F02 §6.2)
+re-recorded exactly the 763 digests that build an IR: static property names moved from
+``identifiers`` to the new ``property_names`` table (name -> count) and every IR carries that
+field; the parse results and every other IR field were verified unchanged against the previous
+implementation, and the old identifier names equal the union of both new tables. Digests
 depend on the parser environment (Python minor, Unicode database, esprima/Tree-sitter grammar and
 pydantic versions), so the strict golden
 comparison runs only where the recorded environment matches; the environment-independent

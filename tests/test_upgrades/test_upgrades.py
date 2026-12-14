@@ -55,9 +55,16 @@ def test_deep_concat_does_not_zero_the_file():
     assert [(f.value_type, f.extracted_value) for f in findings] == [
         ("api_endpoint", "/api/normal"), ("api_path", "/api/second"),
     ]
+    # F02-1 records why the syntax index is missing; F02 §9.2 item 3 discloses the two calls
+    # read past the truncated argument, which a partial view does not publish as rows.
     assert [event["reason"] for event in events] == [
         "partial_ast_authority", "unsupported_expression_ast",
         "partial_recovery_completion_budget_exhausted",
+        "syntax_index_unavailable:partial_ast", "request_sites_unpublished",
+    ]
+    assert events[-1]["affected_count"] == 2
+    assert events[-1]["sample_locations"] == [
+        {"line": 1, "column": src.index("fetch(", 1)}, {"line": 1, "column": src.rindex("fetch(")},
     ]
     # A completely parsed expression still reaches both later calls.
     bounded = src.replace(concat, '"x"+"x"')
