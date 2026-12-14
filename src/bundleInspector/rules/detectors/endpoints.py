@@ -7833,7 +7833,8 @@ class EndpointDetector(BaseRule):
         "_graphql_tag_locations", "_websocket_constructor_confidence_caps",
         "_websocket_constructor_locations", "_websocket_constructor_names",
         "_websocket_constructor_urls", "_last_http_flow_stats", "_flow_work", "_flow_clone_mark",
-        "_flow_assignment_names", "_flow_lexical_names", "_flow_has_static_arrays",
+        "_flow_assignment_names", "_flow_lexical_names", "_flow_script_globals",
+        "_flow_script_declared_globals", "_flow_has_static_arrays",
         "_flow_has_invalidated_static_atob_captures", "_flow_xhr_occurrence_counter",
         "_flow_xhr_occurrence_records", "_http_call_info", "_proven_request_sites",
         "_assumed_websocket_sites", "_request_sites_by_location", "_resolved_site_urls",
@@ -13448,9 +13449,9 @@ class EndpointDetector(BaseRule):
             if properties is not None:
                 properties.pop(key.text, None)
         elif kind == "global_object":
-            self._flow_write_global_member(
-                receiver, key.text, self._flow_absent_member_binding(key.text, flow), guaranteed=True,
-            )
+            absent = self._flow_absent_member_binding(key.text, flow)
+            self._flow_sync_script_global_binding(env, key.text, absent, guaranteed=True, delete=True)
+            self._flow_write_global_member(receiver, key.text, absent, guaranteed=True)
         elif kind in {"axios_module", "axios_client"}:
             self._flow_write_axios_member(receiver, key.text, self._flow_missing(), guaranteed=True)
         elif kind in {"static_object", "static_array"}:
@@ -13581,6 +13582,8 @@ class EndpointDetector(BaseRule):
         if kind == "global_object" and key is not None and key.text not in self._FLOW_GLOBAL_NATIVE_PROPERTIES:
             properties = self._flow_own_property_bindings(receiver)
             if not isinstance(properties, dict) or key.text not in properties:
+                # A script's top-level binding of this name is the property being written.
+                self._flow_sync_script_global_binding(env, key.text, value, guaranteed=True)
                 # An ambient host property may be an inherited accessor. Only
                 # an explicitly installed own descriptor proves ordinary Put.
                 self._flow_retain_implicit_values(receiver, (value,))
@@ -13613,7 +13616,7 @@ class EndpointDetector(BaseRule):
                 if isinstance(browser, dict):
                     retained_receiver = browser
             self._flow_retain_implicit_values(retained_receiver, (value,))
-            self._flow_invalidate_tracked_members(receiver, env, flow, depth=depth + 1)
+            self._flow_invalidate_tracked_members(receiver, env, flow, depth=depth + 1, rebinds_script_globals=True)
             return self._flow_update_uncertain_exits(env, flow, observable=True)
         if receiver.get("kind") == "static_array":
             if key.text == "length":
@@ -13687,7 +13690,7 @@ class EndpointDetector(BaseRule):
                 flow.get("ordinary_primitive_prototype_uncertain")
                 or isinstance(properties, dict) and "__proto__" in properties
             ):
-                self._flow_invalidate_tracked_members(receiver, env, flow, depth=depth + 1)
+                self._flow_invalidate_tracked_members(receiver, env, flow, depth=depth + 1, rebinds_script_globals=True)
                 return self._flow_update_uncertain_exits(env, flow, observable=True)
             writable = (state.get("property_writable") or {}).get(key.text, True)
             if existing is None and kind in {
@@ -18309,6 +18312,15 @@ class EndpointDetector(BaseRule):
             if previous.get("declared"):
                 candidate["declared"] = True
             scope[name] = candidate
+            if (
+                scope is env[0]
+                and name in self._FLOW_GLOBAL_NATIVE_PROPERTIES
+                and name in getattr(self, "_flow_script_declared_globals", frozenset())
+            ):
+                # A script's top-level `var fetch` is the global property `window.fetch`.
+                browser_global = env[0].get(self._FLOW_BROWSER_GLOBAL_SLOT)
+                if isinstance(browser_global, dict) and browser_global.get("kind") == "global_object":
+                    self._flow_write_global_member(browser_global, name, candidate, guaranteed=True)
             return
         if name in self._FLOW_GLOBAL_NATIVE_PROPERTIES and env:
             browser_global = env[0].get(self._FLOW_BROWSER_GLOBAL_SLOT)
@@ -18405,6 +18417,13 @@ class EndpointDetector(BaseRule):
                 if name == "arguments" and isinstance(env[-1].get(name), dict):
                     # A var declaration reuses the invocation's arguments cell
                     # (or an explicit parameter); it does not initialize it.
+                    continue
+                if (
+                    env[-1] is env[0] and name in self._FLOW_GLOBAL_NATIVE_PROPERTIES
+                    and name in getattr(self, "_flow_script_declared_globals", frozenset())
+                ):
+                    # A script's top-level `var fetch` is the global property, which hoisting does
+                    # not reset: `fetch` reads the native until a statement assigns it.
                     continue
                 env[-1][name] = self._flow_binding(
                     "static_undefined",
@@ -18561,6 +18580,132 @@ class EndpointDetector(BaseRule):
             state = binding.get("state") if isinstance(binding, dict) else None
             if isinstance(state, dict):
                 self._flow_attach_lexical_capture(state, env, capture_node)
+
+    _FLOW_PROGRAM_MODULE_STATEMENTS = frozenset({
+        "ImportDeclaration", "ExportAllDeclaration", "ExportDefaultDeclaration", "ExportNamedDeclaration",
+    })
+
+    def _flow_program_is_script(self, ast: dict[str, Any]) -> bool:
+        """Whether the program is a classic script: import or export syntax makes it a module."""
+        body = ast.get("body") if isinstance(ast, dict) else None
+        return isinstance(body, list) and not any(
+            isinstance(statement, dict) and statement.get("type") in self._FLOW_PROGRAM_MODULE_STATEMENTS
+            for statement in body
+        )
+
+    def _flow_collect_script_globals(
+        self, ast: dict[str, Any], assignment_names: frozenset[str],
+    ) -> tuple[frozenset[str], frozenset[str]]:
+        """Names whose program-frame binding is a property of the global object.
+
+        In a classic script a top-level `var` or function declaration creates the global
+        object's property of its name, and so does an assignment to a name that nothing
+        declares. Returns (every such name, the declared ones). A module has none.
+        """
+        if not self._flow_program_is_script(ast):
+            return frozenset(), frozenset()
+        declared: set[str] = set()
+        functions = {"FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"}
+        classes = {"ClassDeclaration", "ClassExpression"}
+        for statement in ast.get("body") or ():
+            if isinstance(statement, dict) and statement.get("type") == "FunctionDeclaration":
+                declared.update(self._flow_pattern_names(statement.get("id")))
+        stack: list[Any] = list(ast.get("body") or ())
+        while stack:
+            current = stack.pop()
+            if not isinstance(current, dict) or current.get("type") in functions | classes:
+                continue
+            if current.get("type") == "VariableDeclaration" and current.get("kind") == "var":
+                for declarator in current.get("declarations") or ():
+                    if isinstance(declarator, dict):
+                        declared.update(self._flow_pattern_names(declarator.get("id")))
+            for key, value in current.items():
+                if key in {"loc", "range", "tokens", "comments"}:
+                    continue
+                if isinstance(value, dict):
+                    stack.append(value)
+                elif isinstance(value, list):
+                    stack.extend(item for item in value if isinstance(item, dict))
+        bound: set[str] = set()
+        for node in self._iter_nodes(ast):
+            node_type = node.get("type")
+            if node_type == "VariableDeclarator":
+                bound.update(self._flow_pattern_names(node.get("id")))
+            elif node_type in functions:
+                bound.update(self._flow_pattern_names(node.get("id")))
+                for param in node.get("params") or ():
+                    bound.update(self._flow_pattern_names(param))
+            elif node_type in classes:
+                bound.update(self._flow_pattern_names(node.get("id")))
+            elif node_type == "CatchClause":
+                bound.update(self._flow_pattern_names(node.get("param")))
+        implicit = assignment_names - bound
+        return frozenset(declared | implicit), frozenset(declared)
+
+    def _flow_script_function_natives(self, ast: dict[str, Any]) -> tuple[str, ...]:
+        """Tracked browser natives that a script's top-level function declaration replaces."""
+        if not self._flow_program_is_script(ast):
+            return ()
+        return tuple(dict.fromkeys(
+            name
+            for statement in ast.get("body") or ()
+            if isinstance(statement, dict) and statement.get("type") == "FunctionDeclaration"
+            for name in self._flow_pattern_names(statement.get("id"))
+            if name in self._FLOW_GLOBAL_NATIVE_PROPERTIES
+        ))
+
+    def _flow_sync_script_global_binding(
+        self,
+        env: list[dict[str, dict[str, Any]]],
+        member: str,
+        value_binding: dict[str, Any],
+        *,
+        guaranteed: bool,
+        delete: bool = False,
+    ) -> None:
+        """Apply a write through the global object to a script's top-level binding of that name.
+
+        `window.f = g` rebinds a script's `var f` (and an undeclared `f`), so a later bare
+        `f` reads `g`. A write of an unresolved name may target any of them; it makes unknown
+        those declared with their only value (`var f = fetch`), whose calls the request-site
+        inventory then publishes as candidates. The value of an undeclared or reassigned name,
+        which the inventory does not follow, is kept: unknown, its call would drop to a literal
+        clue. Deleting the global property of a `var` or function declaration fails (it is not
+        configurable).
+        """
+        names: frozenset[str] = getattr(self, "_flow_script_globals", frozenset())
+        if not names or not env:
+            return
+        frame = env[0]
+        declared: frozenset[str] = getattr(self, "_flow_script_declared_globals", frozenset())
+        reassigned: frozenset[str] = getattr(self, "_flow_assignment_names", frozenset())
+        targets = (member,) if member else tuple(
+            name for name in declared if name in frame and name not in reassigned
+        )
+        for name in targets:
+            if name not in names or delete and name in declared:
+                continue
+            if name in self._FLOW_GLOBAL_NATIVE_PROPERTIES and name not in frame:
+                # Without a program-frame slot a bare native name reads the global object's
+                # property itself (`_flow_lookup`), which the caller writes.
+                continue
+            previous = frame.get(name)
+            if member and guaranteed and not delete:
+                stored = dict(value_binding)
+                for field in (
+                    self._FLOW_IMMUTABLE_BINDING,
+                    self._FLOW_STATIC_ATOB_CAPTURE_STABILITY,
+                    self._FLOW_CAPTURE_INITIALIZED,
+                ):
+                    stored.pop(field, None)
+            else:
+                stored = self._flow_unknown(declared=True)
+            if isinstance(previous, dict):
+                if previous.get("was_http"):
+                    stored["was_http"] = True
+                if previous.get("declared"):
+                    stored["declared"] = True
+            frame[name] = stored
 
     def _flow_collect_assignment_names(self, ast: dict[str, Any]) -> frozenset[str]:
         names: set[str] = set()
@@ -18791,6 +18936,16 @@ class EndpointDetector(BaseRule):
         self._flow_has_invalidated_static_atob_captures = False
         self._flow_assignment_names = self._flow_collect_assignment_names(ast)
         self._flow_lexical_names = self._flow_collect_lexical_names(ast)
+        self._flow_script_globals, self._flow_script_declared_globals = self._flow_collect_script_globals(
+            ast, self._flow_assignment_names,
+        )
+        browser_global = builtins[self._FLOW_BROWSER_GLOBAL_SLOT]
+        for name in self._flow_script_function_natives(ast):
+            # Global declaration instantiation installs a script's top-level function before
+            # any statement runs: `function fetch(){}` replaces `window.fetch` from the start.
+            self._flow_write_global_member(
+                browser_global, name, self._flow_unknown(was_http=True, declared=True), guaranteed=True,
+            )
         self._flow_work = 0
         self._flow_clone_mark = _FLOW_CLONE_METER.containers
         try:
@@ -18824,6 +18979,10 @@ class EndpointDetector(BaseRule):
                 phase="http_provenance", reason="provenance_recursion_exhausted", limit=0,
             )
             self._flow_unauthenticate_subtree_http_calls(ast, flow)
+        finally:
+            # Only this walk's program has these bindings.
+            self._flow_script_globals = frozenset()
+            self._flow_script_declared_globals = frozenset()
         self._flow_finalize_http_call_observations(flow)
         self._flow_finalize_graphql_client_calls(flow)
         self._graphql_client_calls = frozenset(flow["graphql_calls"])
@@ -22696,7 +22855,13 @@ class EndpointDetector(BaseRule):
                     if isinstance(identifier, dict) and identifier.get("type") == "Identifier"
                     else ""
                 )
-                if node.get("kind") == "var" and target_name == "arguments" and init is None:
+                if node.get("kind") == "var" and init is None and (
+                    target_name == "arguments"
+                    or target_name in self._FLOW_GLOBAL_NATIVE_PROPERTIES
+                    and target_name in getattr(self, "_flow_script_declared_globals", frozenset())
+                ):
+                    # `var x;` assigns nothing: it reuses the invocation's `arguments` cell, and a
+                    # script's `var fetch;` keeps the global property's value.
                     continue
                 if (
                     isinstance(init, dict)
@@ -26877,6 +27042,9 @@ class EndpointDetector(BaseRule):
                     return
                 if not delete and isinstance(writable, dict) and writable.get(member_name) is False:
                     return
+            self._flow_sync_script_global_binding(
+                env, member_name, value_binding, guaranteed=guaranteed, delete=delete,
+            )
             self._flow_write_global_member(
                 object_binding,
                 member_name,
@@ -31765,7 +31933,15 @@ class EndpointDetector(BaseRule):
         flow: dict[str, Any],
         *,
         depth: int,
+        rebinds_script_globals: bool = False,
     ) -> None:
+        """Forget what is known of ``target``'s members after an unresolved change.
+
+        ``rebinds_script_globals`` marks this file's own write of an unresolved name (a computed
+        Put, `Object.assign`, `Object.defineProperty`/`defineProperties`): on the global object
+        it may rebind a script's top-level binding (`_flow_sync_script_global_binding`). Effects
+        of code outside the file leave the program frame to the file.
+        """
         if target.get("kind") == "generator_iterator":
             iterator_state = target.get("state")
             if isinstance(iterator_state, dict):
@@ -31779,6 +31955,11 @@ class EndpointDetector(BaseRule):
                 self._flow_invalidate_global_intrinsics(browser)
             return
         if target.get("kind") == "global_object":
+            if rebinds_script_globals:
+                # A write of an unresolved name may rebind a script's top-level binding.
+                self._flow_sync_script_global_binding(
+                    env, "", self._flow_unknown(was_http=True), guaranteed=False,
+                )
             self._flow_invalidate_global_intrinsics(target)
             return
         self._flow_assign_member(
@@ -31846,6 +32027,7 @@ class EndpointDetector(BaseRule):
                     )
                 if possible_setter:
                     self._flow_expose_realm_callbacks(env, flow, depth=depth + 1)
+            self._flow_sync_script_global_binding(env, name, value_binding, guaranteed=True)
             if name in self._FLOW_GLOBAL_NATIVE_PROPERTIES:
                 self._flow_write_global_member(
                     target,
@@ -31950,10 +32132,10 @@ class EndpointDetector(BaseRule):
         ) and isinstance(properties, dict):
             names = list(properties)
         else:
-            self._flow_invalidate_tracked_members(target_pin["target"], env, flow, depth=depth + 1)
+            self._flow_invalidate_tracked_members(target_pin["target"], env, flow, depth=depth + 1, rebinds_script_globals=True)
             return self._flow_update_uncertain_exits(env, flow, observable=True)
         if len(names) > _MAX_FLOW_INDEXED_STATE_ENTRIES or state.get("uncertain") or state.get("uncertain_properties"):
-            self._flow_invalidate_tracked_members(target_pin["target"], env, flow, depth=depth + 1)
+            self._flow_invalidate_tracked_members(target_pin["target"], env, flow, depth=depth + 1, rebinds_script_globals=True)
             return self._flow_update_uncertain_exits(env, flow, observable=True)
         names.sort(key=lambda name: (
             (0, key.array_index) if (key := self._flow_property_key(name)) is not None and key.array_index is not None else (1, 0)
@@ -32927,6 +33109,7 @@ class EndpointDetector(BaseRule):
                 branch_env,
                 flow,
                 depth=depth + 1,
+                rebinds_script_globals=True,
             )
             normal_target = (
                 branch_env[-1].pop(self._FLOW_DESCRIPTOR_TARGET_SLOT, branch_target)
@@ -33077,6 +33260,7 @@ class EndpointDetector(BaseRule):
                 branch_env,
                 flow,
                 depth=depth + 1,
+                rebinds_script_globals=True,
             )
             self._flow_taint_static_atob_global_authority(branch_env, flow)
             normal_env, normal_target = self._flow_clone_env_with_binding(
@@ -33132,6 +33316,7 @@ class EndpointDetector(BaseRule):
                             candidate_env,
                             flow,
                             depth=depth + 1,
+                            rebinds_script_globals=True,
                         )
                     self._flow_taint_static_atob_global_authority(candidate_env, flow)
                 continue
@@ -33149,6 +33334,7 @@ class EndpointDetector(BaseRule):
                             candidate_env,
                             flow,
                             depth=depth + 1,
+                            rebinds_script_globals=True,
                         )
                     self._flow_taint_static_atob_global_authority(candidate_env, flow)
                 continue
@@ -42301,18 +42487,23 @@ class EndpointDetector(BaseRule):
         constants: dict[str, str],
         bool_constants: dict[str, bool],
         function_returns: dict[str, dict[str, Any]],
+        response_type: str = "",
     ) -> dict[str, str]:
         """Headers the client adds itself when the call does not set them.
 
         ofetch: `content-type` and `accept: application/json` for a JSON-serializable body of a
         payload method (an unknown verb counts as one). ky: `content-type: application/json`
-        for a `json` option.
+        for a `json` option, and the `accept` of the body shortcut called on the request
+        (``response_type``, `_KY_RESPONSE_ACCEPT`).
         """
         named = {name.lower() for name in call_headers}
         if client == "ky":
-            if body_node is None or body_node is not self._object_prop_node(config_node, "json"):
-                return {}
-            defaults = self._KY_JSON_HEADERS
+            defaults = {}
+            if body_node is not None and body_node is self._object_prop_node(config_node, "json"):
+                defaults.update(self._KY_JSON_HEADERS)
+            accept = self._KY_RESPONSE_ACCEPT.get(response_type)
+            if accept is not None:
+                defaults["accept"] = accept
         else:
             if (
                 method not in self._OFETCH_PAYLOAD_METHODS or body_node is None
@@ -42470,14 +42661,16 @@ class EndpointDetector(BaseRule):
         confidence_cap: str | None = None,
         client: str = "",
         client_defaults: tuple[Any, ...] = (),
+        response_type: str = "",
     ) -> dict[str, Any]:
         """Assemble a replayable request contract (method/headers/auth/body-shape/query) for an
         HTTP call finding. Reuses the static resolver, so it never changes which endpoints are found.
 
         ``client`` (`ofetch`, `ky`) reads that client's options: its query option, its body option
-        and the headers it adds itself (`_client_default_headers`). ``client_defaults`` are the
-        static defaults of the client instance the call goes through, oldest first: their headers
-        are the call's default headers and their query options come before the call's.
+        and the headers it adds itself (`_client_default_headers`; ``response_type`` is the ky
+        body shortcut called on the request). ``client_defaults`` are the static defaults of the
+        client instance the call goes through, oldest first: their headers are the call's default
+        headers and their query options come before the call's.
         """
         config_node, body_node = self._locate_config_and_body_args(
             call,
@@ -42506,7 +42699,7 @@ class EndpointDetector(BaseRule):
             client_headers = (
                 self._client_default_headers(
                     client, method, config_node, body_node, sent_headers, constants,
-                    bool_constants, function_returns,
+                    bool_constants, function_returns, response_type,
                 )
                 if client else {}
             )
@@ -42822,6 +43015,16 @@ class EndpointDetector(BaseRule):
     _OFETCH_PAYLOAD_METHODS = frozenset({"PATCH", "POST", "PUT", "DELETE", _UNKNOWN_HTTP_METHOD})
     _OFETCH_JSON_HEADERS = {"content-type": "application/json", "accept": "application/json"}
     _KY_JSON_HEADERS = {"content-type": "application/json"}
+    # The `Accept` header each ky body shortcut sets before ky sends the request
+    # (`RequestSite.response_type`); `.bytes()` sets `*/*` only where the runtime has
+    # `Response.prototype.bytes`, so it adds a note instead.
+    _KY_RESPONSE_ACCEPT = {
+        "json": "application/json", "text": "text/*", "formData": "multipart/form-data",
+        "arrayBuffer": "*/*", "blob": "*/*",
+    }
+    _KY_BYTES_ACCEPT_NOTE = (
+        "ky's .bytes() adds accept: */* only where the runtime has Response.prototype.bytes()"
+    )
     # Assumptions behind a target that source syntax projected for an authenticated lane.
     _TARGET_PROJECTION_ASSUMPTIONS = frozenset({
         "env_override_possible", "builtin_operations_unmodified", "method_resolved_by_unique_name",
@@ -43451,6 +43654,11 @@ class EndpointDetector(BaseRule):
                 if site.client_defaults:
                     # The instance defaults the client merges into the call, oldest first.
                     override["client_defaults"] = site.client_defaults
+                if site.response_type:
+                    # ky's body shortcut sets `Accept` before it sends the request.
+                    override["response_type"] = site.response_type
+                    if site.response_type == "bytes":
+                        override["notes"] = [*override["notes"], self._KY_BYTES_ACCEPT_NOTE]
             elif site.assumed_kind in {"fetch", "axios", "xhr"}:
                 override["kind"] = site.assumed_kind
                 if site.assumed_kind == "xhr":
@@ -43987,6 +44195,7 @@ class EndpointDetector(BaseRule):
             confidence_cap=confidence.value,
             client=client,
             client_defaults=tuple(call_info.get("client_defaults") or ()) if client else (),
+            response_type=str(call_info.get("response_type") or "") if client == "ky" else "",
         )
 
         result_metadata: dict[str, Any] = {

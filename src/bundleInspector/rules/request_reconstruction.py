@@ -2985,6 +2985,10 @@ class RequestSite:
             lowered = str(name).lower()
             covered.add(lowered)
             entry = by_name.get(lowered)
+            if entry is not None and self.kind == "ky" and entry.value is UNDEFINED:
+                # ky deletes the call's `undefined` header; one ky then adds itself (the `json`
+                # content type, a body shortcut's `accept`) is the client's own.
+                entry = None
             interpreter_known = isinstance(text, str) and "${" not in text
             if entry is not None:
                 if self._axios_omits(entry.value, "header"):

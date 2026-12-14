@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import click
 
+from bundleInspector.utils.console_encoding import force_utf8_console
+
 if TYPE_CHECKING:
     from bundleInspector.core.command_host_boundary import HostBoundary
     from bundleInspector.core.command_host_windows import WindowsHostBoundary
@@ -269,6 +271,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     """Keep normal CLI behavior and dispatch explicit bounded mode before parsing."""
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "bounded":
+        # The CLI group sets the console up for its commands; this one is dispatched before it
+        # (its eager `--help` prints before any callback runs).
+        force_utf8_console()
         bounded_command.main(args=arguments[1:], prog_name="bundleInspector bounded")
     else:
         from bundleInspector.cli import main as cli_main

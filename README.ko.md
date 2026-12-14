@@ -26,7 +26,7 @@
 
 - **두 가지 모드** — 하나 이상의 라이브 사이트를 `scan`(크롤 → 렌더 → 다운로드 → 분석. target이 여러 개면 각각 따로 스캔한 뒤 리포트 하나로 병합)하거나, 로컬 번들을 **네트워크 트래픽 없이** `analyze`.
 - **깊이 있는 정적 추출** — 숨겨진 REST / GraphQL / WebSocket 엔드포인트(서버사이드 `.do`/`.jsp`/`.php`/`.aspx` 경로 포함), ~100종의 시크릿, 자격증명과 별도 분류되는 클라이언트 공개 provider 설정, 내부·스테이징 도메인, 피처 플래그, 디버그 엔드포인트, 최신 **DOM-XSS/코드인젝션 sink**, 도달 가능성을 구분하는 **confirmed/probable 데이터플로우**(상대경로로 import한 ES 모듈 사이 포함), 근거 기반 **파일 업로드 표면**을 템플릿 리터럴·문자열 결합·분기·상수·alias·typed receiver·chunk 사이에서 공유하는 module export·페이지 `location`·실용적 호출 흐름까지 따라가며 해석. 모든 문자열 literal의 base64 인코딩 텍스트는 디코딩해 다시 분석.
-- **production 번들 대응** — webpack/JSONP chunk wrapper와 AMD factory 안의 요청, Angular·Vue·AngularJS·jQuery·ky·ofetch/Nuxt `$fetch`·RTK Query·socket.io·`EventSource` client, webpack interop을 거친 axios, 컴파일된 React/Vue HTML sink, Next.js build manifest route와 webpack runtime chunk URL을 찾습니다. 모든 요청 위치는 evidence lane 하나에 들어갑니다: 증명된 요청, 파일 밖 코드나 Nuxt `$fetch`·import한 ky 같은 확립된 client의 정체에 대한 명시적 가정 아래 보고한 요청(`provenance-assumed`), method를 담은 미확인 request-site candidate, literal clue입니다. 분석의 불확실성은 호출 위치를 지우지 않고 더 약한 lane으로 옮기며, 여전히 위치를 버릴 수 있는 cap은 coverage loss로 보고합니다.
+- **production 번들 대응** — webpack/JSONP chunk wrapper와 AMD factory 안의 요청, Angular·Vue·AngularJS·jQuery·ky·ofetch/Nuxt `$fetch`(`require`·namespace import·alias·`.raw` 포함)·RTK Query·socket.io·`EventSource` client, webpack interop을 거친 axios, 컴파일된 React/Vue HTML sink, Next.js build manifest route와 webpack runtime chunk URL을 찾습니다. 모든 요청 위치는 evidence lane 하나에 들어갑니다: 증명된 요청, 파일 밖 코드나 Nuxt `$fetch`·import한 ky 같은 확립된 client의 정체에 대한 명시적 가정 아래 보고한 요청(`provenance-assumed`), method를 담은 미확인 request-site candidate, literal clue입니다. 분석의 불확실성은 호출 위치를 지우지 않고 더 약한 lane으로 옮기며, 여전히 위치를 버릴 수 있는 cap은 coverage loss로 보고합니다.
 - **번들을 따라가는 수집** — `scan`은 수집한 스크립트가 런타임에 불러오는 chunk·worker·manifest도 요청하고, `SourceMap` response header를 따르며, 소스맵을 선언하지 않은 first-party 스크립트마다 `<script>.map`을 한 번 탐색하고(`ultra-safe`/`conservative`에서는 off), headless가 켜져 있으면 번들이 선언한 client route를 같은 상태변경 guard 아래에서 엽니다.
 - **표시보다 먼저 정밀도 확보** — 문맥·역할 기반 시크릿 판정, 근거가 있는 플래그, endpoint가 소유하는 config 경로를 통해 구조적 신호와 공개 literal 노이즈를 탐지 단계에서 억제합니다. finding 하나는 관측된 **occurrence** 하나이지 취약점 수가 아니며, raw detector severity는 감사용으로 보존하고 effective severity를 트리아지에 사용합니다.
 - **공격 정찰 기능 내장** — 7가지 고도화: 클라이언트 사이드 접근제어 게이팅, **휴면/은닉 엔드포인트**, 풀리지 않은 값을 이름 있는 placeholder로 남긴 채 HTTP/curl/fetch/PowerShell로 복사할 수 있는 요청 재구성, IDOR + HTTP 메서드-플립 힌트, SPA 라우트 맵 복원, GraphQL/WebSocket 표면, 그리고 정적 분석은 놓쳤지만 크롤 중 response가 관측된 **런타임 엔드포인트**.
@@ -197,19 +197,110 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 
 자주 쓰는 플래그: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`,
 `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `-w/--wordlist`,
-`--locale {en,ko,auto}`, `--api-map`, `--no-headless`, `--targets-file`, `--bounded-first-party`,
+`--locale {en,ko,auto}`, `--api-map`, `--no-headless`, `--max-pages` / `--max-js-files` / `--max-routes`,
+`--no-collection-limits`, `--targets-file`, `--bounded-first-party`, `--base-url`(`analyze`),
 `--job-id` / `--resume`, `--fail-on {심각도}`,
-`--fail-on-tier {P0,P1,P2}`, `--chains`, `--first-party-only`.
+`--fail-on-tier {P0,P1,P2}`, `--chains`, `--first-party-only`. 작업별 예시는
+[대표 명령 모음](#-대표-명령-모음)에 있습니다.
 
 인증된 여러 사이트를 한 번에 스캔할 때는 세션을 분리해 유지합니다. 각 target origin에는 jar가 그 host에 대해 기록한 cookie만 전송됩니다. 그러므로 그 때는 `--cookies-file`이나 `--cookies-from`을 사용하세요 — cookie별 host를 가지기 때문입니다. `-c/--cookie`, `-H/--header`, `--bearer-token`, `--basic-auth`는 host가 없으므로 모든 target에 보내면 각 사이트에 다른 사이트의 세션을 넘기게 됩니다. 다중 target run에서 이들을 지정하면 broadcast 대신 거부됩니다. 단일 SSO cookie처럼 실제로 모든 target에 걸치는 경우 `--share-credentials-across-targets`를 전달하고, 사이트마다 다르면 `--targets-file`에서 target마다 `auth` 블록을 주거나 config file의 `auth.per_origin`에 origin별로 bind하세요.
 대시보드 locale 기본값은 `en`입니다. `scan`/`analyze` 우선순위는 명시적 CLI > `output.locale` > `en`이고, `convert`는 명시적 CLI > embedded report locale > `en`입니다. HTML을 연 뒤에도 offline selector로 언어를 바꿀 수 있습니다.
 전체 레퍼런스 → [사용설명서 CLI 섹션 »](docs/USER_GUIDE.ko.md#-cli-레퍼런스)
 
+## 🧰 대표 명령 모음
+
+작업별로 묶은 대표 명령입니다. 모든 플래그는
+[CLI 레퍼런스 »](docs/USER_GUIDE.ko.md#-cli-레퍼런스)에 있습니다.
+
+**설정 파일과 프로필** — `--config`는 YAML 또는 JSON 파일을 먼저 읽고, 명령줄에 준 플래그가
+그 값보다 우선합니다.
+
+```bash
+bundleInspector scan https://target.example.com --config examples/scan-profiles/conservative.yml
+bundleInspector scan https://target.example.com --config my-scan.yml --depth 2 --rate-limit 2
+bundleInspector analyze ./dist --config my-scan.yml --rules-file my-rules.yml
+```
+
+**출력 파일·형식·언어** — `-o`는 리포트 파일 이름, `-f`는 `html`(기본값)·`json`·`sarif` 중 형식,
+`--locale`은 대시보드 언어(`en`, `ko`, `auto`)를 정합니다.
+
+```bash
+bundleInspector scan https://target.example.com -o report.html
+bundleInspector scan https://target.example.com -f json -o findings.json
+bundleInspector analyze ./dist -f sarif -o findings.sarif
+bundleInspector analyze ./dist -o report.html --locale ko
+bundleInspector analyze ./dist -o report.html -w all --api-map
+```
+
+**인증된 스캔** — `-c`는 `name=value`, `-H`는 `Name: value` 형식이며 둘 다 반복할 수 있습니다.
+
+```bash
+bundleInspector scan https://app.example.com -c "session=abc123" -H "X-Api-Key: k"
+bundleInspector scan https://app.example.com --bearer-token "$TOKEN"
+bundleInspector scan https://app.example.com --cookies-file cookies.txt --headers-file headers.txt
+bundleInspector scan https://app.example.com --cookies-from chrome
+```
+
+**여러 target을 한 번에** — target마다 따로 스캔한 뒤 결과를 리포트 하나로 병합합니다.
+
+```bash
+bundleInspector scan https://app.example.com https://admin.example.net --job-id estate
+bundleInspector scan --targets-file targets.yml --target-concurrency 2 --job-id estate -o estate.html
+```
+
+**수집 규모와 트래픽** — 기본 상한은 페이지 100개, 스크립트 1,000개, 페이지당 route 동작
+20개입니다.
+
+```bash
+bundleInspector scan https://target.example.com --no-headless --max-pages 20 --max-js-files 200
+bundleInspector scan https://target.example.com --max-routes 0 --bounded-first-party
+bundleInspector scan https://target.example.com --no-collection-limits --max-asset-size 32
+```
+
+**로컬 번들** — `--base-url`로 파일이 실행되는 페이지를 지정하면 상대 URL과 `location` 기반 URL이
+해석됩니다.
+
+```bash
+bundleInspector analyze ./dist --base-url https://app.example.com/
+bundleInspector analyze ./build --no-recursive --include-json
+```
+
+**CI 게이트** — finding이 지정한 effective severity나 risk tier에 이르면 종료 코드 `2`.
+
+```bash
+bundleInspector analyze ./dist -f sarif -o findings.sarif --fail-on high
+bundleInspector scan https://staging.example.com --fail-on-tier P1 -q
+```
+
+**콘솔 트리아지** — 벤더·오탐 가능 finding을 콘솔에서 숨기고 attack chain을 출력합니다. 저장된
+리포트에는 모두 남습니다.
+
+```bash
+bundleInspector analyze ./dist --first-party-only --chains
+```
+
+**재개·다시 렌더·replay·변환** — job id가 스캔의 저장 상태를 유지합니다.
+
+```bash
+bundleInspector scan https://target.example.com --job-id acme --resume
+bundleInspector render --job-id acme -f sarif -o acme.sarif
+bundleInspector replay --job-id acme -o ./replay
+bundleInspector convert report.json -f html -o report.html --locale ko
+```
+
+**메모리 경계와 성능 receipt** — `bounded`는 OS 메모리 한도 안에서 명령을 실행하며(Linux는
+`--cgroup-parent`도 필요), receipt는 소스를 담지 않는 별도 JSON 파일입니다.
+
+```bash
+bundleInspector bounded --memory-limit-mib 4096 --job-id big --status status.json -- analyze ./dist
+bundleInspector analyze ./dist --performance-receipt perf.json
+```
+
 ## 🔬 무엇을 찾나요
 
 | 카테고리 | 예시 |
 |---|---|
-| **엔드포인트** | webpack chunk wrapper 안을 포함한 provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` 호출, 이름 붙은 가정 아래 보고하는 ofetch(Nuxt `$fetch`, import한 `ofetch`/`useFetch`)와 import한 ky 호출, 그리고 기본값을 병합한 이들 instance의 호출, method를 담은 미확인 candidate로 보고하는 Angular/Vue/AngularJS/jQuery/RTK Query/socket.io와 이름만 있는 ky·ofetch 요청 위치, REST · `/graphql` · WebSocket URL, 템플릿·문자열 결합·URL object·상수·페이지 `location`(`base_url` 정의, Ext.Direct provider)에서 해석; 모든 request의 method·URL·header·body 재구성; 보고된 operation이 다루지 않는 실행 가능한 GraphQL 문서(예: code-split chunk 안)는 LOW `graphql_document` 단서 |
+| **엔드포인트** | webpack chunk wrapper 안을 포함한 provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` 호출, 이름 붙은 가정 아래 보고하는 ofetch(Nuxt `$fetch`, import한 `ofetch`/`useFetch`, `require("ofetch")`, namespace import, alias, `.raw`)와 import한 ky 호출(`require("ky").default` 포함), 그리고 기본값을 병합한 이들 instance의 호출, method를 담은 미확인 candidate로 보고하는 Angular/Vue/AngularJS/jQuery/RTK Query/socket.io와 이름만 있는 ky·ofetch 요청 위치, REST · `/graphql` · WebSocket URL, 템플릿·문자열 결합·URL object·상수·페이지 `location`(`base_url` 정의, Ext.Direct provider)에서 해석; 모든 request의 method·URL·header·body 재구성; 보고된 operation이 다루지 않는 실행 가능한 GraphQL 문서(예: code-split chunk 안)는 LOW `graphql_document` 단서 |
 | **시크릿** | ~100종 자격증명(AWS, GCP, GitHub, Slack, JWT, 개인키) + 엔트로피 분석; AWS 문서 예제는 noise로 강등, AWS secret access key 분류와 key ID 짝 판정, `atob`/`Buffer` base64 literal 속 provider token, base64로 인코딩된 모든 문자열 literal에서 찾은 자격증명 |
 | **공개 설정** | OAuth client ID, publishable provider key/SID, Firebase/Auth0 host, Sentry DSN, browser monitoring ID — INFO이며 authenticator가 아님 |
 | **도메인** | 내부/스테이징 호스트, `.internal`/`.local`, `corp`·`-internal` host label, 상수 배열로 넘긴 host, 사설 IP, S3/GCS/Azure 버킷 |

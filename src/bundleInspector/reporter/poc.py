@@ -879,35 +879,57 @@ def _with_query(
 
 
 def _set_query(url: str, query: Sequence[NamedValue], *, complete: bool) -> str:
-    """`_with_query` with ``merge="set"``."""
+    """`_with_query` with ``merge="set"``.
+
+    ufo writes `{...parseQuery(search), ...query}`: a JavaScript object, so the names that are
+    array indices come first in ascending order and the others follow in the order they first
+    appear (the URL's, then the entries'), every pair of one name together.
+    """
     masked, found = _mask_tokens(url)
     head, hash_mark, fragment = masked.partition("#")
     base, question, search = head.partition("?")
-    used = [False] * len(query)
-    pairs: list[str] = []
+    spelled: dict[str, list[str]] = {}
     for pair in search.split("&") if question else ():
-        if not pair:
-            continue
-        name = _unmask(pair.split("=", 1)[0], found)
-        index = next(
-            (position for position, item in enumerate(query) if not used[position] and item.name == name),
-            None,
-        )
-        if index is None:
-            if not complete:
-                pairs.append(pair)
-            continue
-        used[index] = True
-        item = query[index]
-        pairs.append(
-            f"{_encode_query_part(item.name)}={_encode_query_part(item.value)}" if item.replaces else pair,
-        )
-    pairs.extend(
-        f"{_encode_query_part(item.name)}={_encode_query_part(item.value)}"
-        for position, item in enumerate(query) if not used[position]
-    )
+        if pair:
+            spelled.setdefault(_unmask(pair.split("=", 1)[0], found), []).append(pair)
+    entries: dict[str, list[NamedValue]] = {}
+    for item in query:
+        entries.setdefault(item.name, []).append(item)
+    names = list(dict.fromkeys((*spelled, *entries)))
+    indices = sorted((index, name) for name in names if (index := _js_array_index(name)) is not None)
+    ordered = [name for _, name in indices] + [name for name in names if _js_array_index(name) is None]
+    pairs: list[str] = []
+    for name in ordered:
+        own = spelled.get(name, [])
+        items = entries.get(name, [])
+        for position, item in enumerate(items):
+            # A pair of the URL stands for the entry of its place, in its own spelling unless
+            # the entry replaces its value.
+            if position < len(own) and not item.replaces:
+                pairs.append(own[position])
+            else:
+                pairs.append(f"{_encode_query_part(item.name)}={_encode_query_part(item.value)}")
+        if not complete:
+            # A cut entry list may hold entries for the URL's other pairs: they are kept.
+            pairs.extend(own[len(items):])
     joined = base + ("?" + "&".join(pairs) if pairs else "") + hash_mark + fragment
     return _unmask(joined, found)
+
+
+# The array indices of a JavaScript object's keys (`bundleInspector.rules.string_ops.js_array_index`,
+# which the reporter does not import): canonical ASCII decimal text below 2**32 - 1.
+_ARRAY_INDEX_DIGITS: Final = 10
+_ARRAY_INDEX_LIMIT: Final = 2**32 - 1
+
+
+def _js_array_index(key: str) -> int | None:
+    """The array index a query name is as a JavaScript property key, or None."""
+    if not 0 < len(key) <= _ARRAY_INDEX_DIGITS or not key.isascii() or not key.isdigit():
+        return None
+    if len(key) > 1 and key[0] == "0":
+        return None
+    index = int(key)
+    return index if index < _ARRAY_INDEX_LIMIT else None
 
 
 def request_url(model: RequestModel, *, url: str | None = None) -> str:

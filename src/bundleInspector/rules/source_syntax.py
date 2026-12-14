@@ -313,6 +313,9 @@ class SourceSyntax:
         self._flow_limit = _FLOW_WORK_FLOOR
         # Top-level bindings that `Function` or indirect-eval program text may assign.
         self.dynamic_code_writes: set[tuple[int, str]] = set()
+        # Names a top-level `var` or function declaration binds: in a script (no import or export)
+        # each is a property of the global object (`global_object_binding`).
+        self._top_level_var_names: set[str] = set()
         self.nodes: list[dict[str, Any]] = []
         self.nodes_by_type: dict[str, list[dict[str, Any]]] = {}
         self.scopes: dict[int, SyntaxScope] = {}
@@ -487,6 +490,8 @@ class SourceSyntax:
             if kind in _FUNCTIONS:
                 if kind == "FunctionDeclaration":
                     scope.bindings.setdefault(name(node.get("id")), []).append(node)
+                    if scope is self.root_scope:
+                        self._top_level_var_names.add(name(node.get("id")))
                 scope = SyntaxScope(scope, function=True)
                 for param in node.get("params") or []:
                     for identifier in self.pattern_names(param):
@@ -517,6 +522,8 @@ class SourceSyntax:
                     if not isinstance(decl, dict):
                         continue
                     ident = decl.get("id") or {}
+                    if node.get("kind") == "var" and owner is self.root_scope:
+                        self._top_level_var_names.update(self.pattern_names(ident))
                     destructured = decl.get("init") if ident.get("type") != "Identifier" else None
                     if ident.get("type") == "ObjectPattern" and isinstance(destructured, dict):
                         for prop in ident.get("properties") or []:
@@ -603,7 +610,20 @@ class SourceSyntax:
         reference = self._reference(node)
         if reference is None:
             return
-        owner, path = reference
+        yield from self._write_sites(*reference)
+
+    def global_object_binding(self, identifier: str) -> bool:
+        """Whether a top-level binding of this file is a property of the global object.
+
+        In a classic script a top-level `var` or function declaration creates the global object's
+        property of its name (`window.f = g` rebinds `f`, `var fetch = g` replaces `window.fetch`).
+        An ES module's top-level bindings are private to it, and `let`, `const` and `class` bindings
+        live in the global lexical environment, not on the global object.
+        """
+        return identifier in self._top_level_var_names and not self.is_module()
+
+    def _write_sites(self, owner: int, path: tuple[str, ...]) -> Iterator[Any]:
+        """Writes indexed under ``owner`` to ``path``, a prefix of it, or a wildcard on the way."""
         roots = (path[0], "*", "") if path and path[0] != "*" else None
         # Unknown global keys must not scan every unrelated lexical owner. All
         # candidate write visits below remain charged to the shared work budget.
@@ -800,9 +820,22 @@ class SourceSyntax:
     def destructured_member(self, node: Any) -> dict[str, Any] | None:
         """The value of `name` in `const {key: name} = source` from an unmutated literal object.
 
-        The binding must be declared once, never written, and destructured with a static key
-        (no default) before the read; the source is followed through unique declarations
+        The binding is a `destructured_source`; the source is followed through unique declarations
         to an object literal whose own static property `key` no write in this file changes.
+        """
+        found = self.destructured_source(node)
+        if found is None:
+            return None
+        key, source = found
+        fields, _ = self.object_fields(source)
+        value = fields.get(key)
+        return value if isinstance(value, dict) else None
+
+    def destructured_source(self, node: Any) -> tuple[str, dict[str, Any]] | None:
+        """``(key, source)`` of `name` in `const {key: name} = source`.
+
+        The binding must be declared once, never written, and destructured with a static key
+        (no default) before the read.
         """
         if not isinstance(node, dict) or node.get("type") != "Identifier":
             return None
@@ -822,9 +855,7 @@ class SourceSyntax:
         source_span, read_span = span(source), span(node)
         if source_span is None or read_span is None or source_span[0] > read_span[0]:
             return None
-        fields, _ = self.object_fields(source)
-        value = fields.get(key)
-        return value if isinstance(value, dict) else None
+        return key, source
 
     def value_alternatives(self, node: Any) -> list[dict[str, Any]]:
         """The expressions one of which is the value of a request argument.
@@ -2478,6 +2509,19 @@ class SourceSyntax:
         argument: dict[str, Any] = arguments[position]
         return argument
 
+    def outer_parent(self, node: Any) -> tuple[Any, dict[str, Any] | None]:
+        """``node`` with the syntax around it that never changes its value (parentheses, a type
+        assertion, an optional chain), and the parent of that (None at the root)."""
+        current = node
+        for _ in range(32):
+            parent = self.parents.get(id(current))
+            if not isinstance(parent, dict):
+                return current, None
+            if parent.get("type") not in _TRANSPARENT_EXPRESSIONS:
+                return current, parent
+            current = parent
+        return current, None
+
     def sole_callback_call(self, function: dict[str, Any]) -> dict[str, Any] | None:
         """The call that receives a function expression as its only argument (`f(function(){...})`)."""
         current = function
@@ -3115,18 +3159,69 @@ class SourceSyntax:
         owner, path = reference
         ambiguous = self.dynamic_scope
         candidates: list[tuple[tuple[str, ...], Any]] = []
-        if owner == 0:
+        # A script's top-level `var` / function binding and the global object's property of its
+        # name are one reference: the writes of either spelling are evidence about the other.
+        shared = bool(path) and (owner in (0, id(self.root_scope))) and self.global_object_binding(path[0])
+        if owner == 0 or shared:
             effects = self._global_effect_index()
             ambiguous = (
                 ambiguous or bool(effects["dynamic_code"])
                 or bool(path and path[0] in effects["named"])
                 or self._written_through_related_global(path)
             )
-            candidates.extend(effects["writes"])
+            candidates.extend(
+                (written_path, target) for written_path, target in effects["writes"]
+                if owner == 0 or not self._writes_own_binding(written_path, target, path[0])
+            )
         for target in self.direct_write_sites(reference_node):
             written = self._reference(target)
             candidates.append((written[1] if written is not None else ("*",), target))
+        if shared and owner == 0:
+            candidates.extend(self._binding_writes(path[0]))
+        elif shared:
+            for target in self._write_sites(0, path):
+                written = self._reference(target)
+                written_path = written[1] if written is not None else ("*",)
+                if not self._writes_own_binding(written_path, target, path[0]):
+                    candidates.append((written_path, target))
         return reference, candidates, ambiguous
+
+    def _writes_own_binding(self, written_path: tuple[str, ...], target: Any, identifier: str) -> bool:
+        """Whether a write through the global object stores a top-level binding's own value back
+        (`window.api = api`), which replaces nothing."""
+        if written_path != (identifier,):
+            return False
+        value = self.unwrap(self._written_value(target, identifier))
+        found = self._reference(value) if isinstance(value, dict) else None
+        return found in ((id(self.root_scope), (identifier,)), (0, (identifier,)))
+
+    def _binding_writes(self, identifier: str) -> list[tuple[tuple[str, ...], Any]]:
+        """A global-object binding's writes and its declarations that store a value, as writes of
+        the global path of its name (`var fetch = g` and `function fetch(){}` replace `window.fetch`;
+        `var fetch;` and `var fetch = window.fetch`, which stores the property's own value back,
+        keep it)."""
+        found = [
+            (written_path, target)
+            for written_path, target in self.reference_write_sites.get(id(self.root_scope), {}).get(
+                identifier, (),
+            )
+            if not self._writes_own_binding(written_path, target, identifier)
+        ]
+        for definition in self.root_scope.bindings.get(identifier) or ():
+            self.spend()
+            if not isinstance(definition, dict):
+                continue
+            if definition.get("type") == "FunctionDeclaration":
+                found.append(((identifier,), definition))
+                continue
+            declarator = self.parents.get(id(definition))
+            if (
+                isinstance(declarator, dict) and declarator.get("type") == "VariableDeclarator"
+                and declarator.get("init") is definition and isinstance(declarator.get("id"), dict)
+                and not self._writes_own_binding((identifier,), declarator["id"], identifier)
+            ):
+                found.append(((identifier,), declarator["id"]))
+        return found
 
     def global_path_evidence(self, path: tuple[str, ...], *, minimum: int = 1) -> str:
         """Write evidence about a statically named global path, by any spelling.
@@ -3255,6 +3350,10 @@ class SourceSyntax:
             and parent.get("left") is target and parent.get("operator") in {"=", "&&=", "||=", "??="}
         ):
             value = parent.get("right")
+            return value if isinstance(value, dict) else None
+        if isinstance(parent, dict) and parent.get("type") == "VariableDeclarator" and parent.get("id") is target:
+            # A script's top-level `var` declaration writes the global property of its name.
+            value = parent.get("init")
             return value if isinstance(value, dict) else None
         return None
 

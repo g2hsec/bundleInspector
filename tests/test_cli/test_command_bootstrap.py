@@ -80,3 +80,16 @@ for name in storage.__all__:
 assert not hasattr(package, 'unknown_public_export')
 assert not hasattr(storage, 'unknown_public_export')
 """)
+
+
+def test_bounded_help_prints_on_a_legacy_console_encoding():
+    """`bounded` is dispatched before the CLI group: it sets up the console itself (cp949 on Korean
+    Windows cannot encode its help text)."""
+    import os
+
+    result = subprocess.run(
+        [sys.executable, "-c", "from bundleInspector.entrypoint import main; main(['bounded', '--help'])"],
+        capture_output=True, timeout=60, env={**os.environ, "PYTHONIOENCODING": "cp949"},
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert "1\u201365536".encode() in result.stdout

@@ -26,7 +26,7 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 
 - **Two modes** — `scan` one or more live sites (crawl → render → download → analyze; several targets are scanned separately and merged into one report) or `analyze` local bundles with **zero network traffic**.
 - **Deep static extraction** — hidden REST / GraphQL / WebSocket endpoints (incl. server-side `.do`/`.jsp`/`.php`/`.aspx` paths), ~100 secret types, client-visible provider configuration classified separately from credentials, internal & staging domains, feature flags, debug endpoints, modern **DOM-XSS / code-injection sinks**, reachability-aware **confirmed/probable dataflow** (also between relatively imported ES modules), and evidence-backed **file-upload surfaces** — resolved through template literals, string concatenation, branches, constants, aliases, typed receivers, module exports shared between chunks, the page `location`, and practical call flows; base64-encoded text in any string literal is decoded and analyzed again.
-- **Production bundle shapes** — requests inside webpack/JSONP chunk wrappers and AMD factories; Angular, Vue, AngularJS, jQuery, ky, ofetch/Nuxt `$fetch`, RTK Query, socket.io and `EventSource` clients; axios through webpack interop; compiled React/Vue HTML sinks; Next.js build-manifest routes and webpack runtime chunk URLs. Every request site lands in one evidence lane: a proven request, a request published under an explicit assumption about code outside the file or about the identity of an established client such as Nuxt's `$fetch` or an imported ky (`provenance-assumed`), an unverified request-site candidate with its method, or a literal clue. Analysis uncertainty moves a site to a weaker lane instead of removing it; the caps that can still drop sites are reported as coverage loss.
+- **Production bundle shapes** — requests inside webpack/JSONP chunk wrappers and AMD factories; Angular, Vue, AngularJS, jQuery, ky, ofetch/Nuxt `$fetch` (also through `require`, namespace imports, aliases and `.raw`), RTK Query, socket.io and `EventSource` clients; axios through webpack interop; compiled React/Vue HTML sinks; Next.js build-manifest routes and webpack runtime chunk URLs. Every request site lands in one evidence lane: a proven request, a request published under an explicit assumption about code outside the file or about the identity of an established client such as Nuxt's `$fetch` or an imported ky (`provenance-assumed`), an unverified request-site candidate with its method, or a literal clue. Analysis uncertainty moves a site to a weaker lane instead of removing it; the caps that can still drop sites are reported as coverage loss.
 - **Collection that follows the bundle** — `scan` also requests the chunks, workers and manifests that collected scripts load at run time, honors `SourceMap` response headers, probes `<script>.map` once per first-party script that declares no map (off in `ultra-safe`/`conservative`), and with headless enabled opens the client routes the bundles declare, under the same state-change guard.
 - **Precision before presentation** — context/role-aware secret checks, evidence-backed flags, and endpoint-owned config paths suppress structural and public-literal noise at detection time. A finding is one observed **occurrence**, not a vulnerability count; raw detector severity remains auditable while effective severity drives triage.
 - **Offensive recon built in** — seven enhancements: client-side access-control gating, **dormant/hidden endpoints**, reconstructed requests with named placeholders for unresolved values, copyable as HTTP/curl/fetch/PowerShell, IDOR + HTTP method-flip hints, reconstructed SPA route maps, GraphQL/WebSocket surface, and **runtime-observed endpoints** whose responses were seen during the crawl but were missed statically.
@@ -197,17 +197,107 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 | `convert <report>` | Convert a report between JSON ⇄ HTML |
 | `version` | Print the version |
 
-Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--targets-file`, `--bounded-first-party`, `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--chains`, and `--first-party-only`.
+Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--max-pages` / `--max-js-files` / `--max-routes`, `--no-collection-limits`, `--targets-file`, `--bounded-first-party`, `--base-url` (`analyze`), `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--chains`, and `--first-party-only`. Examples by task are in [Command Recipes](#-command-recipes).
 
 Scanning several authenticated sites in one run keeps their sessions apart: each target origin is sent only the cookies the jar recorded for that host. So use `--cookies-file` or `--cookies-from` there — those carry a host per cookie. `-c/--cookie`, `-H/--header`, `--bearer-token` and `--basic-auth` carry none, and sending them to every target would hand each site the others' session, so a multi-target run that supplies them is refused rather than broadcast; pass `--share-credentials-across-targets` if they genuinely span the targets (a single SSO cookie), give each target its own `auth` block in a `--targets-file`, or bind them per origin under `auth.per_origin` in a config file.
 Dashboard locale defaults to `en`. For `scan`/`analyze`, precedence is explicit CLI > `output.locale` > `en`; for `convert`, it is explicit CLI > embedded report locale > `en`. The offline selector can switch language after the HTML opens.
 Full reference → [CLI section of the User Guide »](docs/USER_GUIDE.md#-cli-reference)
 
+## 🧰 Command Recipes
+
+Representative invocations, grouped by task. Every flag is listed in the
+[CLI Reference »](docs/USER_GUIDE.md#-cli-reference).
+
+**Configuration and profiles** — `--config` loads a YAML or JSON file first; flags given on the
+command line win over it.
+
+```bash
+bundleInspector scan https://target.example.com --config examples/scan-profiles/conservative.yml
+bundleInspector scan https://target.example.com --config my-scan.yml --depth 2 --rate-limit 2
+bundleInspector analyze ./dist --config my-scan.yml --rules-file my-rules.yml
+```
+
+**Output file, format and language** — `-o` names the report file, `-f` picks `html` (the
+default), `json` or `sarif`, and `--locale` sets the dashboard language (`en`, `ko`, `auto`).
+
+```bash
+bundleInspector scan https://target.example.com -o report.html
+bundleInspector scan https://target.example.com -f json -o findings.json
+bundleInspector analyze ./dist -f sarif -o findings.sarif
+bundleInspector analyze ./dist -o report.html --locale ko
+bundleInspector analyze ./dist -o report.html -w all --api-map
+```
+
+**Authenticated scans** — `-c` takes `name=value`, `-H` takes `Name: value`; both repeat.
+
+```bash
+bundleInspector scan https://app.example.com -c "session=abc123" -H "X-Api-Key: k"
+bundleInspector scan https://app.example.com --bearer-token "$TOKEN"
+bundleInspector scan https://app.example.com --cookies-file cookies.txt --headers-file headers.txt
+bundleInspector scan https://app.example.com --cookies-from chrome
+```
+
+**Several targets in one run** — each target is scanned on its own and the results are merged
+into one report.
+
+```bash
+bundleInspector scan https://app.example.com https://admin.example.net --job-id estate
+bundleInspector scan --targets-file targets.yml --target-concurrency 2 --job-id estate -o estate.html
+```
+
+**Collection size and traffic** — the counts default to 100 pages, 1,000 scripts and 20 route
+actions per page.
+
+```bash
+bundleInspector scan https://target.example.com --no-headless --max-pages 20 --max-js-files 200
+bundleInspector scan https://target.example.com --max-routes 0 --bounded-first-party
+bundleInspector scan https://target.example.com --no-collection-limits --max-asset-size 32
+```
+
+**Local bundles** — `--base-url` names the page the files run on, so relative and
+`location`-based URLs resolve.
+
+```bash
+bundleInspector analyze ./dist --base-url https://app.example.com/
+bundleInspector analyze ./build --no-recursive --include-json
+```
+
+**CI gates** — exit code `2` when a finding reaches the effective severity or risk tier.
+
+```bash
+bundleInspector analyze ./dist -f sarif -o findings.sarif --fail-on high
+bundleInspector scan https://staging.example.com --fail-on-tier P1 -q
+```
+
+**Console triage** — hide vendor and likely-false-positive findings from the console and print
+attack chains; the saved report keeps everything.
+
+```bash
+bundleInspector analyze ./dist --first-party-only --chains
+```
+
+**Resume, re-render, replay and convert** — a job id keeps the scan's stored state.
+
+```bash
+bundleInspector scan https://target.example.com --job-id acme --resume
+bundleInspector render --job-id acme -f sarif -o acme.sarif
+bundleInspector replay --job-id acme -o ./replay
+bundleInspector convert report.json -f html -o report.html --locale ko
+```
+
+**Memory boundary and performance receipt** — `bounded` runs the command under an OS memory
+limit (Linux also needs `--cgroup-parent`); a receipt is a separate source-free JSON file.
+
+```bash
+bundleInspector bounded --memory-limit-mib 4096 --job-id big --status status.json -- analyze ./dist
+bundleInspector analyze ./dist --performance-receipt perf.json
+```
+
 ## 🔬 What It Finds
 
 | Category | Examples |
 |---|---|
-| **Endpoints** | Provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` calls, including inside webpack chunk wrappers; ofetch (Nuxt `$fetch`, imported `ofetch`/`useFetch`) and imported ky calls, and calls of instances created from them with their defaults merged, under a named assumption; Angular/Vue/AngularJS/jQuery/RTK Query/socket.io and name-only ky/ofetch request sites as unverified candidates with method; REST · `/graphql` · WebSocket URLs, resolved from templates, concatenation, URL objects, constants, and the page `location` (`base_url` definitions, Ext.Direct providers); every request reconstructed with its method, URL, headers and body; executable GraphQL documents that no reported operation covers (for example in a code-split chunk) as LOW `graphql_document` clues |
+| **Endpoints** | Provenance-aware `fetch`/`Request`/`axios`/XHR/`EventSource` calls, including inside webpack chunk wrappers; ofetch (Nuxt `$fetch`, imported `ofetch`/`useFetch`, `require("ofetch")`, namespace imports, aliases, `.raw`) and imported ky calls (`require("ky").default` too), and calls of instances created from them with their defaults merged, under a named assumption; Angular/Vue/AngularJS/jQuery/RTK Query/socket.io and name-only ky/ofetch request sites as unverified candidates with method; REST · `/graphql` · WebSocket URLs, resolved from templates, concatenation, URL objects, constants, and the page `location` (`base_url` definitions, Ext.Direct providers); every request reconstructed with its method, URL, headers and body; executable GraphQL documents that no reported operation covers (for example in a code-split chunk) as LOW `graphql_document` clues |
 | **Secrets** | ~100 credential types (AWS, GCP, GitHub, Slack, JWT, private keys) + entropy analysis; AWS documentation examples demoted to noise, AWS secret access keys typed and paired, provider tokens inside `atob`/`Buffer` base64 literals, and credentials found in any base64-encoded string literal |
 | **Public config** | OAuth client IDs, publishable provider keys/SIDs, Firebase/Auth0 hosts, Sentry DSNs, and browser monitoring identifiers — INFO, not authenticators |
 | **Domains** | internal/staging hosts, `.internal`/`.local`, `corp` and `-internal` host labels, hosts passed through constant arrays, private IPs, S3/GCS/Azure buckets |

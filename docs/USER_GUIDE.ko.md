@@ -244,6 +244,10 @@ bundleInspector [scan | analyze | render | publish | replay | bounded | convert 
 | `-d, --depth INT` | `3` | 크롤 깊이 |
 | `-r, --rate-limit FLOAT` | `1.0` | 요청 간 간격(초, 도메인별). first-party·스코프 안 요청에는 `--bounded-first-party`를 지정할 때만 적용 |
 | `--no-headless` | 헤드리스 on | 헤드리스 브라우저 수집기 비활성화 |
+| `--max-pages INT` | `100` | 방문할 페이지 수(`crawler.max_pages`) |
+| `--max-js-files INT` | `1000` | 수집할 JavaScript 자산 수(`crawler.max_js_files`). first-party 스크립트를 third-party보다 먼저 유지 |
+| `--max-routes INT` | `20` | 페이지당 client route/click 탐색 동작 수(`crawler.max_route_exploration`). `0`이면 탐색 안 함 |
+| `--no-collection-limits` | off | 이번 스캔의 페이지·자산·route 개수 상한을 해제. 명시한 `--max-pages`, `--max-js-files`, `--max-routes`는 그대로 우선. captured-body queue와 third-party 자산별 크기 상한은 유지 |
 | `--max-asset-size MiB` | `10` | 수집할 third-party 또는 스코프 밖 자산의 최대 크기(상한 `64`). `crawler.max_file_size`를 설정. first-party·스코프 안 자산은 `--bounded-first-party`가 없으면 1 GiB storage ceiling까지 수집 |
 | `--bounded-first-party` | off | first-party·스코프 안 URL에도 리다이렉트 횟수·body 크기·요청 간격 제한을 적용(`crawler.first_party_unbounded: false`). [제한 없는 first-party 수집](#제한-없는-first-party-수집) 참고 |
 | `-o, --output PATH` | `bundleInspector_report.<ext>` | 리포트 경로 |
@@ -269,6 +273,8 @@ bundleInspector [scan | analyze | render | publish | replay | bounded | convert 
 | `--fail-on-tier {P0,P1,P2}` | — | effective risk tier가 이 등급 이상인 발견이 있으면 종료 코드 **2** (CI 게이트); `--fail-on`과 함께 사용 가능 |
 | `--chains` | off | 발견 목록 뒤에 통합 **ATTACK CHAINS**를 출력 — sink 지표 + CONFIRMED 데이터플로우(`taint_flow`) + 업로드↔sink 상관관계를 sink별로 묶어 보고된 `source → flow → sink` 경로(연결된 업로드 표면·재요청용 동일-파일 엔드포인트 포함)를 한 체인으로 보여줌. CONFIRMED와 휴리스틱 **후보(candidate)** 체인을 구분 표기하며, CONFIRMED는 scanner classification이지 exploit proof가 아님. |
 | `--first-party-only` | off | **노이즈 감소(비파괴적).** 벤더 파일 발견(`[3p:<lib>]`) **및** 오탐 가능(likely-FP, [노이즈 감소 & 트리아지](#노이즈-감소--트리아지) 참고)은 항상 **라벨링**되고 **맨 아래로 정렬**됨. 이 플래그는 추가로 *콘솔*에서 **숨김**. 저장 리포트에선 안 지워지고 탐지도 불변. |
+| `--performance-receipt FILE` | — | 소스를 담지 않는 별도 성능 JSON receipt 기록(새 파일만). [성능](#성능) 참고 |
+| `--performance-telemetry {summary,diagnostic}` | `summary` | receipt 상세도. `--performance-receipt` 없이는 동작 안 함 |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | 출력 상세도 제어 |
 
 ### 다중 target 스캔
@@ -371,6 +377,8 @@ blocked인 target은 `multi_target_target_failed`(retryable) 또는 `multi_targe
 | `--fail-on {info,low,medium,high,critical}` | — | effective severity가 이 수준 이상인 발견이 있으면 종료 코드 **2** (CI 게이트) |
 | `--fail-on-tier {P0,P1,P2}` | — | effective risk tier가 이 등급 이상인 발견이 있으면 종료 코드 **2** (CI 게이트) |
 | `--chains` / `--first-party-only` | off | `scan`과 동일 (어택 체인 뷰 / 벤더·오탐 숨김) |
+| `--performance-receipt FILE` | — | 소스를 담지 않는 별도 성능 JSON receipt 기록(새 파일만). [성능](#성능) 참고 |
+| `--performance-telemetry {summary,diagnostic}` | `summary` | receipt 상세도. `--performance-receipt` 없이는 동작 안 함 |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | 상세도 |
 
 > ⚠️ **`-r`은 명령마다 다릅니다:** `scan`에서는 `--rate-limit`, `analyze`에서는 `--recursive`입니다.
@@ -467,6 +475,9 @@ bundleInspector bounded --memory-limit-mib 2048 --job-id example --status status
 `--cgroup-parent`도 필요합니다. supervisor까지 포함하는 strict host 경계는 미리 구성하고
 검증한 systemd service 또는 [Windows native host](../native/windows_host/README.md)가 필요합니다.
 OS 지원이 없으면 실패하며, 일반 실행 기본값이나 전체 호스트 메모리 한도를 바꾸지 않습니다.
+host 옵션은 `--host-systemd-unit UNIT`(Linux. user service manager는 `--host-systemd-user` 추가)과
+`--host-windows-provider PATH`, `--host-windows-sha256 HEX`, `--host-windows-channel HANDLE`(Windows.
+셋을 함께 지정)입니다.
 
 ### `convert <report>`
 
@@ -856,7 +867,7 @@ surface가 필요하면 interactive clicking을 끄고 headless 수집을 비활
 
 | 카테고리 | 기본 심각도 | 무엇을 찾나 |
 |---|---|---|
-| **Endpoint** | INFO | provenance-aware global `fetch`/`Request` clone·override, exact axios import/`require`/instance/default, 확립된 ofetch·ky 호출(Nuxt의 `$fetch` global, import한 `ofetch`/`$fetch`/`useFetch`/`useLazyFetch`, `ky` default import, 그리고 이들로 만든 instance), 할당된 `XMLHttpRequest`의 open/header/send 순서, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, API/server-path literal을 세 가지 [evidence lane](#엔드포인트-evidence-lane)으로 보고합니다. request row(`api_endpoint`, `websocket_url`), 구현이 확인되지 않은 요청 구문의 request-site candidate(`request_site_candidate`) — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, 이름으로만 인식되는 ky와 ofetch, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, import 없는 Nuxt `useFetch`, socket.io, webpack interop을 거친 axios, webpack interop이나 Rollup/Vite가 이름을 바꾼 import를 거친 다른 module export의 HTTP verb 호출(`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery global에 바인딩된 이름 바뀜 `$`의 jQuery 호출(`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — 그리고 literal clue입니다. webpack/JSONP chunk wrapper, AMD factory, callback 안의 요청도 보고합니다. lexical shadowing이나 파일 안의 명시적 교체는 client provenance를 kill합니다. 문자열 결합과 template URL은 해석되지 않은 슬롯 앞뒤의 고정 조각을 유지하며(request row는 `/api/v3/projects/${...}/members`, candidate는 `${dynamic}`), 해석되지 않은 segment에는 resolver note와 bounded-resolution telemetry가 붙습니다. |
+| **Endpoint** | INFO | provenance-aware global `fetch`/`Request` clone·override, exact axios import/`require`/instance/default, 확립된 ofetch·ky 호출(Nuxt의 `$fetch` global, import한 `ofetch`/`$fetch`/`useFetch`/`useLazyFetch`, `ky` default import, 이들의 `require`·namespace·alias 형태, ofetch `.raw`, 그리고 이들로 만든 instance), 할당된 `XMLHttpRequest`의 open/header/send 순서, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, API/server-path literal을 세 가지 [evidence lane](#엔드포인트-evidence-lane)으로 보고합니다. request row(`api_endpoint`, `websocket_url`), 구현이 확인되지 않은 요청 구문의 request-site candidate(`request_site_candidate`) — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, 이름으로만 인식되는 ky와 ofetch, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, import 없는 Nuxt `useFetch`, socket.io, webpack interop을 거친 axios, webpack interop이나 Rollup/Vite가 이름을 바꾼 import를 거친 다른 module export의 HTTP verb 호출(`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery global에 바인딩된 이름 바뀜 `$`의 jQuery 호출(`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — 그리고 literal clue입니다. webpack/JSONP chunk wrapper, AMD factory, callback 안의 요청도 보고합니다. lexical shadowing이나 파일 안의 명시적 교체는 client provenance를 kill합니다. 문자열 결합과 template URL은 해석되지 않은 슬롯 앞뒤의 고정 조각을 유지하며(request row는 `/api/v3/projects/${...}/members`, candidate는 `${dynamic}`), 해석되지 않은 segment에는 resolver note와 bounded-resolution telemetry가 붙습니다. |
 | **Route inventory** | INFO | 인식된 framework declaration뿐 아니라 bounded unused TypeScript enum, static catalog, transpiled enum, supported alias에서 `client_route`, `route_path`, `chunk_route`, `nextjs_page`를 찾습니다. Next.js `__BUILD_MANIFEST`의 page key와 `sortedPages`는 kind `next_build_manifest` / `next_ssg_manifest`의 `client_route`가 됩니다(`[id]` → `:id`, catch-all → `*`). hash가 붙은 chunk 파일명은 route가 되지 않으며 `/_app`, `/_document`, `/_error`, `/_not-found`는 route도 `hidden_endpoint`도 아닙니다. 다른 host로 향하는 `__rewrites` destination은 `full_url` clue(`kind: next_rewrite`)입니다. socket.io/engine.io option 객체, cookie attribute 객체, `fetch` init 객체, SVG path data의 `path:` 값은 `route_path`가 아니며, 같은 위치를 `client_route`나 endpoint row가 이미 보고한 `route_path`는 다시 나오지 않습니다. Query/hash identity를 보존하고 `execution_state=not_assessed`이므로 inventory 자체는 reachability나 HTTP request의 증명이 아닙니다. |
 | **Secret** | HIGH | credential capability가 있는 AWS/Azure/GCP/OpenAI/Anthropic/GitHub/GitLab/Stripe/Slack/Twilio token, DB connection string, JWT/private-key material, generic secret assignment, entropy-backed random blob을 찾습니다. 명백한 placeholder는 제외하고 demo/mock provider 형태 credential은 context-suppressed evidence로 보존합니다. AWS 공식 문서의 예제 credential(`AKIAIOSFODNN7EXAMPLE`과 같은 계열)은 보존하되 `documentation_example` tag와 함께 LOW로 낮추고 noise로 처리합니다. `accessKeyId` 같은 데이터 타입 slot에 들어 있는 자기식별 provider 형식은 slot 이름 때문에 강등되지 않습니다. AWS slot의 40자 secret access key는 `aws_secret_key`로 분류합니다(같은 객체 literal이나 같은 선언에 AWS key ID가 있거나, 그 객체의 access-key-ID slot이 key ID로 선언된 변수를 참조하면 CRITICAL, 아니면 HIGH). 40자 hex digest와 길게 오르거나 내리는 문자 나열은 분류하지 않습니다. generic `key: "value"` 매치는 string literal 하나여야 하며, label 값(`password: "password"`)과 placeholder(`your_...`, `****`, `{{...}}`)는 보고하지 않습니다. 정확한 기본 비밀번호(`changeme`, `change_me`)는 `default_credential` tag와 함께 LOW로 보고하며 조치 대상으로 남고, database URL 하나는 finding 하나가 됩니다. 생성 부분이 placeholder 채움인 provider 형태 값(`AKIAXXXXXXXXXXXXXXXX`, `sk_live_000...`)은 보존하되 `placeholder_credential` tag와 함께 LOW로 낮추고 noise로 처리합니다. 문맥이 없는 identifier·파일 경로·CSS(BEM class 이름 포함)·selector·URL scheme·콜론 namespace hook 이름·쉼표로 나열한 identifier 목록·생성된 module id 형태는 entropy noise로 내지 않습니다. credential slot은 치환이 없는 template literal, `"Bearer "+"..."` 연결, 상수를 치환하는 template 또는 `+` 연결(`` `Bearer ${token}` ``, 조합한 header를 먼저 변수에 담은 경우 포함), `||` / `??` / `?:`의 각 literal 후보(`apiKey: window.KEY || "..."`)를 통해서도 읽으며 일반 문자열과 같은 분류를 적용합니다. credential이 독립된 문자열 literal(치환된 상수나 연결된 조각)이면 그 credential의 finding 하나를 그 literal 위치에 보고하고 literal의 source context를 유지합니다. 자기 이름으로 이미 분류된 literal(`const apiKey = "..."`)은 그 분류를 유지합니다. test·mock 위치(`/test/`, `/spec/`, `/fixtures/`, `__tests__`, `.test.` / `.spec.` 파일 이름)는 경로로만 판단하고 host·scheme·query는 보지 않습니다. 그 위치의 provider secret은 confidence를 유지한 채 severity가 한 단계 낮아지고, 그 밖의 secret은 LOW confidence가 되며, 둘 다 `test-context` tag와 `test_context_reason`을 가집니다. 여러 위치에서 수집한 같은 content는 한 번만 분석하며, 이때 test context는 모든 위치가 test 경로일 때만 적용되고 finding은 가장 강한 위치(`metadata.strongest_content_location`, test가 아닌 사본이 있으면 그 사본이며 콘솔과 리포트가 이 위치를 표시)와 `content_alias_count`, 정렬된 `content_alias_urls` 최대 8개를 담습니다. 의도적으로 공개되는 provider identifier(Sentry SaaS host의 Sentry DSN 포함)는 별도 **Config**로 보고합니다. |
 | **Config** | INFO | Google OAuth client ID, Stripe publishable key, Twilio account/API-key SID, Firebase database/storage host, Auth0 domain, Sentry DSN, browser monitoring key, SSH public key, Google service-account document marker처럼 의도적으로 공개되는 client configuration을 찾습니다. authenticator가 아니므로 secret masking이나 기본 rotation 권고를 적용하지 않으며 origin/referrer/bundle/provider restriction을 검토해야 합니다. |
@@ -907,6 +918,16 @@ re-export, 세 개 이상의 module을 거치는 경로는 따라가지 않으�
   network global과 구문상 실행되지 않는 코드는 어느 lane에도 나오지 않습니다.
 - **파일 안의 불확실성은 Lane B입니다.** callee를 바꿀 수 있는 computed write, direct `eval`,
   `with`, 이름 관례로만 인식되는 client는 candidate가 됩니다.
+- **classic script의 global은 하나의 값입니다.** script(`import`나 `export`가 없는 파일)에서
+  최상위 `var`·function 선언과 선언 없이 할당한 이름은 global object의 property입니다. 그
+  property에 대한 쓰기(`window.f = g`, `self["f"] = g`, `Object.assign(globalThis, {f: g})`,
+  `Object.defineProperty(window, "f", ...)`)는 이후 `f`가 읽는 값을 바꾸고, `var fetch = custom`이나
+  `function fetch() {}`는 `window.fetch`를 교체합니다(`var fetch = window.fetch`는 자기 값을 다시 쓰므로
+  아무것도 교체하지 않음). 명시적 교체 뒤의 호출은 아무것도 보고하지
+  않고, 그 전에 한 호출은 원래 lane을 유지합니다. computed write(`window[k] = g`)가 있으면 유일한
+  값으로 선언한 `var`(`var f = fetch`)의 호출은 candidate가 됩니다. hoisting은 페이지가 정의한
+  global을 초기화하지 않으므로, script가 할당하기 전까지 `var fetch`는 native `fetch`를 읽습니다.
+  module 코드와 `let`/`const`/`class` binding은 global object의 property가 아니므로 영향이 없습니다.
 - **파일 밖의 불확실성만 있으면 가정이 붙은 Lane A입니다.** webpack/JSONP chunk wrapper, AMD
   factory, `then` callback, 알 수 없는 코드가 호출하는 함수 안의 `fetch`, `XMLHttpRequest`,
   `WebSocket`, `EventSource` 호출은 외부 코드가 이 global을 network primitive로 유지한다는 가정
@@ -919,7 +940,13 @@ re-export, 세 개 이상의 module을 거치는 경로는 따라가지 않으�
   `$fetch`(Nuxt가 설치하는 global)는 `nuxt_global_fetch_is_ofetch` 가정 아래 ofetch 요청입니다.
   `ofetch`/`ohmyfetch`에서 import한 `ofetch`/`$fetch`, Nuxt의 `#build/fetch`에서 import한 `$fetch`,
   `#app`/`#imports`/`nuxt/app`에서 import한 `useFetch`/`useLazyFetch`, `ky`/`ky-universal`의 default
-  import 호출은 `imported_module_is_named_library` 가정 아래 요청입니다. 둘 다
+  import 호출은 `imported_module_is_named_library` 가정 아래 요청입니다. 같은 client에 다른
+  방법으로 닿는 호출도 같습니다: `require("ofetch")`(또는 `ohmyfetch`)에서 읽은 `ofetch`/`$fetch`,
+  `require("ky").default`로 얻은 ky, namespace import의 member(`import * as m from "ofetch";
+  m.ofetch(...)`), 이들이나 Nuxt `$fetch`를 담은 binding(`const f = $fetch`)이며, 파일 안에 그
+  binding이나 member에 반대되는 증거가 있으면 제외합니다. `require("ky")` 자체는 ky의
+  namespace이므로 그 위의 verb 호출은 candidate로 남습니다. `.raw`(`$fetch.raw(...)`,
+  `ofetch.raw(...)`, instance의 `.raw`)는 일반 호출과 같은 요청을 보내며 같은 요청 위치입니다. 둘 다
   `external_code_preserves_network_globals`, `metadata.request_client`(`ofetch` 또는 `ky`),
   `request_callee_basis`(`native_global` 또는 `module_import`)를 함께 기록합니다. contract와
   재구성은 client 자신의 option을 따릅니다([ofetch와 ky](#요청-재구성) 참고). client나 fetch가
@@ -1029,7 +1056,9 @@ placeholder로 남습니다: spread나 계산된 키가 있는 객체, spread가
 `withQuery`로 씁니다. instance 기본값의 `params`와 `query`가 호출의 것보다 먼저 오며, instance
 기본값에서 온 항목은 header처럼 `source: default`입니다. URL 자신의 쌍이 먼저 오고, member는
 같은 이름의 모든 쌍 자리를 대신하거나
-(`replaces: true`; 재구성의 `query_merge`는 `set`이며 PoC와 복사 텍스트가 이를 따름) 뒤에
+(`replaces: true`; 재구성의 `query_merge`는 `set`이며 PoC와 복사 텍스트가 이를 따라 ufo처럼
+JavaScript 객체 순서로 이름을 씀: `0` 같은 배열 index 이름이 오름차순으로 먼저, 나머지는 처음
+나온 순서대로) 뒤에
 붙으며, `undefined`는 그 이름을 URL과 `request_contract`에서도 지웁니다. 문자열·숫자·불리언은 그
 텍스트, 객체는 JSON, 문자열·숫자·불리언 배열은 item마다 항목 하나입니다. `null`, 빈 문자열, URL에
 이미 있는 이름의 배열, 그 밖의 배열은 ufo 버전마다 다르게 쓰므로 각각 `params_serialization`
@@ -1044,7 +1073,13 @@ query 텍스트(앞의 `?` 하나는 뺌), 쌍의 목록, 또는
 문자열·숫자·불리언·`null`을 텍스트로 쓰는 객체이며, `undefined`·배열·객체 member는
 `params_serialization` placeholder입니다. `json`은 `JSON.stringify`로 쓰고(문자열은 따옴표가 붙은
 JSON 문자열) `content-type: application/json` 기본값을 붙입니다. `json`이 `body`보다 우선하고
-`body`는 그대로 넘깁니다. ky에는 `params` 옵션이 없습니다.
+`body`는 그대로 넘깁니다. ky에는 `params` 옵션이 없습니다. 요청에 바로 호출한 body
+shortcut(`ky.get(u).json()`, 같은 방식의 `.text()`, `.formData()`, `.arrayBuffer()`, `.blob()`)은
+호출이나 instance layer가 보내는 `accept`가 없으면 `accept`를 `application/json`, `text/*`,
+`multipart/form-data`, `*/*`로 정합니다(`source: default`, `json` content type 다음). 값이
+`undefined`인 호출 header는 먼저 지워집니다. `.bytes()`는 runtime에
+`Response.prototype.bytes()`가 있을 때만 `*/*`를 정하므로 header 대신 note를 붙입니다. 저장하거나
+await한 response에 나중에 호출한 shortcut은 따라가지 않습니다.
 
 **전역 member path 값.** header, query, body 값이 전역 member path(`window.APP_CLIENT_ID`,
 `NX.api.KEY`)를 읽으면, 같은 script나 같은 페이지의 다른 script가 그 경로에 쓰는 값으로
@@ -1937,7 +1972,7 @@ asyncio.run(main())
 | `bundleInspector-mcp-privileged`가 시작을 거부함 | signed `--config`와 전용 `--config-key`를 모두 지정하거나 문서의 두 환경변수를 모두 설정하세요. closed payload를 바꾼 뒤에는 다시 서명해야 하며 `.public-view-key`를 재사용하면 안 됩니다. |
 | 대시보드 AI reference로 privileged analysis/finding을 찾지 못함 | signed profile이 대시보드의 정확한 persisted `report_id`, 동일 cache/owner principal, 동일 remote/local analysis kind를 사용하는지 확인하세요. Reference는 lookup aid일 뿐 grant 범위를 넓히지 않습니다. |
 | 로컬 분석 handoff에 live target이 없음 | 해당 asset의 raw ID 또는 SHA-256 content hash로 선택되는 모호하지 않고 만료되지 않은 signed `local_target_mappings` 항목을 하나 추가하세요. BundleInspector는 로컬 파일 경로에서 배포 target을 추론하지 않습니다. |
-| Windows에서 한글 등 비ASCII 콘솔 출력이 깨짐 | 자동 처리됨 — CLI가 stdout/stderr를 UTF-8로 강제하므로 `PYTHONIOENCODING` 설정 불필요. UTF-8 지원 터미널(예: Windows Terminal) 사용 |
+| Windows에서 한글 등 비ASCII 콘솔 출력이 깨짐 | 자동 처리됨 — `bounded`를 포함한 모든 명령이 stdout/stderr를 UTF-8로 강제하므로 `PYTHONIOENCODING` 설정 불필요. UTF-8 지원 터미널(예: Windows Terminal) 사용 |
 | `--cookies-from`이 쿠키를 못 가져옴 | DB(및 `-wal`)를 복사하므로 브라우저를 켜둔 채로 가능합니다. 필수 `cryptography` 의존성이 지원되는 Chrome/Edge/Chromium 값을 Windows에서 복호화합니다. 그래도 비면 app-bound 암호화(Chrome 127+)일 수 있으므로 쿠키 확장으로 JSON을 내보내 `--cookies-file`을 사용하세요. |
 
 ---

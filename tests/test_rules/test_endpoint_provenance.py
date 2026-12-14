@@ -584,16 +584,23 @@ def test_conditional_do_body_and_finally_preserve_guaranteed_fetch_aliases() -> 
 
 
 def test_nested_var_http_names_hoist_but_block_lexicals_do_not_escape() -> None:
-    program_findings, _ = _analyze(
-        """
+    program = """
         fetch("/api/program-before-var");
         if (enabled) {
             var fetch = localFetch;
         }
         fetch("/api/program-after-var");
         """
-    )
-    assert not program_findings
+    # A module's hoisted `var fetch` is `undefined` until its declaration runs.
+    module_findings, _ = _analyze("export {};" + program)
+    assert not module_findings
+    # A classic script's top-level `var fetch` is the global property `window.fetch`: hoisting
+    # leaves the native in place, so the first call sends the request; the second may call
+    # `localFetch`.
+    program_findings, _ = _analyze(program)
+    assert [
+        (finding.value_type, finding.extracted_value) for finding in program_findings
+    ] == [("api_endpoint", "/api/program-before-var")]
 
     function_findings, _ = _analyze(
         """

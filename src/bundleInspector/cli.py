@@ -181,6 +181,7 @@ from bundleInspector.storage.models import (
     TerminalAnalysisPublicationSnapshotV2,
 )
 from bundleInspector.storage.persisted_body_fallback import PersistedBodyFallback
+from bundleInspector.utils.console_encoding import force_utf8_console
 
 if TYPE_CHECKING:
     from bundleInspector.core.asset_executor import SlotOutcome
@@ -530,21 +531,6 @@ def _print_runtime_context(
     console.print()
 
 
-def _force_utf8_console() -> None:
-    """Make stdout/stderr use UTF-8 so non-ASCII findings/logs never crash on a
-    legacy console codec (e.g. cp949 on Korean Windows). Without this the tool
-    would depend on the user exporting PYTHONIOENCODING. Safe no-op when a stream
-    doesn't support reconfiguration."""
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
-        try:
-            reconfigure(encoding="utf-8", errors="replace")
-        except (ValueError, OSError):
-            pass
-
-
 def _silence_proactor_shutdown_noise() -> None:
     """Windows only: the Proactor event loop GCs subprocess/pipe transports AFTER the loop
     is closed (e.g. after asyncio.run() returns). Their __del__ then builds an "unclosed
@@ -590,7 +576,7 @@ def main() -> None:
     Analyze JavaScript files to find hidden APIs, secrets,
     internal domains, feature flags, and debug endpoints.
     """
-    _force_utf8_console()
+    force_utf8_console()
     _silence_proactor_shutdown_noise()
 
 

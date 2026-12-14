@@ -249,6 +249,10 @@ Crawl and analyze one or more live target URLs. Give at least one URL argument o
 | `-d, --depth INT` | `3` | Crawl depth |
 | `-r, --rate-limit FLOAT` | `1.0` | Seconds between requests (per domain). First-party, in-scope requests are not spaced unless `--bounded-first-party` is given |
 | `--no-headless` | headless on | Disable the headless browser collector |
+| `--max-pages INT` | `100` | Pages to visit (`crawler.max_pages`) |
+| `--max-js-files INT` | `1000` | JavaScript assets to collect (`crawler.max_js_files`); first-party scripts are kept before third-party ones |
+| `--max-routes INT` | `20` | Client route/click exploration actions per page (`crawler.max_route_exploration`); `0` disables exploration |
+| `--no-collection-limits` | off | Lift the page, asset and route counts for this scan; an explicit `--max-pages`, `--max-js-files` or `--max-routes` still wins. The captured-body queue and the third-party per-asset size bound stay |
 | `--max-asset-size MiB` | `10` | Largest third-party or out-of-scope asset to collect (ceiling `64`); sets `crawler.max_file_size`. First-party, in-scope assets are collected up to the 1 GiB storage ceiling unless `--bounded-first-party` is given |
 | `--bounded-first-party` | off | Apply the redirect-count, body-size and request-spacing limits to first-party, in-scope URLs too (`crawler.first_party_unbounded: false`); see [First-party collection without limits](#first-party-collection-without-limits) |
 | `-o, --output PATH` | `bundleInspector_report.<ext>` | Report output path |
@@ -274,6 +278,8 @@ Crawl and analyze one or more live target URLs. Give at least one URL argument o
 | `--fail-on-tier {P0,P1,P2}` | — | Exit code **2** if any finding's effective risk tier is at or above this tier (CI gate); combinable with `--fail-on` |
 | `--chains` | off | After the findings, print unified **ATTACK CHAINS** — the sink indicator + the CONFIRMED dataflow (`taint_flow`) + the upload↔sink correlation grouped per sink, so the reported `source → flow → sink` path (plus linked upload surface and same-file endpoints for replay) reads as one chain. Confirmed vs name-heuristic **candidate** chains are labelled; CONFIRMED is a scanner classification, not exploit proof. |
 | `--first-party-only` | off | **Noise reduction (non-destructive).** Vendor-file findings (`[3p:<lib>]`) **and** likely-false-positives (see [Noise reduction & triage](#noise-reduction--triage)) are always **labelled** and **sorted to the bottom**; this flag additionally **hides** them from the *console* for cleaner triage. Nothing is dropped from the saved report, and detection is unchanged. |
+| `--performance-receipt FILE` | — | Write a separate, source-free performance JSON receipt (new file only); see [Performance](#performance) |
+| `--performance-telemetry {summary,diagnostic}` | `summary` | Receipt detail; inactive without `--performance-receipt` |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | Output verbosity controls |
 
 ### Multi-target scans
@@ -378,6 +384,8 @@ Analyze local files, directories, or glob patterns (at least one path required).
 | `--fail-on {info,low,medium,high,critical}` | — | Exit code **2** if any finding's effective severity is at or above this level (CI gate) |
 | `--fail-on-tier {P0,P1,P2}` | — | Exit code **2** if any finding's effective risk tier is at or above this tier (CI gate) |
 | `--chains` / `--first-party-only` | off | Same as `scan` (attack-chain view / vendor + likely-FP hiding) |
+| `--performance-receipt FILE` | — | Write a separate, source-free performance JSON receipt (new file only); see [Performance](#performance) |
+| `--performance-telemetry {summary,diagnostic}` | `summary` | Receipt detail; inactive without `--performance-receipt` |
 | `-v, --verbose` / `--debug` / `-q, --quiet` / `--no-banner` | — | Verbosity |
 
 > ⚠️ **`-r` differs per command:** in `scan` it is `--rate-limit`; in `analyze` it is `--recursive`.
@@ -479,6 +487,9 @@ bootstrap remain outside it. Linux additionally requires `--cgroup-parent` with 
 cgroup-v2 support. Strict host coverage requires a pre-existing verified systemd service or
 the [Windows native host](../native/windows_host/README.md). Missing OS support fails closed.
 This opt-in command does not change ordinary execution defaults or create a whole-host memory cap.
+The host options are `--host-systemd-unit UNIT` (Linux; add `--host-systemd-user` for the user
+service manager) and `--host-windows-provider PATH`, `--host-windows-sha256 HEX` and
+`--host-windows-channel HANDLE` (Windows; all three together).
 
 ### `convert <report>`
 
@@ -876,7 +887,7 @@ the warning (and, when **0 JS files** were analyzed, a prominent remedy list at 
 
 | Category | Base severity | What it finds |
 |---|---|---|
-| **Endpoint** | INFO | Provenance-aware global `fetch`/`Request` clone-and-override calls, exact axios imports/`require`/instances/defaults, established ofetch and ky calls (Nuxt's `$fetch` global, imported `ofetch`/`$fetch`/`useFetch`/`useLazyFetch`, the default import of `ky`, and instances created from them), allocated `XMLHttpRequest` open/header/send sequences, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, and API/server-path literals, in three [evidence lanes](#endpoint-evidence-lanes): request rows (`api_endpoint`, `websocket_url`), request-site candidates (`request_site_candidate`) for request syntax whose implementation is unverified — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, ky and ofetch recognized only by name, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, Nuxt `useFetch` without its import, socket.io, axios reached through webpack interop, HTTP verbs called on another module's export reached through webpack interop or a Rollup/Vite renamed import (`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery calls on a renamed `$` bound to the jQuery global (`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — and literal clues. Requests inside webpack/JSONP chunk wrappers, AMD factories and callbacks are reported. Lexical shadowing or an explicit in-file replacement kills a client provenance claim. Concatenated and templated URLs keep their static parts around an unresolved slot (`/api/v3/projects/${...}/members` in a request row, `${dynamic}` in a candidate); an unresolved segment carries resolver notes and bounded-resolution telemetry. |
+| **Endpoint** | INFO | Provenance-aware global `fetch`/`Request` clone-and-override calls, exact axios imports/`require`/instances/defaults, established ofetch and ky calls (Nuxt's `$fetch` global, imported `ofetch`/`$fetch`/`useFetch`/`useLazyFetch`, the default import of `ky`, their `require`, namespace and alias forms, ofetch's `.raw`, and instances created from them), allocated `XMLHttpRequest` open/header/send sequences, `EventSource`, `WebSocket`, `URL`/`URLSearchParams` mutation, and API/server-path literals, in three [evidence lanes](#endpoint-evidence-lanes): request rows (`api_endpoint`, `websocket_url`), request-site candidates (`request_site_candidate`) for request syntax whose implementation is unverified — Angular `this.http`, Vue `this.$http`/`this.$axios`, AngularJS `$http`, ky and ofetch recognized only by name, superagent, jQuery `$.get`/`$.post`/`$.getJSON`/`$.ajax`, RTK Query, SWR, Nuxt `useFetch` without its import, socket.io, axios reached through webpack interop, HTTP verbs called on another module's export reached through webpack interop or a Rollup/Vite renamed import (`r.Z.get(url)`, `o().post(url)`, `(0, r.Z)({url, method})`, `h.delete(url)`), jQuery calls on a renamed `$` bound to the jQuery global (`!function(e){e.post(url)}(jQuery)`, `jQuery(function(e){...})`) — and literal clues. Requests inside webpack/JSONP chunk wrappers, AMD factories and callbacks are reported. Lexical shadowing or an explicit in-file replacement kills a client provenance claim. Concatenated and templated URLs keep their static parts around an unresolved slot (`/api/v3/projects/${...}/members` in a request row, `${dynamic}` in a candidate); an unresolved segment carries resolver notes and bounded-resolution telemetry. |
 | **Route inventory** | INFO | `client_route`, `route_path`, `chunk_route`, and `nextjs_page` findings from recognized framework declarations plus bounded unused TypeScript enums, static catalogs, transpiled enums, and supported aliases. Next.js `__BUILD_MANIFEST` page keys and `sortedPages` give `client_route` kinds `next_build_manifest` / `next_ssg_manifest` (`[id]` → `:id`, catch-all → `*`); hashed chunk file names never become routes, and `/_app`, `/_document`, `/_error`, `/_not-found` are neither routes nor `hidden_endpoint` findings. A `__rewrites` destination on another host is a `full_url` clue (`kind: next_rewrite`). A `path:` value of a socket.io/engine.io option object, a cookie attribute object, a `fetch` init object or SVG path data is not a `route_path`, and a `route_path` that a `client_route` or an endpoint row already reports at the same site is not repeated. They preserve query/hash identity and remain `execution_state=not_assessed`; inventory is not proof of reachability or an HTTP request. |
 | **Secret** | HIGH | Credential-capable AWS/Azure/GCP/OpenAI/Anthropic/GitHub/GitLab/Stripe/Slack/Twilio tokens, DB connection strings, JWT/private-key material, generic secret assignments, and entropy-backed random blobs. Obvious placeholders are excluded; demo/mock provider-shaped credentials are retained with context-suppressed evidence. Published AWS documentation example credentials (`AKIAIOSFODNN7EXAMPLE` and its siblings) are kept but demoted to LOW with the tag `documentation_example` and treated as noise. A self-identifying provider format in a data-type slot such as `accessKeyId` is not demoted by the slot name. A 40-character AWS secret access key in an AWS slot is typed `aws_secret_key` (CRITICAL when an AWS key ID sits in the same object literal or the same declaration, or the object's access-key-ID slot references a variable declared with one; HIGH otherwise); 40-character hex digests and long ascending or descending character runs are not typed. A generic `key: "value"` match needs one string literal; label values (`password: "password"`) and placeholders (`your_...`, `****`, `{{...}}`) are not reported; an exact default password (`changeme`, `change_me`) is reported LOW with the tag `default_credential` and stays actionable, and one database URL gives one finding. A provider-shaped value whose generated part is a placeholder fill (`AKIAXXXXXXXXXXXXXXXX`, `sk_live_000...`) is kept but demoted to LOW with the tag `placeholder_credential` and treated as noise. Context-less identifier, file-path, CSS (including BEM class names), selector, URL-scheme, colon-namespaced hook-name, comma-separated identifier-list and generated module-id shapes are not emitted as entropy noise. A credential slot is also read through a substitution-free template literal, a `"Bearer "+"..."` concatenation, a template or `+` concatenation that substitutes a constant (`` `Bearer ${token}` ``, also when the composed header is first held in a variable) and each literal alternative of `||` / `??` / `?:` (`apiKey: window.KEY || "..."`), with the same classification as the plain string. When the credential is a string literal of its own (the substituted constant or the concatenated part), the one finding for it is reported at that literal and keeps the literal's source context; a literal already typed by its own name (`const apiKey = "..."`) keeps that type. A test or mock location (`/test/`, `/spec/`, `/fixtures/`, `__tests__`, `.test.` / `.spec.` file names) is judged on the path only, never on the host, scheme or query; there a provider secret keeps its confidence and is lowered one severity step, other secrets get LOW confidence, and both carry the tag `test-context` with a `test_context_reason`. Content collected at several locations is analyzed once; test context then applies only when every location is a test path, and the findings name the strongest location (`metadata.strongest_content_location`, a non-test copy when one exists, shown by the console and the reports) with `content_alias_count` and up to 8 sorted `content_alias_urls`. Intentionally public provider identifiers, including Sentry DSNs on Sentry SaaS hosts, are reported separately as **Config**. |
 | **Config** | INFO | Intentionally public client configuration: Google OAuth client IDs, Stripe publishable keys, Twilio account/API-key SIDs, Firebase database/storage hosts, Auth0 domains, Sentry DSNs, browser monitoring keys, SSH public keys, and a Google service-account document marker. These findings are not authenticators, are not secret-masked, and do not recommend rotation by default; review origin, referrer, bundle, and provider restrictions instead. |
@@ -929,6 +940,16 @@ Each request-shaped site is reported in exactly one lane.
   syntactically dead code publish nothing.
 - **In-file doubt is Lane B.** A computed write that may replace the callee, direct `eval`,
   `with`, and clients recognized only by naming convention produce candidates.
+- **A classic script's globals are one value.** In a script (a file with no `import` or `export`),
+  a top-level `var` or function declaration, and a name assigned without any declaration, is a
+  property of the global object. A write of that property (`window.f = g`, `self["f"] = g`,
+  `Object.assign(globalThis, {f: g})`, `Object.defineProperty(window, "f", ...)`) changes what
+  `f` reads from then on, and `var fetch = custom` or `function fetch() {}` replaces
+  `window.fetch` (`var fetch = window.fetch` stores its own value and replaces nothing). Calls after an explicit replacement publish nothing; calls made before it keep
+  their lane. A computed write (`window[k] = g`) makes the calls of a `var` declared with its only
+  value (`var f = fetch`) candidates. Hoisting does not reset a global the page defines: until
+  the script assigns it, `var fetch` reads the native `fetch`. Module code and
+  `let`/`const`/`class` bindings are not global-object properties and are not affected.
 - **External doubt only is assumed Lane A.** `fetch`, `XMLHttpRequest`, `WebSocket` and
   `EventSource` calls inside webpack/JSONP chunk wrappers, AMD factories, `then` callbacks or
   functions called from unknown code are published as requests under the stated assumption that
@@ -942,7 +963,13 @@ Each request-shaped site is reported in exactly one lane.
   `nuxt_global_fetch_is_ofetch`. A call of `ofetch`/`$fetch` imported from `ofetch`/`ohmyfetch`, of
   `$fetch` imported from Nuxt's `#build/fetch`, of `useFetch`/`useLazyFetch` imported from
   `#app`/`#imports`/`nuxt/app`, or of the default import of `ky`/`ky-universal` is one under
-  `imported_module_is_named_library`. Both add `external_code_preserves_network_globals`,
+  `imported_module_is_named_library`. So is the same client reached another way: `ofetch`/`$fetch`
+  read from `require("ofetch")` (or `ohmyfetch`), ky as `require("ky").default`, a member of a
+  namespace import (`import * as m from "ofetch"; m.ofetch(...)`), and a binding that holds one
+  of these or Nuxt's `$fetch` (`const f = $fetch`), unless in-file evidence speaks against the
+  binding or the member. `require("ky")` itself is ky's namespace, so a verb on it stays a
+  candidate. `.raw` (`$fetch.raw(...)`, `ofetch.raw(...)`, an instance's `.raw`) sends the request
+  the plain call sends and is the same request site. Both add `external_code_preserves_network_globals`,
   `metadata.request_client` (`ofetch` or `ky`) and `request_callee_basis` (`native_global` or
   `module_import`). The contract and the reconstruction follow the client's own options (see
   [ofetch and ky](#request-reconstruction)). A call the client or fetch refuses (a body with GET or
@@ -1062,7 +1089,9 @@ then `query` with ufo's `withQuery`, an instance's default `params` and `query` 
 (entries from instance defaults have `source: default`, like its headers). The URL's own pairs come
 first; a member takes the place of
 every pair of its name (`replaces: true`; the reconstruction's `query_merge` is `set`, which the
-PoC and copy texts follow) or is appended, and `undefined` removes its name, also from the URL and
+PoC and copy texts follow, writing the names in JavaScript object order as ufo does: names that
+are array indices, such as `0`, first in ascending order, then the others in the order they first
+appear) or is appended, and `undefined` removes its name, also from the URL and
 from `request_contract`. A string, number or boolean is its text, an object its JSON, and an array
 of strings, numbers and booleans one entry per item. ufo's versions write `null`, an empty string,
 an array for a name the URL already has and any other array differently, so each stays one
@@ -1077,7 +1106,13 @@ leading `?` dropped), a list of pairs, or an
 object whose strings, numbers, booleans and `null` are text, while an `undefined`, array or object
 member is a `params_serialization` placeholder. It writes `json` with `JSON.stringify` (a string
 becomes a quoted JSON string) and a `content-type: application/json` default; `json` wins over
-`body`, which passes through. ky has no `params` option.
+`body`, which passes through. ky has no `params` option. A body shortcut called on the request
+(`ky.get(u).json()`, likewise `.text()`, `.formData()`, `.arrayBuffer()` and `.blob()`) sets
+`accept` to `application/json`, `text/*`, `multipart/form-data` or `*/*` (`source: default`, after a
+`json` content type) unless the call or an instance layer sends one; a call header set to
+`undefined` is removed first. `.bytes()` sets `*/*` only where the runtime has
+`Response.prototype.bytes()`, so it adds a note instead. A shortcut called later on a stored or
+awaited response is not followed.
 
 **Values of global member paths.** A header, query or body value that reads a global member path
 (`window.APP_CLIENT_ID`, `NX.api.KEY`) is filled in from the value that the same script, or another
@@ -2006,7 +2041,7 @@ The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent 
 | `bundleInspector-mcp-privileged` refuses to start | Provide both the signed `--config` and its dedicated `--config-key` (or both documented environment variables). Re-sign after changing the closed payload; do not reuse `.public-view-key`. |
 | A dashboard AI reference resolves to no privileged analysis/finding | Confirm that the signed profile uses the dashboard's exact persisted `report_id`, the same cache and owner principal, and the matching remote/local analysis kind. The reference is only a lookup aid and cannot widen the grant. |
 | A local-analysis handoff has no live target | Add one unambiguous, unexpired signed `local_target_mappings` entry selected by that asset's raw ID or SHA-256 content hash. BundleInspector never infers a deployment target from a local file path. |
-| Non-ASCII (Korean, etc.) console output looks garbled on Windows | Handled automatically — the CLI forces UTF-8 on stdout/stderr, so no `PYTHONIOENCODING` is needed; just use a UTF-8-capable terminal (e.g. Windows Terminal) |
+| Non-ASCII (Korean, etc.) console output looks garbled on Windows | Handled automatically — every command, `bounded` included, forces UTF-8 on stdout/stderr, so no `PYTHONIOENCODING` is needed; just use a UTF-8-capable terminal (e.g. Windows Terminal) |
 | `--cookies-from` returns no cookies | The DB (incl. `-wal`) is copied, so the browser may stay open. The required `cryptography` dependency decrypts supported Chrome/Edge/Chromium values on Windows. Still empty means the profile may use app-bound encryption (Chrome 127+); export via a cookie extension to JSON and use `--cookies-file`. |
 
 ---

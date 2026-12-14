@@ -261,6 +261,12 @@ _STATIC_ATOB_CFG_AMBIENT_IDENTIFIERS = frozenset(
         "undefined",
     }
 )
+# Globals the page defines before a script runs (and `axios`, which the endpoint walk treats the
+# same way): a classic script's top-level `var` of one of these names is that global property, so
+# hoisting leaves the page's value in place until the script assigns it.
+_SCRIPT_VAR_AMBIENT_GLOBALS = (
+    _STATIC_ATOB_CFG_AMBIENT_IDENTIFIERS | _CALLER_NEUTRAL_ENDPOINT_NATIVE_GLOBALS
+)
 
 
 @dataclass(frozen=True)
@@ -1546,6 +1552,9 @@ class _StaticStringAnalyzer:
             )
         self.source_offset_cache: dict[tuple[int, int], int] = {}
         self.root_scope = _Scope(parent=None, kind="program")
+        # A program without import/export (set by its visit): its top-level `var` names are
+        # properties of the global object (`_SCRIPT_VAR_AMBIENT_GLOBALS`).
+        self.classic_script = False
         self.node_scopes: dict[int, _Scope] = {}
         self.parents: dict[int, dict[str, Any] | None] = {}
         self.static_atob_declarator_parents: dict[int, dict[str, Any]] = {}
@@ -2281,7 +2290,16 @@ class _StaticStringAnalyzer:
             return "unknown"
         cutoff = self._effect_position(node, at_end=False)
         prior_writes = binding.write_positions_by_scope.get(id(execution_scope), ())
-        return "unknown" if bisect_left(prior_writes, cutoff) else "undefined"
+        if bisect_left(prior_writes, cutoff):
+            return "unknown"
+        if (
+            binding.kind == "var" and self.classic_script and name in _SCRIPT_VAR_AMBIENT_GLOBALS
+            and self._nearest_function_scope(binding.scope) is self.root_scope
+        ):
+            # A classic script's top-level `var fetch` is the global object's property, which
+            # hoisting does not reset: until the file writes it, it holds the page's `fetch`.
+            return "unknown"
+        return "undefined"
 
     def _callee_reference_barrier(
         self,
@@ -2537,6 +2555,8 @@ class _StaticStringAnalyzer:
             self.node_effect_prefixes[id(node)] = effect_prefix
         if node_type == "Program":
             self.execution_scope_anchors[id(scope)] = (0, 0, 0, 0)
+            if scope is self.root_scope:
+                self.classic_script = not self._body_has_module_syntax(node.get("body"))
             if self._body_has_module_syntax(node.get("body")) or self._body_is_strict(
                 node.get("body")
             ):

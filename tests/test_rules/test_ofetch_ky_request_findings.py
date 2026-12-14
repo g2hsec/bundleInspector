@@ -548,6 +548,27 @@ def test_the_set_merge_never_removes_a_pair_from_a_cut_list() -> None:
     )
 
 
+def test_the_set_merge_writes_the_names_in_javascript_object_order() -> None:
+    # ufo `withQuery` writes `{...parseQuery(search), ...query}`: array-index names first, ascending,
+    # then the other names in the order they first appear, every pair of one name together.
+    assert _with_query("/a?b=1&0=z", _named(("0", "z"), ("b", "1")), merge="set") == "/a?0=z&b=1"
+    assert _with_query("/a?a=1&b=2&a=3", _named(("a", "1"), ("a", "3"), ("b", "2")), merge="set") == (
+        "/a?a=1&a=3&b=2"
+    )
+    assert _with_query("/a?b=1", _named(("b", "1"), ("10", "x"), ("2", "y")), merge="set") == "/a?2=y&10=x&b=1"
+    # A cut list keeps the pairs no entry stands for, in the same order.
+    assert _with_query("/a?y=2&1=q", _named(("x", "3")), merge="set", complete=False) == "/a?1=q&y=2&x=3"
+    # A leading zero, a sign or another script's digit makes an ordinary name.
+    assert _with_query("/a?b=1&01=z&-1=m", _named(("b", "1"), ("01", "z"), ("-1", "m")), merge="set") == (
+        "/a?b=1&01=z&-1=m"
+    )
+    assert _with_query("/a?b=1", _named(("b", "1"), ("\u0661", "n")), merge="set") == "/a?b=1&%D9%A1=n"
+
+
+def test_the_copied_ofetch_url_writes_the_query_in_object_order() -> None:
+    assert _copy_url('$fetch("https://h.example/a?b=1", {query: {0: "z"}});') == "https://h.example/a?0=z&b=1"
+
+
 def test_the_request_fragment_and_its_texts_carry_the_set_merge() -> None:
     from bundleInspector.reporter.poc import request_fragment
 

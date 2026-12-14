@@ -131,6 +131,9 @@ _NUXT_FETCH_MODULES = frozenset({"#build/fetch"})
 NUXT_APP_BASE_ASSUMPTION = "nuxt_app_base_url_is_root"
 # `create` / `extend` calls between an instance and its client that the analysis follows.
 _MAX_CLIENT_CHAIN = 8
+# ky's body shortcuts. Each sets the request's `Accept` header (unless it is set) before ky
+# sends the request; `bytes` exists only where the runtime has `Response.prototype.bytes`.
+_KY_RESPONSE_SHORTCUTS = frozenset({"json", "text", "formData", "arrayBuffer", "blob", "bytes"})
 # ky's verb shortcuts (`ky.query`, the QUERY method, is no verb the request lanes report).
 _KY_VERBS = {"get": "GET", "post": "POST", "put": "PUT", "patch": "PATCH", "delete": "DELETE", "head": "HEAD"}
 # Verbs fetch refuses to send with a body.
@@ -237,6 +240,9 @@ class RequestSite:
     # Callee bases whose identity the request rests on when there are several (`useFetch` sending
     # through an instance of Nuxt's global `$fetch`); empty: `callee_basis` alone.
     identity_bases: tuple[str, ...] = ()
+    # The body shortcut called on a ky request (`ky.get(u).json()`): ky sets its `Accept` header
+    # before the request is sent (`_KY_RESPONSE_SHORTCUTS`); empty for none.
+    response_type: str = ""
 
     @property
     def location(self) -> tuple[int, int]:
@@ -419,12 +425,15 @@ class _Builder:
 
     def _required_module(self, node: Any) -> str:
         """Literal specifier of `require("x")`, through unique declarations."""
+        return self._require_specifier(self.facts.declaration_origin(node))
+
+    def _require_specifier(self, call: Any) -> str:
+        """Literal specifier of a call of the unshadowed `require` with one string argument."""
         facts = self.facts
-        origin = facts.declaration_origin(node)
-        if origin.get("type") != "CallExpression":
+        if not isinstance(call, dict) or call.get("type") != "CallExpression":
             return ""
-        callee = facts.unwrap(origin.get("callee"))
-        arguments = origin.get("arguments") or []
+        callee = facts.unwrap(call.get("callee"))
+        arguments = call.get("arguments") or []
         if (
             isinstance(callee, dict) and callee.get("type") == "Identifier" and name(callee) == "require"
             and facts.scopes[id(callee)].owner("require") is None and len(arguments) == 1
@@ -433,6 +442,71 @@ class _Builder:
         ):
             return str(arguments[0]["value"])
         return ""
+
+    def _library_export(self, node: Any, depth: int = 0) -> tuple[str, str]:
+        """(module, export) of a value read from a library module, else ("", "").
+
+        An import binding gives its own pair (`import ky from "ky"`: ("ky", "default"); a
+        namespace: "*"); `require("m")` gives ("m", "*"), its module object (for ky, ESM-only,
+        the namespace); a member of a module object gives that export (`require("ky").default`,
+        `m.ofetch`); a binding destructured from a module object (`const {ofetch} =
+        require("ofetch")`) or declared with one of these, unwritten, gives what it holds.
+        """
+        facts = self.facts
+        node = facts.unwrap(node)
+        if not isinstance(node, dict) or depth > _MAX_CLIENT_CHAIN:
+            return "", ""
+        kind = node.get("type")
+        if kind == "Identifier":
+            module, imported = self._import(node)
+            if module:
+                return module, imported
+            destructured = facts.destructured_source(node)
+            if destructured is not None:
+                key, source = destructured
+                module, export = self._library_export(source, depth + 1)
+                return (module, key) if module and export == "*" else ("", "")
+            origin = facts.declaration_origin(node)
+            if not origin or origin is node:
+                return "", ""
+            return self._library_export(origin, depth + 1)
+        if kind == "CallExpression":
+            module = self._require_specifier(node)
+            return (module, "*") if module else ("", "")
+        if kind == "MemberExpression":
+            owner, member, conditional = facts.member(node)
+            if not member or conditional:
+                return "", ""
+            module, export = self._library_export(owner, depth + 1)
+            return (module, member) if module and export == "*" else ("", "")
+        return "", ""
+
+    def _export_evidence(self, node: Any) -> str:
+        """In-file evidence about a client read from a library module (`_library_export`): the
+        writes of the bindings and members it is read through. A member chain read straight off
+        `require(...)` goes through no binding: no write of this file reaches it."""
+        facts = self.facts
+        root = facts.unwrap(node)
+        for _ in range(_MAX_CLIENT_CHAIN + 1):
+            if not isinstance(root, dict) or root.get("type") != "MemberExpression":
+                break
+            root = facts.unwrap(root.get("object"))
+        if isinstance(root, dict) and root.get("type") == "CallExpression":
+            return "none"
+        return facts.callee_evidence(node)[0]
+
+    def _library_client(self, node: Any) -> tuple[str, bool] | None:
+        """(kind, nuxt) of an ofetch or ky client read from its library (`_library_export`)."""
+        module, export = self._library_export(node)
+        if module in _KY_MODULES and export == "default":
+            return "ky", False
+        if module in _OFETCH_MODULES and export in _OFETCH_EXPORTS:
+            return "ofetch", False
+        if module in _NUXT_FETCH_MODULES and export == "$fetch":
+            return "ofetch", True
+        if module in _NUXT_APP_MODULES and export in _NUXT_FETCH:
+            return "nuxt_fetch", False
+        return None
 
     def _bundler_require(self, node: Any) -> bool:
         """`n` of a webpack module factory, or `__webpack_require__`.
@@ -1043,6 +1117,7 @@ class _Builder:
         client_defaults: tuple[Node, ...] = (),
         identity_bases: tuple[str, ...] = (),
         relative_assumption: str = "",
+        response_type: str = "",
     ) -> None:
         """Record one site per target expression and verb.
 
@@ -1170,6 +1245,7 @@ class _Builder:
                     headers=headers, headers_incomplete=headers_incomplete, constructed=constructed,
                     name=call_name, full_name=full_name, fetch_api=fetch_api,
                     client_defaults=client_defaults, identity_bases=identity_bases,
+                    response_type=response_type,
                 ))
         target_count = len({row.value for row in rows})
         method_count = len({row.method for row in rows})
@@ -1183,12 +1259,17 @@ class _Builder:
     def _fetch(
         self, node: Node, reference: Node, arguments: list[Any], *, conditional: bool,
         basis: str = "native_global", strong: bool = True, fetch_api: bool = True,
+        alias_evidence: str = "none",
     ) -> None:
-        """A `fetch(target, init)` call; ``fetch_api`` unless some object's `fetch` member."""
+        """A `fetch(target, init)` call; ``fetch_api`` unless some object's `fetch` member.
+
+        ``alias_evidence``: in-file evidence about the binding the call goes through when it is
+        an alias of the global (`var f = fetch; f(u)`).
+        """
         facts = self.facts
-        evidence = "none"
+        evidence = alias_evidence
         if basis == "native_global":
-            evidence = facts.callee_evidence(reference, absence_guards=True)[0]
+            evidence = _strongest_evidence(evidence, facts.callee_evidence(reference, absence_guards=True)[0])
         target = self._argument(arguments, 0)
         options = self._argument(arguments, 1)
         if target is None:
@@ -1539,6 +1620,19 @@ class _Builder:
                     call_name="sendBeacon",
                 )
             return
+        if member == "raw" and self._ofetch_raw(node, callee, owner_node, arguments, conditional=projected):
+            return
+        if member in _OFETCH_EXPORTS or member in _NUXT_FETCH:
+            client = self._library_client(callee)
+            if client is not None:
+                # `require("ofetch").$fetch(u)`, `m.ofetch(u)` on a module object of the library.
+                kind, nuxt = client
+                self._ofetch(
+                    node, callee, arguments, conditional=projected, imported=True, call_name=member,
+                    family="nuxt_fetch" if kind == "nuxt_fetch" else "ofetch", nuxt=nuxt,
+                    extra_evidence=self._export_evidence(callee),
+                )
+                return
         if member == "$fetch":
             if owner_name in _HOSTS and scope.owner(owner_name) is None:
                 self._ofetch(node, callee, arguments, conditional=projected)
@@ -1628,7 +1722,7 @@ class _Builder:
         chain = self._client_chain(owner_node)
         if chain is not None and chain.kind == "ky" and self._ky(
             node, member, arguments, evidence=facts.callee_evidence(callee)[0], conditional=projected,
-            chain=chain,
+            chain=chain, response_type=self._response_shortcut(node),
         ):
             return
         instance = self._client_instance(owner_node)
@@ -1643,9 +1737,13 @@ class _Builder:
                 conditional=projected, strong=True, relative=True,
             )
             return
-        ky_module, ky_imported = self._import(owner_node)
+        # ky's default export, also required (`require("ky").default`), read off a namespace or
+        # through an alias; `require("ky")` itself is ky's namespace in ESM interop.
+        ky_module, ky_imported = self._library_export(owner_node)
+        ky_evidence = self._export_evidence(callee)
         if ky_module in _KY_MODULES and ky_imported == "default" and self._ky(
-            node, member, arguments, evidence=facts.callee_evidence(callee)[0], conditional=projected,
+            node, member, arguments, evidence=ky_evidence, conditional=projected,
+            established=ky_evidence == "none", response_type=self._response_shortcut(node),
         ):
             return
         if (
@@ -1654,7 +1752,7 @@ class _Builder:
             # An in-file write of the called member itself (`ky.get = ...`) decides the call.
             self._client_request(
                 node, "ky", member, arguments, basis="library_convention",
-                evidence=facts.callee_evidence(callee)[0],
+                evidence=ky_evidence,
                 assumed_kind="", base=None, conditional=projected, strong=True, relative=True,
             )
             return
@@ -1697,6 +1795,7 @@ class _Builder:
         self, node: Node, reference: Node, arguments: list[Any], *, conditional: bool,
         global_name: str = "$fetch", imported: bool = False, family: str = "ofetch",
         call_name: str = "$fetch", chain: _ClientChain | None = None, nuxt: bool = False,
+        extra_evidence: str = "none",
     ) -> None:
         """An ofetch call: the global `$fetch`/`ofetch`, an imported `ofetch`/`$fetch`, Nuxt's
         imported `useFetch`/`useLazyFetch` (which pass their options to Nuxt's `$fetch`, or to the
@@ -1711,6 +1810,8 @@ class _Builder:
         a call's `params`; a call's `undefined` or `null` for an option the defaults set) stays a
         candidate. Nuxt's `$fetch` joins a target without a scheme with the app base URL: unless
         the defaults or the call set `baseURL`, an assumable site states `NUXT_APP_BASE_ASSUMPTION`.
+        ``extra_evidence``: in-file evidence about the binding or member the client is called
+        through (an alias, a required module object, `$fetch.raw`).
         """
         facts = self.facts
         layers: tuple[Node, ...] = ()
@@ -1727,6 +1828,9 @@ class _Builder:
             basis = "native_global"
             established = global_name == "$fetch" and evidence == "none"
             nuxt = global_name == "$fetch"
+        if extra_evidence != "none":
+            evidence = _strongest_evidence(evidence, extra_evidence)
+            established = False
         options = self._argument(arguments, 1)
         fields, uncertain = self._fields(options) if options is not None else ({}, False)
         modeled = True
@@ -1775,7 +1879,8 @@ class _Builder:
 
     def _ky(
         self, node: Node, member: str, arguments: list[Any], *, evidence: str, conditional: bool,
-        chain: _ClientChain | None = None, call_name: str = "",
+        chain: _ClientChain | None = None, call_name: str = "", established: bool = True,
+        response_type: str = "",
     ) -> bool:
         """A call of ky's default import or of a ky instance (``chain``): `ky(input, options)` or
         a verb shortcut.
@@ -1838,7 +1943,7 @@ class _Builder:
         modeled = not overridden and not any("json" in layer or "body" in layer for layer in layers) and (
             len(search) < 2 or self._distinct_search_params(search)
         )
-        established = chain.established if chain is not None else True
+        established = chain.established if chain is not None else established
         bases = [
             facts.request_shape(merged[key]) if key in merged else None
             for key in ("prefixUrl", "prefix", "baseUrl")
@@ -1851,6 +1956,66 @@ class _Builder:
             client_join=_ky_join(*bases), conditional=conditional or method_conditional, options=options,
             body=body, relative=True, call_name=call_name or member or "ky",
             client_defaults=chain.layers if chain is not None else (),
+            response_type=response_type,
+        )
+        return True
+
+    def _response_shortcut(self, call: Node) -> str:
+        """The ky body shortcut called directly on this request (`ky.get(u).json()`), else "".
+
+        ky sets the shortcut's `Accept` header before it sends the request. Only a shortcut
+        called on the call itself counts (through parentheses, a type assertion and optional
+        chaining): one called later on a stored promise, or on the awaited response, may not
+        run before the request leaves.
+        """
+        facts = self.facts
+        current, parent = facts.outer_parent(call)
+        if (
+            parent is None or parent.get("type") != "MemberExpression"
+            or parent.get("object") is not current or parent.get("computed")
+        ):
+            return ""
+        shortcut = name(parent.get("property"))
+        if shortcut not in _KY_RESPONSE_SHORTCUTS:
+            return ""
+        member, invoked = facts.outer_parent(parent)
+        if invoked is None or invoked.get("type") != "CallExpression" or invoked.get("callee") is not member:
+            return ""
+        return shortcut
+
+    def _ofetch_raw(
+        self, node: Node, callee: Node, owner: Node, arguments: list[Any], *, conditional: bool,
+    ) -> bool:
+        """`$fetch.raw(url, options)`: ofetch's call that resolves to the whole response sends the
+        request the plain call sends. False for the `raw` member of anything but an ofetch client.
+        """
+        own = self._export_evidence(callee)
+        global_name, global_conditional, reference = self._global(owner)
+        if reference is not None:
+            if global_name not in {"$fetch", "ofetch"}:
+                return False
+            self._ofetch(
+                node, reference, arguments, conditional=conditional or global_conditional,
+                global_name=global_name, call_name=f"{global_name}.raw", extra_evidence=own,
+            )
+            return True
+        client = self._library_client(owner)
+        if client is not None:
+            kind, nuxt = client
+            if kind != "ofetch":
+                return False
+            self._ofetch(
+                node, callee, arguments, conditional=conditional, imported=True,
+                call_name=f"{self._tail(owner) or 'ofetch'}.raw", nuxt=nuxt,
+                extra_evidence=_strongest_evidence(own, self._export_evidence(owner)),
+            )
+            return True
+        chain = self._client_chain(owner, root_only=True)
+        if chain is None or chain.kind != "ofetch":
+            return False
+        self._ofetch(
+            node, callee, arguments, conditional=conditional, chain=chain,
+            call_name=f"{self._tail(owner) or 'ofetch'}.raw", extra_evidence=own,
         )
         return True
 
@@ -1911,12 +2076,27 @@ class _Builder:
                 return "ofetch", True, MODULE_IMPORT_BASIS, "none", True
             return None
         global_name, _, reference = self._global(node)
+        alias_evidence = "none"
+        if reference is None and node.get("type") == "Identifier":
+            client = self._library_client(node)
+            if client is not None and client[0] != "nuxt_fetch":
+                # A required, namespace-member or aliased client: the binding's own writes decide.
+                kind, nuxt = client
+                evidence = self._export_evidence(node)
+                return kind, evidence == "none", MODULE_IMPORT_BASIS, evidence, nuxt
+            origin = facts.declaration_origin(node)
+            if origin is not node:
+                # `const f = $fetch`: an alias of the global client.
+                global_name, _, reference = self._global(origin)
+                alias_evidence = facts.callee_evidence(node)[0]
         if reference is None:
             return None
         if global_name == "ky":
-            return "ky", False, "library_convention", facts.callee_evidence(reference)[0], False
+            evidence = _strongest_evidence(alias_evidence, facts.callee_evidence(reference)[0])
+            return "ky", False, "library_convention", evidence, False
         if global_name in {"$fetch", "ofetch"}:
             evidence, guarded = facts.callee_evidence(reference, factory_guards=True)
+            evidence = _strongest_evidence(evidence, alias_evidence)
             nuxt = global_name == "$fetch"
             return "ofetch", nuxt and evidence == "none" and not guarded, "native_global", evidence, nuxt
         return None
@@ -2266,9 +2446,38 @@ class _Builder:
         origin = facts.declaration_origin(callee)
         if origin is not callee:
             global_name, conditional, reference = self._global(origin)
-            if global_name == "fetch" and reference is not None:
-                self._fetch(node, reference, arguments, conditional=conditional)
+            if global_name in {"fetch", "$fetch", "ofetch"} and reference is not None:
+                # An alias of the global: the alias's own writes are evidence too.
+                alias_evidence = facts.callee_evidence(callee)[0]
+                if global_name == "fetch":
+                    self._fetch(node, reference, arguments, conditional=conditional, alias_evidence=alias_evidence)
+                else:
+                    self._ofetch(
+                        node, reference, arguments, conditional=conditional, global_name=global_name,
+                        call_name=identifier, extra_evidence=alias_evidence,
+                    )
                 return
+        client = self._library_client(callee)
+        if client is not None:
+            # A client required, destructured, read off a namespace or aliased (`_library_export`).
+            kind, nuxt = client
+            evidence = self._export_evidence(callee)
+            if kind == "ky":
+                if not self._ky(
+                    node, "", arguments, evidence=evidence, conditional=False, call_name=identifier,
+                    established=evidence == "none", response_type=self._response_shortcut(node),
+                ):
+                    self._callable_client(
+                        node, "ky", arguments, basis="library_convention", evidence=evidence,
+                        assumed_kind="", base=None,
+                    )
+            else:
+                self._ofetch(
+                    node, callee, arguments, conditional=False, imported=True, call_name=identifier,
+                    family=kind, nuxt=nuxt, extra_evidence=evidence,
+                )
+            return
+        if origin is not callee:
             if self._required_module(callee) == "axios":
                 self._callable_client(
                     node, "axios", arguments, basis="native_global", evidence="none",
@@ -2288,6 +2497,8 @@ class _Builder:
             instance = self._client_instance(callee)
             if instance is not None:
                 family, basis, _, base, evidence = instance
+                # The instance's own binding decides as for a member call (`api.get` below).
+                evidence = _strongest_evidence(evidence, facts.callee_evidence(callee)[0])
                 self._callable_client(
                     node, family, arguments, basis=basis, evidence=evidence,
                     assumed_kind="axios" if basis == "native_global" else "", base=base,
