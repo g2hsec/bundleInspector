@@ -44,17 +44,21 @@ AST로 파싱한 뒤 **endpoint, secret, 공개 configuration identifier, domain
 surface, sink/dataflow, upload** rule을 실행하고, 7가지 recon 고도화와 `P0–P3` 위험 등급을
 적용합니다. source-map 원본은 가능한 경우 bounded virtual source로 분석합니다.
 
-> **버전:** `0.1.0` · **Python:** `3.10-3.13` (`>=3.10,<3.14`) · **라이선스:** MIT
+> **버전:** `0.1.0` · **Python:** `3.10-3.14` (`>=3.10,<3.15`) · **라이선스:** MIT
 
 ---
 
 ## 설치
 
-Python 3.10-3.13이 필요합니다. Python 3.14는 아직 지원하지 않으며 `pip`이 설치를 거부합니다.
+Python 3.10-3.14가 필요하며, 그 밖의 버전에는 `pip`이 설치를 거부합니다. 3.14는 가능하면 3.14.5
+이상을 쓰세요. 3.14.0-3.14.4에는 증분(incremental) 가비지 컬렉터가 들어 있었고, 메모리 사용량이 크다는
+보고가 있어 CPython이 3.14.5에서 이를 되돌렸습니다. 테스트 스위트는 두 경우 모두 통과하지만, 그
+컬렉터는 순환 가비지를 더 늦게 회수하므로 큰 스캔에서 메모리를 더 오래 잡고 있을 수 있습니다.
 
 **uv로 설치(권장).** [uv](https://docs.astral.sh/uv/)는 지원 버전 CPython이 없으면 직접 내려받고,
-PEP 668이 externally managed로 취급하지 않는 가상환경에 설치합니다. 그래서 Python 3.14만 있거나
-`pip`이 시스템 Python 수정을 거부하는 기본 상태의 시스템에서도 추가 작업이 필요 없습니다.
+PEP 668이 externally managed로 취급하지 않는 가상환경에 설치합니다. 그래서 Python이 3.10-3.14
+밖(예: 3.15)이거나 `pip`이 시스템 Python 수정을 거부하는 기본 상태의 시스템에서도 추가 작업이 필요
+없습니다.
 
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
@@ -78,10 +82,10 @@ python -m playwright install chromium          # 헤드리스 스캔에 필요
 uv 자체는 `curl -LsSf https://astral.sh/uv/install.sh | sh`(macOS / Linux, curl이 없으면
 `wget -qO- https://astral.sh/uv/install.sh | sh`) 또는
 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`(Windows)로
-설치합니다. 지원 버전(`--python 3.13`, 또는 3.10-3.13 중 하나)을 항상 지정하세요. `uv pip`은 `pip`과
-달리 지원하지 않는 인터프리터를 거부하지 않으므로, 3.14로 만든 가상환경에는 아무 경고 없이 설치됩니다.
+설치합니다. 지원 버전(`--python 3.13`, 또는 3.10-3.14 중 하나)을 항상 지정하세요. `uv pip`은 `pip`과
+달리 지원하지 않는 인터프리터를 거부하지 않으므로, 3.15로 만든 가상환경에는 아무 경고 없이 설치됩니다.
 
-**pip으로 설치.** Python 3.10-3.13이 이미 있으면 그 버전으로 가상환경을 만듭니다.
+**pip으로 설치.** Python 3.10-3.14가 이미 있으면 그 버전으로 가상환경을 만듭니다.
 
 ```bash
 python3.13 -m venv .venv                       # Windows: py -3.13 -m venv .venv
@@ -154,7 +158,7 @@ flag, route, taint detector는 파싱된 문장을 계속 분석합니다.
 
 | 메시지 또는 증상 | 원인 | 해결 |
 |---|---|---|
-| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.4 not in '<3.14,>=3.10'` | 가상환경, 또는 `pip`을 실행한 `python`이 Python 3.14입니다. | `.venv`를 지우고 지원 버전으로 다시 만드세요: `uv venv --python 3.13 .venv`(uv가 3.13을 직접 내려받음), `py -3.13 -m venv .venv`(Windows), `python3.13 -m venv .venv`. 활성화한 뒤 `python --version`이 3.10-3.13이어야 합니다. `--ignore-requires-python`은 쓰지 마세요. 3.14는 테스트하지 않았습니다. |
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.15.0 not in '<3.15,>=3.10'` | 가상환경, 또는 `pip`을 실행한 `python`이 3.10-3.14 밖의 버전입니다. Python 3.14에서 `'<3.14,>=3.10'`으로 나오면 3.14 지원 이전의 체크아웃입니다. | `.venv`를 지우고 지원 버전으로 다시 만드세요: `uv venv --python 3.13 .venv`(uv가 3.13을 직접 내려받음), `py -3.13 -m venv .venv`(Windows), `python3.13 -m venv .venv`. 활성화한 뒤 `python --version`이 3.10-3.14여야 합니다. 3.14에서 오래된 체크아웃이라면 `git pull` 후 다시 설치하세요. `--ignore-requires-python`은 쓰지 마세요. 다른 버전은 테스트하지 않았습니다. |
 | `error: externally-managed-environment` ... `hint: See PEP 668` | `pip`이 가상환경이 아니라 OS나 uv가 관리하는 인터프리터(Debian, Ubuntu, Kali, Arch, Homebrew, `uv python install`로 설치한 Python)에서 실행됐습니다. | 현재 셸에서 `.venv`를 먼저 활성화하세요. `python -c "import sys; print(sys.prefix)"`가 `.venv` 경로를 출력해야 합니다. 또는 `uv pip install -e .`로 설치하거나 `uv tool install` / `pipx`로 명령으로 설치하세요. `--break-system-packages`나 `sudo pip install`은 쓰지 마세요. 둘 다 시스템이 의존하는 인터프리터에 씁니다. |
 | `The virtual environment was not created successfully because ensurepip is not available` | Debian, Ubuntu, Kali는 `venv`를 별도 패키지로 제공합니다. | `sudo apt install python3-venv`(다른 버전이면 `python3.13-venv`)를 설치하고 `.venv`를 다시 만드세요. 또는 둘 다 필요 없는 `uv venv`를 쓰세요. |
 | 가상환경 안에서 `No module named pip` | `uv venv`는 pip 없이 가상환경을 만듭니다. | `uv pip install -e .`로 설치하거나 `uv venv --seed --python 3.13 .venv`로 다시 만드세요. |
@@ -2090,7 +2094,7 @@ asyncio.run(main())
 
 | 증상 | 해결 |
 |---|---|
-| 설치 실패(`requires a different Python`, `externally-managed-environment`, `ensurepip is not available`, `No module named pip`, `command not found`) | [설치 문제 해결](#설치-문제-해결)을 보세요. Python 3.10-3.13으로 가상환경을 만들고(`uv venv --python 3.13 .venv`) 시스템 Python이 아닌 그 가상환경에 설치합니다. |
+| 설치 실패(`requires a different Python`, `externally-managed-environment`, `ensurepip is not available`, `No module named pip`, `command not found`) | [설치 문제 해결](#설치-문제-해결)을 보세요. Python 3.10-3.14로 가상환경을 만들고(`uv venv --python 3.13 .venv`) 시스템 Python이 아닌 그 가상환경에 설치합니다. |
 | target이 세션 쿠키를 받지 못함 | `-v`로 실행해 `Cookies: <n> configured`를 확인하세요. 쿠키마다 `-c`를 주거나(한 `-c`에 여러 개면 `;`로 구분) 헤더 전체를 `-H "Cookie: …"`나 `--cookies-file`로 주세요. 다중 target run에서는 `--share-credentials-across-targets` 없이 직접 준 credential이 거부되므로, 사이트별 세션은 targets 파일이나 브라우저 export로 주세요. [쿠키 명령 조합](#쿠키-명령-조합) 참고. |
 | `Error: Invalid value for '--config'` | 설정 파일이 파싱되지 않거나 값이 유효하지 않습니다. 메시지가 필드를 알려줍니다(예: 쿠키 값에 `;`가 있으면 `give each cookie separately`). |
 | `scan`에서 `playwright`/브라우저 오류(`headless_browser_not_installed`, `Executable doesn't exist` 등) | `playwright install chromium` 실행, 또는 `--no-headless`(headless 수집 비활성화 profile) 사용. 정적/매니페스트 수집은 계속 돌지만 SPA는 headless browser가 있어야 JS를 얻을 수 있습니다. |

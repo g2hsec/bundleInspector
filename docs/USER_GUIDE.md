@@ -45,18 +45,21 @@ configuration identifiers, domains, flags, debug surface, sinks/dataflow, and up
 enriched with seven recon enhancements and risk-tiered `P0–P3`. Source-map originals are analyzed
 as bounded virtual sources when available.
 
-> **Version:** `0.1.0` · **Python:** `3.10-3.13` (`>=3.10,<3.14`) · **License:** MIT
+> **Version:** `0.1.0` · **Python:** `3.10-3.14` (`>=3.10,<3.15`) · **License:** MIT
 
 ---
 
 ## Installation
 
-Requires Python 3.10-3.13. Python 3.14 is not supported yet, and `pip` refuses to install on it.
+Requires Python 3.10-3.14; `pip` refuses to install on any other version. On 3.14, prefer 3.14.5 or
+later: 3.14.0-3.14.4 shipped an incremental garbage collector that CPython reverted in 3.14.5 after
+reports of high memory use. The test suite passes on both, but that collector reclaims cyclic garbage
+later, so a large scan can hold more memory.
 
 **With uv (recommended).** [uv](https://docs.astral.sh/uv/) downloads a supported CPython by itself
 when none is installed, and it installs into a virtualenv, which PEP 668 never treats as externally
-managed. A default system that only has Python 3.14, or whose `pip` refuses to touch the system
-Python, therefore needs no extra step:
+managed. A default system whose Python is outside 3.10-3.14 (3.15, for example), or whose `pip`
+refuses to touch the system Python, therefore needs no extra step:
 
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
@@ -80,11 +83,11 @@ python -m playwright install chromium          # required for headless scanning
 Install uv itself with `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS / Linux; without
 curl, `wget -qO- https://astral.sh/uv/install.sh | sh`) or
 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"` (Windows).
-Always name a supported version (`--python 3.13`, or any of 3.10-3.13): `uv pip` does not refuse
-an unsupported interpreter the way `pip` does, so a virtualenv created on 3.14 would take the
+Always name a supported version (`--python 3.13`, or any of 3.10-3.14): `uv pip` does not refuse
+an unsupported interpreter the way `pip` does, so a virtualenv created on 3.15 would take the
 install without a word.
 
-**With pip.** When Python 3.10-3.13 is already installed, create the virtualenv with that version:
+**With pip.** When Python 3.10-3.14 is already installed, create the virtualenv with that version:
 
 ```bash
 python3.13 -m venv .venv                       # Windows: py -3.13 -m venv .venv
@@ -159,7 +162,7 @@ route and taint detectors still analyze the statements that did parse; see
 
 | Message or symptom | Cause | Fix |
 |---|---|---|
-| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.4 not in '<3.14,>=3.10'` | The virtualenv, or the `python` that ran `pip`, is Python 3.14. | Delete `.venv` and recreate it with a supported version: `uv venv --python 3.13 .venv` (uv fetches 3.13 itself), `py -3.13 -m venv .venv` (Windows) or `python3.13 -m venv .venv`. After activating, `python --version` must print 3.10-3.13. Do not pass `--ignore-requires-python`: 3.14 is not tested. |
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.15.0 not in '<3.15,>=3.10'` | The virtualenv, or the `python` that ran `pip`, is outside 3.10-3.14. The same message with `'<3.14,>=3.10'` on Python 3.14 comes from a checkout older than 3.14 support. | Delete `.venv` and recreate it with a supported version: `uv venv --python 3.13 .venv` (uv fetches 3.13 itself), `py -3.13 -m venv .venv` (Windows) or `python3.13 -m venv .venv`. After activating, `python --version` must print 3.10-3.14. For an older checkout on 3.14, `git pull` and install again. Do not pass `--ignore-requires-python`: other versions are not tested. |
 | `error: externally-managed-environment` ... `hint: See PEP 668` | `pip` ran on an interpreter the OS or uv manages (Debian, Ubuntu, Kali, Arch, Homebrew, or one that `uv python install` placed), not on the virtualenv. | Activate `.venv` in this shell first; `python -c "import sys; print(sys.prefix)"` must print the `.venv` path. Or install with `uv pip install -e .`, or as a command with `uv tool install` / `pipx`. Do not use `--break-system-packages` or `sudo pip install`: both write into the interpreter the system itself depends on. |
 | `The virtual environment was not created successfully because ensurepip is not available` | Debian, Ubuntu and Kali ship `venv` in a separate package. | `sudo apt install python3-venv` (for another version, `python3.13-venv`), then create `.venv` again; or use `uv venv`, which needs neither. |
 | `No module named pip` inside the virtualenv | `uv venv` creates a virtualenv without pip. | Install with `uv pip install -e .`, or recreate it with `uv venv --seed --python 3.13 .venv`. |
@@ -2166,7 +2169,7 @@ The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent 
 
 | Symptom | Fix |
 |---|---|
-| Installation fails (`requires a different Python`, `externally-managed-environment`, `ensurepip is not available`, `No module named pip`, `command not found`) | See [Installation troubleshooting](#installation-troubleshooting): create the virtualenv with Python 3.10-3.13 (`uv venv --python 3.13 .venv`) and install into it, never into the system Python. |
+| Installation fails (`requires a different Python`, `externally-managed-environment`, `ensurepip is not available`, `No module named pip`, `command not found`) | See [Installation troubleshooting](#installation-troubleshooting): create the virtualenv with Python 3.10-3.14 (`uv venv --python 3.13 .venv`) and install into it, never into the system Python. |
 | The target never sees the session cookie | Run with `-v` and check `Cookies: <n> configured`. Pass each cookie with `-c` (several in one `-c` are separated by `;`), or the whole header with `-H "Cookie: …"` or `--cookies-file`. In a multi-target run plain credentials are refused unless `--share-credentials-across-targets`; give per-site sessions through a targets file or a browser export. See [Cookie recipes](#cookie-recipes). |
 | `Error: Invalid value for '--config'` | The configuration file does not parse, or a value is invalid; the message names the field (for example `give each cookie separately` for a cookie value holding `;`). |
 | `playwright` / browser errors on `scan` (e.g. `headless_browser_not_installed`, `Executable doesn't exist`) | Run `playwright install chromium`, or add `--no-headless` (or use a profile with headless collection disabled). The scan still runs its static/manifest collectors, but an SPA may need the headless browser to yield JS. |

@@ -1,0 +1,39 @@
+"""Interpreter build traits that some tests have to read before they pin exact values.
+
+``INCREMENTAL_GC``: CPython 3.14.0-3.14.4 shipped an incremental cycle collector with one young
+and one old generation; 3.14.5 restored the 3.13 generational collector. That collector accepts a
+third ``gc.set_threshold`` value but ignores it, and ``gc.get_threshold`` reports 0 in its place,
+which is how the probe detects it in the running interpreter instead of trusting a version number.
+It also reclaims young cyclic garbage only after collection work proportional to the whole heap,
+where a generational young collection reclaims it at once.
+
+``ZLIB_NG``: CPython 3.14's Windows builds link zlib-ng (``zlib.ZLIBNG_VERSION`` is set). Its
+DEFLATE streams decode to the same bytes as stock zlib's but are encoded differently, so a test
+that pins stock-zlib compressed bytes can only reproduce them when this is false.
+"""
+
+from __future__ import annotations
+
+import gc
+import zlib
+
+
+def _threshold2_is_reported() -> bool:
+    saved = gc.get_threshold()
+    probe = 7 if saved[2] != 7 else 11
+    try:
+        gc.set_threshold(saved[0], saved[1], probe)
+        return gc.get_threshold()[2] == probe
+    finally:
+        gc.set_threshold(*saved)
+
+
+INCREMENTAL_GC = not _threshold2_is_reported()
+ZLIB_NG = hasattr(zlib, "ZLIBNG_VERSION")
+
+
+def reported_thresholds(thresholds: tuple[int, int, int]) -> tuple[int, int, int]:
+    """The tuple ``gc.get_threshold()`` reports after ``gc.set_threshold(*thresholds)``."""
+    if INCREMENTAL_GC:
+        return (thresholds[0], thresholds[1], 0)
+    return thresholds

@@ -11,6 +11,7 @@ from bundleInspector.parser import tree_sitter_backend
 from bundleInspector.parser.ir_builder import IRBuilder, build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.rules.detectors import endpoints as endpoint_module
+from tests.fixtures.runtime_traits import reported_thresholds
 
 _SOURCE = 'async function f(a) { if (a) { await (g)(); return fetch("/api/gc"); } }'
 
@@ -42,6 +43,7 @@ def restore_process_gc_policy():
     ],
 )
 def test_positive_threshold_is_borrowed_once_and_exactly_restored(thresholds, expected):
+    expected = reported_thresholds(expected)
     gc.enable()
     gc.set_threshold(*thresholds)
     with tree_sitter_backend.bulk_build_gc():
@@ -52,7 +54,7 @@ def test_positive_threshold_is_borrowed_once_and_exactly_restored(thresholds, ex
             assert gc.get_threshold() == expected
         assert gc.get_threshold() == expected
     assert gc.isenabled()
-    assert gc.get_threshold() == thresholds
+    assert gc.get_threshold() == reported_thresholds(thresholds)
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -62,9 +64,9 @@ def test_explicit_no_automatic_collection_policy_is_unchanged(disabled):
     gc.disable() if disabled else gc.enable()
     with tree_sitter_backend.bulk_build_gc():
         assert gc.isenabled() is not disabled
-        assert gc.get_threshold() == thresholds
+        assert gc.get_threshold() == reported_thresholds(thresholds)
     assert gc.isenabled() is not disabled
-    assert gc.get_threshold() == thresholds
+    assert gc.get_threshold() == reported_thresholds(thresholds)
 
 
 def test_unrelated_threshold_change_during_the_loan_is_preserved():
@@ -72,7 +74,7 @@ def test_unrelated_threshold_change_during_the_loan_is_preserved():
     gc.set_threshold(700, 10, 10)
     with tree_sitter_backend.bulk_build_gc():
         gc.set_threshold(1234, 5, 6)
-    assert gc.get_threshold() == (1234, 5, 6)
+    assert gc.get_threshold() == reported_thresholds((1234, 5, 6))
 
 
 def test_exception_inside_the_loan_restores_the_caller_policy():
@@ -80,15 +82,15 @@ def test_exception_inside_the_loan_restores_the_caller_policy():
     gc.set_threshold(700, 10, 10)
     with pytest.raises(RuntimeError, match="boom"):
         with tree_sitter_backend.bulk_build_gc():
-            assert gc.get_threshold() == (65536, 10, 10)
+            assert gc.get_threshold() == reported_thresholds((65536, 10, 10))
             raise RuntimeError("boom")
-    assert gc.get_threshold() == (700, 10, 10)
+    assert gc.get_threshold() == reported_thresholds((700, 10, 10))
     assert gc.isenabled()
 
 
 def test_concurrent_owner_keeps_threshold_until_final_exit():
     thresholds = (700, 3, 7)
-    borrowed = (65536, 3, 7)
+    borrowed = reported_thresholds((65536, 3, 7))
     gc.enable()
     gc.set_threshold(*thresholds)
     entered = threading.Event()
@@ -116,18 +118,18 @@ def test_concurrent_owner_keeps_threshold_until_final_exit():
     worker.join(5)
     assert not worker.is_alive()
     assert errors == []
-    assert gc.get_threshold() == thresholds
+    assert gc.get_threshold() == reported_thresholds(thresholds)
 
 
 def test_nested_inside_the_endpoint_flow_coalescer_restores_both_owners():
     gc.enable()
     gc.set_threshold(700, 10, 10)
     with endpoint_module._coalesced_flow_gc():
-        assert gc.get_threshold() == (5600, 10, 10)
+        assert gc.get_threshold() == reported_thresholds((5600, 10, 10))
         with tree_sitter_backend.bulk_build_gc():
-            assert gc.get_threshold() == (65536, 10, 10)
-        assert gc.get_threshold() == (5600, 10, 10)
-    assert gc.get_threshold() == (700, 10, 10)
+            assert gc.get_threshold() == reported_thresholds((65536, 10, 10))
+        assert gc.get_threshold() == reported_thresholds((5600, 10, 10))
+    assert gc.get_threshold() == reported_thresholds((700, 10, 10))
 
 
 @pytest.mark.parametrize("hint", [None, "javascript", "tsx"])
@@ -155,10 +157,10 @@ def test_parse_and_ir_borrow_only_while_building_and_restore_the_caller_policy(
     # Optional chaining keeps the unhinted parse on the structural backend as well.
     parsed = parse_js(_SOURCE + " const o = a?.b;", language_hint=hint)
     assert parsed.parser_used.startswith("tree-sitter-")
-    assert conversion == [(65536, 10, 10)]
-    assert gc.get_threshold() == (700, 10, 10)
+    assert conversion == [reported_thresholds((65536, 10, 10))]
+    assert gc.get_threshold() == reported_thresholds((700, 10, 10))
     assert parsed.ast is not None
     build_ir(parsed.ast, "fixture.js", "fixture-hash")
-    assert ir_visit == [(65536, 10, 10)]
-    assert gc.get_threshold() == (700, 10, 10)
+    assert ir_visit == [reported_thresholds((65536, 10, 10))]
+    assert gc.get_threshold() == reported_thresholds((700, 10, 10))
     assert gc.isenabled()

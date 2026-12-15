@@ -561,6 +561,7 @@
       "tests/fixtures/request_reconstruction/user_snippet_a_imported.js",
       "tests/fixtures/request_reconstruction/user_snippet_a_split/179.chunk.js",
       "tests/fixtures/request_reconstruction/user_snippet_a_split/412.chunk.js",
+      "tests/fixtures/runtime_traits.py",
       "tests/fixtures/sample_js.py",
       "tests/fixtures/tool_comparison_manifest.json",
       "tests/fixtures/wpa_assumed_lane_expectations.json",

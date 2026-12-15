@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "JavaScript Security Analysis Tool - Extract hidden APIs, domains, secrets from JS files"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10,<3.14"
+requires-python = ">=3.10,<3.15"
 authors = [
     { name = "BundleInspector Team" }
 ]
@@ -31,6 +31,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Security",
     "Topic :: Software Development :: Testing",
 ]
@@ -72,7 +73,9 @@ mcp = [
     "jsonschema>=4.20,<5",
     "mcp>=1.28.1,<2",
     "sse-starlette>=1.6.1,<3",
-    "starlette>=0.40,<0.42",
+    # On Python 3.14 mcp itself requires starlette>=0.48; 3.10-3.13 keep the range they were tested with.
+    "starlette>=0.40,<0.42; python_version < '3.14'",
+    "starlette>=0.48,<2; python_version >= '3.14'",
 ]
 
 [project.scripts]

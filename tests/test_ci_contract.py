@@ -44,7 +44,7 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
         "permissions:\n  contents: read",
         "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0",
         "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0",
-        'python-version: ["3.10", "3.11", "3.12", "3.13"]',
+        'python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]',
         "windows-tests:\n    name: Windows filesystem and full regression suite",
         "runs-on: windows-latest",
         'python-version: "3.13"',
@@ -399,11 +399,12 @@ def test_distribution_metadata_keeps_runtime_and_artifact_contracts() -> None:
     content = PYPROJECT.read_text(encoding="utf-8")
 
     required_fragments = (
-        'requires-python = ">=3.10,<3.14"',
+        'requires-python = ">=3.10,<3.15"',
         '"Programming Language :: Python :: 3.10"',
         '"Programming Language :: Python :: 3.11"',
         '"Programming Language :: Python :: 3.12"',
         '"Programming Language :: Python :: 3.13"',
+        '"Programming Language :: Python :: 3.14"',
         'bundleInspector = "bundleInspector.entrypoint:main"',
         'bundleInspector-mcp = "bundleInspector.mcp_server.server:main"',
         'mcp = [\n    "jsonschema>=4.20,<5",\n    "mcp>=1.28.1,<2"',

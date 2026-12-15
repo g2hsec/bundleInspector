@@ -631,7 +631,10 @@ async def test_live_store_rejects_late_casefold_alias_before_read_or_write(
 
 
 def _deep_ast_payload() -> bytes:
-    depth = max(5_000, sys.getrecursionlimit() * 5)
+    # The JSON decoder must fail with RecursionError on this payload. Up to Python 3.12 a counter
+    # stops it near 3,000 levels; 3.13 (Linux) allows 10,000, and 3.14 bounds C recursion by the
+    # real stack (about 11,000 levels on Windows, 65,000 on Linux). One million exceeds all of them.
+    depth = max(1_000_000, sys.getrecursionlimit() * 5)
     return b'{"body":' + (b"[" * depth) + b"0" + (b"]" * depth) + b"}"
 
 

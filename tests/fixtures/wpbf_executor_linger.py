@@ -7,6 +7,10 @@ worker lets go, which used to need a loaded machine. ``lingering_work_items`` ho
 work item in exactly that window until the test is done observing, so the worst-case ordering
 happens on every run; ``roomy_default_executor`` gives the running loop enough worker threads that
 the held ones cannot starve the later storage stages.
+
+The patch follows both layouts of the private work item: Python 3.10-3.13 keep the callable in
+``item.fn`` and call ``run(item)``; Python 3.14 keeps ``(fn, args, kwargs)`` in ``item.task`` and
+calls ``run(item, worker_context)``.
 """
 
 from __future__ import annotations
@@ -43,8 +47,9 @@ def lingering_work_items() -> Iterator[LingeringWorkItems]:
     state = LingeringWorkItems()
     original_run = executor_thread._WorkItem.run
 
-    def run_then_linger(item: executor_thread._WorkItem) -> None:
-        work = item.fn
+    def run_then_linger(item: executor_thread._WorkItem, *run_args: object) -> None:
+        task = getattr(item, "task", None)
+        work = task[0] if task is not None else item.fn
         counted = False
 
         def work_then_count(*args: object, **kwargs: object) -> object:
@@ -59,8 +64,11 @@ def lingering_work_items() -> Iterator[LingeringWorkItems]:
                     state.held += 1
                 counted = True
 
-        item.fn = work_then_count
-        original_run(item)
+        if task is not None:
+            item.task = (work_then_count, *task[1:])
+        else:
+            item.fn = work_then_count
+        original_run(item, *run_args)
         if not counted:
             return  # cancelled before it ran: nothing finished, nothing to hold
         # The future is complete; the worker still holds ``item`` and its arguments here.

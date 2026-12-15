@@ -169,7 +169,7 @@ def test_readme_alias_and_en_ko_docs_pin_the_mcp_contract() -> None:
     korean_readme = _squash(_read("README.ko.md"))
     for readme in (english_readme, korean_readme):
         for required in (
-            "Python 3.10-3.13",
+            "Python 3.10-3.14",
             "~/.bundleInspector/cache",
             "bundleinspector://jobs/{job_id}",
             "application/json",

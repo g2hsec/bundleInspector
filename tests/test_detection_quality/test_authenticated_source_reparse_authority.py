@@ -1902,9 +1902,13 @@ def test_fast_post_comparator_enforces_exact_work_and_byte_boundaries() -> None:
         == "byte_cap"
     )
 
+    # Deeper than the C pickler can stream: up to Python 3.12 a counter stops it near 3,000 levels
+    # (Linux 3.13: about 5,000), and 3.14 bounds it by the real C stack (about 4,600 levels on
+    # Windows, 12,000 on Linux). 200,000 levels exceed every default stack and stay far below the
+    # work and byte caps.
     deep: list[Any] = []
     cursor = deep
-    for _ in range(4096):
+    for _ in range(200_000):
         child: list[Any] = []
         cursor.append(child)
         cursor = child

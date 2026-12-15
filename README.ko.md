@@ -11,7 +11,7 @@
 모의해커, 버그바운티 헌터, AppSec 엔지니어를 위한 도구입니다.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10-3.13](https://img.shields.io/badge/Python-3.10--3.13-blue.svg)](https://www.python.org/)
+[![Python 3.10-3.14](https://img.shields.io/badge/Python-3.10--3.14-blue.svg)](https://www.python.org/)
 [![Version](https://img.shields.io/badge/version-0.1.0-brightgreen.svg)](#)
 [![Headless: Playwright](https://img.shields.io/badge/headless-Playwright-2ea44f.svg)](https://playwright.dev/)
 [![Output: SARIF](https://img.shields.io/badge/output-JSON%20%C2%B7%20HTML%20%C2%B7%20SARIF-orange.svg)](#-무엇을-찾나요)
@@ -45,12 +45,13 @@
 
 ## 🚀 설치
 
-**Python 3.10-3.13** 필요(3.14는 아직 지원하지 않음). 헤드리스 스캔에는 Playwright Chromium
-바이너리가 필요합니다.
+**Python 3.10-3.14** 필요. 3.14는 가능하면 3.14.5 이상을 쓰세요. 3.14.0-3.14.4에는 증분(incremental)
+가비지 컬렉터가 들어 있었고, 메모리 사용량이 크다는 보고가 있어 CPython이 3.14.5에서 이를 되돌렸습니다.
+헤드리스 스캔에는 Playwright Chromium 바이너리가 필요합니다.
 
 **권장: [uv](https://docs.astral.sh/uv/)** — 지원 버전 CPython이 없으면 직접 내려받고 가상환경에
-설치하므로, 기본 Python이 3.14이거나 PEP 668로 `pip`이 막힌 기본 상태의 시스템에서도 추가 작업 없이
-설치됩니다.
+설치하므로, 기본 Python이 3.10-3.14 밖(예: 3.15)이거나 PEP 668로 `pip`이 막힌 기본 상태의
+시스템에서도 추가 작업 없이 설치됩니다.
 
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
@@ -73,10 +74,10 @@ python -m playwright install chromium
 
 uv는 `curl -LsSf https://astral.sh/uv/install.sh | sh`(macOS / Linux) 또는
 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`(Windows)로
-설치합니다. `--python 3.13`은 빼지 마세요. `uv pip`은 `pip`과 달리 지원하지 않는 Python을 거부하지
-않습니다.
+설치합니다. `--python`에는 3.10-3.14 중 한 버전(위 예시는 3.13)을 꼭 지정하세요. `uv pip`은
+`pip`과 달리 지원하지 않는 Python을 거부하지 않습니다.
 
-**pip으로** — Python 3.10-3.13이 이미 있으면 그 버전으로 가상환경을 만들고
+**pip으로** — Python 3.10-3.14가 이미 있으면 그 버전으로 가상환경을 만들고
 (`python3.13 -m venv .venv`, Windows는 `py -3.13 -m venv .venv`) 위처럼 활성화한 뒤
 `python -m pip install -e .`와 `python -m playwright install chromium`을 실행합니다.
 
@@ -97,7 +98,7 @@ python -m playwright install --with-deps chromium
 
 | 메시지 | 해결 |
 |---|---|
-| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.x not in '<3.14,>=3.10'` | 가상환경이 Python 3.14입니다. `.venv`를 지우고 `uv venv --python 3.13 .venv`(또는 `py -3.13 -m venv .venv` / `python3.13 -m venv .venv`)로 다시 만드세요. |
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.15.x not in '<3.15,>=3.10'` | 가상환경의 Python이 3.10-3.14 밖입니다. `.venv`를 지우고 `uv venv --python 3.13 .venv`(또는 `py -3.13 -m venv .venv` / `python3.13 -m venv .venv`)로 다시 만드세요. 3.14 가상환경인데 `'<3.14,>=3.10'`이라고 나오면 3.14 지원 이전의 체크아웃입니다. `git pull` 후 다시 설치하세요. |
 | `error: externally-managed-environment` (PEP 668) | `pip`이 가상환경이 아닌 시스템 Python 또는 uv가 관리하는 Python에서 실행됐습니다. `.venv`를 먼저 활성화하거나 `uv pip install -e .`를 쓰세요. `--break-system-packages`나 `sudo pip`은 쓰지 마세요. |
 | `ensurepip is not available` (Debian / Ubuntu / Kali) | `sudo apt install python3-venv`를 설치하거나 `uv venv`로 가상환경을 만드세요. |
 | `No module named pip` | `uv venv`로 만든 가상환경에는 pip이 없습니다. `uv pip install -e .`를 쓰거나 `uv venv --seed --python 3.13 .venv`로 다시 만드세요. |
@@ -167,7 +168,7 @@ workflow를 추가합니다. 설정, 전체 도구 계약, wire limit, 보안 �
 
 | 영역 | 상태 |
 |---|---|
-| **Runtime** | Python 3.10–3.13 (source). 최신 전체 테스트 실행, Ruff·mypy 결과, wheel/sdist 빌드·배포 검사와 검증하지 않은 범위는 날짜와 방법과 함께 검증 기록에 있습니다. 현재 소스를 새 환경에 설치한 wheel로 검증하지는 않았습니다. |
+| **Runtime** | Python 3.10–3.14 (source). 최신 전체 테스트 실행, Ruff·mypy 결과, wheel/sdist 빌드·배포 검사와 검증하지 않은 범위는 날짜와 방법과 함께 검증 기록에 있습니다. 현재 소스를 새 환경에 설치한 wheel로 검증하지는 않았습니다. |
 | **탐지** | public corpus 53 case / 2,870 label, visible frozen governance 13 case / 2,772 label의 기록된 baseline이 모두 31개 release gate를 통과했고 committed denominator 안의 labeled FP/FN은 0 — committed labeled corpus 한정이며 임의의 외부 JavaScript가 아닙니다. |
 | **MCP** | public schema **6**, privileged **`mcp-ai-analysis-9` / `passive-privileged.v9`**. public three-tool 표면과 기본 비활성 privileged projection은 contract-tested입니다. 실제 Claude Desktop, 설치된 Burp MCP, 라이브 타겟은 **평가되지 않았습니다(not assessed)**. |
 | **성능** | deterministic p95 / RSS / semantic 회귀 gate를 재현성 baseline으로 고정합니다 — 전후 속도 개선률 주장이 **아닙니다**. |

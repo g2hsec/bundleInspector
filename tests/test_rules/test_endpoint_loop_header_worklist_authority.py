@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import zlib
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -30,6 +31,11 @@ from bundleInspector.rules.detectors import endpoints as endpoints_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 from bundleInspector.rules.detectors.public_config import public_static_analysis
 from bundleInspector.storage.models import FunctionCall
+
+# zlib-ng (``zlib.ZLIBNG_VERSION``, linked by CPython 3.14's Windows builds) encodes DEFLATE
+# differently from stock zlib. Kept local rather than imported from ``tests.fixtures``: worker
+# processes execute this file by path, where the ``tests`` package may not be importable.
+_ZLIB_NG = hasattr(zlib, "ZLIBNG_VERSION")
 
 _PREFIX = 'const endpoint=atob("L2FwaS9hZG1pbi1leHBvcnQ=");'
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
@@ -3521,6 +3527,16 @@ def _lt_output_metadata_exact(raw_outputs: tuple[tuple[str, bytes], ...]) -> boo
             ) = metadata
             if name != expected_name:
                 return False
+            if not (
+                len(raw) == raw_length
+                and hmac.compare_digest(_byte_sha256(raw), raw_sha256)
+            ):
+                return False
+            if _ZLIB_NG:
+                # The frozen transport is stock zlib's level-9 stream. zlib-ng (CPython 3.14's
+                # Windows builds) writes a different, equally valid DEFLATE stream for the same
+                # raw bytes, so only stock zlib can reproduce the transport pins below.
+                continue
             compressed = gzip.compress(raw, compresslevel=9, mtime=0)
             # CPython 3.12 delegates mtime=0 to zlib, whose gzip OS byte is
             # platform-specific. The frozen transport uses the portable 255
@@ -3528,9 +3544,7 @@ def _lt_output_metadata_exact(raw_outputs: tuple[tuple[str, bytes], ...]) -> boo
             compressed = compressed[:9] + b"\xff" + compressed[10:]
             encoded = base64.b64encode(compressed)
             if not (
-                len(raw) == raw_length
-                and hmac.compare_digest(_byte_sha256(raw), raw_sha256)
-                and len(compressed) == gzip_length
+                len(compressed) == gzip_length
                 and hmac.compare_digest(_byte_sha256(compressed), gzip_sha256)
                 and len(encoded) == base64_length
                 and hmac.compare_digest(_byte_sha256(encoded), base64_sha256)

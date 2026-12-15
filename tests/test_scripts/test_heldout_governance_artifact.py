@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,28 @@ from bundleInspector.validation import metrics as metrics_module
 from bundleInspector.validation.metrics import _analyze_case, load_manifest
 from scripts import build_heldout_governance_corpus as builder
 from scripts import update_heldout_governance_artifact as updater
+from tests.fixtures.runtime_traits import ZLIB_NG
+
+
+def _archive_entries(content: bytes) -> tuple[bytes, list[tuple[object, ...]]]:
+    """The archive comment and every entry's name, order, metadata and decoded bytes."""
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        return archive.comment, [
+            (
+                info.filename,
+                info.date_time,
+                info.compress_type,
+                info.flag_bits,
+                info.create_system,
+                info.external_attr,
+                info.extra,
+                info.comment,
+                info.CRC,
+                info.file_size,
+                archive.read(info),
+            )
+            for info in archive.infolist()
+        ]
 
 
 def _tree_bytes(root: Path) -> dict[str, bytes]:
@@ -522,9 +546,19 @@ def test_committed_artifact_is_byte_reproducible_and_default_gate_passes(
     assert hashlib.sha256(diagnostic_bytes).hexdigest() == (
         "be21e5d5584058b76081322cf6fd35b23ae25f3d781ee976c19c0ce78c9f8478"
     )
-    assert digest == hashlib.sha256(updater.DEFAULT_ARCHIVE.read_bytes()).hexdigest()
-    assert archive.read_bytes() == updater.DEFAULT_ARCHIVE.read_bytes()
-    assert checksum.read_bytes() == updater.DEFAULT_CHECKSUM.read_bytes()
+    if ZLIB_NG:
+        # The committed archive holds stock zlib's level-9 streams. zlib-ng (CPython 3.14's
+        # Windows builds) writes different, equally valid ones, so the rebuild must match it entry
+        # by entry, and its checksum file must name the rebuilt bytes.
+        assert _archive_entries(archive.read_bytes()) == _archive_entries(
+            updater.DEFAULT_ARCHIVE.read_bytes()
+        )
+        assert digest == hashlib.sha256(archive.read_bytes()).hexdigest()
+        assert checksum.read_bytes() == f"{digest}  {archive.name}\n".encode("ascii")
+    else:
+        assert digest == hashlib.sha256(updater.DEFAULT_ARCHIVE.read_bytes()).hexdigest()
+        assert archive.read_bytes() == updater.DEFAULT_ARCHIVE.read_bytes()
+        assert checksum.read_bytes() == updater.DEFAULT_CHECKSUM.read_bytes()
     assert (source / "heldout.json").read_bytes() == (
         updater.DEFAULT_SOURCE / "heldout.json"
     ).read_bytes()

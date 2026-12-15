@@ -11,7 +11,7 @@ internal domains, and client-side bypass surface out of JavaScript bundles —
 for pentesters, bug-bounty hunters, and AppSec teams.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.10-3.13](https://img.shields.io/badge/Python-3.10--3.13-blue.svg)](https://www.python.org/)
+[![Python 3.10-3.14](https://img.shields.io/badge/Python-3.10--3.14-blue.svg)](https://www.python.org/)
 [![Version](https://img.shields.io/badge/version-0.1.0-brightgreen.svg)](#)
 [![Headless: Playwright](https://img.shields.io/badge/headless-Playwright-2ea44f.svg)](https://playwright.dev/)
 [![Output: SARIF](https://img.shields.io/badge/output-JSON%20%C2%B7%20HTML%20%C2%B7%20SARIF-orange.svg)](#-what-it-finds)
@@ -47,12 +47,13 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 
 ## 🚀 Install
 
-Requires **Python 3.10-3.13** (3.14 is not supported yet). Headless scanning needs the Playwright
-Chromium binary.
+Requires **Python 3.10-3.14**. On 3.14, prefer 3.14.5 or later: 3.14.0-3.14.4 shipped an
+incremental garbage collector that CPython reverted in 3.14.5 after reports of high memory use.
+Headless scanning needs the Playwright Chromium binary.
 
 **Recommended: [uv](https://docs.astral.sh/uv/)** — it downloads a supported CPython when none is
-installed and installs into a virtualenv, so a default system whose Python is 3.14, or whose `pip`
-is blocked by PEP 668, needs no extra step:
+installed and installs into a virtualenv, so a default system whose Python is outside 3.10-3.14
+(3.15, for example), or whose `pip` is blocked by PEP 668, needs no extra step:
 
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
@@ -75,9 +76,10 @@ python -m playwright install chromium
 
 Get uv with `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS / Linux) or
 `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"` (Windows).
-Keep `--python 3.13`: `uv pip` does not refuse an unsupported Python the way `pip` does.
+Keep `--python` on a version from 3.10-3.14 (3.13 above): `uv pip` does not refuse an unsupported
+Python the way `pip` does.
 
-**With pip** — when Python 3.10-3.13 is already installed, create the virtualenv with it
+**With pip** — when Python 3.10-3.14 is already installed, create the virtualenv with it
 (`python3.13 -m venv .venv`; on Windows `py -3.13 -m venv .venv`), activate it as above, then run
 `python -m pip install -e .` and `python -m playwright install chromium`.
 
@@ -98,7 +100,7 @@ python -m playwright install --with-deps chromium
 
 | Message | Fix |
 |---|---|
-| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.x not in '<3.14,>=3.10'` | The virtualenv is Python 3.14. Delete `.venv` and recreate it with `uv venv --python 3.13 .venv` (or `py -3.13 -m venv .venv` / `python3.13 -m venv .venv`). |
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.15.x not in '<3.15,>=3.10'` | The virtualenv's Python is outside 3.10-3.14. Delete `.venv` and recreate it with `uv venv --python 3.13 .venv` (or `py -3.13 -m venv .venv` / `python3.13 -m venv .venv`). If the message says `'<3.14,>=3.10'` for a 3.14 virtualenv, the checkout predates 3.14 support: `git pull`, then install again. |
 | `error: externally-managed-environment` (PEP 668) | `pip` ran on the system or uv-managed Python, not on the virtualenv. Activate `.venv` first, or use `uv pip install -e .`. Do not use `--break-system-packages` or `sudo pip`. |
 | `ensurepip is not available` (Debian / Ubuntu / Kali) | `sudo apt install python3-venv`, or create the virtualenv with `uv venv`. |
 | `No module named pip` | A `uv venv` has no pip: use `uv pip install -e .`, or recreate it with `uv venv --seed --python 3.13 .venv`. |
@@ -168,7 +170,7 @@ This table summarizes the scope of the current test-suite, static-check and gate
 
 | Area | Status |
 |---|---|
-| **Runtime** | Python 3.10–3.13 (source). The latest complete test-suite run, Ruff and mypy results, the wheel/sdist build and distribution checks, and what is not covered are listed with their date and method in the verification record. No installed-wheel validation in a fresh environment covers the current source. |
+| **Runtime** | Python 3.10–3.14 (source). The latest complete test-suite run, Ruff and mypy results, the wheel/sdist build and distribution checks, and what is not covered are listed with their date and method in the verification record. No installed-wheel validation in a fresh environment covers the current source. |
 | **Detection** | Public corpus: 53 cases / 2,870 labels; visible frozen governance: 13 cases / 2,772 labels; recorded baselines pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
 | **MCP** | Public schema **6**, privileged **`mcp-ai-analysis-9` / `passive-privileged.v9`**. The public three-tool surface and the default-off privileged projection are contract-tested. Real Claude Desktop, an installed Burp MCP, and a live target are **not assessed**. |
 | **Performance** | Deterministic p95 / RSS / semantic regression gates are committed as reproducibility baselines — **not** a before/after speedup claim. |

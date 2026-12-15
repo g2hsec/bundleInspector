@@ -45,6 +45,26 @@ def test_numeric_subclasses_sort_separators_default_and_skipkeys_match_stdlib():
         )
 
 
+@pytest.mark.parametrize("indent", [None, 0, 2, "\t"])
+def test_objects_emptied_by_skipkeys_match_stdlib_layout(indent):
+    # Python 3.14 and recent 3.13 releases write an indented object whose keys are all skipped as
+    # "{}", where older releases open a member line and close it; the stream follows the stdlib.
+    marker = object()
+    data = {
+        "only_skipped": {marker: 1},
+        "mixed": {marker: 2, "kept": 1},
+        "nested": [{marker: 3}, {}, {"inner": {marker: 4}}],
+        marker: "top-level key skipped",
+    }
+    encoder = json.JSONEncoder(skipkeys=True, indent=indent)
+    assert "".join(iter_json_chunks(data, skipkeys=True, indent=indent)) == "".join(
+        encoder.iterencode(data)
+    )
+    assert "".join(iter_json_chunks(data, skipkeys=True, indent=indent)) == json.dumps(
+        data, skipkeys=True, indent=indent
+    )
+
+
 @pytest.mark.parametrize("kind", ["cycle", "key", "object", "nan", "sort"])
 def test_encoding_errors_match_stdlib(kind):
     cyclic = []

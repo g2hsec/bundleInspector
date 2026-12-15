@@ -14,6 +14,21 @@ _NATIVE_JSON_ITERENCODE = json.JSONEncoder.iterencode
 _NATIVE_C_ENCODER = getattr(json.encoder, "c_make_encoder", None)
 
 
+def _encoder_indents_members_lazily() -> bool:
+    """Whether ``JSONEncoder`` writes an object's member newline only once it emits a member.
+
+    Python 3.14 and recent 3.13 patch releases encode an indented object whose every key
+    ``skipkeys`` drops as ``{}``; earlier releases wrote the opening newline and indentation and
+    then closed the object on its own line. Probing the running encoder keeps the output in step
+    with each version.
+    """
+    probe = json.JSONEncoder(skipkeys=True, indent=1).iterencode({object(): None})
+    return "".join(probe) == "{}"
+
+
+_LAZY_OBJECT_MEMBER_INDENT = _encoder_indents_members_lazily()
+
+
 def _bounded_native_record(value: object) -> bool:
     """Admit only a small hook-free tree to the native JSON record encoder.
 
@@ -258,7 +273,7 @@ def iter_json_chunks(
                 next_level = level + 1 if indentation is not None else level
                 newline = "\n" + indentation * next_level if indentation is not None else ""
                 separator = encoder.item_separator + newline
-                if newline:
+                if newline and not _LAZY_OBJECT_MEMBER_INDENT:
                     yield newline
                 items = sorted(item.items()) if encoder.sort_keys else item.items()
                 first = True
@@ -282,13 +297,16 @@ def iter_json_chunks(
                             "keys must be str, int, float, bool or None, "
                             f"not {key.__class__.__name__}"
                         )
-                    if not first:
+                    if first:
+                        first = False
+                        if newline and _LAZY_OBJECT_MEMBER_INDENT:
+                            yield newline
+                    else:
                         yield separator
-                    first = False
                     yield from string_parts(key)
                     yield encoder.key_separator
                     yield from visit(child, next_level)
-                if indentation is not None:
+                if indentation is not None and not (first and _LAZY_OBJECT_MEMBER_INDENT):
                     yield "\n" + indentation * level
                 yield "}"
             finally:

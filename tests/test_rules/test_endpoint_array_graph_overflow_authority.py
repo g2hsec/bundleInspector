@@ -19,6 +19,11 @@ from bundleInspector.rules.base import AnalysisContext
 from bundleInspector.rules.detectors import endpoints as endpoints_module
 from bundleInspector.rules.detectors.endpoints import EndpointDetector
 
+# zlib-ng (``zlib.ZLIBNG_VERSION``, linked by CPython 3.14's Windows builds) encodes DEFLATE
+# differently from stock zlib. Kept local rather than imported from ``tests.fixtures``: worker
+# processes execute this file by path, where the ``tests`` package may not be importable.
+_ZLIB_NG = hasattr(zlib, "ZLIBNG_VERSION")
+
 _AUTHORITY_B85 = (
     "c-rk;>vQ8ca{pIQtbFj?NVY`1<?;vFmU5fhWRu;wq$;+H1(A@&F-0l_Wm`Av|2^FefN#l?J(tYv%@<q5qtR$||Im%s7mLR+-"
     "#QEbIoZU*8h^1wAXXwwq&2ppP%xSB#CIK;#C~{x^2mdY_+T}xF!D;JZ|)javRy-}H9?xw=XETk^rO&vX;`s;zf2q+1d$8$qR"
@@ -3256,7 +3261,13 @@ def _identity_contract_ok() -> bool:
             and hashlib.sha256(_SUPPLEMENTAL_AUTHORITY_BYTES).hexdigest().upper()
             == "465492AECED4EF8E96C30F287D31B5C71567D4501C2C435095B722B50154C9BE"
             and _canonical_bytes(supplement) == _SUPPLEMENTAL_AUTHORITY_BYTES
-            and base64.b85encode(zlib.compress(_SUPPLEMENTAL_AUTHORITY_BYTES, 9)) == compressed
+            # The blob is stock zlib's level-9 stream. zlib-ng (CPython 3.14's Windows builds)
+            # encodes the same bytes differently; the blob's length and hash stay pinned below and
+            # it decodes to the pinned canonical bytes above.
+            and (
+                _ZLIB_NG
+                or base64.b85encode(zlib.compress(_SUPPLEMENTAL_AUTHORITY_BYTES, 9)) == compressed
+            )
             and len(compressed) == 15_325
             and hashlib.sha256(compressed).hexdigest().upper()
             == "4A20D70CA92CA02FAD03FB9C1AC5DFFDC55E708AA2262720CB6FBA706973132B"

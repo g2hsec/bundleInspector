@@ -6719,9 +6719,9 @@ class Orchestrator:
                     asyncio.create_task(download_one(ref))
                     for ref in refs_to_download[offset:offset + task_limit]
                 ]
-                for task in asyncio.as_completed(tasks):
+                for next_completed in asyncio.as_completed(tasks):
                     try:
-                        completed_ref, result, terminal = await task
+                        completed_ref, result, terminal = await next_completed
                         if isinstance(result, JSAsset):
                             # Check for content dedup
                             if self.dedup.add_content(
