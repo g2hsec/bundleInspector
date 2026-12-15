@@ -729,7 +729,7 @@ class StaticCollector(BaseCollector):
             url,
             self._auth_origins,
             credentials.get_auth_headers(),
-            credentials.cookies,
+            credentials.request_cookies(),
         )
 
     async def _request(self, url: str, scope: ScopePolicy) -> httpx.Response:

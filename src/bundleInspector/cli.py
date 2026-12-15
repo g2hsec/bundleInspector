@@ -610,7 +610,7 @@ def _normalize_locale_option(
 @click.option(
     "--cookie", "-c",
     multiple=True,
-    help="Session cookies (name=value)",
+    help="Session cookies (name=value); repeat the flag, or separate several with ';'",
 )
 @click.option(
     "--header", "-H",
@@ -1351,12 +1351,14 @@ def _build_config(
     """
     config = base_config.model_copy(deep=True) if base_config else Config()
 
-    # Parse cookies
+    # Parse cookies. One flag may carry several cookies the way a `Cookie` header does
+    # (`-c "a=1; b=2"`): `;` separates cookies and is never part of one.
     cookie_dict = dict(config.auth.cookies)
     for c in cookies:
-        if "=" in c:
-            name, value = c.split("=", 1)
-            cookie_dict[name.strip()] = value.strip()
+        for pair in c.split(";"):
+            if "=" in pair:
+                name, value = pair.split("=", 1)
+                cookie_dict[name.strip()] = value.strip()
 
     # An imported cookie that records its own host is attributed to that site; one that does not
     # (a bare `Cookie:` header has no host) is operator-supplied, exactly like a `-c` flag, and
@@ -1405,9 +1407,9 @@ def _build_config(
         merged.update(cookie_dict)
         cookie_dict = merged
     if _param_supplied(ctx, "cookie") or extra_cookies:
-        config.auth.cookies = cookie_dict
+        _assign_auth_option(config, "cookies", cookie_dict, "'--cookie'")
     if _param_supplied(ctx, "header") or extra_headers:
-        config.auth.headers = header_dict
+        _assign_auth_option(config, "headers", header_dict, "'--header'")
     if _param_supplied(ctx, "depth"):
         config.crawler.max_depth = depth
     # An explicit count wins over the blanket lift, so `--no-collection-limits --max-pages 500`
@@ -1445,9 +1447,9 @@ def _build_config(
     if _param_supplied(ctx, "quiet"):
         config.quiet = quiet
     if _param_supplied(ctx, "bearer_token"):
-        config.auth.bearer_token = bearer_token
+        _assign_auth_option(config, "bearer_token", bearer_token, "'--bearer-token'")
     if _param_supplied(ctx, "basic_auth"):
-        config.auth.basic_auth = basic_auth_tuple
+        _assign_auth_option(config, "basic_auth", basic_auth_tuple, "'--basic-auth'")
     if _param_supplied(ctx, "user_agent") and user_agent:
         config.crawler.user_agent = user_agent
     if _param_supplied(ctx, "resume"):
@@ -1553,7 +1555,8 @@ def _apply_per_target_credentials(
     if share:
         config.auth.share_across_targets = True
     if not quiet and per_origin:
-        attributed = sum(len(entry.cookies) for entry in per_origin.values())
+        # The jar each lane sends, so a shared `Cookie:` header's pairs count too.
+        attributed = sum(len(entry.request_cookies()) for entry in per_origin.values())
         console.print(
             f"[green]Bound {attributed} cookies to {len(per_origin)} targets "
             f"({'shared credentials included' if share else 'per site'})[/green]"
@@ -1626,11 +1629,33 @@ def _resolve_base_flag(
     return bool(getattr(base_config, name))
 
 
+def _assign_auth_option(config: Config, field: str, value: object, param_hint: str) -> None:
+    """Set one validated ``auth`` field from a command-line option.
+
+    A value the validator rejects (an empty cookie name, a transport-controlled header, a control
+    character) is a usage error naming the option, not a traceback.
+    """
+    try:
+        setattr(config.auth, field, value)
+    except ValueError as error:
+        raise click.BadParameter(str(error), param_hint=param_hint) from error
+
+
 def _load_cli_config(config_file: str | None) -> Config | None:
-    """Load a CLI configuration file when provided."""
+    """Load a CLI configuration file when provided.
+
+    A file that does not parse or does not validate is a usage error naming the file, not a
+    traceback.
+    """
     if not config_file:
         return None
-    return Config.from_file(Path(config_file))
+    import yaml
+
+    try:
+        return Config.from_file(Path(config_file))
+    except (ValueError, yaml.YAMLError) as error:
+        # ValueError covers pydantic's ValidationError, JSONDecodeError and the option checks.
+        raise click.BadParameter(f"{config_file}: {error}", param_hint="'--config'") from error
 
 
 def _build_reporter(config: Config) -> BaseReporter:
@@ -5298,8 +5323,9 @@ def _display_auth_info(config: Config, con: Console) -> None:
     """Display configured authentication info in verbose mode."""
     auth = config.auth
     all_headers = auth.get_auth_headers()
+    cookies = auth.request_cookies()
 
-    if not all_headers and not auth.cookies:
+    if not all_headers and not cookies:
         return
 
     con.print("[cyan]Authentication Configuration:[/cyan]")
@@ -5309,8 +5335,8 @@ def _display_auth_info(config: Config, con: Console) -> None:
         for name, value in all_headers.items():
             con.print(f"    {escape(name)}: {escape(value)}")
 
-    if auth.cookies:
-        con.print(f"  Cookies: {len(auth.cookies)} configured")
+    if cookies:
+        con.print(f"  Cookies: {len(cookies)} configured")
 
     if config.crawler.user_agent != CrawlerConfig().user_agent:
         con.print(f"  User-Agent: {config.crawler.user_agent[:60]}")

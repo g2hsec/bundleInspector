@@ -174,3 +174,61 @@ def test_a_default_configuration_still_serializes_without_the_new_keys() -> None
     assert Config().to_dict()["auth"] == {
         "cookies": {}, "headers": {}, "bearer_token": None, "basic_auth": None,
     }
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["session=abc123", "csrftoken=xyz"], {"session": "abc123", "csrftoken": "xyz"}),
+        # One flag may carry several cookies the way a `Cookie` header does.
+        (["session=abc123; csrftoken=xyz"], {"session": "abc123", "csrftoken": "xyz"}),
+        (["session=abc123;", "token=a=b"], {"session": "abc123", "token": "a=b"}),
+    ],
+)
+def test_each_cookie_flag_may_carry_several_cookies(flags: list[str], expected: dict[str, str]) -> None:
+    config = _scan_config(["https://a.test/"], supplied=("cookie",), cookies=flags)
+
+    assert config.auth.cookies == expected
+
+
+def test_a_cookie_header_flag_becomes_the_request_cookie_jar() -> None:
+    config = _scan_config(
+        ["https://a.test/"],
+        supplied=("cookie", "header"),
+        cookies=["session=from-flag"],
+        headers=["Cookie: session=from-header; csrftoken=xyz"],
+    )
+
+    assert config.auth.request_cookies() == {"session": "from-flag", "csrftoken": "xyz"}
+
+
+def test_the_binding_summary_counts_shared_cookie_header_pairs(monkeypatch) -> None:
+    from io import StringIO
+
+    from rich.console import Console
+
+    import bundleInspector.cli as cli_module
+
+    output = StringIO()
+    monkeypatch.setattr(cli_module, "console", Console(file=output, width=200))
+    config = _build_config(
+        ctx=_context("header"),
+        urls=["https://a.test", "https://b.test"],
+        scope_domains=[],
+        cookies=[],
+        headers=["Cookie: sso=one; csrftoken=two"],
+        depth=3,
+        rate_limit=1.0,
+        headless=False,
+        output_format="json",
+        output_file=None,
+        verbose=False,
+        debug=False,
+        quiet=False,
+        share_credentials_across_targets=True,
+    )
+
+    for origin in ("https://a.test", "https://b.test"):
+        assert config.auth.per_origin[origin].request_cookies() == {"sso": "one", "csrftoken": "two"}
+    # Two pairs on each of two targets: the count is the jar the lanes send.
+    assert "Bound 4 cookies to 2 targets" in output.getvalue()

@@ -51,10 +51,17 @@ as bounded virtual sources when available.
 
 ## Installation
 
+Requires Python 3.10-3.13. Python 3.14 is not supported yet, and `pip` refuses to install on it.
+
+**With uv (recommended).** [uv](https://docs.astral.sh/uv/) downloads a supported CPython by itself
+when none is installed, and it installs into a virtualenv, which PEP 668 never treats as externally
+managed. A default system that only has Python 3.14, or whose `pip` refuses to touch the system
+Python, therefore needs no extra step:
+
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
 cd bundleInspector
-python -m venv .venv
+uv venv --python 3.13 .venv                    # downloads CPython 3.13 if it is missing
 ```
 
 Activate the virtualenv (pick your shell), then install:
@@ -66,9 +73,40 @@ Activate the virtualenv (pick your shell), then install:
 | Windows cmd | `.venv\Scripts\activate.bat` |
 
 ```bash
-python -m pip install -e .
+uv pip install -e .
 python -m playwright install chromium          # required for headless scanning
 ```
+
+Install uv itself with `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS / Linux; without
+curl, `wget -qO- https://astral.sh/uv/install.sh | sh`) or
+`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"` (Windows).
+Always name a supported version (`--python 3.13`, or any of 3.10-3.13): `uv pip` does not refuse
+an unsupported interpreter the way `pip` does, so a virtualenv created on 3.14 would take the
+install without a word.
+
+**With pip.** When Python 3.10-3.13 is already installed, create the virtualenv with that version:
+
+```bash
+python3.13 -m venv .venv                       # Windows: py -3.13 -m venv .venv
+# activate as above, then:
+python -m pip install -e .
+python -m playwright install chromium
+```
+
+**As a command on `PATH`, with no virtualenv to activate.** From the clone:
+
+```bash
+uv tool install --python 3.13 --with-executables-from playwright .
+playwright install chromium
+```
+
+`--with-executables-from playwright` also links the `playwright` command of the tool's own
+environment, so the browser it installs matches the Playwright version the scanner uses. After a
+`git pull`, run the same `uv tool install` with `--reinstall`. If `bundleInspector` is not found,
+run `uv tool update-shell` and open a new shell (`uv tool dir --bin` prints the directory). With
+pipx, run `pipx install --python python3.13 --include-deps .` (on Windows `--python 3.13`) and then
+`playwright install chromium`; `--include-deps` links the dependencies' commands as well, among them
+`playwright`.
 
 On a clean Linux host or container, install Chromium and its OS libraries together:
 
@@ -82,6 +120,7 @@ Development install (tests, linting):
 
 ```bash
 pip install -e ".[dev]"              # pytest, pytest-asyncio, pytest-cov, ruff, mypy, pre-commit
+# in a uv venv (no pip): uv pip install -e ".[dev]"
 ```
 
 **Parser selection.** The required Tree-sitter backends handle structurally hinted JavaScript,
@@ -115,6 +154,19 @@ route and taint detectors still analyze the statements that did parse; see
 `beautifulsoup4`, `lxml`, `esprima`, `jsbeautifier`, `pydantic`, `click`, `rich`, `structlog`,
 `jinja2`, `aiofiles`, `regex`, `cryptography`, `PyYAML`, `tree-sitter`,
 `tree-sitter-javascript`, and `tree-sitter-typescript`. Node.js/Acorn remains optional.
+
+### Installation troubleshooting
+
+| Message or symptom | Cause | Fix |
+|---|---|---|
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.4 not in '<3.14,>=3.10'` | The virtualenv, or the `python` that ran `pip`, is Python 3.14. | Delete `.venv` and recreate it with a supported version: `uv venv --python 3.13 .venv` (uv fetches 3.13 itself), `py -3.13 -m venv .venv` (Windows) or `python3.13 -m venv .venv`. After activating, `python --version` must print 3.10-3.13. Do not pass `--ignore-requires-python`: 3.14 is not tested. |
+| `error: externally-managed-environment` ... `hint: See PEP 668` | `pip` ran on an interpreter the OS or uv manages (Debian, Ubuntu, Kali, Arch, Homebrew, or one that `uv python install` placed), not on the virtualenv. | Activate `.venv` in this shell first; `python -c "import sys; print(sys.prefix)"` must print the `.venv` path. Or install with `uv pip install -e .`, or as a command with `uv tool install` / `pipx`. Do not use `--break-system-packages` or `sudo pip install`: both write into the interpreter the system itself depends on. |
+| `The virtual environment was not created successfully because ensurepip is not available` | Debian, Ubuntu and Kali ship `venv` in a separate package. | `sudo apt install python3-venv` (for another version, `python3.13-venv`), then create `.venv` again; or use `uv venv`, which needs neither. |
+| `No module named pip` inside the virtualenv | `uv venv` creates a virtualenv without pip. | Install with `uv pip install -e .`, or recreate it with `uv venv --seed --python 3.13 .venv`. |
+| `bundleInspector: command not found` / `'bundleInspector' is not recognized` | The virtualenv is not active in this shell, or the tool directory is not on `PATH`. | Activate `.venv` in every new shell, or call `.venv/bin/bundleInspector` (`.venv\Scripts\bundleInspector.exe` on Windows). After `uv tool install` run `uv tool update-shell` (pipx: `pipx ensurepath`) and open a new shell. |
+| `Python was not found; run without arguments to install from the Microsoft Store...` (Windows) | No Python is on `PATH`, and the Store's app-execution alias answered. | `winget install --id Python.Python.3.13` (or the python.org installer), then `py -3.13 -m venv .venv`; or use uv, which brings its own Python. |
+| `playwright: command not found` after `uv tool install` or `pipx install` | Only the scanner's own commands were linked. | Install again with `--with-executables-from playwright` (uv, plus `--reinstall`) or `--include-deps` (pipx), then `playwright install chromium`. |
+| `Executable doesn't exist` / `headless_browser_not_installed` on `scan` | The Chromium build for the installed Playwright version is missing. | Run `python -m playwright install chromium` in the activated virtualenv (Linux containers: add `--with-deps`); see [Troubleshooting](#troubleshooting). |
 
 ---
 
@@ -151,7 +203,7 @@ scans, writes reports, or touches the network.
 **Setup**
 
 ```bash
-python -m pip install -e ".[mcp]"
+python -m pip install -e ".[mcp]"          # in a uv venv: uv pip install -e ".[mcp]"
 bundleInspector analyze ./dist --job-id mcp-example
 bundleInspector-mcp
 ```
@@ -1851,7 +1903,9 @@ output-identical copy-on-write speed-up for such shapes is a scheduled follow-up
 
 ## Authentication & Sessions
 
-Provide credentials for authenticated scans several ways (CLI values override file values):
+Provide credentials for authenticated scans several ways. Command-line values override the
+`--config` file's, and every lane that talks to the target (the page crawl, the headless browser
+context and the asset downloads) sends them to the target's own origin only:
 
 ```bash
 # Inline
@@ -1870,9 +1924,71 @@ bundleInspector scan https://app.example.com --cookies-from chrome
 `--cookies-file` and `--cookies-from` are mutually exclusive. Cookie/header names and values,
 bearer tokens, and both basic-auth components reject CR/LF/NUL injection.
 
+### Cookie recipes
+
+Each combination below was checked against a server that logs the `Cookie` header it receives, in
+the static crawl and in the headless browser.
+
+```bash
+# One cookie per flag, or several in one flag separated by ";"
+bundleInspector scan https://app.example.com -c "session=abc123" -c "csrftoken=xyz"
+bundleInspector scan https://app.example.com -c "session=abc123; csrftoken=xyz"
+
+# The whole Cookie header copied from DevTools or Burp
+bundleInspector scan https://app.example.com -H "Cookie: session=abc123; csrftoken=xyz"
+
+# Cookies with an API-key header and a bearer token
+bundleInspector scan https://app.example.com -c "session=abc123" -H "X-Api-Key: k" --bearer-token "$TOKEN"
+
+# The value from the environment, kept out of the command you type
+export SESSION='abc123'                        # PowerShell: $env:SESSION = 'abc123'
+bundleInspector scan https://app.example.com -c "session=$SESSION"
+
+# A file: a "Cookie: ..." line, a Netscape cookies.txt export or a JSON cookie export
+bundleInspector scan https://app.example.com --cookies-file cookies.txt
+bundleInspector scan https://app.example.com --headers-file headers.txt     # may hold a Cookie: line too
+```
+
+The same cookies in a configuration file:
+
+```yaml
+# my-scan.yml
+auth:
+  cookies:
+    session: abc123
+    csrftoken: xyz
+  headers:
+    X-Api-Key: k
+```
+
+```bash
+bundleInspector scan https://app.example.com --config my-scan.yml
+bundleInspector scan https://app.example.com --config my-scan.yml -c "session=fresh"    # -c wins
+```
+
+- A `Cookie` header (`-H`, `--headers-file`, `auth.headers`) is read as cookies: its pairs join the
+  cookie jar, the one `Cookie` header each request carries is built from that jar, and the header
+  is never sent verbatim. For a name given both ways, `-c` (or `auth.cookies`) wins.
+- `;` separates cookies and is never part of one. A configuration entry such as
+  `session: "abc123; csrftoken=xyz"` is rejected (`give each cookie separately`); give each cookie
+  its own `-c` or its own entry.
+- `-v` prints the configured headers and `Cookies: <n> configured` before the scan starts, a quick
+  check that the session was read.
+- Replaying the reconstructed requests with your session is a separate step
+  ([`replay`](#replay--bulk-replay-material)). The material references the cookie through
+  `BI_REPLAY_COOKIE` and sends it as `curl -b "$BI_REPLAY_COOKIE"`:
+
+```bash
+bundleInspector scan https://app.example.com -c "session=abc123" --job-id app
+bundleInspector replay --job-id app -o ./replay
+export BI_REPLAY_COOKIE='session=abc123; csrftoken=xyz'
+export BI_REPLAY_TOKEN='<your own bearer/API token>'
+sh ./replay/replay-unattributed.sh
+```
+
 ### Reusing a full `Cookie:` header
 
-The easiest way to reuse a big browser session is `--cookies-file`: copy the whole `Cookie: …` header from DevTools into a text file and point at it. `--cookies-file` accepts any of:
+The easiest way to reuse a big browser session is `--cookies-file`: copy the whole `Cookie: …` header from DevTools into a text file and point at it (`-H "Cookie: …"` sends the same cookies straight from the command line). `--cookies-file` accepts any of:
 
 - a raw **cookie header string** — `Cookie: a=1; b=2; …` (the `Cookie:` prefix is optional),
 - a **Netscape/curl** cookie file,
@@ -1883,7 +1999,7 @@ The easiest way to reuse a big browser session is `--cookies-file`: copy the who
 bundleInspector scan https://app.example.com --cookies-file cookies.txt --scope "*.example.com"
 ```
 
-This is preferred over `-c name=value` for long sessions: it needs no shell escaping (values may contain `$`, `%`, `:`, `=`, empty values) and injects real cookies into the headless browser's cookie jar. Treat the file as a secret — it holds a live session; don't commit it.
+This is preferred over `-c name=value` for long sessions: it needs no shell escaping (values may contain `$`, `%`, `:`, `=`, empty values), and the cookies go into the headless browser's cookie jar like every other form. Treat the file as a secret — it holds a live session; don't commit it.
 
 ### Several sites in one run (per-site sessions)
 
@@ -1893,14 +2009,37 @@ cookies the jar recorded for **that host**, and nothing else. `--cookies-from` r
 cookies once for each target host.
 
 ```bash
+# Each site gets the cookies a browser export recorded for its host
 bundleInspector scan https://app.example.com https://portal.other.com \
   --cookies-file cookies.txt --scope "*.example.com,*.other.com"
+
+# One SSO cookie that is valid on every site
+bundleInspector scan https://app.example.com https://admin.example.com \
+  -c "sso=$SSO" --share-credentials-across-targets
+
+# A session per site, from a targets file
+bundleInspector scan --targets-file targets.yml
 ```
 
-`--cookies-file` and `--cookies-from` carry a host per cookie, so they can be attributed. The
-credentials you pass directly — `-c/--cookie`, `-H/--header`, `--bearer-token`, `--basic-auth` —
-carry no host. Sending those to every target would hand each site the others' session, so a
-multi-target run that supplies them is **refused** rather than broadcast. Two ways forward:
+```yaml
+# targets.yml
+targets:
+  - url: https://app.example.com
+    auth:
+      cookies: {session: A-SESSION}
+  - url: https://portal.other.com
+    auth:
+      cookies_file: portal-cookie.txt      # one line: Cookie: session=...
+```
+
+A browser export (`--cookies-file` with a Netscape or JSON file) and `--cookies-from` carry a host
+per cookie, so they can be attributed. A cookies file that holds only a `Cookie:` header carries no
+host: given with `--cookies-file` to a multi-site run it is refused like `-c` (the message names
+`--cookie`), while a targets file's `auth.cookies_file` binds it to that target, which then sends it
+to its own origins. The credentials you pass directly — `-c/--cookie`, `-H/--header`,
+`--bearer-token`, `--basic-auth` — carry no host. Sending those to every target would hand each site
+the others' session, so a multi-target run that supplies them is **refused** rather than broadcast.
+Two ways forward:
 
 - they genuinely span the targets (a single SSO cookie, say) — pass
   `--share-credentials-across-targets` to say so explicitly;
@@ -2027,6 +2166,9 @@ The `scan` pipeline runs eight stages (the `analyze` command runs an equivalent 
 
 | Symptom | Fix |
 |---|---|
+| Installation fails (`requires a different Python`, `externally-managed-environment`, `ensurepip is not available`, `No module named pip`, `command not found`) | See [Installation troubleshooting](#installation-troubleshooting): create the virtualenv with Python 3.10-3.13 (`uv venv --python 3.13 .venv`) and install into it, never into the system Python. |
+| The target never sees the session cookie | Run with `-v` and check `Cookies: <n> configured`. Pass each cookie with `-c` (several in one `-c` are separated by `;`), or the whole header with `-H "Cookie: …"` or `--cookies-file`. In a multi-target run plain credentials are refused unless `--share-credentials-across-targets`; give per-site sessions through a targets file or a browser export. See [Cookie recipes](#cookie-recipes). |
+| `Error: Invalid value for '--config'` | The configuration file does not parse, or a value is invalid; the message names the field (for example `give each cookie separately` for a cookie value holding `;`). |
 | `playwright` / browser errors on `scan` (e.g. `headless_browser_not_installed`, `Executable doesn't exist`) | Run `playwright install chromium`, or add `--no-headless` (or use a profile with headless collection disabled). The scan still runs its static/manifest collectors, but an SPA may need the headless browser to yield JS. |
 | `playwright install` fails with `SELF_SIGNED_CERT_IN_CHAIN` | A TLS-intercepting proxy (corporate MITM) is breaking Node's download. **Secure fix:** point Node at your proxy's root CA — `setx NODE_EXTRA_CA_CERTS C:\path\to\corp-root-ca.pem` then reopen the shell and re-run. **Quick (insecure) fix:** `$env:NODE_TLS_REJECT_UNAUTHORIZED=0; playwright install chromium` (one session only). If a proxy is required, also set `$env:HTTPS_PROXY`. |
 | Scan feels too aggressive / noisy | Use `--config examples/scan-profiles/conservative.yml`, raise `--rate-limit`, lower `max_concurrent` |

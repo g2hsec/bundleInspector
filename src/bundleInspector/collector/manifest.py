@@ -135,7 +135,7 @@ class ManifestCollector(BaseCollector):
             url,
             self._auth_origins,
             self.auth.get_auth_headers(),
-            self.auth.cookies,
+            self.auth.request_cookies(),
         )
 
     async def _request(self, url: str, scope: ScopePolicy) -> httpx.Response:

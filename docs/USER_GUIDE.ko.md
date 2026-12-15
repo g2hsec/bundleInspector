@@ -50,10 +50,16 @@ surface, sink/dataflow, upload** rule을 실행하고, 7가지 recon 고도화�
 
 ## 설치
 
+Python 3.10-3.13이 필요합니다. Python 3.14는 아직 지원하지 않으며 `pip`이 설치를 거부합니다.
+
+**uv로 설치(권장).** [uv](https://docs.astral.sh/uv/)는 지원 버전 CPython이 없으면 직접 내려받고,
+PEP 668이 externally managed로 취급하지 않는 가상환경에 설치합니다. 그래서 Python 3.14만 있거나
+`pip`이 시스템 Python 수정을 거부하는 기본 상태의 시스템에서도 추가 작업이 필요 없습니다.
+
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
 cd bundleInspector
-python -m venv .venv
+uv venv --python 3.13 .venv                    # CPython 3.13이 없으면 내려받음
 ```
 
 셸에 맞게 가상환경을 활성화한 뒤 설치:
@@ -65,9 +71,39 @@ python -m venv .venv
 | Windows cmd | `.venv\Scripts\activate.bat` |
 
 ```bash
-python -m pip install -e .
+uv pip install -e .
 python -m playwright install chromium          # 헤드리스 스캔에 필요
 ```
+
+uv 자체는 `curl -LsSf https://astral.sh/uv/install.sh | sh`(macOS / Linux, curl이 없으면
+`wget -qO- https://astral.sh/uv/install.sh | sh`) 또는
+`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`(Windows)로
+설치합니다. 지원 버전(`--python 3.13`, 또는 3.10-3.13 중 하나)을 항상 지정하세요. `uv pip`은 `pip`과
+달리 지원하지 않는 인터프리터를 거부하지 않으므로, 3.14로 만든 가상환경에는 아무 경고 없이 설치됩니다.
+
+**pip으로 설치.** Python 3.10-3.13이 이미 있으면 그 버전으로 가상환경을 만듭니다.
+
+```bash
+python3.13 -m venv .venv                       # Windows: py -3.13 -m venv .venv
+# 위처럼 활성화한 뒤:
+python -m pip install -e .
+python -m playwright install chromium
+```
+
+**가상환경 활성화 없이 `PATH`의 명령으로 설치.** clone한 폴더에서:
+
+```bash
+uv tool install --python 3.13 --with-executables-from playwright .
+playwright install chromium
+```
+
+`--with-executables-from playwright`는 tool 환경 자신의 `playwright` 명령도 연결하므로, 설치되는
+브라우저가 스캐너가 쓰는 Playwright 버전과 맞습니다. `git pull` 뒤에는 같은 `uv tool install`을
+`--reinstall`과 함께 실행하세요. `bundleInspector`를 찾지 못하면 `uv tool update-shell`을 실행하고 새
+셸을 여세요(`uv tool dir --bin`이 그 디렉터리를 출력합니다). pipx라면
+`pipx install --python python3.13 --include-deps .`(Windows는 `--python 3.13`) 뒤에
+`playwright install chromium`을 실행합니다. `--include-deps`는 의존성의 명령도 연결하며 그중에
+`playwright`가 있습니다.
 
 clean Linux host/container에서는 Chromium과 OS library를 함께 설치하세요.
 
@@ -81,6 +117,7 @@ python -m playwright install --with-deps chromium
 
 ```bash
 pip install -e ".[dev]"              # pytest, pytest-asyncio, pytest-cov, ruff, mypy, pre-commit
+# uv 가상환경(pip 없음): uv pip install -e ".[dev]"
 ```
 
 **파서 선택.** 명시적인 `language_hint`가 있는 JavaScript, JSX, TypeScript, TSX는 필수
@@ -112,6 +149,19 @@ flag, route, taint detector는 파싱된 문장을 계속 분석합니다.
 `esprima`, `jsbeautifier`, `pydantic`, `click`, `rich`, `structlog`, `jinja2`, `aiofiles`,
 `regex`, `cryptography`, `PyYAML`, `tree-sitter`, `tree-sitter-javascript`,
 `tree-sitter-typescript`. Node.js/Acorn만 선택 사항입니다.
+
+### 설치 문제 해결
+
+| 메시지 또는 증상 | 원인 | 해결 |
+|---|---|---|
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.4 not in '<3.14,>=3.10'` | 가상환경, 또는 `pip`을 실행한 `python`이 Python 3.14입니다. | `.venv`를 지우고 지원 버전으로 다시 만드세요: `uv venv --python 3.13 .venv`(uv가 3.13을 직접 내려받음), `py -3.13 -m venv .venv`(Windows), `python3.13 -m venv .venv`. 활성화한 뒤 `python --version`이 3.10-3.13이어야 합니다. `--ignore-requires-python`은 쓰지 마세요. 3.14는 테스트하지 않았습니다. |
+| `error: externally-managed-environment` ... `hint: See PEP 668` | `pip`이 가상환경이 아니라 OS나 uv가 관리하는 인터프리터(Debian, Ubuntu, Kali, Arch, Homebrew, `uv python install`로 설치한 Python)에서 실행됐습니다. | 현재 셸에서 `.venv`를 먼저 활성화하세요. `python -c "import sys; print(sys.prefix)"`가 `.venv` 경로를 출력해야 합니다. 또는 `uv pip install -e .`로 설치하거나 `uv tool install` / `pipx`로 명령으로 설치하세요. `--break-system-packages`나 `sudo pip install`은 쓰지 마세요. 둘 다 시스템이 의존하는 인터프리터에 씁니다. |
+| `The virtual environment was not created successfully because ensurepip is not available` | Debian, Ubuntu, Kali는 `venv`를 별도 패키지로 제공합니다. | `sudo apt install python3-venv`(다른 버전이면 `python3.13-venv`)를 설치하고 `.venv`를 다시 만드세요. 또는 둘 다 필요 없는 `uv venv`를 쓰세요. |
+| 가상환경 안에서 `No module named pip` | `uv venv`는 pip 없이 가상환경을 만듭니다. | `uv pip install -e .`로 설치하거나 `uv venv --seed --python 3.13 .venv`로 다시 만드세요. |
+| `bundleInspector: command not found` / `'bundleInspector' is not recognized` | 현재 셸에서 가상환경이 활성화되지 않았거나 tool 디렉터리가 `PATH`에 없습니다. | 새 셸마다 `.venv`를 활성화하거나 `.venv/bin/bundleInspector`(Windows는 `.venv\Scripts\bundleInspector.exe`)를 직접 실행하세요. `uv tool install` 뒤에는 `uv tool update-shell`(pipx: `pipx ensurepath`)을 실행하고 새 셸을 여세요. |
+| `Python was not found; run without arguments to install from the Microsoft Store...` (Windows) | `PATH`에 Python이 없어 Store의 app execution alias가 응답했습니다. | `winget install --id Python.Python.3.13`(또는 python.org 설치 프로그램)로 설치한 뒤 `py -3.13 -m venv .venv`를 쓰거나, 자체 Python을 가져오는 uv를 쓰세요. |
+| `uv tool install`이나 `pipx install` 뒤 `playwright: command not found` | 스캐너 자신의 명령만 연결됐습니다. | `--with-executables-from playwright`(uv, `--reinstall` 함께) 또는 `--include-deps`(pipx)로 다시 설치한 뒤 `playwright install chromium`을 실행하세요. |
+| `scan`에서 `Executable doesn't exist` / `headless_browser_not_installed` | 설치된 Playwright 버전에 맞는 Chromium이 없습니다. | 활성화한 가상환경에서 `python -m playwright install chromium`을 실행하세요(Linux container는 `--with-deps` 추가). [문제 해결](#문제-해결)도 참고하세요. |
 
 ---
 
@@ -148,7 +198,7 @@ projection으로 노출합니다. 서버는 이전 CLI 실행이 저장한 것�
 **설정**
 
 ```bash
-python -m pip install -e ".[mcp]"
+python -m pip install -e ".[mcp]"          # uv 가상환경: uv pip install -e ".[mcp]"
 bundleInspector analyze ./dist --job-id mcp-example
 bundleInspector-mcp
 ```
@@ -1783,7 +1833,9 @@ endpoint provenance walk의 비용은 그대로입니다. 12 KB promisify helper
 
 ## 인증 & 세션
 
-인증 스캔용 자격증명을 여러 방식으로 제공합니다(CLI 값이 파일 값을 덮어씀):
+인증 스캔용 자격증명을 여러 방식으로 제공합니다. 명령줄 값이 `--config` 파일의 값을 덮어쓰고,
+target과 통신하는 모든 lane(페이지 crawl, 헤드리스 브라우저 context, asset 다운로드)이 credential을
+target 자신의 origin에만 보냅니다.
 
 ```bash
 # 인라인
@@ -1802,9 +1854,69 @@ bundleInspector scan https://app.example.com --cookies-from chrome
 `--cookies-file`과 `--cookies-from`은 배타적입니다. cookie/header 이름과 값, bearer token,
 basic-auth의 두 구성요소는 CR/LF/NUL control character를 거부합니다.
 
+### 쿠키 명령 조합
+
+아래 조합은 모두 받은 `Cookie` 헤더를 기록하는 서버로 정적 crawl과 헤드리스 브라우저 양쪽에서
+확인했습니다.
+
+```bash
+# 플래그 하나에 쿠키 하나, 또는 플래그 하나에 ";"로 구분한 여러 개
+bundleInspector scan https://app.example.com -c "session=abc123" -c "csrftoken=xyz"
+bundleInspector scan https://app.example.com -c "session=abc123; csrftoken=xyz"
+
+# DevTools나 Burp에서 복사한 Cookie 헤더 전체
+bundleInspector scan https://app.example.com -H "Cookie: session=abc123; csrftoken=xyz"
+
+# 쿠키와 API key 헤더, bearer token을 함께
+bundleInspector scan https://app.example.com -c "session=abc123" -H "X-Api-Key: k" --bearer-token "$TOKEN"
+
+# 값은 환경 변수에서 가져와 입력하는 명령에 남기지 않기
+export SESSION='abc123'                        # PowerShell: $env:SESSION = 'abc123'
+bundleInspector scan https://app.example.com -c "session=$SESSION"
+
+# 파일: "Cookie: ..." 한 줄, Netscape cookies.txt export, JSON cookie export
+bundleInspector scan https://app.example.com --cookies-file cookies.txt
+bundleInspector scan https://app.example.com --headers-file headers.txt     # Cookie: 줄도 넣을 수 있음
+```
+
+같은 쿠키를 설정 파일로:
+
+```yaml
+# my-scan.yml
+auth:
+  cookies:
+    session: abc123
+    csrftoken: xyz
+  headers:
+    X-Api-Key: k
+```
+
+```bash
+bundleInspector scan https://app.example.com --config my-scan.yml
+bundleInspector scan https://app.example.com --config my-scan.yml -c "session=fresh"    # -c가 우선
+```
+
+- `Cookie` 헤더(`-H`, `--headers-file`, `auth.headers`)는 쿠키로 읽습니다. 그 pair들이 cookie jar에
+  합쳐지고, 각 요청이 보내는 `Cookie` 헤더 하나는 그 jar로 만들어지며, 헤더를 그대로 보내지는
+  않습니다. 같은 이름을 양쪽에 주면 `-c`(또는 `auth.cookies`)가 우선합니다.
+- `;`는 쿠키를 구분하는 문자이며 쿠키 값의 일부가 아닙니다. `session: "abc123; csrftoken=xyz"` 같은
+  설정 항목은 거부됩니다(`give each cookie separately`). 쿠키마다 `-c`나 항목을 따로 주세요.
+- `-v`는 스캔 시작 전에 설정된 헤더와 `Cookies: <n> configured`를 출력하므로 세션이 읽혔는지 바로
+  확인할 수 있습니다.
+- 재구성된 요청을 내 세션으로 replay하는 것은 별도 단계입니다([`replay`](#replay--일괄-재실행-자료)).
+  material은 쿠키를 `BI_REPLAY_COOKIE`로 참조하고 `curl -b "$BI_REPLAY_COOKIE"`로 보냅니다.
+
+```bash
+bundleInspector scan https://app.example.com -c "session=abc123" --job-id app
+bundleInspector replay --job-id app -o ./replay
+export BI_REPLAY_COOKIE='session=abc123; csrftoken=xyz'
+export BI_REPLAY_TOKEN='<내 bearer/API token>'
+sh ./replay/replay-unattributed.sh
+```
+
 ### 전체 `Cookie:` 헤더 재사용
 
-큰 브라우저 세션을 재사용하는 가장 쉬운 방법은 `--cookies-file`입니다: DevTools의 `Cookie: …` 헤더 전체를 텍스트 파일에 붙여넣고 지정하면 됩니다. `--cookies-file`은 다음을 모두 받습니다:
+큰 브라우저 세션을 재사용하는 가장 쉬운 방법은 `--cookies-file`입니다: DevTools의 `Cookie: …` 헤더 전체를 텍스트 파일에 붙여넣고 지정하면 됩니다(`-H "Cookie: …"`는 같은 쿠키를 명령줄에서 바로 보냅니다). `--cookies-file`은 다음을 모두 받습니다:
 
 - **쿠키 헤더 문자열** — `Cookie: a=1; b=2; …` (`Cookie:` 접두사는 선택),
 - **Netscape/curl** 쿠키 파일,
@@ -1815,9 +1927,7 @@ basic-auth의 두 구성요소는 CR/LF/NUL control character를 거부합니다
 bundleInspector scan https://app.example.com --cookies-file cookies.txt --scope "*.example.com"
 ```
 
-긴 세션에는 `-c name=value` 보다 이 방식을 권장합니다: 셸 이스케이프가 전혀 필요 없고(값에 `$`, `%`, `:`, `=`, 빈 값이 있어도 됨) 헤드리스 브라우저의 쿠키 잼에 실제 쿠키로 주입됩니다. 파일은 라이브 세션이므로 **비밀로 취급**하고 커밋하지 마세요.
-
----
+긴 세션에는 `-c name=value` 보다 이 방식을 권장합니다: 셸 이스케이프가 전혀 필요 없고(값에 `$`, `%`, `:`, `=`, 빈 값이 있어도 됨), 다른 방식과 마찬가지로 쿠키가 헤드리스 브라우저의 쿠키 jar에 들어갑니다. 파일은 라이브 세션이므로 **비밀로 취급**하고 커밋하지 마세요.
 
 ### 한 번에 여러 사이트 (사이트별 세션)
 
@@ -1827,11 +1937,33 @@ bundleInspector scan https://app.example.com --cookies-file cookies.txt --scope 
 한 번씩 브라우저 cookie를 읽습니다.
 
 ```bash
+# 브라우저 export가 host별로 기록한 cookie를 각 사이트에
 bundleInspector scan https://app.example.com https://portal.other.com \
   --cookies-file cookies.txt --scope "*.example.com,*.other.com"
+
+# 모든 사이트에 유효한 SSO cookie 하나
+bundleInspector scan https://app.example.com https://admin.example.com \
+  -c "sso=$SSO" --share-credentials-across-targets
+
+# targets 파일로 사이트마다 세션 하나
+bundleInspector scan --targets-file targets.yml
 ```
 
-`--cookies-file`과 `--cookies-from`은 cookie별 host를 가지므로 귀속이 가능합니다. 직접 전달하는
+```yaml
+# targets.yml
+targets:
+  - url: https://app.example.com
+    auth:
+      cookies: {session: A-SESSION}
+  - url: https://portal.other.com
+    auth:
+      cookies_file: portal-cookie.txt      # 한 줄: Cookie: session=...
+```
+
+브라우저 export(Netscape나 JSON 파일을 준 `--cookies-file`)와 `--cookies-from`은 cookie별 host를
+가지므로 귀속이 가능합니다. `Cookie:` 헤더만 담은 cookies 파일에는 host가 없습니다. 다중 사이트
+run에 `--cookies-file`로 주면 `-c`처럼 거부되고(메시지는 `--cookie`를 가리킴), targets 파일의
+`auth.cookies_file`로 주면 그 target에 묶여 그 target의 origin으로 전송됩니다. 직접 전달하는
 credential — `-c/--cookie`, `-H/--header`, `--bearer-token`, `--basic-auth` — 은 host가 없습니다.
 이를 모든 target에 보내면 각 사이트에 다른 사이트의 세션을 넘기게 되므로, 이들을 지정한 다중
 target run은 broadcast 대신 **거부**됩니다. 두 가지 방법이 있습니다.
@@ -1958,6 +2090,9 @@ asyncio.run(main())
 
 | 증상 | 해결 |
 |---|---|
+| 설치 실패(`requires a different Python`, `externally-managed-environment`, `ensurepip is not available`, `No module named pip`, `command not found`) | [설치 문제 해결](#설치-문제-해결)을 보세요. Python 3.10-3.13으로 가상환경을 만들고(`uv venv --python 3.13 .venv`) 시스템 Python이 아닌 그 가상환경에 설치합니다. |
+| target이 세션 쿠키를 받지 못함 | `-v`로 실행해 `Cookies: <n> configured`를 확인하세요. 쿠키마다 `-c`를 주거나(한 `-c`에 여러 개면 `;`로 구분) 헤더 전체를 `-H "Cookie: …"`나 `--cookies-file`로 주세요. 다중 target run에서는 `--share-credentials-across-targets` 없이 직접 준 credential이 거부되므로, 사이트별 세션은 targets 파일이나 브라우저 export로 주세요. [쿠키 명령 조합](#쿠키-명령-조합) 참고. |
+| `Error: Invalid value for '--config'` | 설정 파일이 파싱되지 않거나 값이 유효하지 않습니다. 메시지가 필드를 알려줍니다(예: 쿠키 값에 `;`가 있으면 `give each cookie separately`). |
 | `scan`에서 `playwright`/브라우저 오류(`headless_browser_not_installed`, `Executable doesn't exist` 등) | `playwright install chromium` 실행, 또는 `--no-headless`(headless 수집 비활성화 profile) 사용. 정적/매니페스트 수집은 계속 돌지만 SPA는 headless browser가 있어야 JS를 얻을 수 있습니다. |
 | `playwright install`이 `SELF_SIGNED_CERT_IN_CHAIN`으로 실패 | TLS를 가로채는 프록시(사내 MITM)가 Node 다운로드를 깨뜨리는 경우. **안전한 해결:** 프록시 루트 CA를 지정 — `setx NODE_EXTRA_CA_CERTS C:\경로\corp-root-ca.pem` 후 셸 재시작하고 재실행. **빠른(비보안) 해결:** `$env:NODE_TLS_REJECT_UNAUTHORIZED=0; playwright install chromium` (해당 세션만). 프록시가 필요하면 `$env:HTTPS_PROXY`도 설정. |
 | 스캔이 너무 공격적/시끄러움 | `--config examples/scan-profiles/conservative.yml` 사용, `--rate-limit` 상향, `max_concurrent` 하향 |

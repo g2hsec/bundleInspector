@@ -45,12 +45,17 @@
 
 ## 🚀 설치
 
-**Python 3.10-3.13** 필요. 헤드리스 스캔에는 Playwright Chromium 바이너리가 필요합니다.
+**Python 3.10-3.13** 필요(3.14는 아직 지원하지 않음). 헤드리스 스캔에는 Playwright Chromium
+바이너리가 필요합니다.
+
+**권장: [uv](https://docs.astral.sh/uv/)** — 지원 버전 CPython이 없으면 직접 내려받고 가상환경에
+설치하므로, 기본 Python이 3.14이거나 PEP 668로 `pip`이 막힌 기본 상태의 시스템에서도 추가 작업 없이
+설치됩니다.
 
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
 cd bundleInspector
-python -m venv .venv
+uv venv --python 3.13 .venv
 ```
 
 가상환경 활성화 후 설치:
@@ -62,9 +67,22 @@ python -m venv .venv
 | **Windows cmd** | `.venv\Scripts\activate.bat` |
 
 ```bash
-python -m pip install -e .
+uv pip install -e .
 python -m playwright install chromium
 ```
+
+uv는 `curl -LsSf https://astral.sh/uv/install.sh | sh`(macOS / Linux) 또는
+`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`(Windows)로
+설치합니다. `--python 3.13`은 빼지 마세요. `uv pip`은 `pip`과 달리 지원하지 않는 Python을 거부하지
+않습니다.
+
+**pip으로** — Python 3.10-3.13이 이미 있으면 그 버전으로 가상환경을 만들고
+(`python3.13 -m venv .venv`, Windows는 `py -3.13 -m venv .venv`) 위처럼 활성화한 뒤
+`python -m pip install -e .`와 `python -m playwright install chromium`을 실행합니다.
+
+**활성화 없이 명령으로 설치** — clone한 폴더에서
+`uv tool install --python 3.13 --with-executables-from playwright .`를 실행한 뒤
+`playwright install chromium`을 실행합니다(pipx: `pipx install --python python3.13 --include-deps .`).
 
 clean Linux host/container에서는 Chromium OS 의존성도 함께 설치하세요.
 
@@ -73,6 +91,17 @@ python -m playwright install --with-deps chromium
 ```
 
 > **Windows PowerShell 5.1**은 `&&`를 지원하지 않으며 `source`는 Unix shell 명령입니다. 각 줄을 따로 실행하세요. `Activate.ps1`이 차단되면("스크립트 실행이 사용 안 함") 세션에서 한 번 `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`를 먼저 실행하세요.
+
+**설치 오류** — 기본 상태의 시스템에서 자주 나는 오류입니다. 더 많은 경우는
+[설치 문제 해결](docs/USER_GUIDE.ko.md#설치-문제-해결) 표를 보세요.
+
+| 메시지 | 해결 |
+|---|---|
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.x not in '<3.14,>=3.10'` | 가상환경이 Python 3.14입니다. `.venv`를 지우고 `uv venv --python 3.13 .venv`(또는 `py -3.13 -m venv .venv` / `python3.13 -m venv .venv`)로 다시 만드세요. |
+| `error: externally-managed-environment` (PEP 668) | `pip`이 가상환경이 아닌 시스템 Python 또는 uv가 관리하는 Python에서 실행됐습니다. `.venv`를 먼저 활성화하거나 `uv pip install -e .`를 쓰세요. `--break-system-packages`나 `sudo pip`은 쓰지 마세요. |
+| `ensurepip is not available` (Debian / Ubuntu / Kali) | `sudo apt install python3-venv`를 설치하거나 `uv venv`로 가상환경을 만드세요. |
+| `No module named pip` | `uv venv`로 만든 가상환경에는 pip이 없습니다. `uv pip install -e .`를 쓰거나 `uv venv --seed --python 3.13 .venv`로 다시 만드세요. |
+| `bundleInspector: command not found` | 현재 셸에서 `.venv`를 활성화하세요. `uv tool install`로 설치했다면 `uv tool update-shell`을 실행하고 새 셸을 여세요. |
 
 ## ⚡ 빠른 시작
 
@@ -102,7 +131,7 @@ scan·리포트 쓰기·network 접근은 하지 않습니다.
 **설정** — extra를 설치하고 리포트를 만든 뒤 서버를 실행합니다:
 
 ```bash
-python -m pip install -e ".[mcp]"
+python -m pip install -e ".[mcp]"          # uv 가상환경: uv pip install -e ".[mcp]"
 bundleInspector analyze ./dist --job-id mcp-example
 bundleInspector-mcp
 ```
@@ -232,14 +261,28 @@ bundleInspector analyze ./dist -o report.html --locale ko
 bundleInspector analyze ./dist -o report.html -w all --api-map
 ```
 
-**인증된 스캔** — `-c`는 `name=value`, `-H`는 `Name: value` 형식이며 둘 다 반복할 수 있습니다.
+**인증된 스캔** — `-c`는 `name=value` 형식이며 반복하거나 한 값에 `;`로 여러 개를 넣을 수 있고,
+`-H`는 `Name: value` 형식입니다. DevTools나 Burp에서 복사한 `Cookie:` 헤더 전체는 `-H`나
+`--cookies-file`로 그대로 쓸 수 있으며, 같은 이름을 양쪽에 주면 `-c`가 우선합니다. 모든 lane(페이지
+crawl, 헤드리스 브라우저, asset 다운로드)이 credential을 target 자신의 origin에만 보냅니다.
 
 ```bash
-bundleInspector scan https://app.example.com -c "session=abc123" -H "X-Api-Key: k"
-bundleInspector scan https://app.example.com --bearer-token "$TOKEN"
+bundleInspector scan https://app.example.com -c "session=abc123" -c "csrftoken=xyz"
+bundleInspector scan https://app.example.com -H "Cookie: session=abc123; csrftoken=xyz" -H "X-Api-Key: k"
+bundleInspector scan https://app.example.com -c "session=$SESSION" --bearer-token "$TOKEN"
 bundleInspector scan https://app.example.com --cookies-file cookies.txt --headers-file headers.txt
 bundleInspector scan https://app.example.com --cookies-from chrome
+bundleInspector scan https://app.example.com https://admin.example.com -c "sso=$SSO" --share-credentials-across-targets
+bundleInspector scan --targets-file targets.yml
 ```
+
+`cookies.txt`에는 `Cookie:` 헤더 한 줄, Netscape `cookies.txt` export, JSON cookie export 중
+아무것이나 쓸 수 있습니다. 여러 사이트를 한 번에 스캔할 때 `-c`/`-H` 값은
+`--share-credentials-across-targets`로 모든 사이트에 유효하다고 밝히지 않으면 거부됩니다. 사이트마다
+세션을 따로 주려면 targets 파일(target별 `auth.cookies` 또는 `auth.cookies_file`)이나 브라우저
+export를 쓰세요. 재구성된 요청을 내 세션으로 replay하려면 `replay`가 만든 material을 실행하기 전에
+`BI_REPLAY_COOKIE`(와 `BI_REPLAY_TOKEN`)를 export하세요. 쿠키는 `curl -b "$BI_REPLAY_COOKIE"`로
+전송됩니다. [쿠키 명령 조합 »](docs/USER_GUIDE.ko.md#쿠키-명령-조합)
 
 **여러 target을 한 번에** — target마다 따로 스캔한 뒤 결과를 리포트 하나로 병합합니다.
 

@@ -1046,6 +1046,31 @@ async def test_auth_headers_are_injected_only_on_the_exact_origin(_enable_headle
 
 
 @pytest.mark.asyncio
+async def test_headless_jar_holds_a_configured_cookie_header_and_never_forwards_it(_enable_headless):
+    """`-H "Cookie: ..."` is the session copied from a browser: its pairs go into the context's
+    cookie jar (explicit cookies win), and the header itself is never sent verbatim."""
+    page = _FakePage()
+    context = _FakeContext(page)
+    browser = _FakeBrowser(context)
+    auth = AuthConfig(
+        cookies={"session": "from-flag"},
+        headers={"Cookie": "session=from-header; csrftoken=xyz", "X-Test": "1"},
+    )
+    collector = HeadlessCollector(CrawlerConfig(), auth)
+    collector._browser = browser
+
+    await collector._create_context("https://example.com/app", _scope())
+
+    assert sorted(context.cookies_added, key=lambda cookie: cookie["name"]) == [
+        {"name": "csrftoken", "value": "xyz", "url": "https://example.com/", "secure": True},
+        {"name": "session", "value": "from-flag", "url": "https://example.com/", "secure": True},
+    ]
+    route = _FakeRoute()
+    await context.routes[0][1](route, _FakeRequest(headers={"Accept": "*/*"}))
+    assert route.continued_headers == {"Accept": "*/*", "X-Test": "1"}
+
+
+@pytest.mark.asyncio
 async def test_public_suffix_sibling_never_receives_target_credentials(_enable_headless):
     _, handler = await _route_handler_for(
         CrawlerConfig(block_state_changing_requests=False),

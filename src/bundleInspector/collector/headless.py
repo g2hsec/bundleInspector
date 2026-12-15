@@ -3273,7 +3273,11 @@ class HeadlessCollector(BaseCollector):
         try:
             # Before any page exists: the policy script runs in every frame of the context.
             await context.add_init_script(script=_SCAN_CONTEXT_POLICY_SCRIPT)
-            target_cookies = {} if target_credentials is None else target_credentials.cookies
+            # The jar holds a configured `Cookie` header's pairs too; the route handler never
+            # forwards that header itself.
+            target_cookies = (
+                {} if target_credentials is None else target_credentials.request_cookies()
+            )
             if target_cookies:
                 cookie_url = self._origin_url(target_origin)
                 cookies: list[SetCookieParam] = [

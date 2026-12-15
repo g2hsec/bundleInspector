@@ -47,12 +47,17 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 
 ## 🚀 Install
 
-Requires **Python 3.10-3.13**. Headless scanning needs the Playwright Chromium binary.
+Requires **Python 3.10-3.13** (3.14 is not supported yet). Headless scanning needs the Playwright
+Chromium binary.
+
+**Recommended: [uv](https://docs.astral.sh/uv/)** — it downloads a supported CPython when none is
+installed and installs into a virtualenv, so a default system whose Python is 3.14, or whose `pip`
+is blocked by PEP 668, needs no extra step:
 
 ```bash
 git clone https://github.com/g2hsec/bundleInspector.git
 cd bundleInspector
-python -m venv .venv
+uv venv --python 3.13 .venv
 ```
 
 Activate the virtualenv, then install:
@@ -64,9 +69,21 @@ Activate the virtualenv, then install:
 | **Windows cmd** | `.venv\Scripts\activate.bat` |
 
 ```bash
-python -m pip install -e .
+uv pip install -e .
 python -m playwright install chromium
 ```
+
+Get uv with `curl -LsSf https://astral.sh/uv/install.sh | sh` (macOS / Linux) or
+`powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"` (Windows).
+Keep `--python 3.13`: `uv pip` does not refuse an unsupported Python the way `pip` does.
+
+**With pip** — when Python 3.10-3.13 is already installed, create the virtualenv with it
+(`python3.13 -m venv .venv`; on Windows `py -3.13 -m venv .venv`), activate it as above, then run
+`python -m pip install -e .` and `python -m playwright install chromium`.
+
+**As a command, with no virtualenv to activate** — from the clone, run
+`uv tool install --python 3.13 --with-executables-from playwright .` and then
+`playwright install chromium` (pipx: `pipx install --python python3.13 --include-deps .`).
 
 On a clean Linux host or container, install the Chromium OS dependencies too:
 
@@ -75,6 +92,17 @@ python -m playwright install --with-deps chromium
 ```
 
 > **Windows PowerShell 5.1** has no `&&`, and `source` is a Unix-shell command. Run each line separately. If `Activate.ps1` is blocked ("running scripts is disabled"), run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` once in the session first.
+
+**Install errors** — the usual ones on a default system. The
+[installation troubleshooting](docs/USER_GUIDE.md#installation-troubleshooting) table covers more.
+
+| Message | Fix |
+|---|---|
+| `ERROR: Package 'bundleinspector' requires a different Python: 3.14.x not in '<3.14,>=3.10'` | The virtualenv is Python 3.14. Delete `.venv` and recreate it with `uv venv --python 3.13 .venv` (or `py -3.13 -m venv .venv` / `python3.13 -m venv .venv`). |
+| `error: externally-managed-environment` (PEP 668) | `pip` ran on the system or uv-managed Python, not on the virtualenv. Activate `.venv` first, or use `uv pip install -e .`. Do not use `--break-system-packages` or `sudo pip`. |
+| `ensurepip is not available` (Debian / Ubuntu / Kali) | `sudo apt install python3-venv`, or create the virtualenv with `uv venv`. |
+| `No module named pip` | A `uv venv` has no pip: use `uv pip install -e .`, or recreate it with `uv venv --seed --python 3.13 .venv`. |
+| `bundleInspector: command not found` | Activate `.venv` in this shell. After `uv tool install`, run `uv tool update-shell` and open a new shell. |
 
 ## ⚡ Quick Start
 
@@ -104,7 +132,7 @@ evidence. It never scans, writes reports, or touches the network.
 **Set it up** — install the extra, create a report, then run the server:
 
 ```bash
-python -m pip install -e ".[mcp]"
+python -m pip install -e ".[mcp]"          # in a uv venv: uv pip install -e ".[mcp]"
 bundleInspector analyze ./dist --job-id mcp-example
 bundleInspector-mcp
 ```
@@ -228,14 +256,28 @@ bundleInspector analyze ./dist -o report.html --locale ko
 bundleInspector analyze ./dist -o report.html -w all --api-map
 ```
 
-**Authenticated scans** — `-c` takes `name=value`, `-H` takes `Name: value`; both repeat.
+**Authenticated scans** — `-c` takes `name=value` (repeat it, or put several in one value separated
+by `;`) and `-H` takes `Name: value`. A whole `Cookie:` header copied from DevTools or Burp works
+with `-H` or `--cookies-file`, and `-c` wins for a name given both ways. Every lane (page crawl,
+headless browser, asset downloads) sends the credentials to the target's own origin only.
 
 ```bash
-bundleInspector scan https://app.example.com -c "session=abc123" -H "X-Api-Key: k"
-bundleInspector scan https://app.example.com --bearer-token "$TOKEN"
+bundleInspector scan https://app.example.com -c "session=abc123" -c "csrftoken=xyz"
+bundleInspector scan https://app.example.com -H "Cookie: session=abc123; csrftoken=xyz" -H "X-Api-Key: k"
+bundleInspector scan https://app.example.com -c "session=$SESSION" --bearer-token "$TOKEN"
 bundleInspector scan https://app.example.com --cookies-file cookies.txt --headers-file headers.txt
 bundleInspector scan https://app.example.com --cookies-from chrome
+bundleInspector scan https://app.example.com https://admin.example.com -c "sso=$SSO" --share-credentials-across-targets
+bundleInspector scan --targets-file targets.yml
 ```
+
+`cookies.txt` may hold a `Cookie:` header line, a Netscape `cookies.txt` export or a JSON cookie
+export. In a run over several sites, plain `-c`/`-H` values are refused unless
+`--share-credentials-across-targets` says they span every site; give each site its own session in
+a targets file (`auth.cookies` or `auth.cookies_file` per target) or a browser export. To replay
+the reconstructed requests with your session, export `BI_REPLAY_COOKIE` (and `BI_REPLAY_TOKEN`)
+before running the material `replay` writes; it sends the cookie as `curl -b "$BI_REPLAY_COOKIE"`.
+[Cookie recipes »](docs/USER_GUIDE.md#cookie-recipes)
 
 **Several targets in one run** — each target is scanned on its own and the results are merged
 into one report.

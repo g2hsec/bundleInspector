@@ -34,6 +34,7 @@ from bundleInspector.core.completeness_semantics import COVERAGE_LOSS, coverage_
 from bundleInspector.core.cookie_import import (
     ImportedCookie,
     cookies_for_host,
+    flatten_cookies,
     import_cookie_records,
 )
 from bundleInspector.core.safe_http import normalized_origin
@@ -141,8 +142,14 @@ class TargetAuth:
     cookie_records: tuple[ImportedCookie, ...] = ()
 
     def for_host(self, host: str) -> CredentialSet:
-        """The credential set for one entry host; explicit cookies win over the jar's."""
-        cookies = cookies_for_host(self.cookie_records, host)
+        """The credential set for one entry host; explicit cookies win over the jar's.
+
+        A record without a host (a bare ``Cookie:`` header in the file) records no site of its
+        own, but the file is bound to this target, so it applies to every entry host; a record
+        the jar attributes to this host wins over it.
+        """
+        cookies = flatten_cookies(record for record in self.cookie_records if not record.domain)
+        cookies.update(cookies_for_host(self.cookie_records, host))
         cookies.update(self.credentials.cookies)
         return CredentialSet(
             cookies=cookies,

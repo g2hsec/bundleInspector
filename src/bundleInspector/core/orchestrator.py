@@ -7581,7 +7581,7 @@ class Orchestrator:
             request_url,
             {origin},
             credentials.get_auth_headers(),
-            credentials.cookies,
+            credentials.request_cookies(),
         )
 
     def _flat_credential_origins(self) -> frozenset[tuple[str, str, int]]:

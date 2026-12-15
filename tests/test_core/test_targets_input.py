@@ -215,6 +215,36 @@ def test_a_targets_auth_binds_to_its_entry_origins(tmp_path: Path) -> None:
     assert per_origin["https://a.example"].headers == {"X-Tenant": "a"}
 
 
+def test_a_targets_cookie_header_file_belongs_to_that_target(tmp_path: Path) -> None:
+    """A bare `Cookie:` header records no host; the file is bound to this target, so its cookies
+    are this target's on every entry origin (a host-attributed record and explicit cookies win)."""
+    (tmp_path / "session.txt").write_text(
+        "Cookie: sid=FROM-HEADER; theme=dark" + chr(10), encoding="utf-8"
+    )
+    (tmp_path / "mixed.txt").write_text(chr(10).join([
+        "# Netscape HTTP Cookie File",
+        TAB.join([".b.example", "TRUE", "/", "TRUE", "0", "sid", "B-JAR"]),
+        "",
+    ]), encoding="utf-8")
+    document = {"targets": [
+        {"label": "A", "urls": ["https://a.example/", "https://a.example:8443/"],
+         "auth": {"cookies_file": "session.txt"}},
+        {"label": "B", "urls": ["https://b.example/"],
+         "auth": {"cookies_file": "mixed.txt", "cookies": {"theme": "light"}}},
+    ]}
+    path = tmp_path / "targets.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    first, second = build_targets([], read_targets_file(str(path))).targets
+
+    per_origin = target_auth_per_origin(first)
+    assert sorted(per_origin) == ["https://a.example", "https://a.example:8443"]
+    for entry in per_origin.values():
+        assert entry.cookies == {"sid": "FROM-HEADER", "theme": "dark"}
+    assert target_auth_per_origin(second)["https://b.example"].cookies == {
+        "sid": "B-JAR", "theme": "light",
+    }
+
+
 def test_a_missing_cookies_file_is_an_input_error(tmp_path: Path) -> None:
     document = {"targets": [{"urls": ["https://a.example/"], "auth": {"cookies_file": "nope.txt"}}]}
     with pytest.raises(TargetInputError, match="does not exist"):

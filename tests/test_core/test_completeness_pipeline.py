@@ -516,6 +516,22 @@ def test_flat_credentials_still_reach_a_single_seed_origin(tmp_path) -> None:
     assert orchestrator._origin_bound_auth_headers("https://b.example/app.js") == {}
 
 
+def test_a_configured_cookie_header_is_sent_as_the_request_cookie_jar(tmp_path) -> None:
+    """The asset-download lane builds its one `Cookie` header from the header's pairs too."""
+    config = _config(tmp_path, "cookie-header")
+    config.auth = AuthConfig(
+        cookies={"session": "from-flag"},
+        headers={"Cookie": "session=from-header; csrftoken=xyz", "X-Env": "1"},
+    )
+    orchestrator = Orchestrator(config)
+    orchestrator._seed_urls = ["https://a.example/app"]
+
+    assert orchestrator._origin_bound_auth_headers("https://a.example/app.js") == {
+        "X-Env": "1", "Cookie": "csrftoken=xyz; session=from-flag",
+    }
+    assert orchestrator._origin_bound_auth_headers("https://b.example/app.js") == {}
+
+
 def test_per_origin_credentials_reach_only_their_own_origin(tmp_path) -> None:
     orchestrator = _two_seed_orchestrator(tmp_path, "per-origin", AuthConfig(per_origin={
         "https://a.example": {"cookies": {"sid": "a-only"}, "bearer_token": "token-a"},

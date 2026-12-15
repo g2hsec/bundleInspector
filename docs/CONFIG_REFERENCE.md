@@ -969,6 +969,14 @@ bearer tokens, and both basic-auth components reject CR, LF, and NUL. `Host`,
 `Content-Length`, and `Transfer-Encoding` are transport-controlled and cannot
 be configured as headers.
 
+A cookie name or value cannot contain `;`, which separates cookies: a
+`cookies` entry such as `session: "a; csrftoken=b"` is rejected, so give each
+cookie its own entry. A `Cookie` entry in `headers` is read as cookies: its
+`name=value` pairs join `cookies` (an explicit `cookies` entry wins for the
+same name), and the one `Cookie` header each request carries is built from
+the result rather than copied verbatim. The same holds for a `per_origin`
+entry and a targets-file `auth` block.
+
 ### Credentials for several targets
 
 The fields above describe one site. A run that collects several authenticated
@@ -996,8 +1004,9 @@ A targets file (`scan --targets-file`) can give each target its own `auth`
 block (`headers`, `cookies`, `cookies_file`, `bearer_token`, `basic_auth`). In
 that target's sub-job the block becomes the `per_origin` entry of each of the
 target's entry origins and replaces a configured entry for the same origin. A
-`cookies_file` (relative to the targets file) contributes only the cookies
-recorded for that origin's host, and explicit `cookies` win over them. No other
+`cookies_file` (relative to the targets file) contributes the cookies recorded
+for that origin's host, and every cookie of a file that records no host (a
+`Cookie:` header string); explicit `cookies` win over them. No other
 target receives the block.
 
 The fields above are used for a target origin only when the run has a single

@@ -7,7 +7,7 @@ Provides configuration classes for all aspects of the tool.
 from __future__ import annotations
 
 import math
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -45,7 +45,33 @@ def _validate_cookie_mapping(values: dict[str, str]) -> dict[str, str]:
             raise ValueError(f"Invalid characters in cookie name: {name!r}")
         if any(character in value for character in _AUTH_CONTROL_CHARACTERS):
             raise ValueError(f"Invalid characters in cookie value for '{name}'")
+        if ";" in name or ";" in value:
+            # `;` separates cookies and is never part of one: such a "cookie" is several cookies
+            # in one entry, which a browser refuses (the whole headless crawl failed on it).
+            raise ValueError(
+                f"Cookie {name!r} contains ';': give each cookie separately "
+                "(-c a=1 -c b=2, or one `cookies:` entry each)"
+            )
     return values
+
+
+def _cookie_header_pairs(headers: Mapping[str, str]) -> dict[str, str]:
+    """The ``name=value`` pairs of a ``Cookie`` header among ``headers`` (any letter case).
+
+    Read as a server reads the header: pairs are separated by ``;``, the first ``=`` ends the
+    name, a pair without a name or without ``=`` carries no cookie, and the first of two pairs
+    sharing a name is the one that counts.
+    """
+    pairs: dict[str, str] = {}
+    for header_name, header_value in headers.items():
+        if header_name.strip().lower() != "cookie":
+            continue
+        for pair in header_value.split(";"):
+            name, separator, value = pair.partition("=")
+            name = name.strip()
+            if separator and name:
+                pairs.setdefault(name, value.strip())
+    return pairs
 
 
 def _validate_header_mapping(
@@ -315,6 +341,18 @@ class CredentialSet(StrictConfigModel):
             headers["Authorization"] = f"Basic {credentials}"
 
         return headers
+
+    def request_cookies(self) -> dict[str, str]:
+        """The cookie jar a request of this set carries.
+
+        A ``Cookie`` header among ``headers`` is a session copied whole from a browser or a
+        proxy (``-H "Cookie: a=1; b=2"``): its pairs join ``cookies``, and ``cookies`` win for a
+        name given in both. Every lane builds its one ``Cookie`` header, or the browser context's
+        jar, from this mapping and never sends a configured ``Cookie`` header verbatim.
+        """
+        jar = _cookie_header_pairs(self.headers)
+        jar.update(self.cookies)
+        return _validate_cookie_mapping(jar)
 
     def is_empty(self) -> bool:
         """True when this set carries nothing that could authenticate a request."""
