@@ -273,6 +273,29 @@ def test_bundle_rejects_vendor_overlap(tmp_path: Path) -> None:
         heldout.validate_heldout_bundle(extracted, public, partition)
 
 
+def test_bundle_is_read_below_a_linked_directory(tmp_path: Path) -> None:
+    """A directory above the bundle can be a link (macOS) or have a short name (``RUNNER~1`` on Windows)."""
+    real = tmp_path / "real"
+    (real / "work").mkdir(parents=True)
+    linked = tmp_path / "linked"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(linked))
+    else:
+        linked.symlink_to(real, target_is_directory=True)
+    archive, digest, public, partition = _build_archive(linked / "work")
+    extracted = linked / "work" / "extracted"
+    heldout.extract_archive(archive, digest, extracted)
+
+    bundle = heldout.validate_heldout_bundle(extracted, public, partition)
+
+    assert bundle.case_count == 1
+    assert bundle.public_identity == heldout.load_public_identity(
+        real / "work" / "public", partition.resolve(),
+    )
+
+
 def test_bundle_rejects_near_clone_after_format_only_change(tmp_path: Path) -> None:
     archive, digest, public, partition = _build_archive(tmp_path)
     extracted = tmp_path / "extracted"

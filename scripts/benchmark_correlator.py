@@ -24,8 +24,9 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
-if str(SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(SRC_ROOT))
+for _root in (REPO_ROOT, SRC_ROOT):
+    if str(_root) not in sys.path:
+        sys.path.insert(0, str(_root))
 
 from bundleInspector.correlator.graph import Correlator  # noqa: E402
 from bundleInspector.storage.models import (  # noqa: E402
@@ -34,6 +35,12 @@ from bundleInspector.storage.models import (  # noqa: E402
     Evidence,
     Finding,
     Severity,
+)
+from scripts.machine_speed import (  # noqa: E402
+    mean_speed,
+    reference_speed_ms,
+    slowdown,
+    validated_speed,
 )
 
 
@@ -102,9 +109,9 @@ SCENARIO_GATES = {
 
 RELEASE_RUNS = 30
 RELEASE_WARMUPS = 2
-BASELINE_SCHEMA_VERSION = 1
+BASELINE_SCHEMA_VERSION = 2
 BASELINE_PROFILE = "linux-x86_64-python3.13-release"
-RAW_RESULT_SCHEMA_VERSION = 1
+RAW_RESULT_SCHEMA_VERSION = 2
 UNPROFILED_RESULT_PROFILE = "unprofiled"
 CORRELATOR_DEPENDENCY_NAMES = ("bundleInspector", "pydantic", "pydantic-core")
 _BASELINE_FIELDS = frozenset({
@@ -140,6 +147,7 @@ _ENVIRONMENT_FIELDS = frozenset({
     "implementation",
     "measurement_origin",
     "cpu_model",
+    "reference_speed_ms",
     "dependencies",
 })
 _MEASUREMENT_ORIGINS = frozenset({
@@ -706,6 +714,7 @@ def runtime_environment() -> dict[str, Any]:
         "implementation": platform.python_implementation(),
         "measurement_origin": _measurement_origin(),
         "cpu_model": _cpu_model(),
+        "reference_speed_ms": reference_speed_ms(),
         "dependencies": dependencies,
     }
 
@@ -713,7 +722,8 @@ def runtime_environment() -> dict[str, Any]:
 def _validate_environment(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != _ENVIRONMENT_FIELDS:
         raise ValueError("measurement_environment is unavailable or malformed")
-    scalar_fields = _ENVIRONMENT_FIELDS - {"dependencies"}
+    validated_speed(value["reference_speed_ms"])
+    scalar_fields = _ENVIRONMENT_FIELDS - {"dependencies", "reference_speed_ms"}
     if any(not isinstance(value[name], str) or not value[name].strip() for name in scalar_fields):
         raise ValueError("measurement_environment values must be non-empty strings")
     dependencies = value["dependencies"]
@@ -1080,6 +1090,7 @@ def evaluate_gates(
     *,
     baseline: dict[str, Any] | None = None,
     cross_hardware_baseline: bool = False,
+    machine_slowdown: float = 1.0,
     require_telemetry: bool = True,
     expected_runs: int | None = None,
     expected_warmups: int | None = None,
@@ -1242,8 +1253,8 @@ def evaluate_gates(
             telemetry_digest = _canonical_sha256(result["telemetry"])
             if telemetry_digest != result.get("telemetry_sha256"):
                 failures.append("telemetry_sha256 differs from telemetry payload")
-        if p95 is not None and p95 > gate.p95_ms:
-            failures.append(f"p95 {p95} ms exceeds {gate.p95_ms} ms")
+        if p95 is not None and p95 > gate.p95_ms * machine_slowdown:
+            failures.append(f"p95 {p95} ms exceeds {round(gate.p95_ms * machine_slowdown, 3)} ms")
         peak_rss = integers.get("peak_rss_bytes")
         if (
             gate.peak_rss_bytes is not None
@@ -1287,7 +1298,7 @@ def evaluate_gates(
                             "p95_bootstrap_95_ci"
                         )
                         if current_p95_interval is not None and (
-                            current_p95_interval[0] > previous_p95_interval[1] * 1.20
+                            current_p95_interval[0] > previous_p95_interval[1] * machine_slowdown * 1.20
                         ):
                             failures.append(
                                 "p95 bootstrap CI regressed more than 20% from "
@@ -1500,6 +1511,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             for modules in module_counts
         ]
+        environment["reference_speed_ms"] = mean_speed(
+            environment["reference_speed_ms"],
+            runtime_environment()["reference_speed_ms"],
+        )
+        machine_slowdown = 1.0
+        if cross_hardware_baseline and baseline is not None:
+            machine_slowdown = slowdown(
+                environment["reference_speed_ms"],
+                baseline["measurement_environment"]["reference_speed_ms"],
+            )
     except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
         parser.exit(2, f"benchmark error: {exc}\n")
 
@@ -1510,6 +1531,7 @@ def main(argv: list[str] | None = None) -> int:
                 scenario,
                 baseline=baseline,
                 cross_hardware_baseline=cross_hardware_baseline,
+                machine_slowdown=machine_slowdown,
                 expected_runs=args.runs,
                 expected_warmups=args.warmups,
             )

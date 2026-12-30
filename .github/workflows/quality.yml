@@ -176,6 +176,9 @@ jobs:
                   digest.update(b"\0")
               return digest.hexdigest()
 
+          # A report keeps its original target URL; private IDs and diagnostics stay hidden.
+          TARGET_URL = "https://example.invalid/owned.js?token=WHEEL_TARGET_CANARY"
+
           async def smoke() -> None:
               with tempfile.TemporaryDirectory() as work_dir:
                   work_path = Path(work_dir)
@@ -187,9 +190,7 @@ jobs:
                   report = Report(
                       id="wheel-report-1",
                       job_id="wheel-job-1",
-                      seed_urls=[
-                          "https://example.invalid/private.js?token=WHEEL_PRIVATE_CANARY"
-                      ],
+                      seed_urls=[TARGET_URL],
                       completeness=AnalysisCompleteness(
                           status=CompletenessStatus.PARTIAL,
                           issues=[CompletenessIssue(
@@ -283,6 +284,8 @@ jobs:
                               assert "wheel-job-1" not in encoded
                               assert "wheel-report-1" not in encoded
                               assert "WHEEL_PRIVATE_" not in encoded
+                              assert report_payload["targets"] == [TARGET_URL]
+                              assert encoded.count("WHEEL_TARGET_CANARY") == 1
                               try:
                                   await client.read_resource(
                                       "bundleinspector://jobs/wheel-job-1"
@@ -295,6 +298,7 @@ jobs:
                   assert "wheel-job-1" not in stderr
                   assert "wheel-report-1" not in stderr
                   assert "WHEEL_PRIVATE_" not in stderr
+                  assert "WHEEL_TARGET_CANARY" not in stderr
                   assert tree_hash(cache_path) == before
 
           asyncio.run(asyncio.wait_for(smoke(), timeout=30))
@@ -558,6 +562,9 @@ jobs:
                   digest.update(b"\0")
               return digest.hexdigest()
 
+          # A report keeps its original target URL; private IDs and diagnostics stay hidden.
+          TARGET_URL = "https://example.invalid/owned.js?token=WHEEL_TARGET_CANARY"
+
           async def smoke() -> None:
               with tempfile.TemporaryDirectory() as work_dir:
                   work_path = Path(work_dir)
@@ -569,9 +576,7 @@ jobs:
                   report = Report(
                       id="wheel-report-1",
                       job_id="wheel-job-1",
-                      seed_urls=[
-                          "https://example.invalid/private.js?token=WHEEL_PRIVATE_CANARY"
-                      ],
+                      seed_urls=[TARGET_URL],
                       completeness=AnalysisCompleteness(
                           status=CompletenessStatus.PARTIAL,
                           issues=[CompletenessIssue(
@@ -671,6 +676,8 @@ jobs:
                           assert "wheel-job-1" not in encoded
                           assert "wheel-report-1" not in encoded
                           assert "WHEEL_PRIVATE_" not in encoded
+                          assert report_payload["targets"] == [TARGET_URL]
+                          assert encoded.count("WHEEL_TARGET_CANARY") == 1
                           try:
                               await client.read_resource(
                                   "bundleinspector://jobs/wheel-job-1"
@@ -684,6 +691,7 @@ jobs:
                   assert "wheel-job-1" not in stderr
                   assert "wheel-report-1" not in stderr
                   assert "WHEEL_PRIVATE_" not in stderr
+                  assert "WHEEL_TARGET_CANARY" not in stderr
                   assert tree_hash(cache_path) == before
 
           async def bounded_smoke() -> None:
@@ -745,6 +753,7 @@ jobs:
           --suite --runs 30 --warmups 2 --assert-gates
           --baseline benchmarks/baselines/correlator.json
       - name: Run detection resource release gates
+        if: success() || failure()
         env:
           BUNDLEINSPECTOR_BENCHMARK_ORIGIN: github-hosted
         run: >-

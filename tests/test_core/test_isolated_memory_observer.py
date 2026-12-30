@@ -16,7 +16,7 @@ import pytest
 from bundleInspector.core.performance_metrics import PerformanceCollector
 from scripts import benchmark_pipeline as benchmark
 from scripts import isolated_memory_observer as isolated
-from tests.fixtures.helper_processes import running_resource_trackers
+from tests.fixtures.helper_processes import running_helper_processes
 from tests.fixtures.wpbf_condition_wait import GENEROUS_WAIT_SECONDS, wait_until
 
 
@@ -177,7 +177,7 @@ def test_prepared_unused_observer_closes_without_memory_or_thread_leak():
 
 @pytest.mark.skipif(sys.platform not in {"win32", "linux"}, reason="native backend unavailable")
 def test_native_cpu_load_keeps_sampling_and_excludes_observer(record_testsuite_property):
-    trackers = running_resource_trackers()
+    helpers = running_helper_processes()
     observer = isolated.PreparedProcessSampler()
     collector = PerformanceCollector()
     started = time.perf_counter_ns()
@@ -198,7 +198,7 @@ def test_native_cpu_load_keeps_sampling_and_excludes_observer(record_testsuite_p
     assert summary["observer_process_excluded"] is True
     assert summary["sample_count"] == summary["received_sample_count"] == memory["sample_count"]
     assert memory["sample_count"] >= 5
-    assert memory["process_count"] == 1 + trackers
+    assert memory["process_count"] == 1 + helpers
     assert started <= memory["first_sample_ns"] <= memory["last_sample_ns"]
     assert memory["last_sample_ns"] <= receipt["ended_monotonic_ns"]
     assert "PRIVATE_" not in json.dumps(summary)
@@ -217,7 +217,7 @@ def test_native_cpu_load_keeps_sampling_and_excludes_observer(record_testsuite_p
 
 @pytest.mark.skipif(sys.platform not in {"win32", "linux"}, reason="native backend unavailable")
 def test_native_owned_workload_child_is_counted_but_helper_is_not():
-    without_child = 1 + running_resource_trackers()
+    without_child = 1 + running_helper_processes()
     observer = isolated.PreparedProcessSampler()
     saw_child = threading.Event()
     samples = []

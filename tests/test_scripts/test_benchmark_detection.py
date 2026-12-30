@@ -98,6 +98,7 @@ def _baseline_environment() -> dict[str, Any]:
         "implementation": "CPython",
         "measurement_origin": "local-wsl",
         "cpu_model": "Test Release CPU",
+        "reference_speed_ms": 20.0,
         "dependencies": {
             "bundleInspector": "0.1.0",
             "pydantic": "2.13.4",
@@ -259,6 +260,73 @@ def test_detection_cross_hardware_still_rejects_rss_regression(
         == "applied_cross_hardware_attribution_unavailable"
     )
     assert any("peak RSS regressed more than 25%" in item for item in payload["gate_failures"])
+
+
+@pytest.mark.parametrize(
+    ("cpu_model", "speed_ms", "sample_ms", "accepted"),
+    [
+        ("Different Hosted CPU", 46.0, 2.7, True),  # 2.3 times as slow: the limit is 2.76 ms
+        ("Different Hosted CPU", 46.0, 2.8, False),
+        ("Different Hosted CPU", 10.0, 1.19, True),  # a faster machine keeps the limit of the reference
+        ("Different Hosted CPU", 10.0, 1.21, False),
+        ("Test Release CPU", 46.0, 1.21, False),  # the same processor is compared directly
+    ],
+)
+def test_detection_limit_follows_the_measured_speed_of_another_machine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    executed_scenarios: dict[str, Any],
+    cpu_model: str,
+    speed_ms: float,
+    sample_ms: float,
+    accepted: bool,
+) -> None:
+    baseline_scenarios = _as_release_result(executed_scenarios)
+    for scenario in baseline_scenarios.values():
+        _set_constant_timing(scenario, 1.0)
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(_baseline_payload(baseline_scenarios)), encoding="utf-8")
+    current = copy.deepcopy(baseline_scenarios)
+    for scenario in current.values():
+        _set_constant_timing(scenario, sample_ms)
+    environment = {**_baseline_environment(), "cpu_model": cpu_model, "reference_speed_ms": speed_ms}
+    monkeypatch.setattr(benchmark_detection, "runtime_environment", lambda: environment)
+    monkeypatch.setattr(benchmark_detection, "run_suite", lambda _runs, _warmups: current)
+
+    return_code = benchmark_detection.main([
+        "--runs", str(RELEASE_RUNS),
+        "--warmups", str(RELEASE_WARMUPS),
+        "--assert-gates",
+        "--baseline", str(baseline),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert (return_code == 0) is accepted, payload["gate_failures"]
+
+
+def test_detection_measures_the_machine_before_and_after_the_scenarios(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    executed_scenarios: dict[str, Any],
+) -> None:
+    order: list[str] = []
+    speeds = iter([20.0, 30.0])
+
+    def environment() -> dict[str, Any]:
+        order.append("speed")
+        return {**_baseline_environment(), "reference_speed_ms": next(speeds)}
+
+    def suite(_runs: int, _warmups: int) -> dict[str, Any]:
+        order.append("scenarios")
+        return _as_release_result(executed_scenarios)
+
+    monkeypatch.setattr(benchmark_detection, "runtime_environment", environment)
+    monkeypatch.setattr(benchmark_detection, "run_suite", suite)
+
+    assert benchmark_detection.main(["--runs", str(RELEASE_RUNS), "--warmups", str(RELEASE_WARMUPS)]) == 0
+    assert order == ["speed", "scenarios", "speed"]
+    assert json.loads(capsys.readouterr().out)["measurement_environment"]["reference_speed_ms"] == 25.0
 
 
 def test_detection_cross_hardware_malformed_timing_fails_without_exception(
@@ -629,6 +697,38 @@ def test_release_gate_rejects_absolute_timing_limit_overrun(
     _set_constant_timing(scenarios[scenario_name], limit + 0.001)
 
     assert expected in evaluate_gates(scenarios)
+
+
+@pytest.mark.parametrize(
+    ("scenario_name", "limit"),
+    [
+        ("modern_parse", MODERN_PARSE_P95_MS),
+        ("lexical_candidates", LEXICAL_P95_MS),
+        ("detector_scaling", DETECTOR_SCALING_P95_MS),
+    ],
+)
+def test_time_budget_is_the_reference_machine_budget_times_the_measured_slowdown(
+    executed_scenarios: dict[str, Any],
+    scenario_name: str,
+    limit: float,
+) -> None:
+    scenarios = _as_release_result(executed_scenarios)
+    _set_constant_timing(scenarios[scenario_name], limit * 1.5)
+    assert evaluate_gates(scenarios, machine_slowdown=1.5) == []
+
+    _set_constant_timing(scenarios[scenario_name], limit * 1.5 + 0.001)
+    assert evaluate_gates(scenarios, machine_slowdown=1.5) == [f"{scenario_name}: p95 exceeds 3,000 ms"]
+
+
+def test_waiting_time_allowance_does_not_grow_with_a_slower_machine(
+    executed_scenarios: dict[str, Any],
+) -> None:
+    scenarios = _as_release_result(executed_scenarios)
+    _set_constant_timing(scenarios["custom_regex"], CUSTOM_REGEX_WALL_MS + 0.001)
+
+    assert evaluate_gates(scenarios, machine_slowdown=3.0) == [
+        "custom_regex: wall time exceeded the bounded 750 ms allowance"
+    ]
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,10 @@ that pins stock-zlib compressed bytes can only reproduce them when this is false
 ``originally_raised``: asyncio of Python 3.10 delivers the ``CancelledError`` of a task as a new
 object without the message and keeps the one the task raised as its context. From 3.11 on the
 awaiter receives the object itself.
+
+``at_the_usual_recursion_limit``: until Python 3.13 C code such as the pickler stops at a fixed depth. From 3.14 on
+it stops when the stack of the thread is nearly used up, so ``ulimit -s`` (16 MB on GitHub's Linux machines, 8 MB
+elsewhere) decides which depth is refused.
 """
 
 from __future__ import annotations
@@ -21,7 +25,13 @@ from __future__ import annotations
 import asyncio
 import gc
 import sys
+import threading
 import zlib
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import TypeVar
+
+_Result = TypeVar("_Result")
 
 
 def _threshold2_is_reported() -> bool:
@@ -55,3 +65,15 @@ def originally_raised(delivered: BaseException) -> BaseException:
         ):
             error = error.__context__
     return error
+
+
+def at_the_usual_recursion_limit(call: Callable[[], _Result]) -> _Result:
+    """The result of ``call``, whose recursion is refused at some 10,000 levels on every machine and version."""
+    if sys.version_info < (3, 14):
+        return call()
+    saved = threading.stack_size(1024 * 1024)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as thread:
+            return thread.submit(call).result()
+    finally:
+        threading.stack_size(saved)

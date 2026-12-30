@@ -15,7 +15,7 @@ import pytest
 
 from bundleInspector.core import performance_metrics as metrics
 from scripts import benchmark_pipeline as benchmark
-from tests.fixtures.helper_processes import running_resource_trackers
+from tests.fixtures.helper_processes import running_helper_processes
 from tests.fixtures.wpbf_condition_wait import GENEROUS_WAIT_SECONDS, wait_until
 
 
@@ -335,7 +335,7 @@ def test_native_sampler_observes_owned_child_and_grandchild_and_releases_thread(
         "creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)); "
         f"sys.stdin.readline(); child.communicate('stop\\n',timeout={GENEROUS_WAIT_SECONDS})"
     )
-    without_children = 1 + running_resource_trackers()
+    without_children = 1 + running_helper_processes()
     backend = CapturingBackend()
     collector = CapturingCollector()
     sampler = benchmark.ProcessTreeSampler(collector, backend=backend)

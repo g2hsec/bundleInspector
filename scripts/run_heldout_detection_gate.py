@@ -227,6 +227,15 @@ def _safe_corpus_inputs(corpus_root: Path, code: str) -> dict[Path, bytes]:
     }
 
 
+def _case_content(safe_inputs: dict[Path, bytes], corpus_root: Path, case: CorpusCase) -> bytes:
+    """The checked bytes of a case's file.
+
+    The manifest names the file by its resolved path and the inputs by the path as given. These differ below a
+    linked directory or a short Windows name (``RUNNER~1``), which a temporary directory may be.
+    """
+    return safe_inputs[corpus_root.absolute() / case.asset.relative_to(corpus_root.resolve())]
+
+
 def _source_tokens(content: bytes) -> tuple[list[str], list[str]]:
     try:
         source = content.decode("utf-8")
@@ -428,7 +437,7 @@ def load_public_identity(corpus_root: Path, partition_path: Path) -> PublicIdent
     if set(by_case) != manifest_ids:
         _fail("public-partition-case-mismatch")
     source_profiles = tuple(
-        _source_profile(safe_inputs[case.asset.absolute()])
+        _source_profile(_case_content(safe_inputs, corpus_root, case))
         for case in cases
     )
     return PublicIdentity(
@@ -652,7 +661,7 @@ def validate_heldout_bundle(
             _fail("heldout-asset-digest-mismatch")
         if asset_sha256 in identity.asset_sha256:
             _fail("heldout-source-overlap")
-        profile = _source_profile(safe_inputs[case.asset.absolute()])
+        profile = _source_profile(_case_content(safe_inputs, corpus_root, case))
         if any(_is_near_clone(profile, public_profile) for public_profile in identity.source_profiles):
             _fail("heldout-source-near-clone")
         if any(_is_near_clone(profile, existing) for existing in heldout_profiles):

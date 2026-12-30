@@ -32,6 +32,7 @@ from bundleInspector.config import CrawlerConfig
 from bundleInspector.core.text_decode import json_integer_value, loads_json_text
 from bundleInspector.normalizer.sourcemap import SourceMapResolver
 from bundleInspector.parser.js_parser import JSParser
+from tests.fixtures.runtime_traits import at_the_usual_recursion_limit
 
 _HUGE = "1" * 5000
 _HUGE_NEGATIVE = "-" + "9" * 5000
@@ -96,7 +97,7 @@ def test_loads_json_text_still_rejects_syntax_errors_and_unbounded_nesting() -> 
     with pytest.raises(json.JSONDecodeError):
         loads_json_text('{"a": ' + _HUGE + ", }")
     with pytest.raises(RecursionError):
-        loads_json_text("[" * 100_000 + "]" * 100_000)
+        at_the_usual_recursion_limit(lambda: loads_json_text("[" * 100_000 + "]" * 100_000))
 
 
 def test_manifest_collector_keeps_collecting_past_a_manifest_with_an_overlong_number() -> None:

@@ -6,7 +6,7 @@ import multiprocessing
 import os
 import socket
 import time
-from pathlib import Path
+from functools import partial
 from typing import Any
 
 import pytest
@@ -141,13 +141,13 @@ async def test_discovered_sourcemap_failure_is_promoted_to_completeness(
 # The slow child records every start and every completed sleep in the directory named by this
 # variable, so the parallel-timeout test can tell without timing anything whether the stage
 # waited for the child (a completion record) or re-ran it (a second start).
-_SLOW_CHILD_MARKERS_ENV = "WPBF_SLOW_CHILD_MARKERS"
 _SLOW_CHILD_SECONDS = 30
 
 
-def _slow_only_in_child(payload):
+def _slow_only_in_child(markers, payload):
+    # An argument, not an environment variable: a worker of Python 3.14's fork server on Linux has the environment
+    # of the moment in which an earlier test started that server.
     if multiprocessing.current_process().name != "MainProcess":
-        markers = Path(os.environ[_SLOW_CHILD_MARKERS_ENV])
         (markers / f"started-{os.getpid()}").touch()
         time.sleep(_SLOW_CHILD_SECONDS)
         (markers / f"finished-{os.getpid()}").touch()
@@ -672,15 +672,14 @@ async def test_parallel_worker_timeout_terminates_pool_without_unbounded_recover
     orchestrator = Orchestrator(config)
     orchestrator._seed_urls = ["https://example.com/app.js"]
     monkeypatch.setenv("BUNDLEINSPECTOR_PARALLEL", "2")
+    markers = tmp_path / "slow-child-markers"
+    markers.mkdir()
     monkeypatch.setattr(
         orchestrator_module,
         "analyze_asset_task_with_telemetry",
-        _slow_only_in_child,
+        partial(_slow_only_in_child, markers),
     )
     monkeypatch.setattr(orchestrator, "_store_checkpoint", _noop)
-    markers = tmp_path / "slow-child-markers"
-    markers.mkdir()
-    monkeypatch.setenv(_SLOW_CHILD_MARKERS_ENV, str(markers))
     before_children = {child.pid for child in multiprocessing.active_children()}
     asset = JSAsset(url="https://example.com/app.js", content=b"const value = 1;")
     asset.compute_hash()

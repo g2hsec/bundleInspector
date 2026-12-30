@@ -35,6 +35,7 @@ from bundleInspector.rules.detectors.public_config import (
     static_atob_values,
 )
 from bundleInspector.storage.models import DecodedSourceSpan, StringLiteral
+from tests.fixtures.runtime_traits import at_the_usual_recursion_limit
 
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
 _DECODED = "/api/admin-export"
@@ -250,7 +251,7 @@ def test_a_nesting_beyond_the_recursion_limit_is_refused() -> None:
     for _ in range(20_000):
         deep = [deep]
 
-    assert _digest(deep) is None
+    assert at_the_usual_recursion_limit(lambda: _digest(deep)) is None
 
 
 def test_ir_model_fields_are_part_of_the_state() -> None:

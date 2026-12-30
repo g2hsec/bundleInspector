@@ -36,6 +36,7 @@ from bundleInspector.storage.models import (
     IntermediateRepresentation,
     Severity,
 )
+from tests.fixtures.runtime_traits import at_the_usual_recursion_limit
 
 SEAL = AST_STRUCTURAL_SHA256_METADATA_KEY
 CORPUS = Path(__file__).parents[1] / "corpus"
@@ -131,7 +132,8 @@ def test_a_deep_tree_needs_no_recursion() -> None:
     fast = tree_structural_digest(ast, max_work=None, seal=SEAL)
     canonical = canonical_ast_structural_digest(ast, max_work=None)
     assert fast is not None and fast[:2] == (canonical.sha256, canonical.work)
-    assert exact_tree_digest(ast, SEAL) is None  # Too deep for the pickler: never recognized.
+    # Too deep for the pickler: never recognized.
+    assert at_the_usual_recursion_limit(lambda: exact_tree_digest(ast, SEAL)) is None
 
 
 def test_exact_state_tells_types_order_and_sharing_apart() -> None:

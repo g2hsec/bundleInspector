@@ -54,6 +54,7 @@ def _baseline_environment() -> dict[str, object]:
         "implementation": "CPython",
         "measurement_origin": "local-wsl",
         "cpu_model": "Test Release CPU",
+        "reference_speed_ms": 20.0,
         "dependencies": {
             "bundleInspector": version("bundleInspector"),
             "pydantic": version("pydantic"),
@@ -171,6 +172,97 @@ def test_correlator_main_applies_timing_regression_gate_on_every_hardware(
     assert return_code == 1
     assert payload["relative_baseline_comparison"] == expected_state
     assert any("regressed more than 20%" in failure for failure in payload["gate_failures"])
+
+
+@pytest.mark.parametrize(
+    ("cpu_model", "speed_ms", "sample_ms", "accepted"),
+    [
+        ("Different Hosted CPU", 46.0, 2.7, True),  # 2.3 times as slow: the limit is 2.76 ms
+        ("Different Hosted CPU", 46.0, 2.8, False),
+        ("Different Hosted CPU", 10.0, 1.19, True),  # a faster machine keeps the limit of the reference
+        ("Different Hosted CPU", 10.0, 1.21, False),
+        ("Test Release CPU", 46.0, 1.21, False),  # the same processor is compared directly
+    ],
+)
+def test_correlator_limit_follows_the_measured_speed_of_another_machine(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    valid_release_suite: list[dict[str, object]],
+    cpu_model: str,
+    speed_ms: float,
+    sample_ms: float,
+    accepted: bool,
+) -> None:
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(
+        json.dumps(create_baseline_payload(valid_release_suite, _baseline_environment())),
+        encoding="utf-8",
+    )
+    current = copy.deepcopy(valid_release_suite)
+    for scenario in current:
+        scenario["timings_ms"] = benchmark_correlator._timing_summary([sample_ms] * RELEASE_RUNS)
+    by_modules = {scenario["modules"]: scenario for scenario in current}
+    environment = {**_baseline_environment(), "cpu_model": cpu_model, "reference_speed_ms": speed_ms}
+    monkeypatch.setattr(benchmark_correlator, "runtime_environment", lambda: environment)
+    monkeypatch.setattr(
+        benchmark_correlator,
+        "run_benchmark",
+        lambda modules, *_args, **_kwargs: copy.deepcopy(by_modules[modules]),
+    )
+
+    return_code = benchmark_correlator.main([
+        "--suite",
+        "--runs", str(RELEASE_RUNS),
+        "--warmups", str(RELEASE_WARMUPS),
+        "--assert-gates",
+        "--baseline", str(baseline),
+    ])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert (return_code == 0) is accepted, payload["gate_failures"]
+    assert payload["measurement_environment"]["reference_speed_ms"] == speed_ms
+
+
+def test_correlator_measures_the_machine_before_and_after_the_scenarios(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    valid_release_suite: list[dict[str, object]],
+) -> None:
+    by_modules = {scenario["modules"]: scenario for scenario in valid_release_suite}
+    order: list[object] = []
+    speeds = iter([20.0, 30.0])
+
+    def environment() -> dict[str, object]:
+        order.append("speed")
+        return {**_baseline_environment(), "reference_speed_ms": next(speeds)}
+
+    def scenario(modules: int, *_args: object, **_kwargs: object) -> dict[str, object]:
+        order.append(modules)
+        return copy.deepcopy(by_modules[modules])
+
+    monkeypatch.setattr(benchmark_correlator, "runtime_environment", environment)
+    monkeypatch.setattr(benchmark_correlator, "run_benchmark", scenario)
+
+    assert benchmark_correlator.main([
+        "--suite", "--runs", str(RELEASE_RUNS), "--warmups", str(RELEASE_WARMUPS),
+    ]) == 0
+    assert order == ["speed", 80, 200, 500, "speed"]
+    assert json.loads(capsys.readouterr().out)["measurement_environment"]["reference_speed_ms"] == 25.0
+
+
+def test_time_budget_is_the_reference_machine_budget_times_the_measured_slowdown(
+    valid_release_suite: list[dict[str, object]],
+) -> None:
+    for scenario in copy.deepcopy(valid_release_suite):
+        limit = benchmark_correlator.SCENARIO_GATES[int(str(scenario["modules"]))].p95_ms
+        over = round(limit * 1.5 + 0.001, 3)
+        scenario["timings_ms"] = benchmark_correlator._timing_summary([limit * 1.5] * RELEASE_RUNS)
+        assert evaluate_gates(scenario, machine_slowdown=1.5) == []
+        assert f"p95 {limit * 1.5} ms exceeds {limit} ms" in evaluate_gates(scenario)
+
+        scenario["timings_ms"] = benchmark_correlator._timing_summary([over] * RELEASE_RUNS)
+        assert evaluate_gates(scenario, machine_slowdown=1.5) == [f"p95 {over} ms exceeds {limit * 1.5} ms"]
 
 
 def test_correlator_cross_hardware_still_rejects_rss_regression(

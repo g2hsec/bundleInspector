@@ -1914,9 +1914,11 @@ Detector나 classification이 업그레이드된 뒤에는 fresh `scan` 또는 `
   공개합니다.
 - **릴리스 benchmark gate** — 커밋된 baseline은 정확한 의존성, 측정 origin, CPU provenance를
   가진 Linux x86-64 CPython 3.13 측정입니다. 동일 CPU에서는 point p95 +20%와 RSS +25%를
-  적용합니다. CPU가 달라도 gate를 생략하지 않고 current p95 bootstrap 하한을 baseline
-  상한 +20%와 비교하며 RSS +25%도 유지합니다. 다만 cross-hardware 결과는 원인을 코드와
-  하드웨어 중 하나로 귀속할 수 없으며
+  적용합니다. 실행할 때마다 표준 라이브러리만 쓰는 고정 작업의 시간(`reference_speed_ms`)도 재며,
+  제품을 바꿔도 이 값은 변하지 않습니다. CPU가 다르면 시간 한계에 "이 작업이 기준 머신보다 몇 배 오래
+  걸리는가"를 곱하고, 더 빠른 머신이라고 한계를 줄이지는 않습니다. 이때 current p95 bootstrap 하한을
+  baseline 상한에 이 배수를 곱한 값 +20%와 비교하며 RSS +25%도 유지합니다. 그래도 차이의 원인을 코드와
+  하드웨어 중 하나로 확실히 귀속할 수는 없으므로
   `applied_cross_hardware_attribution_unavailable` 상태를 기록합니다. 절대 상한, 의미,
   completeness, sample, bootstrap, CV gate는 항상 유지되며 baseline은 자동 갱신되지 않습니다.
 
@@ -1927,22 +1929,23 @@ warmup 2회와 measured run 30회로 측정했습니다.
 
 | Correlator fixture | p50 ms | p95 ms | p95 95% bootstrap CI | observed peak RSS | Edge |
 |---:|---:|---:|---:|---:|---:|
-| 80 module / 160 finding | 362.668 | 390.980 | 382.827-392.390 | 72,060,928 B | 1,130 |
-| 200 module / 400 finding | 933.992 | 965.174 | 953.367-997.798 | 94,113,792 B | 1,250 |
-| 500 module / 1,000 finding | 2,448.075 | 2,520.428 | 2,483.749-2,529.716 | 147,136,512 B | 1,550 |
+| 80 module / 160 finding | 338.311 | 354.381 | 348.679-358.002 | 72,843,264 B | 1,130 |
+| 200 module / 400 finding | 904.690 | 993.281 | 954.874-1,035.044 | 90,714,112 B | 1,250 |
+| 500 module / 1,000 finding | 2,415.155 | 2,576.116 | 2,530.725-2,586.126 | 146,239,488 B | 1,550 |
 
 | Detection/resource scenario | Fixture size | p50 ms | p95 ms | p95 95% bootstrap CI | observed suite peak RSS |
 |---|---:|---:|---:|---:|---:|
-| complete Tree-sitter TypeScript parse | 1,048,576 B | 894.346 | 937.330 | 915.702-958.128 | 371,806,208 B |
-| bounded custom regex timeout | 20,029 B | 50.340 | 50.397 | 50.367-50.468 | 371,806,208 B |
-| lexical candidate flood/recovery | 150,123 B | 24.312 | 25.250 | 25.038-25.751 | 371,806,208 B |
-| deterministic detector scaling | 134,076 B | 1,148.806 | 1,194.789 | 1,180.550-1,202.470 | 371,806,208 B |
+| complete Tree-sitter TypeScript parse | 1,048,576 B | 985.430 | 1,052.107 | 1,022.335-1,069.123 | 360,329,216 B |
+| bounded custom regex timeout | 20,029 B | 50.203 | 50.401 | 50.271-50.591 | 360,329,216 B |
+| lexical candidate flood/recovery | 150,123 B | 24.353 | 25.969 | 25.090-26.958 | 360,329,216 B |
+| deterministic detector scaling | 134,076 B | 1,314.655 | 1,401.528 | 1,370.461-1,407.194 | 360,329,216 B |
 
 네 번째 고정 detection contract는 160/320/640/1280개의 독립 binding을 사용합니다. taint와
 sink detector를 별도로 측정하면서 크기 `N`마다 detector별 finding이 정확히 `N`개인지,
 output digest가 하나로 안정적인지, taint work가 `8N+1`인지, incomplete run이 0인지 고정합니다.
 
-이 baseline은 2026-12-28에 기록했습니다. 2026-08-09에 commit된 이전 baseline(detector scaling p50 494 ms)은
+이 baseline은 2026-12-30에 기록했습니다. 이날 머신은 2026-12-28보다 약 10% 느렸으며, 2026-12-15의 코드와 현재 코드를
+번갈아 실행하면 걸린 시간이 같았습니다. 2026-08-09에 commit된 이전 baseline(detector scaling p50 494 ms)은
 그 commit보다 오래된 코드로 측정한 값이어서 이후 변화를 비교하는 기준이 되지 않습니다. 동일 방법의 수정 전
 baseline이 없으므로 새 baseline은 **속도 개선률을 증명하지 않습니다**. 별도로 짧게(같은 머신, 각 measured run 10회)
 세 날짜의 코드를 잰 p50은 다음과 같습니다.

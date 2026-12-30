@@ -1989,11 +1989,13 @@ code and rules; reopening or converting a saved artifact does not.
   time/count/work caps; every graph cap publishes exact or lower-bound/unknown loss telemetry.
 - **Release benchmark gate** — committed baselines are Linux x86-64 CPython 3.13 measurements with
   exact dependency, origin, and CPU provenance. Same-CPU runs enforce point p95 +20% and RSS +25%.
-  Cross-CPU runs still gate: the current p95 bootstrap lower bound is compared with the baseline
-  upper bound +20%, and RSS +25% remains active. Cross-hardware results cannot attribute the cause
-  to code versus hardware and report `applied_cross_hardware_attribution_unavailable`. Absolute,
-  semantic, completeness, sample, bootstrap, and CV gates always remain active; baselines are never
-  updated automatically.
+  Every run also times a fixed standard-library workload (`reference_speed_ms`), which no change of the
+  product can affect. On another CPU, time limits are multiplied by how much longer that workload takes
+  there than on the reference machine, and never made smaller: the current p95 bootstrap lower bound is
+  compared with the baseline upper bound times this factor +20%, and RSS +25% remains active. The result
+  still cannot attribute a difference to code versus hardware with certainty and reports
+  `applied_cross_hardware_attribution_unavailable`. Absolute, semantic, completeness, sample,
+  bootstrap, and CV gates always remain active; baselines are never updated automatically.
 
 ### Current reference measurements
 
@@ -2002,26 +2004,28 @@ The committed reference was measured on WSL2 Linux x86-64, CPython 3.13.7, AMD R
 
 | Correlator fixture | p50 ms | p95 ms | p95 95% bootstrap CI | observed peak RSS | Edges |
 |---:|---:|---:|---:|---:|---:|
-| 80 modules / 160 findings | 362.668 | 390.980 | 382.827-392.390 | 72,060,928 B | 1,130 |
-| 200 modules / 400 findings | 933.992 | 965.174 | 953.367-997.798 | 94,113,792 B | 1,250 |
-| 500 modules / 1,000 findings | 2,448.075 | 2,520.428 | 2,483.749-2,529.716 | 147,136,512 B | 1,550 |
+| 80 modules / 160 findings | 338.311 | 354.381 | 348.679-358.002 | 72,843,264 B | 1,130 |
+| 200 modules / 400 findings | 904.690 | 993.281 | 954.874-1,035.044 | 90,714,112 B | 1,250 |
+| 500 modules / 1,000 findings | 2,415.155 | 2,576.116 | 2,530.725-2,586.126 | 146,239,488 B | 1,550 |
 
 | Detection/resource scenario | Fixture size | p50 ms | p95 ms | p95 95% bootstrap CI | observed suite peak RSS |
 |---|---:|---:|---:|---:|---:|
-| Complete Tree-sitter TypeScript parse | 1,048,576 B | 894.346 | 937.330 | 915.702-958.128 | 371,806,208 B |
-| Bounded custom regex timeout | 20,029 B | 50.340 | 50.397 | 50.367-50.468 | 371,806,208 B |
-| Lexical candidate flood/recovery | 150,123 B | 24.312 | 25.250 | 25.038-25.751 | 371,806,208 B |
-| Deterministic detector scaling | 134,076 B | 1,148.806 | 1,194.789 | 1,180.550-1,202.470 | 371,806,208 B |
+| Complete Tree-sitter TypeScript parse | 1,048,576 B | 985.430 | 1,052.107 | 1,022.335-1,069.123 | 360,329,216 B |
+| Bounded custom regex timeout | 20,029 B | 50.203 | 50.401 | 50.271-50.591 | 360,329,216 B |
+| Lexical candidate flood/recovery | 150,123 B | 24.353 | 25.969 | 25.090-26.958 | 360,329,216 B |
+| Deterministic detector scaling | 134,076 B | 1,314.655 | 1,401.528 | 1,370.461-1,407.194 | 360,329,216 B |
 
 The fourth fixed detection contract uses 160/320/640/1280 independent bindings. It times taint and
 sink detectors separately while locking exactly `N` findings per detector at size `N`, one stable
 output digest, deterministic taint work `8N+1`, and zero incomplete runs.
 
-These baselines were recorded on 2026-12-28. The ones committed on 2026-08-09 (detector scaling
-p50 494 ms) had been measured with older code than the commit that contained them, so they are not a
-reference for what changed since. No methodologically comparable pre-change baseline exists, and
-the new ones do **not** establish a speedup percentage. A separate short run (10 measured runs each,
-same machine) gave this p50 for the code of three dates:
+These baselines were recorded on 2026-12-30, when the machine was about 10% slower than on
+2026-12-28: the code of 2026-12-15 and the current code took equally long in alternating runs. The
+ones committed on 2026-08-09 (detector scaling p50 494 ms) had been measured with older code than
+the commit that contained them, so they are not a reference for what changed since. No
+methodologically comparable pre-change baseline exists, and the new ones do **not** establish a
+speedup percentage. A separate short run (10 measured runs each, same machine) gave this p50 for the
+code of three dates:
 
 | Code | Detector scaling | TypeScript parse | Peak RSS |
 |---|---:|---:|---:|

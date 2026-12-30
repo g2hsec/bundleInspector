@@ -25,8 +25,9 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
-if str(SRC_ROOT) not in sys.path:
-    sys.path.insert(0, str(SRC_ROOT))
+for _root in (REPO_ROOT, SRC_ROOT):
+    if str(_root) not in sys.path:
+        sys.path.insert(0, str(_root))
 
 from bundleInspector.parser.ir_builder import build_ir  # noqa: E402
 from bundleInspector.parser.js_parser import JSParser, ParseResult, parse_js  # noqa: E402
@@ -37,6 +38,12 @@ from bundleInspector.rules.custom import (  # noqa: E402
     CustomRuleSpec,
 )
 from bundleInspector.storage.models import Category, IntermediateRepresentation  # noqa: E402
+from scripts.machine_speed import (  # noqa: E402
+    mean_speed,
+    reference_speed_ms,
+    slowdown,
+    validated_speed,
+)
 
 MIB = 1024 * 1024
 MODERN_PARSE_P95_MS = 2_000.0
@@ -49,9 +56,9 @@ DETECTOR_SCALING_PEAK_RSS_BYTES = 1024 * MIB
 DETECTOR_SCALING_SIZES = (160, 320, 640, 1280)
 RELEASE_RUNS = 30
 RELEASE_WARMUPS = 2
-BASELINE_SCHEMA_VERSION = 1
+BASELINE_SCHEMA_VERSION = 2
 BASELINE_PROFILE = "linux-x86_64-python3.13-release"
-RAW_RESULT_SCHEMA_VERSION = 1
+RAW_RESULT_SCHEMA_VERSION = 2
 UNPROFILED_RESULT_PROFILE = "unprofiled"
 DETECTION_DEPENDENCY_VERSIONS = {
     "bundleInspector": "0.1.0",
@@ -115,6 +122,7 @@ _ENVIRONMENT_FIELDS = frozenset({
     "implementation",
     "measurement_origin",
     "cpu_model",
+    "reference_speed_ms",
     "dependencies",
 })
 _MEASUREMENT_ORIGINS = frozenset({
@@ -1020,6 +1028,7 @@ def runtime_environment() -> dict[str, Any]:
         "implementation": platform.python_implementation(),
         "measurement_origin": _measurement_origin(),
         "cpu_model": _cpu_model(),
+        "reference_speed_ms": reference_speed_ms(),
         "dependencies": dependencies,
     }
 
@@ -1027,7 +1036,8 @@ def runtime_environment() -> dict[str, Any]:
 def _validate_environment(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) != _ENVIRONMENT_FIELDS:
         raise ValueError("measurement_environment is unavailable or malformed")
-    scalar_fields = _ENVIRONMENT_FIELDS - {"dependencies"}
+    validated_speed(value["reference_speed_ms"])
+    scalar_fields = _ENVIRONMENT_FIELDS - {"dependencies", "reference_speed_ms"}
     if any(not isinstance(value[name], str) or not value[name].strip() for name in scalar_fields):
         raise ValueError("measurement_environment values must be non-empty strings")
     dependencies = value["dependencies"]
@@ -1119,6 +1129,7 @@ def evaluate_gates(
     *,
     baseline: dict[str, Any] | None = None,
     cross_hardware_baseline: bool = False,
+    machine_slowdown: float = 1.0,
     expected_runs: int | None = None,
     expected_warmups: int | None = None,
 ) -> list[str]:
@@ -1196,8 +1207,8 @@ def evaluate_gates(
                 failures.append("modern_parse: one or more parses were partial or failed")
             if modern.get("endpoint_preserved") is not True:
                 failures.append("modern_parse: known endpoint literal was not structurally preserved")
-            if _timing_metric(modern, "p95") > MODERN_PARSE_P95_MS:
-                failures.append("modern_parse: p95 exceeds 2,000 ms")
+            if _timing_metric(modern, "p95") > MODERN_PARSE_P95_MS * machine_slowdown:
+                failures.append(f"modern_parse: p95 exceeds {MODERN_PARSE_P95_MS * machine_slowdown:,.0f} ms")
             if (
                 _nonnegative_int(modern.get("peak_rss_bytes"), "modern_parse.peak_rss_bytes")
                 > MODERN_PARSE_PEAK_RSS_BYTES
@@ -1310,8 +1321,8 @@ def evaluate_gates(
                 failures.append(
                     "lexical_candidates: cap truncation was not disclosed in every run"
                 )
-            if _timing_metric(lexical, "p95") > LEXICAL_P95_MS:
-                failures.append("lexical_candidates: p95 exceeds 2,000 ms")
+            if _timing_metric(lexical, "p95") > LEXICAL_P95_MS * machine_slowdown:
+                failures.append(f"lexical_candidates: p95 exceeds {LEXICAL_P95_MS * machine_slowdown:,.0f} ms")
             if (
                 _nonnegative_int(
                     lexical.get("peak_rss_bytes"),
@@ -1435,8 +1446,8 @@ def evaluate_gates(
                             enforce_variation_limit=False,
                         )
                     )
-            if _timing_metric(scaling, "p95") > DETECTOR_SCALING_P95_MS:
-                failures.append("detector_scaling: p95 exceeds 2,000 ms")
+            if _timing_metric(scaling, "p95") > DETECTOR_SCALING_P95_MS * machine_slowdown:
+                failures.append(f"detector_scaling: p95 exceeds {DETECTOR_SCALING_P95_MS * machine_slowdown:,.0f} ms")
             if (
                 _nonnegative_int(
                     scaling.get("peak_rss_bytes"),
@@ -1486,7 +1497,7 @@ def evaluate_gates(
                     failures.append(f"{name}: baseline comparison unavailable: {exc}")
                     continue
                 if cross_hardware_baseline:
-                    if current_p95_lower > previous_p95_upper * 1.20:
+                    if current_p95_lower > previous_p95_upper * machine_slowdown * 1.20:
                         failures.append(
                             f"{name}: p95 bootstrap CI regressed more than 20% "
                             "from cross-hardware baseline"
@@ -1670,11 +1681,22 @@ def main(argv: list[str] | None = None) -> int:
                 comparison_state = "applied_cross_hardware_attribution_unavailable"
                 cross_hardware_baseline = True
         scenarios = run_suite(args.runs, args.warmups)
+        environment["reference_speed_ms"] = mean_speed(
+            environment["reference_speed_ms"],
+            runtime_environment()["reference_speed_ms"],
+        )
+        machine_slowdown = 1.0
+        if cross_hardware_baseline and baseline is not None:
+            machine_slowdown = slowdown(
+                environment["reference_speed_ms"],
+                baseline["measurement_environment"]["reference_speed_ms"],
+            )
         failures = (
             evaluate_gates(
                 scenarios,
                 baseline=baseline,
                 cross_hardware_baseline=cross_hardware_baseline,
+                machine_slowdown=machine_slowdown,
                 expected_runs=args.runs,
                 expected_warmups=args.warmups,
             )

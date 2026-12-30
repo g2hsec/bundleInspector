@@ -1,8 +1,14 @@
 """The repository quality gates must remain executable CI contracts."""
 
 import ast
+import os
+import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from bundleInspector.reporter.public_view import PUBLIC_PROJECTION_SCHEMA_VERSION
@@ -357,6 +363,9 @@ def test_quality_workflow_preserves_governance_runs_and_browser_dependencies() -
         assert f'assert report_payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}' in installed_smoke
         assert 'assert payload == status_payload' in installed_smoke
         assert f'assert payload["schema_version"] == {PUBLIC_PROJECTION_SCHEMA_VERSION}' in installed_smoke
+        assert 'assert report_payload["targets"] == [TARGET_URL]' in installed_smoke
+        assert 'assert encoded.count("WHEEL_TARGET_CANARY") == 1' in installed_smoke
+        assert 'assert "WHEEL_TARGET_CANARY" not in stderr' in installed_smoke
         assert "scripts/smoke_installed_privileged_mcp.py" in installed_smoke
         assert "--entrypoint" in installed_smoke
     dashboard_job = workflow["jobs"]["dashboard-browser"]
@@ -482,3 +491,32 @@ def test_packaging_constraints_pin_the_reviewed_release_toolchain() -> None:
     rationale = PACKAGING_CONSTRAINTS.read_text(encoding="utf-8").casefold()
     assert "does not claim cross-os" in rationale
     assert "timestamp-stable bytes" in rationale
+
+
+@pytest.mark.parametrize(
+    ("job", "step", "script"),
+    [
+        ("windows-wheel", "Build and smoke-test the installed Windows wheel", r"@'\n(.*?)\n'@ \|"),
+        ("quality", "Verify wheel in an isolated environment", r"bundleInspector-mcp\" \\\n[^\n]*<<'PY'\n(.*?)\nPY\n"),
+    ],
+)
+def test_installed_mcp_smoke_script_agrees_with_the_product(tmp_path: Path, job: str, step: str, script: str) -> None:
+    """The scripts run late in long jobs, so a check the product outgrew would show only there."""
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    run = next(item["run"] for item in workflow["jobs"][job]["steps"] if item.get("name") == step)
+    found = re.findall(script, run, re.DOTALL)
+    assert len(found) == 1 and "ClientSession" in found[0]
+    entrypoint = shutil.which("bundleInspector-mcp", path=str(Path(sys.executable).parent))
+    assert entrypoint, "the mcp extra installs this command"
+
+    result = subprocess.run(
+        [sys.executable, "-"],
+        input=found[0],
+        cwd=tmp_path,
+        env={**os.environ, "MCP_ENTRYPOINT": entrypoint},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
