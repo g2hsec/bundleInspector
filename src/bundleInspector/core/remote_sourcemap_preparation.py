@@ -340,7 +340,7 @@ def supports_remote_sourcemap_worker(store: ArtifactStore, resolver: SourceMapRe
 
 def initialize_remote_sourcemap_worker(artifact_path: Path) -> None:
     global _artifacts
-    _artifacts = ArtifactStore(artifact_path)
+    _artifacts = ArtifactStore.attach(artifact_path)
 
 
 def validate_snapshot_task(request: SnapshotValidationRequest) -> SnapshotValidationResult:

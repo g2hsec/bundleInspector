@@ -6,10 +6,13 @@ import hashlib
 import math
 import sys
 from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 from bundleInspector.core.admission_dimensions import current_ast_count_capture
+from bundleInspector.parser.ast_identity import tree_structural_digest
 from bundleInspector.parser.lexical_context import (
     LexicalGoal,
     is_line_terminator,
@@ -103,6 +106,29 @@ class ASTStructuralDigest:
     sha256: str | None
     work: int
     reason: Literal["work_cap", "cycle", "invalid_structure"] | None
+
+
+def ast_structural_digest(
+    ast: dict[str, Any], *, max_work: int | None = MAX_AST_STRUCTURAL_DIGEST_WORK,
+) -> ASTStructuralDigest:
+    """`canonical_ast_structural_digest` of a tree a parser built, in a third of the time.
+
+    Digest and work are the same. A tree above ``max_work`` reports one unit more than that, not the
+    unit at which the canonical walk would stop.
+    """
+    plain = tree_structural_digest(ast, max_work=max_work, seal=AST_STRUCTURAL_SHA256_METADATA_KEY)
+    if plain is None:
+        return canonical_ast_structural_digest(ast, max_work=max_work)
+    if plain == "work_cap":
+        return ASTStructuralDigest(None, (max_work or 0) + 1, "work_cap")
+    sha256, work, nodes = plain
+    capture = current_ast_count_capture()
+    if capture is not None:
+        try:
+            capture.record(ast, nodes, sha256)
+        except BaseException:
+            capture.close()
+    return ASTStructuralDigest(sha256, work, None)
 
 
 def _ast_structural_scalar_work(value: Any) -> int:
@@ -495,6 +521,34 @@ def decode_js_template_element(
     )
 
 
+class ASTSealCapture:
+    """The last tree sealed inside one `capture_ast_seal` block, with its digest."""
+
+    def __init__(self) -> None:
+        self._ast: dict[str, Any] | None = None
+        self._digest: ASTStructuralDigest | None = None
+
+    def record(self, ast: dict[str, Any], digest: ASTStructuralDigest) -> None:
+        self._ast, self._digest = ast, digest
+
+    def of(self, ast: object) -> ASTStructuralDigest | None:
+        return self._digest if ast is not None and ast is self._ast else None
+
+
+_AST_SEAL_CAPTURE: ContextVar[ASTSealCapture | None] = ContextVar("bundleinspector_ast_seal", default=None)
+
+
+@contextmanager
+def capture_ast_seal() -> Iterator[ASTSealCapture]:
+    """Let a parser learn the digest its backend sealed the returned tree with."""
+    capture = ASTSealCapture()
+    token = _AST_SEAL_CAPTURE.set(capture)
+    try:
+        yield capture
+    finally:
+        _AST_SEAL_CAPTURE.reset(token)
+
+
 def attach_ast_source_coordinate_metadata(
     ast: dict[str, Any],
     source: str,
@@ -533,9 +587,12 @@ def attach_ast_source_coordinate_metadata(
     ast[AST_SOURCE_SHA256_METADATA_KEY] = hashlib.sha256(
         source.encode("utf-8", errors="surrogatepass")
     ).hexdigest()
-    structural_digest = canonical_ast_structural_digest(ast)
+    structural_digest = ast_structural_digest(ast)
     if structural_digest.sha256 is not None:
         ast[AST_STRUCTURAL_SHA256_METADATA_KEY] = structural_digest.sha256
+        capture = _AST_SEAL_CAPTURE.get()
+        if capture is not None:
+            capture.record(ast, structural_digest)
     else:
         ast.pop(AST_STRUCTURAL_SHA256_METADATA_KEY, None)
 

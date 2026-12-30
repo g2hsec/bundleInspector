@@ -420,11 +420,11 @@ def test_wire_schema_and_serializer_reject_partial_extra_or_forged_state() -> No
 def test_adapter_has_only_the_closed_shadow_and_activation_consumers() -> None:
     module_path = Path(shadow_module.__file__).resolve()
     package_root = module_path.parents[1]
-    consumers = [
+    consumers = sorted(
         path.relative_to(package_root).as_posix()
         for path in package_root.rglob("*.py")
         if path != module_path and "secret_shadow_dual_write" in path.read_text(encoding="utf-8")
-    ]
+    )
     source = module_path.read_text(encoding="utf-8")
 
     assert consumers == [

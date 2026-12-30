@@ -26,14 +26,15 @@ for pentesters, bug-bounty hunters, and AppSec teams.
 
 - **Two modes** — `scan` one or more live sites (crawl → render → download → analyze; several targets are scanned separately and merged into one report) or `analyze` local bundles with **zero network traffic**.
 - **Deep static extraction** — hidden REST / GraphQL / WebSocket endpoints (incl. server-side `.do`/`.jsp`/`.php`/`.aspx` paths), ~100 secret types, client-visible provider configuration classified separately from credentials, internal & staging domains, feature flags, debug endpoints, modern **DOM-XSS / code-injection sinks**, reachability-aware **confirmed/probable dataflow** (also between relatively imported ES modules), and evidence-backed **file-upload surfaces** — resolved through template literals, string concatenation, branches, constants, aliases, typed receivers, module exports shared between chunks, the page `location`, and practical call flows; base64-encoded text in any string literal is decoded and analyzed again.
+- **Servers behind the site** — CDN, WAF, web server, language, framework, CMS and connected services per host, estimated from the responses the scan receives anyway, with a level and the evidence for each. No extra request by default; `--server-probes` adds a small, bounded number for systems you may test.
 - **Production bundle shapes** — requests inside webpack/JSONP chunk wrappers and AMD factories; Angular, Vue, AngularJS, jQuery, ky, ofetch/Nuxt `$fetch` (also through `require`, namespace imports, aliases and `.raw`), RTK Query, socket.io and `EventSource` clients; axios through webpack interop; compiled React/Vue HTML sinks; Next.js build-manifest routes and webpack runtime chunk URLs. Every request site lands in one evidence lane: a proven request, a request published under an explicit assumption about code outside the file or about the identity of an established client such as Nuxt's `$fetch` or an imported ky (`provenance-assumed`), an unverified request-site candidate with its method, or a literal clue. Analysis uncertainty moves a site to a weaker lane instead of removing it; the caps that can still drop sites are reported as coverage loss.
 - **Collection that follows the bundle** — `scan` also requests the chunks, workers and manifests that collected scripts load at run time, honors `SourceMap` response headers, probes `<script>.map` once per first-party script that declares no map (off in `ultra-safe`/`conservative`), and with headless enabled opens the client routes the bundles declare, under the same state-change guard.
 - **Precision before presentation** — context/role-aware secret checks, evidence-backed flags, and endpoint-owned config paths suppress structural and public-literal noise at detection time. A finding is one observed **occurrence**, not a vulnerability count; raw detector severity remains auditable while effective severity drives triage.
 - **Offensive recon built in** — seven enhancements: client-side access-control gating, **dormant/hidden endpoints**, reconstructed requests with named placeholders for unresolved values, copyable as HTTP/curl/fetch/PowerShell, IDOR + HTTP method-flip hints, reconstructed SPA route maps, GraphQL/WebSocket surface, and **runtime-observed endpoints** whose responses were seen during the crawl but were missed statically.
 - **Safe by default** — state-changing requests caused while route/click exploration is active are intercepted, recorded as blocked attempts, and blocked by default; blocked attempts are not treated as response-observed runtime evidence. Per-domain rate limiting for third-party and out-of-scope hosts, adaptive backoff, and scope guards also apply; the target's own first-party requests are bounded by concurrency instead (`--bounded-first-party` spaces them too). Reports retain original finding and credential values — review a report before uploading SARIF/JSON/HTML to a shared system.
 - **Bounded and regression-gated** — required Tree-sitter JS/TS/TSX backends, optional Acorn,
-  content-hash dedup, resumable checkpoints, and opt-in remote-scan asset multiprocessing. The
-  default and local `analyze` paths are serial. Terminal collection loss, deterministic caps,
+  content-hash dedup and resumable checkpoints. Several scripts are analyzed on up to four CPUs, within
+  a memory budget taken from the machine. Terminal collection loss, deterministic caps,
   unrecoverable resume artifacts, and correlation truncation become explicit completeness issues
   rather than clean zero-finding results, and an additive coverage signal separates real coverage
   loss from analysis notes. A worker asset that reaches its analysis deadline returns the rules it
@@ -170,8 +171,8 @@ This table summarizes the scope of the current test-suite, static-check and gate
 
 | Area | Status |
 |---|---|
-| **Runtime** | Python 3.10–3.14 (source). The latest complete test-suite run, Ruff and mypy results, the wheel/sdist build and distribution checks, and what is not covered are listed with their date and method in the verification record. No installed-wheel validation in a fresh environment covers the current source. |
-| **Detection** | Public corpus: 53 cases / 2,870 labels; visible frozen governance: 13 cases / 2,772 labels; recorded baselines pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
+| **Runtime** | Python 3.10–3.14 (source). The latest complete test-suite run, Ruff and mypy results, the wheel/sdist build and distribution checks, and what is not covered are listed with their date and method in the verification record. A wheel built from this source was installed and run in fresh Windows environments: `scan` and `analyze` on Python 3.12, `analyze` on 3.10. A fresh Linux install has not been checked. |
+| **Detection** | Public corpus: 53 cases / 2,920 labels; visible frozen governance: 13 cases / 2,772 labels; recorded baselines pass all 31 release gates with no labeled FP/FN — within the committed labeled corpus only, not arbitrary external JavaScript. |
 | **MCP** | Public schema **6**, privileged **`mcp-ai-analysis-9` / `passive-privileged.v9`**. The public three-tool surface and the default-off privileged projection are contract-tested. Real Claude Desktop, an installed Burp MCP, and a live target are **not assessed**. |
 | **Performance** | Deterministic p95 / RSS / semantic regression gates are committed as reproducibility baselines — **not** a before/after speedup claim. |
 
@@ -187,6 +188,7 @@ BundleInspector is a recon tool, not a DoS tool — and the defaults reflect tha
 - **Interactive clicking is OFF by default.** The crawler won't click buttons/tabs that could submit forms or trigger deletes.
 - **Exploration-induced state changes are blocked by default.** While route/click exploration is active, every request whose method is not `GET` or `HEAD` (a browser CORS preflight passes) is intercepted, recorded as a **blocked attempt**, and **not sent** unless an explicitly configured low-level collector callback approves it. A blocked attempt is not a dispatched or response-observed runtime request. Session-ending targets (logout, session or account deletion) are never opened.
 - **Throttled & scoped.** Per-domain rate limiting (default `1 req/s`) with `429`/`5xx` backoff and strict scope patterns. The spacing applies to third-party and out-of-scope hosts: the target's own first-party, in-scope pages, scripts and source maps are collected without request spacing, redirect-count or size limits, bounded by `max_concurrent` (default `10`); `--bounded-first-party` applies every limit to them too. Destinations are not filtered by IP address: loopback, internal-network and cloud-metadata hosts are requested whenever the scope admits them, so narrow the scope when scanning from a machine with internal network access.
+- **Server probes are OFF by default.** `--server-probes` sends extra requests to identify server software; some are malformed on purpose, `waf` can trigger alerts or a temporary block, and `dns` tells the scanned names to a public DNS service. They carry no cookie or credential, go only to in-scope hosts the scan already contacted, and stop when a host refuses. Use them only on systems you are authorized to test.
 
 Initial page-load requests are not covered by the exploration guard, and method-based interception
 does not recognize a semantically mutating `GET`. The guard can also be disabled or explicitly
@@ -227,7 +229,7 @@ bundleInspector scan https://target.example.com --config examples/scan-profiles/
 | `convert <report>` | Convert a report between JSON ⇄ HTML |
 | `version` | Print the version |
 
-Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--max-pages` / `--max-js-files` / `--max-routes`, `--no-collection-limits`, `--targets-file`, `--bounded-first-party`, `--base-url` (`analyze`), `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--chains`, and `--first-party-only`. Examples by task are in [Command Recipes](#-command-recipes).
+Most-used flags: `--config`, `--rules-file`, `-s/--scope`, `-c/--cookie`, `-H/--header`, `-o/--output`, `-f/--format {json,html,sarif}`, `--locale {en,ko,auto}`, `-w/--wordlist`, `--api-map`, `--no-headless`, `--max-pages` / `--max-js-files` / `--max-routes`, `--no-collection-limits`, `--targets-file`, `--bounded-first-party`, `--server-probes`, `--base-url` (`analyze`), `--job-id` / `--resume`, `--fail-on {severity}`, `--fail-on-tier {P0,P1,P2}`, `--chains`, and `--first-party-only`. Examples by task are in [Command Recipes](#-command-recipes).
 
 Scanning several authenticated sites in one run keeps their sessions apart: each target origin is sent only the cookies the jar recorded for that host. So use `--cookies-file` or `--cookies-from` there — those carry a host per cookie. `-c/--cookie`, `-H/--header`, `--bearer-token` and `--basic-auth` carry none, and sending them to every target would hand each site the others' session, so a multi-target run that supplies them is refused rather than broadcast; pass `--share-credentials-across-targets` if they genuinely span the targets (a single SSO cookie), give each target its own `auth` block in a `--targets-file`, or bind them per origin under `auth.per_origin` in a config file.
 Dashboard locale defaults to `en`. For `scan`/`analyze`, precedence is explicit CLI > `output.locale` > `en`; for `convert`, it is explicit CLI > embedded report locale > `en`. The offline selector can switch language after the HTML opens.
@@ -329,6 +331,16 @@ bundleInspector replay --job-id acme -o ./replay
 bundleInspector convert report.json -f html -o report.html --locale ko
 ```
 
+**Server information** — every scan names the servers, frameworks and services it can recognize. The
+second and third command send extra requests; use them only on systems you are authorized to test, and
+read [what they send](docs/USER_GUIDE.md#server-probes-default-off) first.
+
+```bash
+bundleInspector scan https://target.example.com -o report.html
+bundleInspector scan https://target.example.com --server-probes basic
+bundleInspector scan https://target.example.com --server-probes all --server-probe-budget 24
+```
+
 **Memory boundary and performance receipt** — `bounded` runs the command under an OS memory
 limit (Linux also needs `--cgroup-parent`); a receipt is a separate source-free JSON file.
 
@@ -350,6 +362,7 @@ bundleInspector analyze ./dist --performance-receipt perf.json
 | **Sinks & flow** | Typed modern DOM/React/Vue/code/navigation sinks, including compiled React/Vue output, plus confirmed/probable source-to-sink paths, also from a source in one ES module to a sink in a module that imports it |
 | **Uploads** | File/blob-backed FormData or multipart, verified file inputs, client-only extension/MIME validation |
 | **Routes & runtime** | Reconstructed client routes (including Next.js build-manifest keys), named chunks, webpack runtime chunk URLs, response-observed runtime-only endpoints, and dormancy only from a complete runtime baseline |
+| **Servers & infrastructure** | CDN/WAF, load balancer, web or application server, language, framework, CMS, connected services and declared versions per host — estimates with a level and their evidence, not findings |
 
 Findings are risk-tiered **P0 → P3** (critical → informational) with impact/likelihood scoring.
 Fixed semantic rules raise evidence the score underrates: confirmed high-severity DOM-XSS flows

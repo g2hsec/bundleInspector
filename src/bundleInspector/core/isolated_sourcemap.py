@@ -90,7 +90,7 @@ class LocalSourceMapResult:
 
 def initialize_sourcemap_worker(artifact_path: Path) -> None:
     global _artifacts
-    _artifacts = ArtifactStore(artifact_path)
+    _artifacts = ArtifactStore.attach(artifact_path)
 
 
 def prepare_local_sourcemap_task(request: LocalSourceMapRequest) -> LocalSourceMapResult:

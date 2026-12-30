@@ -32,6 +32,14 @@ _REPORT_ISLAND_MARKER = '<script id="bundleInspector-report-data" type="applicat
 _MODEL_ISLAND_MARKER = '<script id="bundleInspector-dashboard-model" type="application/json">'
 
 
+def _curl_texts(dashboard: dict) -> list[str]:
+    request = dashboard["fragments"]["0"]["request"]
+    return [
+        formats["curl"]
+        for formats in (*(entry["formats"] for entry in request["urls"]), request["formats_template"])
+    ]
+
+
 def _finding(value_type: str) -> Finding:
     return Finding(
         id=f"finding-{value_type}",
@@ -127,7 +135,7 @@ def test_dashboard_and_poc_iterator_exclude_non_http_contracts(
     encoded = json.dumps(dashboard, sort_keys=True)
 
     assert contracts == []
-    assert "poc" not in dashboard["fragments"]["0"]
+    assert "request" not in dashboard["fragments"]["0"]
     assert dashboard["catalogs"]["endpoints"] == []
     assert _FORGED_REPLAY_CANARY not in encoded
 
@@ -147,7 +155,8 @@ def test_ordinary_http_request_contract_remains_replayable() -> None:
         dict,
     )
     assert contracts == [(report.findings[0], report.findings[0].metadata["request_contract"])]
-    assert dashboard["fragments"]["0"]["poc"]["curl"].startswith("curl -X POST")
+    assert _curl_texts(dashboard)
+    assert all(text.startswith("curl -X POST") for text in _curl_texts(dashboard))
     assert len(dashboard["catalogs"]["endpoints"]) == 1
     assert dashboard["catalogs"]["endpoints"][0]["request_contract"]["method"] == "POST"
 
@@ -221,7 +230,7 @@ def test_dashboard_report_islands_exclude_non_http_contracts_in_every_mask_mode(
 
     finding = report_data["findings"][0]
     assert "request_contract" not in finding["metadata"]
-    assert "poc" not in dashboard["fragments"]["0"]
+    assert "request" not in dashboard["fragments"]["0"]
     assert _FORGED_REPLAY_CANARY not in html
     assert report.model_dump() == before
 
@@ -238,7 +247,8 @@ def test_dashboard_report_islands_preserve_http_contracts_in_every_mask_mode(
 
     finding = report_data["findings"][0]
     assert finding["metadata"]["request_contract"]["method"] == "POST"
-    assert dashboard["fragments"]["0"]["poc"]["curl"].startswith("curl -X POST")
+    assert _curl_texts(dashboard)
+    assert all(text.startswith("curl -X POST") for text in _curl_texts(dashboard))
     assert _FORGED_REPLAY_CANARY in html
 
 

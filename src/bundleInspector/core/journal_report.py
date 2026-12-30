@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
+from bundleInspector.core.report_budget import FileMetadataSharing
 from bundleInspector.core.report_context import DashboardJoinProvisioner
 from bundleInspector.core.report_finalizer import (
     ReportFinalizationResult,
@@ -35,8 +36,9 @@ def finalize_journal_report(
 ) -> tuple[ReportFinalizationResult, JournalFindings]:
     """Finalize one ordered stream and update its empty native report header.
 
-    Only the current finding and the global occupied opaque-reference set are
-    needed for annotation and join repair. The source journal stays unchanged;
+    Only the current finding, the global occupied opaque-reference set and one id
+    per file are needed for annotation, join repair and the stored form (a file's
+    metadata on its first finding, `report_budget.FileMetadataSharing`). The source journal stays unchanged;
     summary and the finalization marker commit after the new rows are durable.
     """
     if type(header) is not Report or header.findings:
@@ -62,6 +64,7 @@ def finalize_journal_report(
         total_clusters=len(header.clusters),
     )
     totals = [0, 0, 0, 0]
+    sharing = FileMetadataSharing()
     finalized = JournalFindings(findings.journal, derived=True)
     # The last yielded finding's contribution, counted once the journal stored it: R2-01b's record
     # limit or a journal quota may leave it out (`JournalFindings.accepted`).
@@ -72,6 +75,7 @@ def finalize_journal_report(
             annotations, finding, accepted = pending.pop()
             if finalized.accepted == accepted:
                 continue
+            sharing.stored()
             for index, count in enumerate(annotations):
                 totals[index] += count
             summary.total_findings += 1
@@ -92,6 +96,7 @@ def finalize_journal_report(
                 provisioner.provision(finding)
             else:
                 finding.dashboard_join_context = None
+            sharing.share(finding)
             pending.append((annotations, finding, finalized.accepted))
             yield finding
         settle()

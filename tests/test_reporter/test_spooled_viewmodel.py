@@ -82,7 +82,7 @@ def test_spooled_model_matches_public_model_bytes_and_semantics(kind, locale):
             )
             assert decoded["fragments"]["2"]["group_id"] == decoded["fragments"]["3"]["group_id"]
             assert decoded["fragments"]["2"]["group_occurrence_count"] == 2
-            assert decoded["catalogs"]["endpoints"][0]["poc"] == decoded["fragments"]["0"]["poc"]
+            assert decoded["fragments"]["0"]["request"]["source"] == "request_contract"
             assert decoded["graph"]["edges"] and decoded["graph"]["clusters"]
             assert decoded["coverage"]["errors"] == report.errors
             assert decoded["coverage"]["warnings"] == report.warnings
@@ -105,9 +105,9 @@ def test_spooled_fragments_are_fresh_reads_without_retained_mutable_aliases():
         assert first == second and first is not second
         first["why"] = "changed decoded copy"
         first["flow"].append({"changed": True})
-        first["poc"]["curl"] = "changed decoded PoC"
+        first["request"]["method"] = "changed decoded request"
         assert fragments["0"] == second
-        assert model["catalogs"]["endpoints"][0]["poc"] == second["poc"]
+        assert second["request"]["method"] == model["catalogs"]["endpoints"][0]["method"]
         assert _encoded(model) == _encoded(expected)
 
 
@@ -142,18 +142,30 @@ def test_private_builder_propagates_fragment_limits(limit):
 
 
 @pytest.mark.parametrize("error_type", [FragmentSpoolIntegrityError, OSError])
-def test_catalog_fragment_read_failure_is_not_downgraded_to_derived_error(monkeypatch, error_type):
+def test_fragment_read_failure_is_not_downgraded_to_derived_error(monkeypatch, error_type):
     report, groups = _rich_report()
     failure = error_type("private fragment read failed")
     calls = []
 
-    def failed_get(_self, key, _default=None):
+    def failed_get(_self, key, *_default):
         calls.append(key)
         raise failure
 
     with FragmentSpool() as spool:
-        monkeypatch.setattr(type(spool.view), "get", failed_get)
+        for name in ("get", "__getitem__"):
+            monkeypatch.setattr(type(spool.view), name, failed_get)
         with pytest.raises(error_type) as caught:
             viewmodel._build_spooled_view_model(report, spool, secret_group_refs=groups)
         assert caught.value is failure
         assert calls == ["0"]
+
+
+def test_the_catalogs_need_no_fragment_of_the_spool(monkeypatch):
+    report, groups = _rich_report()
+    with FragmentSpool() as spool:
+        for name in ("get", "__getitem__"):
+            monkeypatch.setattr(type(spool.view), name, lambda *_args: pytest.fail("a fragment was read back"))
+        model = viewmodel._build_spooled_view_model(
+            report, spool, secret_group_refs=groups, defer_size_measurement=True,
+        )
+        assert [item["method"] for item in model["catalogs"]["endpoints"]] == ["POST"]

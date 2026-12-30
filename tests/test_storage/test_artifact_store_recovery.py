@@ -630,6 +630,39 @@ async def test_live_store_rejects_late_casefold_alias_before_read_or_write(
     assert (root / ".artifact-key").read_bytes() == key
 
 
+@pytest.mark.asyncio
+async def test_a_stored_file_in_another_case_is_rejected_beside_many_others(tmp_path: Path) -> None:
+    root = tmp_path / "artifacts"
+    store = ArtifactStore(root)
+    contents = [f"fetch('/{index}');".encode() for index in range(40)]
+    for content in contents:
+        await store.store_js(content, "https://example.test/a.js")
+    content_hash, path = _artifact_path(root, contents[7])
+    assert await store.get_js(content_hash) == contents[7]
+    path.rename(path.with_name("moved"))
+    path.with_name("moved").rename(path.with_name(path.name.upper()))
+    with pytest.raises(BaseException) as raised:
+        await store.get_js(content_hash)
+    _assert_alias_error(raised.value)
+    other_hash, _other_path = _artifact_path(root, contents[8])
+    assert await store.get_js(other_hash) == contents[8]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows can be asked for the stored name")
+@pytest.mark.asyncio
+async def test_reads_and_writes_do_not_list_the_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    root = tmp_path / "artifacts"
+    store = ArtifactStore(root)
+
+    def refuse(*_args: object) -> None:
+        raise AssertionError("the cost of one artifact must not grow with their number")
+
+    monkeypatch.setattr(artifact_store_module.os, "listdir", refuse)
+    monkeypatch.setattr(artifact_store_module.os, "scandir", refuse)
+    content_hash, _is_new = await store.store_js(b"fetch('/one');", "https://example.test/one.js")
+    assert await store.get_js(content_hash) == b"fetch('/one');"
+
+
 def _deep_ast_payload() -> bytes:
     # The JSON decoder must fail with RecursionError on this payload. Up to Python 3.12 a counter
     # stops it near 3,000 levels; 3.13 (Linux) allows 10,000, and 3.14 bounds C recursion by the
@@ -797,6 +830,44 @@ async def test_startup_migration_reads_each_legacy_entry_through_a_bound(
     js_path, js = cache["js"]
     assert js not in js_path.read_bytes()
     assert await store.get_js(js_path.stem) == js
+
+
+@pytest.mark.asyncio
+async def test_an_attached_store_reads_and_writes_without_reading_the_whole_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    root = tmp_path / "artifacts"
+    owner = ArtifactStore(root)
+    first = b"fetch('/first');"
+    first_hash, _is_new = await owner.store_js(first, "https://example.test/1.js")
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("an attached store must not go through all artifacts")
+
+    monkeypatch.setattr(ArtifactStore, "_validate_portable_artifact_names", refuse)
+    monkeypatch.setattr(ArtifactStore, "_migrate_plaintext_cache", refuse)
+    attached = ArtifactStore.attach(root)
+    assert await attached.get_js(first_hash) == first
+    second = b"fetch('/second');"
+    second_hash, _is_new = await attached.store_js(second, "https://example.test/2.js")
+    assert await owner.get_js(second_hash) == second
+
+    # What it reads or writes itself is still checked: a name that differs only in its case is refused.
+    third_hash, third_path = _artifact_path(root, b"fetch('/third');")
+    third_path.with_name(third_path.name.upper()).write_bytes(b"other")
+    with pytest.raises(ValueError) as caught:
+        await attached.store_js(b"fetch('/third');", "https://example.test/3.js")
+    _assert_alias_error(caught.value)
+    assert third_hash.upper() + ".JS" in {path.name for path in (root / "js").iterdir()}
+
+
+def test_an_attached_store_needs_the_key_of_a_sealed_cache(tmp_path: Path) -> None:
+    root = tmp_path / "artifacts"
+    owner = ArtifactStore(root)
+    asyncio.run(owner.store_js(b"fetch('/sealed');", "https://example.test/s.js"))
+    (root / ".artifact-key").unlink()
+    with pytest.raises(artifact_store_module.ArtifactKeyUnavailableError):
+        ArtifactStore.attach(root)
 
 
 @pytest.mark.asyncio
@@ -1292,6 +1363,7 @@ async def test_task_cancellation_before_repair_commit_does_not_mutate(
     worker_entered = threading.Event()
     release_worker = threading.Event()
     worker_finished = threading.Event()
+    cancellations: list[threading.Event] = []
     original_repair = store._store_js_sync
 
     def blocked_repair(
@@ -1300,6 +1372,7 @@ async def test_task_cancellation_before_repair_commit_does_not_mutate(
         validate_existing: Any,
         **kwargs: Any,
     ) -> bool:
+        cancellations.append(kwargs["cancellation_requested"])
         worker_entered.set()
         assert release_worker.wait(timeout=5)
         try:
@@ -1323,6 +1396,8 @@ async def test_task_cancellation_before_repair_commit_does_not_mutate(
     assert await asyncio.to_thread(worker_entered.wait, 5)
 
     task.cancel()
+    # `cancel` only asks for the cancellation: a worker released now could commit before it arrives.
+    assert await asyncio.to_thread(cancellations[0].wait, 5)
     release_worker.set()
     with pytest.raises(asyncio.CancelledError):
         await task

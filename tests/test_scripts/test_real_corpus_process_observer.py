@@ -4,6 +4,7 @@ import ctypes as ct
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -152,6 +153,8 @@ def test_failed_constructor_retained_job_cannot_claim_cleanup(tmp_path, monkeypa
             assert job == 17
             return False
 
+    # The native calls are replaced, so the Windows path runs on every platform.
+    monkeypatch.setattr(observer, "os", SimpleNamespace(name="nt"))
     monkeypatch.setattr(observer, "_UNREAPED", [])
     monkeypatch.setattr(observer.envelope, "_unreaped_commands", [])
     monkeypatch.setattr(observer.memory, "_api", API)

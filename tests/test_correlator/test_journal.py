@@ -67,6 +67,7 @@ def test_native_graph_classification_order_and_capped_survivors_match(tmp_path, 
         return finding
 
     monkeypatch.setattr(AnalysisFindingReader, "get", observed_get)
+    monkeypatch.setattr("bundleInspector.storage.analysis_finding_journal._READER_CACHE_MAX_RECORDS", 16)
     graph, correlated = correlate_journal(Correlator(), source)
     assert maximum_live <= 17  # sixteen cached rows plus the active comparison operand
     assert not any(ref() is not None for ref in references.values())

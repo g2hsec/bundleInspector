@@ -70,6 +70,7 @@ def capture_terminal_analysis(report: Report) -> TerminalAnalysisPublicationSnap
         "errors": data["errors"],
         "warnings": data["warnings"],
         "completeness": data["completeness"],
+        "server_info": data.get("server_info"),
     })
 
 
@@ -78,7 +79,8 @@ def _inert_terminal_finding(finding: Finding) -> Finding:
     # Decode the projected timestamp with the standard library so the inert
     # codec receives a native fixed-offset timezone, not Pydantic's TzInfo.
     # Parsing the JSON value retains V1's timestamp projection semantics.
-    values["created_at"] = datetime.fromisoformat(values["created_at"])
+    # Pydantic writes UTC as "Z", which Python 3.10 cannot read.
+    values["created_at"] = datetime.fromisoformat(values["created_at"].replace("Z", "+00:00"))
     return Finding.model_validate(values)
 
 
@@ -171,6 +173,7 @@ def reconstruct_terminal_report(snapshot: TerminalAnalysisPublicationSnapshotV1)
         "errors": data["errors"],
         "warnings": data["warnings"],
         "completeness": data["completeness"],
+        "server_info": data.get("server_info"),
     })
     report.compute_summary()
     return report

@@ -24,6 +24,7 @@ from bundleInspector.parser.lexical_context import code_context_offsets, line_co
 
 if TYPE_CHECKING:
     from bundleInspector.core.collection_limits import CollectionLimitPolicy
+    from bundleInspector.core.server_info.observer import ServerInfoObserver
 
 # NOTE: httpx is imported lazily inside the two async methods that need it (setup /
 # _fetch_sourcemap). This keeps `import bundleInspector.normalizer.sourcemap` httpx-free so
@@ -36,6 +37,8 @@ _DIRECTIVE_START = re.compile(r"(//|/\*)\s*[#@]\s*(sourceMappingURL|sourceURL)\s
 _SOURCEMAP_HEADER_NAMES = ("sourcemap", "x-sourcemap")
 _MAX_SOURCEMAP_REFERENCE_CHARS = 4096
 _REFERENCE_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]{0,31}):")
+# Only hand-written source contains JSX. Its parser needs about 25 bytes of memory per byte of text.
+_MAX_JSX_SOURCE = 8 * 1024 * 1024
 _PROBE_SCRIPT_SUFFIXES = (".js", ".mjs", ".cjs")
 
 
@@ -46,7 +49,7 @@ def iter_source_directives(source: str) -> Iterator[tuple[int, str, str]]:
         return
     offsets = {match.start() for match in candidates}
     starts = None
-    if "</" in source:
+    if "</" in source and len(source) <= _MAX_JSX_SOURCE:
         from bundleInspector.parser.tree_sitter_backend import jsx_comment_starts
 
         starts = jsx_comment_starts(source, offsets)
@@ -295,6 +298,7 @@ class SourceMapResolver:
             None if max_sourcemap_bytes is None else max(0, int(max_sourcemap_bytes))
         )
         self._client: Any | None = None
+        self._response_observer: ServerInfoObserver | None = None
         self.last_diagnostic = SourceMapDiagnostic(
             status="not_found",
             discovered=False,
@@ -349,11 +353,16 @@ class SourceMapResolver:
             http_status=http_status,
         )
 
+    def bind_response_observer(self, observer: ServerInfoObserver) -> None:
+        """Report every response of this resolver to the scan's server information."""
+        self._response_observer = observer
+
     async def setup(self) -> None:
         """Initialize HTTP client."""
         import httpx
 
         from bundleInspector.core.safe_http import build_pinned_transport
+        from bundleInspector.core.server_info.observer import response_hooks
 
         self._client = httpx.AsyncClient(
             timeout=self.timeout,
@@ -361,6 +370,7 @@ class SourceMapResolver:
             # Redirect targets are attacker-controlled and must be validated one hop at a time.
             follow_redirects=False,
             trust_env=False,
+            **response_hooks(self._response_observer, "sourcemap"),
         )
 
     async def teardown(self) -> None:

@@ -32,6 +32,7 @@ from bundleInspector.core.source_limits import (
     AstStorageLimit,
 )
 from bundleInspector.reporter.redaction import redact_tree
+from bundleInspector.storage.ast_json import ast_json_parts
 from bundleInspector.storage.atomic import (
     AtomicCommitError,
     AtomicFileTransaction,
@@ -618,6 +619,23 @@ class ExistingArtifactReader:
         return asset
 
 
+def _case_alias(target: Path) -> str | None:
+    """The name of a file beside or in place of *target* that differs only in its case."""
+    folded = target.name.casefold()
+    if os.name == "nt":
+        # A folder holds one such name, and Windows opens its file for every spelling. Asking for
+        # that name costs the same in a folder of any size. (A folder made case-sensitive by hand
+        # keeps both files apart, and *target* names its own.)
+        try:
+            stored = os.path.basename(os.path.realpath(target, strict=True))
+        except FileNotFoundError:
+            return None
+        return stored if stored != target.name and stored.casefold() == folded else None
+    return next((
+        name for name in os.listdir(target.parent) if name != target.name and name.casefold() == folded
+    ), None)
+
+
 class ArtifactStore:
     """
     Store for JS artifacts (files, ASTs, source maps).
@@ -625,7 +643,8 @@ class ArtifactStore:
     Uses content-addressable storage based on SHA-256 hashes.
     """
 
-    def __init__(self, base_path: Path):
+    def __init__(self, base_path: Path, *, prepared: bool = False):
+        """Open the store in ``base_path``; see `attach` for ``prepared``."""
         self.base_path = _plain_directory(base_path, create_parents=True)
         self._js_path = _plain_directory(self.base_path / "js", expected_parent=self.base_path)
         self._ast_path = _plain_directory(self.base_path / "ast", expected_parent=self.base_path)
@@ -637,10 +656,21 @@ class ArtifactStore:
         self._key_path = self.base_path / ".artifact-key"
 
         with self._generation_lease(read_only_fallback=True) as transaction:
-            self._validate_portable_artifact_names()
+            if not prepared:
+                self._validate_portable_artifact_names()
             self._key = self._load_or_create_key(transaction)
             self._cipher = AESGCM(self._key)
-            self._migrate_plaintext_cache(transaction)
+            if not prepared:
+                self._migrate_plaintext_cache(transaction)
+
+    @classmethod
+    def attach(cls, base_path: Path) -> ArtifactStore:
+        """Open a store that this run has open already, in a worker process or a second place.
+
+        Opening it checked the names and sealed the old entries of all artifacts, which reads the
+        whole cache. Each read and write still validates its own artifact.
+        """
+        return cls(base_path, prepared=True)
 
     @contextmanager
     def _generation_lease(
@@ -719,12 +749,18 @@ class ArtifactStore:
                 continue
             if not canonical_name.fullmatch(target.name):
                 raise ValueError(f"noncanonical internal artifact path: {target.name}")
+            if max_directory_entries is None:
+                alias = _case_alias(target)
+                if alias is not None:
+                    raise ArtifactPathAliasError(directory / alias)
+                return
             target_name = target.name.casefold()
-            for index, path in enumerate(directory.iterdir()):
-                if max_directory_entries is not None and index >= max_directory_entries:
-                    raise ValueError("artifact directory enumeration exceeds limit")
-                if path.name != target.name and path.name.casefold() == target_name:
-                    raise ArtifactPathAliasError(path)
+            with os.scandir(directory) as entries:
+                for index, entry in enumerate(entries):
+                    if index >= max_directory_entries:
+                        raise ValueError("artifact directory enumeration exceeds limit")
+                    if entry.name != target.name and entry.name.casefold() == target_name:
+                        raise ArtifactPathAliasError(directory / entry.name)
             return
         raise ValueError("artifact target is outside the configured cache directories")
 
@@ -1065,9 +1101,8 @@ class ArtifactStore:
         if not _safe_sha256(content_hash):
             raise ValueError("unsafe content_hash for AST storage path")
         def encode() -> bytes:
-            encoder = json.JSONEncoder(separators=(",", ":"), sort_keys=True)
             with io.BytesIO() as output:
-                for part in encoder.iterencode(ast):
+                for part in ast_json_parts(ast):
                     # ensure_ascii=True, so the character count is the byte count.
                     if output.tell() + len(part) > _MAX_EXACT_JS_BYTES:
                         raise AstStorageLimit("AST artifact plaintext exceeds the 64 MiB storage limit")

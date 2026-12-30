@@ -208,7 +208,9 @@ async def test_native_hook_changes_fail_before_custom_callbacks(tmp_path, monkey
     elif changed == "constructor":
         monkeypatch.setattr(SARIFReporter, "__init__", trap)
     else:
-        assert next(chunks) == "{"
+        # The output has begun, and no record of a rule or finding has been read for it.
+        started = next(chunks)
+        assert started.startswith("{") and started.endswith('"rules": [')
         monkeypatch.setattr(package_sarif.native, "finding_effective_risk_score", trap)
     with pytest.raises(package_sarif.PackageSARIFError), closing(chunks):
         list(chunks)

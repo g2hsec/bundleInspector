@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,9 +13,21 @@ from coverage import CoverageData
 
 from scripts import branch_coverage
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def durations(monkeypatch: pytest.MonkeyPatch) -> None:
+    files = {
+        "tests/test_core/test_sample.py": 1,
+        "tests/test_validation/test_detection_metrics.py": 24,
+        "tests/test_scripts/test_heldout_governance_artifact.py": 48,
+    }
+    monkeypatch.setattr(branch_coverage, "_durations", lambda: (files, {}))
+
 
 def _nodeids() -> list[str]:
-    ordinary = [f"tests/test_core/test_sample.py::test_case[{index}]" for index in range(96)]
+    ordinary = [f"tests/test_core/test_sample.py::test_case[{index}]" for index in range(480)]
     weighted = [
         f"tests/test_validation/test_detection_metrics.py::test_metric[{index}]"
         for index in range(12)
@@ -222,3 +236,70 @@ def test_execution_ledger_waits_for_final_session_status(tmp_path: Path) -> None
 def test_plan_rejects_invalid_shard_counts(shard_count: int) -> None:
     with pytest.raises(ValueError):
         branch_coverage.build_plan(_nodeids(), shard_count)
+
+
+def test_a_long_test_counts_with_its_own_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        branch_coverage, "_durations", lambda: ({"tests/test_a.py": 7}, {"tests/test_a.py::test_long[x]": 9000}),
+    )
+    weigh = branch_coverage._estimated_weight  # noqa: SLF001
+    assert weigh("tests/test_a.py::test_long[x]") == weigh("tests\\test_a.py::test_long[x]") == 9000
+    assert weigh("tests/test_a.py::test_short") == 7
+    assert weigh("tests/test_new.py::test_short") == 100
+
+
+def test_durations_are_recorded_from_a_complete_run(tmp_path: Path) -> None:
+    (tmp_path / "tests/part").mkdir(parents=True)
+    (tmp_path / "tests/part/test_a.py").touch()
+    report = tmp_path / "report.xml"
+    report.write_text(
+        '<testsuites><testsuite>'
+        '<testcase classname="tests.part.test_a" name="test_one" time="0.010" />'
+        '<testcase classname="tests.part.test_a.TestGroup" name="test_two[a.b::c]" time="0.030" />'
+        '<testcase classname="tests.part.test_a.TestGroup" name="test_long[a.b::c]" time="7.5" />'
+        '<testcase classname="tests.part.test_gone" name="test_one" time="3" />'
+        '</testsuite></testsuites>', encoding="utf-8",
+    )
+    output = tmp_path / "durations.json"
+    assert branch_coverage.main(["record-durations", "--root", str(tmp_path), "--output", str(output), str(report)]) == 0
+    assert json.loads(output.read_text(encoding="utf-8")) == {
+        "files": {"tests/part/test_a.py": 20},
+        "tests": {"tests/part/test_a.py::TestGroup::test_long[a.b::c]": 7500},
+    }
+
+
+def test_committed_durations_describe_the_test_files() -> None:
+    recorded = json.loads(branch_coverage.DURATIONS_PATH.read_text(encoding="utf-8"))
+    present = {path.relative_to(REPO_ROOT).as_posix() for path in (REPO_ROOT / "tests").rglob("test_*.py")}
+    # A new file counts with a default; a run whose times are mostly unknown is split at random.
+    assert len(present & set(recorded["files"])) >= 0.8 * len(present)
+    assert all(type(value) is int and value > 0 for part in recorded.values() for value in part.values())
+
+
+def _collect(directory: Path, *options: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", "-o", "addopts=",
+         "-p", "scripts.branch_coverage", "--rootdir", str(directory), *options, str(directory)],
+        cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", timeout=120,
+    )
+
+
+def test_the_parts_of_a_test_run_are_exhaustive_and_disjoint(tmp_path: Path) -> None:
+    (tmp_path / "test_many.py").write_text(
+        "import pytest\n@pytest.mark.parametrize('n', range(11))\ndef test_n(n): pass\n", encoding="utf-8",
+    )
+    parts = [_collect(tmp_path, f"--test-shard={index}/3") for index in range(3)]
+    assert [part.returncode for part in parts] == [0, 0, 0], parts
+    selected = [
+        {line for line in part.stdout.splitlines() if "::" in line and not line.startswith("test shard")}
+        for part in parts
+    ]
+    assert sorted(map(len, selected)) == [3, 4, 4] and len(set.union(*selected)) == 11
+    summaries = [line for part in parts for line in part.stdout.splitlines() if line.startswith("test shard")]
+    assert len(summaries) == 3 and len({line.rpartition(" ")[2] for line in summaries}) == 1
+
+
+@pytest.mark.parametrize("value", ["3/3", "1", "a/3", "-1/3", "0/1", "0/50"])
+def test_an_unusable_part_is_refused(tmp_path: Path, value: str) -> None:
+    (tmp_path / "test_two.py").write_text("def test_a(): pass\ndef test_b(): pass\n", encoding="utf-8")
+    assert _collect(tmp_path, f"--test-shard={value}").returncode == pytest.ExitCode.USAGE_ERROR

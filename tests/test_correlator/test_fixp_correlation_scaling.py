@@ -421,14 +421,32 @@ def _signature(graph, rows):
     )
 
 
+def _first_difference(actual, expected):
+    """Where two correlation signatures first differ, for the message of a failed comparison."""
+    for part, mine, other in zip(("edge", "cluster", "telemetry", "row"), actual, expected, strict=True):
+        if mine == other:
+            continue
+        if isinstance(mine, str):
+            return f"{part}: {mine} != {other}"
+        index = next(
+            (index for index, pair in enumerate(zip(mine, other, strict=False)) if pair[0] != pair[1]),
+            min(len(mine), len(other)),
+        )
+        return (
+            f"{part} {index} of {len(mine)} and {len(other)}:"
+            f" {mine[index:index + 1]} != {other[index:index + 1]}"
+        )
+    return "none"
+
+
 def _counted_journal_correlation(monkeypatch, source):
     counts = {"decode": 0, "rebuild": 0, "pages": 0}
     decode, rebuild = journal_module._decode_record, journal_module._rebuild_record
     authenticate = source.journal._authenticated_records
 
-    def counted_decode(plaintext, decoder_type):
+    def counted_decode(plaintext, decoder_type, values):
         counts["decode"] += 1
-        return decode(plaintext, decoder_type)
+        return decode(plaintext, decoder_type, values)
 
     def counted_rebuild(row):
         counts["rebuild"] += 1
@@ -464,20 +482,34 @@ def test_journal_correlation_is_near_linear_and_identical_to_memory(
     expected = _signature(expected_graph, rows)
     source = _journal(tmp_path, rows, shape)
     graph, correlated, counts, seconds = _counted_journal_correlation(monkeypatch, source)
-    assert _signature(graph, correlated) == expected
     findings = len(rows)
     pages = len(source.blocks)
+    actual = _signature(graph, correlated)
+    difference = _first_difference(actual, expected)
+    measured = (
+        f"{shape}: {findings} findings, {pages} pages, {counts}, {seconds:.2f} s, first difference: {difference}"
+    )
+    # A plain comparison of the signatures would print megabytes and hide the counters.
+    assert difference == "none" and actual == expected, measured
     # Each record is decoded from its page about once while sorting/correlating and once
     # more when the correlated generation is published; never once per scope or pair.
     # Measured before FIX-P (same shapes): large_asset 54 rows 2,897 decodes / 166 page
     # authentications / 90 s; role_checks 300 rows 158,132 decodes / 283 s; many_files
     # 240 rows 7,894 decodes. After: 2n + 1 decodes, <= 6 pages, 1-3 s.
-    assert counts["decode"] <= 2 * findings + 20, counts
-    assert counts["pages"] <= 4 * pages + 4, counts
-    assert counts["rebuild"] <= 64 * findings, counts
+    assert counts["decode"] <= 2 * findings + 20, measured
+    assert counts["pages"] <= 4 * pages + 4, measured
+    assert counts["rebuild"] <= 64 * findings, measured
     # A ceiling well below the pre-fix time of the first two shapes and an order of
     # magnitude above the post-fix time, so ordinary machine load cannot trip it.
-    assert seconds < _CEILING_SECONDS, seconds
+    assert seconds < _CEILING_SECONDS, measured
+
+
+def test_a_failed_comparison_names_the_first_difference():
+    expected = ([1, 2, 3], ["c"], "{}", [("a", None, [])])
+    assert _first_difference(expected, expected) == "none"
+    assert _first_difference(([1, 9, 3], ["c"], "{}", []), expected) == "edge 1 of 3 and 3: [9] != [2]"
+    assert _first_difference(([1, 2, 3], [], "{}", []), expected) == "cluster 0 of 0 and 1: [] != ['c']"
+    assert _first_difference(([1, 2, 3], ["c"], "x", []), expected) == "telemetry: x != {}"
 
 
 def test_operation_counts_grow_linearly_with_the_number_of_findings(tmp_path, monkeypatch):

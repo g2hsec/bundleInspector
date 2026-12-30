@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 LINE_TERMINATORS = frozenset({"\r", "\n", "\u2028", "\u2029"})
@@ -70,6 +71,12 @@ _SIGNIFICANT_WORDS = (
 _DECLARATION_PREFIXES = frozenset({"", ";", "{", "default", "export", "statement_close"})
 
 
+_WORD = re.compile(r"[\w$]*")
+_LINE_COMMENT = re.compile("[^\r\n\u2028\u2029]*")
+_STRING_RUN = {quote: re.compile(rf"[^{quote}\\]*") for quote in "'\"`"}
+_TEMPLATE_RUN = re.compile(r"[^`$\\]*")
+
+
 def is_line_terminator(char: str) -> bool:
     """Return whether one code point terminates ECMAScript line comments/regex literals."""
     return char in LINE_TERMINATORS
@@ -77,10 +84,27 @@ def is_line_terminator(char: str) -> bool:
 
 def line_comment_end(source: str, start: int) -> int:
     """Return the first ECMAScript line-terminator offset, or ``len(source)``."""
-    cursor = start
-    while cursor < len(source) and not is_line_terminator(source[cursor]):
-        cursor += 1
-    return cursor
+    found = _LINE_COMMENT.match(source, start)
+    return start if found is None else max(start, found.end())
+
+
+def string_end(source: str, start: int, quote: str) -> int | None:
+    """The offset after the ``quote`` that closes the string whose content begins at ``start``.
+
+    ``None`` when nothing closes it. Line terminators and ``${`` are ordinary content.
+    """
+    run, cursor, length = _STRING_RUN[quote], start, len(source)
+    while cursor < length:
+        cursor = run.match(source, cursor).end()  # type: ignore[union-attr]
+        if cursor < length and source[cursor] == quote:
+            return cursor + 1
+        cursor += 2
+    return None
+
+
+def template_run_end(source: str, start: int) -> int:
+    """The first backtick, ``$`` or backslash of template text from ``start``, or its end."""
+    return _TEMPLATE_RUN.match(source, start).end()  # type: ignore[union-attr]
 
 
 @dataclass
@@ -119,6 +143,14 @@ class LexicalGoal:
         """Enter `${...}` code without adding its delimiter to ordinary brace balance."""
         self.last_token = "expression_start"
 
+    def consume(self, source: str, index: int) -> int:
+        """Observe the executable character at ``index``; the next one that can matter follows.
+
+        The rest of an identifier says nothing more, so it is skipped.
+        """
+        self.observe_code_char(source, index)
+        return max(index + 1, self._identifier_end)
+
     def observe_code_char(self, source: str, index: int) -> None:
         """Consume one ordinary executable-code character at ``index``."""
         char = source[index]
@@ -132,9 +164,7 @@ class LexicalGoal:
             if char.isdigit():
                 self.last_token = "operand"
                 return
-            end = index + 1
-            while end < len(source) and (source[end].isalnum() or source[end] in "_$"):
-                end += 1
+            end = _WORD.match(source, index).end()  # type: ignore[union-attr]
             token = source[index:end]
             self._identifier_end = end
             if token == "async":

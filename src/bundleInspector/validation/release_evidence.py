@@ -338,7 +338,7 @@ def installed_runtime_identity(wheel: Path, source_root: Path | None = None) -> 
     return {
         "schema": "InstalledReleaseIdentity/v1", "status": "PASS", **identity,
         "python_version": platform.python_version(), "implementation": platform.python_implementation(),
-        "platform": sys.platform, "executable_sha256": file_sha256(Path(sys.executable)),
+        "platform": sys.platform, "executable_sha256": file_sha256(Path(sys.executable).resolve(strict=True)),
         "installed_record_sha256": file_sha256(installed_root / info_root / "RECORD"),
         "import_origin": "installed_wheel", "observer_sha256": file_sha256(Path(__file__)),
     }
@@ -493,6 +493,8 @@ _OPTIONAL_RESOLVED_KEYS = {
         "first_party_analysis_timeout_ceiling",
     }),
 }
+# Whole sections that Config.to_dict() omits while every value is its default.
+_OPTIONAL_RESOLVED_SECTIONS = frozenset({"server_info"})
 _FEATURE_FLAGS = {
     "parse_cache": "parse_cache_enabled", "ir_cache": "ir_cache_enabled",
     "static_cache": "static_cache_enabled", "report_package": "report_package_enabled",
@@ -602,7 +604,7 @@ def _configured_features(config: dict[str, Any]) -> list[str]:
     root_keys = set(_RESOLVED_SECTIONS) | {
         "log_level", "verbose", "quiet", "cache_dir", "temp_dir", "job_id", "resume",
     }
-    if set(config) != root_keys or any(
+    if not root_keys <= set(config) <= root_keys | _OPTIONAL_RESOLVED_SECTIONS or any(
         not isinstance(config[name], dict)
         or not _resolved_section_keys_admitted(name, set(keys.split()), set(config[name]))
         for name, keys in _RESOLVED_SECTIONS.items()
@@ -621,7 +623,7 @@ def _configured_features(config: dict[str, Any]) -> list[str]:
         ("checkpoint_interval", "checkpoint_interval_s"),
     ):
         value = performance[field]
-        if value is not None:
+        if value is not None and not (field == "worker_memory_limit_mib" and value == "auto"):
             if type(value) not in {int, float} or not 0 < value <= 1048576:
                 raise _error("invalid_resolved_configuration")
             result.append(feature)

@@ -837,8 +837,11 @@ async def test_local_analysis_includes_named_object_export_metadata():
 
     assert report.findings
     finding = next(f for f in report.findings if f.category == Category.SECRET)
-    assert finding.metadata["export_scopes"]["loadUsers"] == ["function:loadUsers"]
-    assert finding.metadata["named_object_exports"] == {"sdk": ["loadUsers"]}
+    # The values of the file are on its first finding; the others name it.
+    carrier = finding.metadata.get("file_metadata_ref", finding.id)
+    metadata = next(f for f in report.findings if f.id == carrier).metadata
+    assert metadata["export_scopes"]["loadUsers"] == ["function:loadUsers"]
+    assert metadata["named_object_exports"] == {"sdk": ["loadUsers"]}
 
 
 @pytest.mark.asyncio

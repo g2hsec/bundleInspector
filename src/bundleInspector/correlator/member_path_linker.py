@@ -80,8 +80,10 @@ from bundleInspector.core.request_urls import (
 )
 from bundleInspector.core.url_program import MAX_PROGRAM_NODES, program_node_count
 from bundleInspector.rules.location_urls import (
+    BASE_URL_END_KEY,
     LANE_COMPONENT,
     LANE_REASONS,
+    LOCAL_NAME_KEY,
     MAX_LINK_PROGRAM_CHARS,
     MAX_MEMBER_PATHS,
     MAX_PATH_WRITES,
@@ -98,13 +100,15 @@ from bundleInspector.rules.location_urls import (
     constant_texts,
     constant_values,
     lane_event,
+    refreshed_path_evidence,
     render_linked_url,
-    request_path_value,
     retemplated_confidence,
+    without_end_slash,
 )
 from bundleInspector.rules.request_reconstruction import (
     RequestValue,
     query_from_replaced_url,
+    reconcile_url_placeholders,
     resolve_request_values,
 )
 from bundleInspector.storage.models import Finding, Severity
@@ -420,8 +424,9 @@ def parse_member_path_summary(data: object) -> MemberPathSummary | None:
 class MemberPathRewrite:
     """What linking changes in one reader finding.
 
-    ``linked`` (with ``severity``, ``assumptions``, ``references`` and ``read_exprs``) is the
-    request's new URL, None when only its header, query or body values resolve; ``values`` maps
+    ``linked`` (with ``severity``, ``assumptions``, ``references``, ``read_exprs`` and
+    ``foreign_names``, the names in it that are variables of other files) is the request's new
+    URL, None when only its header, query or body values resolve; ``values`` maps
     each value placeholder token to the values (`RequestValue`) its read takes, with the
     assumptions and the reference (``target`` filled in when applied) of each.
     """
@@ -434,6 +439,7 @@ class MemberPathRewrite:
     references: tuple[dict[str, Any], ...]
     read_exprs: frozenset[str]
     pages: tuple[ExecutionPage, ...]
+    foreign_names: frozenset[str] = frozenset()
     values: Mapping[str, tuple[RequestValue, ...]] = field(default_factory=dict)
     value_assumptions: Mapping[str, frozenset[str]] = field(default_factory=dict)
     value_references: Mapping[str, dict[str, Any]] = field(default_factory=dict)
@@ -585,6 +591,53 @@ def _value(path: Path, writes: Sequence[PathWrite]) -> tuple[Program, frozenset[
     return result, frozenset(assumptions | {MEMBER_PATH_LAST_WRITE_UNKNOWN})
 
 
+def _placeholders(program: Any) -> Iterator[dict[str, Any]]:
+    """The placeholder nodes of a program."""
+    pending: list[Any] = [program]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            pending.extend(node)
+        elif isinstance(node, dict):
+            if node.get("op") == "placeholder":
+                yield node
+            else:
+                pending.extend(node.values())
+
+
+def _distinct_names(program: Program, values: Mapping[Path, Program]) -> tuple[dict[Path, Program], frozenset[str]]:
+    """``values`` ready to be put into ``program``, and the names of other files' variables in them.
+
+    A placeholder named after a variable of the file that wrote the value (``LOCAL_NAME_KEY``)
+    keeps its name only while no other part of the composed text uses it: ``id`` here and ``id``
+    there are two values. The one put in is numbered instead.
+    """
+    taken = {node["token"] for node in _placeholders(program) if node.get("token")}
+    result: dict[Path, Program] = {}
+    foreign: set[str] = set()
+    for path in sorted(values):
+        value = copy.deepcopy(values[path])
+        names: set[str] = set()
+        for node in _placeholders(value):
+            if node.get(LOCAL_NAME_KEY) and node.get("token") in taken:
+                node["token"] = ""
+            elif node.get(LOCAL_NAME_KEY):
+                names.add(node["token"])
+        result[path] = value
+        taken |= names
+        foreign |= names
+    return result, frozenset(foreign - {""})
+
+
+def _without_marks(node: Any) -> Any:
+    """A program without the marks of a link summary."""
+    if isinstance(node, list):
+        return [_without_marks(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    return {key: _without_marks(item) for key, item in node.items() if key != LOCAL_NAME_KEY}
+
+
 def _substituted(node: Any, values: Mapping[Path, Program], exprs: dict[Path, str]) -> Any:
     """``node`` with each tagged read replaced by its value (an unresolved read loses its tag)."""
     if isinstance(node, list):
@@ -598,8 +651,9 @@ def _substituted(node: Any, values: Mapping[Path, Program], exprs: dict[Path, st
             expr = node.get("expr")
             if isinstance(expr, str):
                 exprs.setdefault(path, expr)
-            return copy.deepcopy(values[path])
-        return {key: item for key, item in node.items() if key != MEMBER_PATH_READ_KEY}
+            value = copy.deepcopy(values[path])
+            return (without_end_slash(value) or value) if node.get(BASE_URL_END_KEY) else value
+        return {key: item for key, item in node.items() if key not in (MEMBER_PATH_READ_KEY, BASE_URL_END_KEY)}
     return {key: _substituted(item, values, exprs) for key, item in node.items()}
 
 
@@ -774,7 +828,7 @@ class _Expander:
             through.setdefault(inner, expanded.resolved)
             for inner_path, resolved in expanded.through:
                 through.setdefault(inner_path, resolved)
-        result = _substituted(program, values, {})
+        result = _substituted(program, _distinct_names(program, values)[0], {})
         if program_node_count(result, MAX_PROGRAM_NODES) is None:
             return _substituted(program, {}, {}), frozenset(), {}, frozenset(limits)
         return result, frozenset(assumptions), through, frozenset(limits)
@@ -841,7 +895,8 @@ def plan_member_path_links(summaries: Iterable[object]) -> MemberPathPlan:
             if not values:
                 continue
             exprs: dict[Path, str] = {}
-            program = _substituted(request.program, values, exprs)
+            named, foreign_names = _distinct_names(request.program, values)
+            program = _without_marks(_substituted(request.program, named, exprs))
             if program_node_count(program, MAX_PROGRAM_NODES) is None:
                 continue
             confidence = "medium" if assumptions else "high"
@@ -870,6 +925,7 @@ def plan_member_path_links(summaries: Iterable[object]) -> MemberPathPlan:
                 assumptions=frozenset(assumptions),
                 references=references,
                 read_exprs=frozenset(exprs.values()),
+                foreign_names=foreign_names,
                 pages=reader.pages,
             )
             for path, merged in resolved_paths.items():
@@ -1052,36 +1108,8 @@ class MemberPathApplier:
         )
 
 
-def _without_resolved_placeholders(
-    reconstruction: dict[str, Any], exprs: frozenset[str], replaced_url: object = None,
-) -> None:
-    """Drop reconstruction placeholders the linked URL resolved that nothing else refers to.
-
-    Those are the placeholders of resolved reads, and those that stood in the URL the link
-    replaced (``replaced_url``: an expression around a read, ``encodeURIComponent(window.X)``).
-    """
-    placeholders = reconstruction.get("placeholders")
-    if not isinstance(placeholders, list):
-        return
-    rest = json.dumps(
-        {key: value for key, value in reconstruction.items() if key != "placeholders"}, sort_keys=True,
-    )
-    replaced = json.dumps(replaced_url, sort_keys=True) if replaced_url is not None else ""
-    kept: list[Any] = []
-    for item in placeholders:
-        token = item.get("token") if isinstance(item, dict) else None
-        spelled = json.dumps(token)[1:-1] if isinstance(token, str) else None
-        if spelled is not None and spelled not in rest and (
-            item.get("expr") in exprs or spelled in replaced
-        ):
-            continue
-        kept.append(item)
-    reconstruction["placeholders"] = kept
-
-
 def _apply(finding: Finding, rewrite: MemberPathRewrite, linked: LinkedUrl, detector: Any) -> None:
     from bundleInspector.reporter.redaction import sanitize_finding_copy
-    from bundleInspector.rules.base import RuleResult
 
     old = finding.extracted_value
     new = linked.value
@@ -1097,14 +1125,14 @@ def _apply(finding: Finding, rewrite: MemberPathRewrite, linked: LinkedUrl, dete
         replaced_url = reconstruction["url"]
         reconstruction["url"] = copy.deepcopy(resolution)
         query_from_replaced_url(metadata, replaced_url, rewrite.read_exprs)
-        _without_resolved_placeholders(reconstruction, rewrite.read_exprs, replaced_url)
+        reconcile_url_placeholders(metadata, replaced_url, rewrite.foreign_names)
         if assumptions:
             known = reconstruction.get("analysis_assumptions")
             known_list = [item for item in known if isinstance(item, str)] if isinstance(known, list) else []
             reconstruction["analysis_assumptions"] = sorted(set(known_list) | set(assumptions))
         levels = reconstruction.get("confidence")
         if isinstance(levels, dict) and "url" in levels:
-            levels["url"] = "low" if linked.unresolved else "medium" if assumptions else "high"
+            levels["url"] = linked.level(assumed=bool(assumptions))
     if assumptions:
         known = metadata.get("analysis_assumptions")
         known_list = [item for item in known if isinstance(item, str)] if isinstance(known, list) else []
@@ -1117,29 +1145,18 @@ def _apply(finding: Finding, rewrite: MemberPathRewrite, linked: LinkedUrl, dete
         ),
         "references": references,
     }
-    # Path parameters and IDOR evidence follow the new text (the module-export linker's rule);
-    # location parts are not path segments (the location lane's rule).
-    had_idor = "idor_candidate" in finding.tags
-    base = Severity(rewrite.severity or finding.severity.value)
-    expected = Severity.LOW if had_idor and base == Severity.INFO else base
-    result = RuleResult(
-        rule_id=finding.rule_id, category=finding.category, severity=base,
-        confidence=finding.confidence, title=finding.title, description=finding.description,
-        extracted_value=request_path_value(new), value_type=finding.value_type,
-        line=finding.evidence.line, column=finding.evidence.column,
-        tags=list(finding.tags), metadata=metadata,
+    evidence = refreshed_path_evidence(
+        finding, metadata, new, Severity(rewrite.severity or finding.severity.value), detector,
     )
-    detector.refresh_path_parameters(result)
-    finding.tags = result.tags
-    if finding.severity == expected:
-        finding.severity = result.severity
+    finding.tags = evidence["tags"]
+    finding.severity = evidence["severity"]
     finding.confidence = retemplated_confidence(
         finding.confidence, unresolved=linked.unresolved, assumptions=bool(assumptions),
     )
     finding.extracted_value = new
     finding.title = finding.title.replace(old, new)
     finding.description = finding.description.replace(old, new)
-    finding.metadata = result.metadata
+    finding.metadata = evidence["metadata"]
     # The resolved text crosses the same credential-safe boundary as text found in the file.
     sanitized = sanitize_finding_copy(finding)
     finding.extracted_value = sanitized.extracted_value

@@ -310,11 +310,16 @@ class SARIFReporter(BaseReporter):
 
     @staticmethod
     def _target_properties(report: Report) -> dict[str, Any]:
-        if not report.targets:
-            return {}
-        return {"properties": {"targets": [
-            target.model_dump(include={"id", "label", "origin"}) for target in report.targets
-        ]}}
+        properties: dict[str, Any] = {}
+        if report.targets:
+            properties["targets"] = [
+                target.model_dump(include={"id", "label", "origin"}) for target in report.targets
+            ]
+        if report.server_info is not None:
+            from bundleInspector.core.server_info.summary import sarif_server_info
+
+            properties["bundleInspector"] = {"serverInfo": sarif_server_info(report.server_info)}
+        return {"properties": properties} if properties else {}
 
     def _generate_tool(self, report: Report | None = None) -> dict[str, Any]:
         """Generate tool information."""

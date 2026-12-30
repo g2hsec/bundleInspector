@@ -44,6 +44,7 @@ from bundleInspector.storage.models import (
     ReportSummary,
     RiskTier,
     Severity,
+    report_field_type,
 )
 from bundleInspector.storage.report_package import (
     AuthenticatedReportPackageV2,
@@ -60,7 +61,7 @@ _ARRAY_MODELS = {
 }
 _RECORD_ADAPTERS: dict[str, TypeAdapter[Any]] = {name: TypeAdapter(model) for name, model in _ARRAY_MODELS.items()}
 _ARRAY_SERIALIZERS = {
-    name: TypeAdapter(Report.model_fields[name].annotation).serializer.to_python
+    name: TypeAdapter(report_field_type(name)).serializer.to_python
     for name in _ARRAY_MODELS
 }
 _PRIVATE_HEADER_FIELDS = frozenset({

@@ -697,7 +697,9 @@ def test_runtime_cache_generator_prunes_without_entering_and_preserves_evidence(
         (cache / "unreviewed.bin").write_bytes(b"synthetic excluded payload")
     scandir = updater.os.scandir
 
-    def guarded_scan(path: str | Path):
+    def guarded_scan(path: str | Path | int):
+        if isinstance(path, int):  # `shutil.rmtree` lists an open directory on POSIX
+            return scandir(path)
         candidate = Path(path)
         assert not any(candidate == cache or cache in candidate.parents for cache in cache_roots)
         return scandir(path)

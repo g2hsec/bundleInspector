@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -99,6 +100,40 @@ process.stdout.write(JSON.stringify(calls));
     assert not partial and not errors and incomplete
     assert {(row.value, row.line) for row in predictions} == {("/not-api", 501), ("${dynamic}", 504)}
     assert len(_maximum_matching(case.labels, predictions)) == len(predictions) == len(case.labels)
+
+
+def test_composed_requests_are_labelled_as_node_sends_them():
+    case = next(case for case in load_manifest(_CORPUS) if case.case_id == "route-browser-router-positive")
+    labels = [label for label in case.labels if label.subtype == "api_endpoint"]
+    # The rows of F10-d stand after the route catalogs of the case, which is a module.
+    lines = case.asset.read_text(encoding="utf-8").splitlines()
+    first = min(label.line for label in labels)
+    driver = r"""
+const vm=require('node:vm'),fs=require('node:fs'),sent=[];
+const sandbox={fetch:(url,init)=>sent.push([(init&&init.method)||'GET',String(url)]),
+  readBase:()=>'https://base.example',pick:()=>true,location:new URL('https://corpus.example/app/')};
+sandbox.window=sandbox;
+vm.createContext(sandbox);
+for(const line of JSON.parse(fs.readFileSync(0,'utf8'))){
+  sent.length=0;
+  vm.runInContext(line,sandbox,{timeout:1000});
+  const made=/^function (\w+)/.exec(line);
+  if(made)sandbox[made[1]](7);
+  console.log(JSON.stringify(sent));
+}
+"""
+    done = subprocess.run(
+        ["node", "-e", driver], input=json.dumps(lines[first - 1:]),
+        text=True, capture_output=True, check=True, timeout=10,
+    )
+    sent = [json.loads(line) for line in done.stdout.splitlines()]
+    assert len(sent) == len(labels) == len(lines) - first + 1
+    for label, requests in zip(labels, sent, strict=True):
+        ((method, url),) = requests
+        shape = re.escape(label.value).replace(re.escape("${location.origin}"), "https://corpus\\.example")
+        assert method == label.method
+        assert re.fullmatch(re.sub(r"\\\$\\\{[^{}]*\\\}", ".+", shape), url), (label.value, url)
+        assert not any(item.line == label.line and item.value == url for item in case.forbidden)
 
 
 _FROZEN_PREFIX = (

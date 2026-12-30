@@ -13,6 +13,7 @@ from bundleInspector.core.asset_executor import WorkerFailure
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.finding_store import FindingStore
 from bundleInspector.storage.models import JSAsset, PipelineCheckpoint
+from tests.fixtures.report_rows import comparable_metadata
 
 
 def _config(tmp_path, name, workers=1, isolated=True):
@@ -45,7 +46,7 @@ def _finding_signature(report):
                 finding.rule_id,
                 finding.extracted_value,
                 finding.evidence.model_dump(mode="json"),
-                finding.metadata,
+                comparable_metadata(finding, report.findings),
                 finding.severity.value,
                 finding.confidence.value,
             )

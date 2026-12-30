@@ -6,9 +6,11 @@ import errno
 import hashlib
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
+from bundleInspector.core import terminal_analysis
 from bundleInspector.core.terminal_analysis import (
     capture_terminal_analysis,
     capture_terminal_analysis_journal,
@@ -80,6 +82,25 @@ async def test_segmented_findings_materialize_only_for_explicit_snapshot(tmp_pat
     snapshot.checkpoint.findings[0].title = "changed"
     with pytest.raises(CheckpointSnapshotError, match="changed"):
         snapshot.validate_contents()
+
+
+@pytest.mark.parametrize("microsecond", [0, 754686])
+def test_the_final_copy_of_a_finding_is_made_with_the_date_parser_of_python_3_10(monkeypatch, microsecond):
+    """Python 3.10 cannot read the "Z" Pydantic writes for UTC: every analysis failed there at its end."""
+
+    class DatetimeOfPython310(datetime):
+        @classmethod
+        def fromisoformat(cls, text):
+            if text.endswith("Z"):
+                raise ValueError(f"Invalid isoformat string: {text!r}")
+            return datetime.fromisoformat(text)
+
+    monkeypatch.setattr(terminal_analysis, "datetime", DatetimeOfPython310)
+    created = datetime(2026, 12, 28, 5, 14, 54, microsecond, tzinfo=timezone.utc)
+    finding = _finding("https://example.test/a.js", "a" * 64, "/private-fixture")
+    copy = terminal_analysis._inert_terminal_finding(finding.model_copy(update={"created_at": created}))
+    assert copy.created_at == created
+    assert copy.created_at.tzinfo is timezone.utc
 
 
 async def test_terminal_journal_checkpoint_is_compact_and_hydrates_equivalent_inputs(

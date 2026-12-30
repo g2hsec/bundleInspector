@@ -46,9 +46,12 @@ def test_quality_workflow_enforces_every_release_gate() -> None:
         "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0",
         'python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]',
         "windows-tests:\n    name: Windows filesystem and full regression suite",
+        "windows-wheel:\n    name: Installed Windows wheel",
         "runs-on: windows-latest",
         'python-version: "3.13"',
-        "Run Windows full test suite",
+        "of the full test suite",
+        "of the Windows full test suite",
+        "python scripts/update_server_catalog.py --check",
         "dashboard-browser:\n    name: Dashboard file browser contracts",
         'BUNDLEINSPECTOR_DASHBOARD_BROWSER: "1"',
         "tests/test_reporter/test_dashboard_ui.py",
@@ -149,7 +152,7 @@ def test_branch_coverage_shards_are_complete_private_and_fail_closed() -> None:
     )
     assert "--collect-only" in plan_step["run"]
     assert "-p scripts.branch_coverage" in plan_step["run"]
-    assert "--branch-coverage-shard-count=12" in plan_step["run"]
+    assert "--branch-coverage-shard-count=24" in plan_step["run"]
     plan_upload = next(
         step
         for step in plan_job["steps"]
@@ -171,7 +174,7 @@ def test_branch_coverage_shards_are_complete_private_and_fail_closed() -> None:
     assert shard_job["timeout-minutes"] == 25
     assert shard_job["strategy"] == {
         "fail-fast": False,
-        "matrix": {"shard": list(range(12))},
+        "matrix": {"shard": list(range(24))},
     }
     assert "if" not in shard_job
     shard_download = next(
@@ -199,7 +202,7 @@ def test_branch_coverage_shards_are_complete_private_and_fail_closed() -> None:
     assert "--branch-coverage-plan-dir=" in shard_run["run"]
     assert "--branch-coverage-manifest=" in shard_run["run"]
     assert "--branch-coverage-ledger=" in shard_run["run"]
-    assert "--branch-coverage-shard-count=12" in shard_run["run"]
+    assert "--branch-coverage-shard-count=24" in shard_run["run"]
     assert "--branch-coverage-shard-index=${{ matrix.shard }}" in shard_run["run"]
     assert "--cov=bundleInspector" in shard_run["run"]
     assert "--cov-branch" in shard_run["run"]
@@ -257,7 +260,8 @@ def test_branch_coverage_shards_are_complete_private_and_fail_closed() -> None:
     assert combine["run"].index("coverage combine") < combine["run"].index(
         "coverage report"
     )
-    assert "--shard-count 12" in combine["run"]
+    assert "--shard-count 24" in shard_run["run"]
+    assert "--shard-count 24" in combine["run"]
     assert "coverage combine --keep" in combine["run"]
     assert "coverage report --show-missing --fail-under=80" in combine["run"]
     assert content.count("--fail-under=80") == 1
@@ -270,6 +274,7 @@ def test_branch_coverage_shards_are_complete_private_and_fail_closed() -> None:
     reviewed_actions = {
         "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0",
         "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
+        "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
         "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
         "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c",
     }
@@ -280,6 +285,26 @@ def test_branch_coverage_shards_are_complete_private_and_fail_closed() -> None:
         if "uses" in step
     }
     assert used_actions == reviewed_actions
+
+
+def test_every_test_run_is_split_into_all_of_its_parts() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    for name, count, minutes in (("tests", 12, 20), ("windows-tests", 16, 25)):
+        job = jobs[name]
+        assert job["timeout-minutes"] == minutes and "if" not in job
+        assert job["strategy"]["fail-fast"] is False
+        assert job["strategy"]["matrix"]["shard"] == list(range(count))
+        runs = [step for step in job["steps"] if "pytest" in step.get("run", "")]
+        assert len(runs) == 1 and "if" not in runs[0]
+        assert runs[0]["run"].split() == [
+            "python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=short",
+            "-p", "scripts.branch_coverage", *f"--test-shard=${{{{ matrix.shard }}}}/{count}".split(" "),
+        ]
+    assert jobs["tests"]["strategy"]["matrix"]["python-version"] == ["3.10", "3.11", "3.12", "3.13", "3.14"]
+    # The tests compare with Node; its version decides some of the answers.
+    for name in ("tests", "windows-tests", "branch-coverage-plan", "branch-coverage"):
+        node = [step for step in jobs[name]["steps"] if str(step.get("uses", "")).startswith("actions/setup-node@")]
+        assert [step["with"] for step in node] == [{"node-version": "24.15.0"}]
 
 
 def test_quality_workflow_preserves_governance_runs_and_browser_dependencies() -> None:
@@ -306,7 +331,7 @@ def test_quality_workflow_preserves_governance_runs_and_browser_dependencies() -
     assert wheel_smoke.index("errlog.close()") < wheel_smoke.index("stderr_path.read_text")
     windows_wheel_smoke = next(
         step["run"]
-        for step in workflow["jobs"]["windows-tests"]["steps"]
+        for step in workflow["jobs"]["windows-wheel"]["steps"]
         if step.get("name") == "Build and smoke-test the installed Windows wheel"
     )
     assert "python -m build --wheel" in windows_wheel_smoke
@@ -451,6 +476,8 @@ def test_packaging_constraints_pin_the_reviewed_release_toolchain() -> None:
         "build": "1.5.0",
         "twine": "6.2.0",
         "check-wheel-contents": "0.6.3",
+        "mypy": "2.3.0",
+        "ruff": "0.16.2",
     }
     rationale = PACKAGING_CONSTRAINTS.read_text(encoding="utf-8").casefold()
     assert "does not claim cross-os" in rationale

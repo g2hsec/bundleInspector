@@ -1,4 +1,4 @@
-"""Opt-in, reusable single-process slots for trusted per-asset callables.
+"""Reusable single-process slots for trusted per-asset callables.
 
 The existing worker/analyzer contracts are reused. A slot owns exactly one process,
 so a deadline never requires terminating a sibling. Only owned child processes are
@@ -9,6 +9,7 @@ this is not an untrusted-code sandbox or a whole-application RSS cap.
 from __future__ import annotations
 
 import asyncio
+import functools
 import math
 import multiprocessing
 import os
@@ -23,7 +24,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from bundleInspector.core.admission_dimensions import AdmissionDimensions
 from bundleInspector.core.analysis_deadline import WorkDeadline, activate, effective_work_timeout
-from bundleInspector.core.execution_policy import effective_cpu_count, resolve_execution_plan
+from bundleInspector.core.execution_policy import automatic_worker_count, resolve_execution_plan
 from bundleInspector.core.performance_metrics import (
     current_collector,
     observed_lock,
@@ -51,6 +52,20 @@ from bundleInspector.core.worker_memory import (
     create_memory_job,
     join_memory_job,
 )
+from bundleInspector.core.worker_memory_watch import WatchedMemoryLimit
+from bundleInspector.core.worker_reserve import (
+    REUSED_WORKER_INPUT_BYTES,
+    IdleWorker,
+    WorkerReserve,
+    current_worker_reserve,
+)
+from bundleInspector.parser.text_mode import (
+    MEMORY_LIMIT,
+    TIME_LIMIT,
+    WORKER_LOST,
+    set_process_memory_limit,
+    text_only_analysis,
+)
 from bundleInspector.storage.worker_transport import (
     TransportPolicy,
     TransportWriteSummary,
@@ -59,6 +74,7 @@ from bundleInspector.storage.worker_transport import (
     bounded_size,
     capture_transport_writes,
 )
+from bundleInspector.utils.process_tuning import tune_garbage_collection
 
 if TYPE_CHECKING:
     from bundleInspector.config import Config
@@ -95,15 +111,18 @@ class SlotPolicy:
     commit_timeout: float = 30.0
     stop_grace: float = 1.0
     infrastructure_retries: int = 1
+    # The user's own limit, enforced by the operating system.
     worker_memory_bytes: int | None = None
     worker_cgroup_parent: str | None = None
+    # The automatic limit, kept by watching the worker (core.worker_memory_watch).
+    watched_memory_bytes: int | None = None
 
     def __post_init__(self) -> None:
-        if self.worker_memory_bytes is not None and (
-            type(self.worker_memory_bytes) is not int
-            or not 1 <= self.worker_memory_bytes <= 65536 * 1024 * 1024
-        ):
-            raise ValueError("worker_memory_bytes_invalid")
+        for limit in (self.worker_memory_bytes, self.watched_memory_bytes):
+            if limit is not None and (type(limit) is not int or not 1 <= limit <= 65536 * 1024 * 1024):
+                raise ValueError("worker_memory_bytes_invalid")
+        if self.worker_memory_bytes is not None and self.watched_memory_bytes is not None:
+            raise ValueError("worker_memory_bytes_ambiguous")
         if self.worker_cgroup_parent is not None and type(self.worker_cgroup_parent) is not str:
             raise ValueError("worker_cgroup_parent_invalid")
         if type(self.workers) is not int or not 1 <= self.workers <= 64:
@@ -183,15 +202,28 @@ def _initialize_slot(
     initializer: Callable[..., Any],
     initargs: tuple[Any, ...],
     memory_job: MemoryJobSpec | LinuxMemoryJobSpec | None = None,
+    analysis_memory_bytes: int | None = None,
 ) -> None:
-    global _child_signal, _child_ready, _child_initializer_observation_missing
-    _child_signal, _child_ready = sender, False
-    _child_initializer_observation_missing = False
+    global _child_signal
+    _child_signal = sender
     # Neither Python logging nor native libraries may send source-bearing output
     # through the parent's stdout/stderr. Results have their own executor channel.
     with open(os.devnull, "w") as sink:
         os.dup2(sink.fileno(), 1)
         os.dup2(sink.fileno(), 2)
+    tune_garbage_collection()
+    _prepare_worker(initializer, initargs, analysis_memory_bytes, memory_job)
+
+
+def _prepare_worker(
+    initializer: Callable[..., Any],
+    initargs: tuple[Any, ...],
+    analysis_memory_bytes: int | None,
+    memory_job: MemoryJobSpec | LinuxMemoryJobSpec | None = None,
+) -> None:
+    global _child_ready, _child_initializer_observation_missing
+    _child_ready = _child_initializer_observation_missing = False
+    set_process_memory_limit(analysis_memory_bytes)
     try:
         if memory_job is not None:
             join_memory_job(memory_job)
@@ -208,6 +240,14 @@ def _initialize_slot(
     except BaseException:
         return
     _child_ready = True
+
+
+def _next_stage(
+    initializer: Callable[..., Any], initargs: tuple[Any, ...], analysis_memory_bytes: int | None,
+) -> bool:
+    """Prepare a worker that finished an earlier stage for the task of this one."""
+    _prepare_worker(initializer, initargs, analysis_memory_bytes)
+    return _child_ready is True
 
 
 def _ready_probe() -> bool | str | _ReadyResult:
@@ -256,7 +296,10 @@ def _call_in_slot(
     )
     _child_signal.send_bytes(_SIGNAL.pack(sequence, _RUNNING, running_ns))
     failure_capture = None
-    if failure is None and task is _invoke_prepared:
+    if failure is None and (
+        task is _invoke_prepared
+        or type(task) is functools.partial and task.func is _invoke_prepared_as_text
+    ):
         try:
             from bundleInspector.core.performance_worker import (
                 begin_worker_failure_capture,
@@ -352,20 +395,38 @@ def _call_in_slot(
     return replace(result, admission_rss=admission_rss)
 
 
+def _ended(process: Any, timeout: float) -> bool:
+    """Wait for a pool process to end.
+
+    On POSIX the pool's own manager thread can collect the exit status first. Until it has stored
+    the exit code, `join` returns at once and `is_alive` still answers True for a process that is
+    gone, so the answer counts only when the whole time is over.
+    """
+    deadline = time.monotonic() + timeout
+    process.join(timeout=timeout)
+    while process.is_alive():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.001)
+    return True
+
+
+def stop_worker_processes(pool: ProcessPoolExecutor, grace: float) -> bool:
+    """Terminate, then kill the processes of one pool; whether every one of them has ended."""
+    processes = tuple((getattr(pool, "_processes", None) or {}).values())
+    for process in processes:
+        if process.is_alive():
+            process.terminate()
+    remaining = [process for process in processes if not _ended(process, grace)]
+    for process in remaining:
+        process.kill()
+    return sum(not _ended(process, grace) for process in remaining) == 0
+
+
 def _stop_pool(pool: ProcessPoolExecutor, grace: float) -> None:
     """Stop only this slot's process, verifying exit before admitting a replacement."""
     try:
-        processes = tuple((getattr(pool, "_processes", None) or {}).values())
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-        for process in processes:
-            process.join(timeout=grace)
-        for process in processes:
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=grace)
-        if any(process.is_alive() for process in processes):
+        if not stop_worker_processes(pool, grace):
             raise WorkerCleanupError("asset_worker_cleanup_failed")
     except Exception as exc:
         raise WorkerCleanupError("asset_worker_cleanup_failed") from exc
@@ -407,6 +468,8 @@ async def _finish_memory_cleanup(job: MemoryJob, grace: float) -> None:
 
 async def _create_memory_job(policy: SlotPolicy) -> MemoryJob:
     """Settle setup before cancellation; retain uncertain native ownership."""
+    if policy.watched_memory_bytes is not None:
+        return WatchedMemoryLimit(policy.watched_memory_bytes)
     if policy.worker_memory_bytes is None:
         raise WorkerResourceError("asset_os_memory_limit_unavailable")
     setup = asyncio.create_task(
@@ -437,6 +500,17 @@ async def _create_memory_job(policy: SlotPolicy) -> MemoryJob:
         await _finish_memory_cleanup(job, policy.stop_grace)
         raise asyncio.CancelledError
     return job
+
+
+async def _create_memory_job_in_time(policy: SlotPolicy) -> MemoryJob:
+    """`asyncio.wait_for` of Python 3.10 and 3.11 replaces a failed cleanup with the cancellation."""
+    setup = asyncio.create_task(_create_memory_job(policy))
+    try:
+        return await asyncio.wait_for(setup, policy.startup_timeout)
+    except asyncio.CancelledError:
+        if setup.done() and not setup.cancelled() and (error := setup.exception()) is not None:
+            raise error from None
+        raise
 
 
 async def _finish_slot_cleanup(
@@ -562,6 +636,8 @@ async def run_isolated_slots(
     observation_reference: Callable[[int], str | None] | None = None,
     observe_initializer: bool = False,
     work_timeout_for: Callable[[int], float] | None = None,
+    fallback: Callable[[Exception], Callable[[Any], Any] | None] | None = None,
+    reserve: WorkerReserve | None = None,
 ) -> list[SlotOutcome]:
     """Pull at most one payload per slot and return input-ordered outcomes.
 
@@ -576,6 +652,13 @@ async def run_isolated_slots(
     durable commit; absent/deferred callbacks leave outcomes result_received.
     Task failures/timeouts are not retried. A process crash gets at most one retry
     in a fresh slot. Queued work is not admitted following cancellation.
+
+    ``fallback`` may name another task for an input whose attempts failed: it gets the same input and
+    window once more, in a fresh slot, and its outcome replaces the failure.
+
+    A slot takes its worker from ``reserve`` if one is idle there, and leaves it there when no input
+    is left. A worker that failed, that holds the user's own memory limit or that read a large input
+    is stopped instead.
     """
     if not callable(task) or not callable(initializer):
         raise TypeError("asset_worker_callable_required")
@@ -678,6 +761,12 @@ async def run_isolated_slots(
             except BaseException:
                 pass
     record_counter_observation("isolated_slots.retries", attempts=0, succeeded=0, failed=0)
+    if policy.worker_memory_bytes is not None:
+        reserve = None
+    # What a source may need is only asked where a task can do with less.
+    analysis_memory_bytes = (
+        (policy.worker_memory_bytes or policy.watched_memory_bytes) if fallback is not None else None
+    )
     if resources is not None:
         try:
             bootstrap = bounded_dumps(
@@ -697,6 +786,9 @@ async def run_isolated_slots(
         active_future: asyncio.Future[Any] | None = None
         lease: ResourceLease | None = None
         reply: _CallResult | None = None
+        # The largest input this slot's worker read, and whether the slot ran out of inputs.
+        largest_input = 0
+        exhausted = False
 
         async def close_slot() -> None:
             nonlocal pool, memory_job, receiver, sender, cleanup_safe
@@ -719,6 +811,46 @@ async def run_isolated_slots(
                     if connection is not None:
                         connection.close()
                 receiver = sender = None
+
+        async def reuse_worker(kept: WorkerReserve) -> bool:
+            """Take an idle worker of an earlier stage; ``False`` if none is left or usable."""
+            nonlocal pool, memory_job, receiver, sender, sequence
+            idle = kept.take(policy.watched_memory_bytes)
+            if idle is None:
+                return False
+            pool, memory_job, receiver, sender = idle.pool, idle.memory_job, idle.receiver, idle.sender
+            sequence = idle.sequence
+            assert pool is not None
+            observed_pools[id(pool)] = pool
+            try:
+                ready = await asyncio.wait_for(
+                    loop.run_in_executor(pool, _next_stage, initializer, initargs, analysis_memory_bytes),
+                    policy.startup_timeout,
+                )
+            except Exception:
+                ready = False
+            if ready is not True:
+                # A new worker takes over, and tells why if it cannot start either.
+                await close_slot()
+            return pool is not None
+
+        def leave_worker(kept: WorkerReserve) -> None:
+            """Hand the idle worker to the next stage."""
+            nonlocal pool, memory_job, receiver, sender
+            stopped_pool, stopped_job, connections = pool, memory_job, (receiver, sender)
+
+            async def stop() -> None:
+                try:
+                    await _finish_slot_cleanup(stopped_pool, stopped_job, policy.stop_grace)
+                finally:
+                    for connection in connections:
+                        connection.close()
+
+            if kept.keep(IdleWorker(
+                policy.watched_memory_bytes, pool, memory_job, receiver, sender, sequence, stop,
+            )):
+                observed_pools.pop(id(pool), None)
+                pool = memory_job = receiver = sender = None
 
         try:
             while (item := await pull()) is not None:
@@ -763,7 +895,8 @@ async def run_isolated_slots(
                         outcome = SlotOutcome(
                             index, error=WorkerResourceError(exc.code), attempts=0, state="failed"
                         )
-                for attempt in range(1, policy.infrastructure_retries + 2):
+                call_task = task
+                for attempt in range(1, policy.infrastructure_retries + 2 + (fallback is not None)):
                     if outcome is not None:
                         break
                     if attempt > 1:
@@ -777,13 +910,16 @@ async def run_isolated_slots(
                     try:
                         if pool is None:
                             transition("starting")
+                            largest_input = 0
+                        if pool is None and reserve is not None:
+                            with observed_span("startup", component="worker_startup"):
+                                await reuse_worker(reserve)
+                        if pool is None:
                             with observed_span("startup", component="worker_startup"):
                                 startup_deadline = loop.time() + policy.startup_timeout
-                                if policy.worker_memory_bytes is not None:
+                                if (policy.worker_memory_bytes or policy.watched_memory_bytes) is not None:
                                     try:
-                                        memory_job = await asyncio.wait_for(
-                                            _create_memory_job(policy), policy.startup_timeout
-                                        )
+                                        memory_job = await _create_memory_job_in_time(policy)
                                     except asyncio.TimeoutError as exc:
                                         raise WorkerDeadlineExceeded("startup") from exc
                                 if loop.time() >= startup_deadline:
@@ -798,6 +934,7 @@ async def run_isolated_slots(
                                         initializer,
                                         initargs,
                                         memory_job.spec if memory_job is not None else None,
+                                        analysis_memory_bytes,
                                     ),
                                 )
                                 observed_pools[id(pool)] = pool
@@ -853,13 +990,16 @@ async def run_isolated_slots(
                             # callable, not just its body, in the application IPC
                             # bound. Reserve room for ProcessPool's fixed wrapper.
                             bounded_size(
-                                (task, lease.call, sequence),
+                                (call_task, lease.call, sequence),
                                 resources.transport_policy.ipc_bytes - 4096,
                             )
+                            largest_input = max(largest_input, lease.body + (
+                                payload.source_bytes if type(payload) is ReferencedPayload else 0
+                            ))
                         future = loop.run_in_executor(
                             pool,
                             _call_in_slot,
-                            task,
+                            call_task,
                             lease.call if lease is not None else payload,
                             sequence,
                             work_timeout,
@@ -924,7 +1064,8 @@ async def run_isolated_slots(
                             assert resources is not None
                             resources.observe_estimate(lease, reply.admission_rss)
                             estimate_observed = True
-                        break
+                        if outcome.error is None:
+                            break
                     except MemoryJobCleanupError as exc:
                         cleanup_safe = False
                         if resources is not None:
@@ -934,7 +1075,7 @@ async def run_isolated_slots(
                         raise
                     except BrokenProcessPool:
                         constrained_error = None
-                        if memory_job is not None:
+                        if memory_job is not None and memory_job.spec is not None:
                             # Windows need not deliver every hard-limit message.
                             # An unattributed constrained crash must not retry a
                             # potentially memory-exhausting input automatically.
@@ -998,7 +1139,15 @@ async def run_isolated_slots(
                         if lease is not None and not estimate_observed:
                             assert resources is not None
                             resources.observe_estimate(lease, None)
-                    break
+                    assert outcome is not None and outcome.error is not None
+                    # Every failure above has closed its slot: the replacement starts in a new one.
+                    replacement = (
+                        fallback(outcome.error) if fallback is not None and call_task is task else None
+                    )
+                    if replacement is None:
+                        break
+                    transition("replaced")
+                    call_task, outcome = replacement, None
                 if outcome is not None and outcome.error is None and memory_job is not None:
                     # Check after output decoding too, before any durable writer.
                     try:
@@ -1048,9 +1197,15 @@ async def run_isolated_slots(
                 # Release task input before pulling the next descriptor.
                 del payload
                 await finish_delivery(index)
+            exhausted = True
         finally:
             if active_future is not None and not active_future.done():
                 active_future.cancel()
+            if (
+                exhausted and reserve is not None and resources is not None and pool is not None
+                and largest_input <= REUSED_WORKER_INPUT_BYTES
+            ):
+                leave_worker(reserve)
             await close_slot()
             if lease is not None and resources is not None and cleanup_safe:
                 finished, lease = lease, None
@@ -1102,7 +1257,7 @@ def configured_worker_count(config: Config) -> int:
     workers = config.performance.workers
     if workers != "auto":
         return workers
-    return min(4, effective_cpu_count())
+    return automatic_worker_count()
 
 
 async def run_configured_asset_slots(
@@ -1119,6 +1274,7 @@ async def run_configured_asset_slots(
     ordered_delivery: bool = False,
     work_bytes: Callable[[Any], int | None] | None = None,
     unbounded: Callable[[Any], bool] | None = None,
+    text_fallback: bool = False,
 ) -> list[Any | BaseException]:
     """Compatibility adapter preserving the existing worker result tuples.
 
@@ -1130,6 +1286,10 @@ async def run_configured_asset_slots(
     (F-05 §10): their window is held to ``parser.first_party_analysis_timeout_ceiling`` instead
     of the bounded allowance, and one whose estimated memory exceeds the admission budget runs
     alone instead of being refused.
+
+    ``text_fallback`` is for tasks that parse and analyze: an input that reached the memory or time
+    limit, or whose worker process ended, runs once more as text only (`parser.text_mode`), and one
+    that certainly needs more memory than the limit is read as text at once.
     """
     from bundleInspector.core.performance_worker import create_worker_observer
 
@@ -1137,6 +1297,8 @@ async def run_configured_asset_slots(
         raise TypeError("asset_worker_ordered_delivery_must_be_boolean")
     settings = config.performance
     profile = settings.admission_profile
+    plan = resolve_execution_plan(config)
+    automatic_limit = settings.worker_memory_limit_mib == "auto"
     policy = SlotPolicy(
         workers=configured_worker_count(config),
         startup_timeout=settings.worker_start_timeout_s,
@@ -1145,19 +1307,22 @@ async def run_configured_asset_slots(
         commit_timeout=settings.commit_timeout_s,
         stop_grace=settings.cancel_grace_s,
         infrastructure_retries=settings.infrastructure_retries,
-        worker_memory_bytes=(settings.worker_memory_limit_mib * 1024 * 1024)
-        if settings.worker_memory_limit_mib is not None
-        else None,
+        worker_memory_bytes=None if automatic_limit else plan.worker_memory_limit_bytes,
         worker_cgroup_parent=settings.worker_cgroup_parent,
+        watched_memory_bytes=plan.worker_memory_limit_bytes if automatic_limit else None,
     )
-    workers = resolve_execution_plan(config).effective_workers
+    workers = plan.effective_workers
+    reserve = current_worker_reserve()
+    if reserve is not None and settings.workers == "auto":
+        workers = reserve.worker_count(workers)
+    automatic_budget = settings.job_memory_mib == "auto"
     resources = SlotResources(
         workers=workers,
         policy=AdmissionPolicy(
-            job_bytes=settings.job_memory_mib * 1024 * 1024,
+            job_bytes=plan.job_memory_bytes,
             controller_bytes=settings.controller_reserve_mib * 1024 * 1024,
             worker_bytes=settings.worker_reserve_mib * 1024 * 1024,
-            input_multiplier=settings.input_memory_multiplier,
+            input_multiplier=plan.input_memory_multiplier,
             queue_bytes=settings.queue_body_mib * 1024 * 1024,
             spill_bytes=settings.spill_max_mib * 1024 * 1024,
             buckets=tuple(MemoryBucket(**bucket.model_dump()) for bucket in profile.buckets) if profile else (),
@@ -1177,12 +1342,14 @@ async def run_configured_asset_slots(
     size_of = work_bytes if work_bytes is not None else referenced_input_bytes
 
     def prepare(index: int, payload: Any) -> tuple[Callable[[Any], Any], Any] | ReferencedPayload:
-        solo = unbounded is not None and unbounded(payload) is True
+        without_limits = unbounded is not None and unbounded(payload) is True
+        # An estimate over an automatic budget is no reason to lose the file: it runs alone.
+        solo = without_limits or automatic_budget
         windows[index] = effective_work_timeout(
             policy.work_timeout,
             config.parser.analysis_worker_timeout_per_mib,
             size_of(payload) if size_of is not None else None,
-            config.parser.first_party_analysis_timeout_ceiling if solo else None,
+            config.parser.first_party_analysis_timeout_ceiling if without_limits else None,
         )
         source_bytes = referenced_input_bytes(payload) if referenced_input_bytes else 0
         dimensions = input_dimensions(payload) if input_dimensions else AdmissionDimensions()
@@ -1226,11 +1393,13 @@ async def run_configured_asset_slots(
         }.get(state, stage)
         if state in {"starting", "ready", "running"}:
             number = max(1, number)
-        if state == "retrying" and observer is not None:
-            # The final outcome accounts only for the last attempt. Retain the
-            # previous crash as missing even if its retry succeeds or is cancelled.
+        if state in {"retrying", "replaced"} and observer is not None:
+            # The final outcome accounts only for the last attempt. Retain the previous
+            # failure as missing even if its successor succeeds or is cancelled.
             observer.missing(references.get(index))
-            observer.attempt(references.get(index), number, stage, "crashed")
+            observer.attempt(
+                references.get(index), number, stage, "crashed" if state == "retrying" else "failed",
+            )
             number += 1
         attempt_states[index] = number, stage
 
@@ -1274,6 +1443,10 @@ async def run_configured_asset_slots(
         )
     if ordered_delivery:
         slot_options["ordered_delivery"] = True
+    if text_fallback:
+        slot_options["fallback"] = _text_only_task
+    if reserve is not None:
+        slot_options["reserve"] = reserve
     try:
         outcomes = await run_isolated_slots(
             _invoke_prepared,
@@ -1302,6 +1475,29 @@ async def run_configured_asset_slots(
         outcome.error if outcome.error is not None else values.get(outcome.index)
         for outcome in outcomes
     ]
+
+
+# Failures of the full analysis that the text of the same input can still survive.
+_TEXT_FALLBACK_REASONS = {
+    "asset_os_memory_limit": MEMORY_LIMIT,
+    "asset_worker_memory_exhausted": MEMORY_LIMIT,
+    "asset_worker_crashed_under_memory_limit": WORKER_LOST,
+    "asset_worker_crashed": WORKER_LOST,
+    "asset_worker_work_timeout": TIME_LIMIT,
+}
+
+
+def _text_only_task(error: Exception) -> Callable[[Any], Any] | None:
+    """The task that reads an input as text after this failure of its full analysis, if any."""
+    reason = _TEXT_FALLBACK_REASONS.get(str(error))
+    return None if reason is None else functools.partial(_invoke_prepared_as_text, reason)
+
+
+def _invoke_prepared_as_text(
+    reason: str, payload: tuple[Callable[[Any], Any], Any] | ReferencedPayload,
+) -> Any:
+    with text_only_analysis(reason):
+        return _invoke_prepared(payload)
 
 
 def _invoke_prepared(payload: tuple[Callable[[Any], Any], Any] | ReferencedPayload) -> Any:

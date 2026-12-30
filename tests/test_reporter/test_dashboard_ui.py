@@ -7,6 +7,8 @@ than source-string assertions pretending to execute the dashboard.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import re
@@ -14,10 +16,11 @@ import time
 from pathlib import Path
 
 import pytest
-from playwright.sync_api import Browser, Page, expect, sync_playwright
+from playwright.sync_api import Browser, Locator, Page, expect, sync_playwright
 
 from bundleInspector.core.report_finalizer import finalize_report
 from bundleInspector.core.runtime_observation import mark_runtime_observation
+from bundleInspector.reporter import dashboard_viewmodel
 from bundleInspector.reporter.dashboard_reporter import DashboardReporter
 from bundleInspector.reporter.json_reporter import JSONReporter
 from bundleInspector.storage.models import (
@@ -36,6 +39,7 @@ from bundleInspector.storage.models import (
     ScanTarget,
     Severity,
 )
+from tests.fixtures.server_info import HOSTILE, panel_domains, panel_server_info
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("BUNDLEINSPECTOR_DASHBOARD_BROWSER") != "1",
@@ -1655,6 +1659,45 @@ def test_request_views_follow_the_korean_locale(browser: Browser, tmp_path: Path
     assert requests == [artifact.as_uri()]
 
 
+@pytest.mark.parametrize(("locale", "expected"), [
+    ("en", ("Not sent when null, undefined", "An array or object becomes several parameters",
+            "The form of an array or object is not known", "Not sent when null, undefined, false",
+            "A value another script or the page provides")),
+    ("ko", ("null, undefined이면 보내지 않음", "배열이나 객체는 여러 매개변수로 나뉨",
+            "배열이나 객체를 쓰는 형식은 알 수 없음", "null, undefined, false이면 보내지 않음",
+            "다른 스크립트나 페이지가 제공하는 값")),
+])
+def test_the_drawer_says_what_the_client_does_with_an_unknown_value(
+    browser: Browser, tmp_path: Path, locale: str, expected: tuple[str, ...],
+) -> None:
+    from tests.test_reporter.test_dashboard_reporter import (
+        request_metadata,
+        request_reconstruction,
+        request_surface_report,
+    )
+
+    report = request_surface_report()
+    reconstruction = request_reconstruction()
+    entry = {"value": "{{e}}", "source": "unresolved", "expr": "e"}
+    reconstruction["query"] = [
+        {"name": "id", **entry, "omitted_if": ["null", "undefined"], "params_serializer": "axios"},
+        {"name": "q", **entry, "params_serializer": "opaque"},
+    ]
+    reconstruction["headers"] = [{"name": "X-A", **entry, "omitted_if": ["null", "undefined", "false"]}]
+    reconstruction["placeholders"][0]["reason"] = "external_value"
+    report.findings[0].metadata = request_metadata(reconstruction)
+    _, artifact, page, errors, requests = _request_page(
+        browser, tmp_path, f"request-notes-{locale}.html", locale=locale, report=report,
+    )
+    page.locator(".bi-nav[data-section='attack']").click()
+    page.get_by_test_id("request-table").locator("tbody tr").first.get_by_role("button").last.click()
+    section = page.get_by_role("dialog").get_by_test_id("request-section")
+    assert section.locator(".bi-req-note").all_text_contents() == list(expected[:4])
+    expect(section).to_contain_text(expected[4])
+    assert errors == []
+    assert requests == [artifact.as_uri()]
+
+
 def test_ext_direct_action_choice_fills_the_rpc_body(browser: Browser, tmp_path: Path) -> None:
     from tests.test_reporter.test_dashboard_reporter import (
         request_metadata,
@@ -1712,3 +1755,401 @@ def test_export_comments_keep_report_values_on_one_line(browser: Browser, tmp_pa
     ]
     assert errors == []
     assert requests == [artifact.as_uri()]
+
+
+# --- F09: the server information panel ------------------------------------------------------------
+
+
+def _server_report(**changes: object) -> Report:
+    report = _rich_report()
+    report.seed_urls = ["https://a.example/"]
+    report.server_info = panel_server_info(**changes)
+    return report
+
+
+def _open_server(page: Page) -> Locator:
+    page.locator(".bi-nav[data-section='server']").click()
+    panel = page.get_by_test_id("server-panel")
+    expect(panel).to_be_visible()
+    return panel
+
+
+def _hosts(page: Page) -> list[str]:
+    return page.locator("[data-testid='server-hosts'] .bi-server-origin").all_text_contents()
+
+
+def test_server_panel_lists_hosts_and_filters_one_product(browser: Browser, tmp_path: Path) -> None:
+    artifact = _write_dashboard(tmp_path / "server.html", _server_report())
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    badge = page.locator(".bi-nav[data-section='server'] .bi-nav-count")
+    expect(badge).to_have_text("4")
+
+    # The Overview names the seed's host, one product per layer, and leads to the panel.
+    line = page.get_by_test_id("server-overview")
+    expect(line).to_have_text("Serverhttps://a.exampleCloudflare ■■■■Strong evidence→nginx ■■■□High→Laravel ■■■□High+3 hosts")
+    line.click()
+    expect(page.locator(".bi-nav[data-section='server']")).to_have_attribute("aria-current", "page")
+    panel = page.get_by_test_id("server-panel")
+    expect(panel.get_by_test_id("server-status")).to_have_text(
+        "Collected · 3 extra requests sent (icon, missing page) · Catalog 2026.12.0")
+    assert panel.locator(".bi-kpi").all_text_contents() == [
+        "Hosts with identified products4", "Identified products10", "Products with strong evidence1", "Hosts with conflicts1"]
+    expect(panel.get_by_test_id("server-legend").locator("dt")).to_have_count(4)
+
+    default = ["https://b.example:8443", "https://a.example", "https://c.example", "https://d.example", "http://e.example"]
+    assert _hosts(page) == default
+    table = panel.get_by_role("table", name="Server Info")
+    assert table.get_by_role("columnheader").all_text_contents() == [
+        "Host", "Edge", "Front", "Origin", "Application", "Evidence"]
+    contradicted, first = table.locator("tbody tr").nth(0), table.locator("tbody tr").nth(1)
+    expect(contradicted.locator("td").nth(3)).to_contain_text("Contradicted by behaviour")
+    expect(first.locator("td").nth(3)).to_contain_text("nginx 1.21.1 or later")
+    expect(first.locator("td").nth(4)).to_contain_text("PHP 8.2.1")
+    expect(first.locator("td").nth(4)).to_contain_text("+1")
+    expect(first.locator("td").nth(2)).to_contain_text("Not identified")
+    expect(table.locator("tbody tr").nth(3).locator("td").nth(3)).to_contain_text("Hidden behind the CDN")
+
+    # Every selected value must hold for one product: a low WAF next to a high server does not count.
+    category, product, level = (panel.get_by_test_id(f"server-filter-{name}") for name in ("category", "product", "level"))
+    category.select_option("waf")
+    assert _hosts(page) == ["https://a.example", "https://c.example"]
+    level.select_option("high")
+    assert _hosts(page) == []
+    expect(panel.get_by_test_id("server-count")).to_have_text("Showing 0 of 5 hosts")
+    expect(panel).to_contain_text("No host matches the current search and filters.")
+    for name in ("server-copy", "server-save-csv", "server-save-json"):
+        expect(panel.get_by_test_id(name)).to_be_disabled()
+    category.select_option("")
+    level.select_option("")
+    product.select_option("nginx")
+    assert _hosts(page) == ["https://a.example", "https://c.example"]
+    product.select_option("")
+    conflicts = panel.get_by_test_id("server-filter-conflicts")
+    conflicts.click()
+    expect(conflicts).to_have_attribute("aria-pressed", "true")
+    assert _hosts(page) == ["https://b.example:8443"]
+    conflicts.click()
+    panel.get_by_test_id("server-sort").select_option("host")
+    assert _hosts(page) == ["http://e.example", "https://a.example", "https://b.example:8443", "https://c.example", "https://d.example"]
+
+    # Typing in the search box stays on this view and keeps the filters; the counters do not move.
+    category.select_option("web_server")
+    page.get_by_test_id("global-search").fill("NGINX")
+    expect(page.locator(".bi-nav[data-section='server']")).to_have_attribute("aria-current", "page")
+    expect(panel.get_by_test_id("server-count")).to_have_text("Showing 2 of 5 hosts")
+    expect(panel.get_by_test_id("server-filter-category")).to_have_value("web_server")
+    assert panel.locator(".bi-kpi").first.text_content() == "Hosts with identified products4"
+    category.select_option("")
+    for query, expected in (("x-own-header", ["https://a.example"]), ("vendor 5", ["https://a.example"]),
+                            ("http.header.tomcat", ["https://b.example:8443"]), ("nothing-like-this", [])):
+        page.get_by_test_id("global-search").fill(query)
+        expect(panel.get_by_test_id("server-count")).to_have_text(f"Showing {len(expected)} of 5 hosts")
+        assert _hosts(page) == expected
+    assert not errors and requests == [artifact.as_uri()]
+
+
+def test_server_details_show_the_evidence_and_return_the_focus(browser: Browser, tmp_path: Path) -> None:
+    report = _server_report()
+    assert report.server_info is not None
+    report.server_info.hosts[0].origin = "https://target.example:443"
+    # A source map names the original file; the finding still belongs to the server of the script.
+    mapped = next(finding for finding in report.findings if finding.value_type == "internal_domain")
+    mapped.evidence.original_file_url, mapped.evidence.original_line = "webpack:///src/config.ts", 3
+    artifact = _write_dashboard(tmp_path / "server-details.html", report)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri() + "#view=server", wait_until="load")
+    panel = page.get_by_test_id("server-panel")
+    expect(panel).to_be_visible()
+    opener = panel.get_by_role("button", name="Open server details for https://target.example")
+    expect(opener).to_have_text("View 12")
+    opener.focus()
+    page.keyboard.press("Enter")
+    drawer = page.get_by_test_id("server-drawer")
+    expect(drawer).to_have_attribute("role", "dialog")
+    expect(page.get_by_role("dialog", name="https://target.example")).to_be_visible()
+    expect(drawer.get_by_role("button", name="Close details")).to_be_focused()
+    expect(drawer.get_by_test_id("server-path")).to_contain_text("EdgeCloudflare→FrontNot identified→Originnginx→ApplicationLaravel +2")
+    card = drawer.locator("[data-product='nginx']")
+    for text in ("Version 1.21.1 or later (behaviour)", "2 independent evidence families", "Web server · Vendor 1",
+                 "Score 940 / 1000. An internal ranking value, not a probability."):
+        expect(card).to_contain_text(text)
+    evidence = card.locator(".bi-server-evidence")
+    expect(evidence).to_have_count(5)
+    expect(evidence.first).to_contain_text("Signature http.header.nginx-0 · weight 900")
+    expect(evidence.nth(1)).to_contain_text("page, browser · HTTP 200 · seen 2 times")
+    card.get_by_role("button", name="2 more evidence items").click()
+    expect(evidence).to_have_count(7)
+    expect(card.locator("h5")).to_be_focused()
+    seen = drawer.get_by_test_id("server-observations")
+    for text in ("200 × 3", "HTTP/1.1, HTTP/2", "192.0.2.1 (Cloudflare)", "Example CA", "SAN names (2)"):
+        expect(seen).to_contain_text(text)
+    expect(drawer).to_contain_text("x-own-header")
+    expect(drawer.get_by_test_id("server-probes")).to_contain_text("missing page · 1 request · stopped · a CDN, a WAF or the server refused further probes")
+
+    # A related finding replaces the details; closing it leads back to the button of the table.
+    related = drawer.get_by_test_id("server-related").get_by_role("button")
+    assert related.filter(has_text=mapped.title).count() == 1
+    title = related.first.text_content()
+    related.first.click()
+    expect(page.get_by_test_id("server-drawer")).to_have_count(0)
+    expect(page.get_by_role("dialog")).to_contain_text(str(title))
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    expect(opener).to_be_focused()
+
+    # A click on the row opens the same details; a host without products explains itself.
+    panel.locator("tbody tr").nth(4).locator("td").first.click()
+    expect(drawer).to_contain_text("Nothing in the responses identifies this server.")
+    expect(drawer.get_by_test_id("server-probes")).to_contain_text("No extra requests were sent to this host.")
+    page.keyboard.press("Escape")
+    expect(drawer).to_have_count(0)
+    assert not errors and all(url.startswith(artifact.as_uri()) for url in requests)
+
+
+def test_server_panel_follows_the_target_scope(browser: Browser, tmp_path: Path) -> None:
+    report = _multi_target_report()
+    domains = panel_domains(_MAIN)
+    report.server_info = panel_server_info((_MAIN, _ADMIN), **domains)
+    report.findings[-1].target_ids = []  # the scope list names "Unattributed" only when something is
+    artifact = _write_dashboard(tmp_path / "server-scope.html", report)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri() + "#scope=all&view=server", wait_until="load")
+    panel, badge = page.get_by_test_id("server-panel"), page.locator(".bi-nav[data-section='server'] .bi-nav-count")
+    expect(badge).to_have_text("4")
+    expect(panel.locator(".bi-target-chip").first).to_be_visible()
+    expect(panel.get_by_test_id("server-domains")).to_contain_text("www.a.example")
+    expect(panel.get_by_test_id("server-origins").locator("tbody tr")).to_have_count(2)
+    panel.get_by_test_id("server-filter-product").select_option("tomcat")
+
+    def scope(option: str) -> None:
+        page.get_by_role("combobox", name="Scope").click()
+        page.get_by_role("option", name=option).click()
+
+    scope("Main app")
+    expect(badge).to_have_text("1")
+    assert _hosts(page) == ["https://a.example", "http://e.example"], "a product of another target is no longer selected"
+    expect(panel.get_by_test_id("server-filter-product")).to_have_value("")
+    expect(panel.get_by_test_id("server-status")).to_contain_text("3 extra requests sent")
+    expect(panel.get_by_test_id("server-domains")).to_be_visible()
+    expect(panel.get_by_test_id("server-origins").locator("tbody tr")).to_have_count(1)
+    scope("Admin app")
+    expect(badge).to_have_text("2")
+    assert _hosts(page) == ["https://b.example:8443", "https://c.example"]
+    expect(panel.get_by_test_id("server-status")).to_contain_text("No extra requests were sent")
+    expect(panel.get_by_test_id("server-domains")).to_have_count(0)
+    expect(panel.get_by_test_id("server-origins")).to_have_count(0)
+    scope("Docs")
+    expect(badge).to_have_text("0")
+    expect(panel.get_by_test_id("server-notice")).to_have_text("Nothing identifies a server in this scope.")
+    scope("Unattributed")
+    assert _hosts(page) == ["https://d.example"]
+    page.locator(".bi-nav[data-section='overview']").click()
+    expect(page.get_by_test_id("server-overview")).to_contain_text("https://d.example")
+    assert not errors
+
+
+def test_server_panel_changes_every_text_with_the_language(browser: Browser, tmp_path: Path) -> None:
+    domains = panel_domains()
+    artifact = _write_dashboard(tmp_path / "server-ko.html", _server_report(state="partial", reason_code="evidence_limit", **domains))
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    panel = _open_server(page)
+    for text in ("NXDOMAIN", "wildcard", "over the limit of 10", "old tag pct", "Service 9, and 2 more",
+                 "A public list says that such a name can be claimed", "Not contacted. Only addresses written in the scope"):
+        expect(panel).to_contain_text(text)
+    panel.locator(".bi-server-open").nth(1).click()
+    # Reads every text and label below `selector` that still has an English word of the catalog.
+    leftovers = """selector => {
+      const root = document.querySelector(selector), texts = [];
+      root.querySelectorAll("*").forEach(node => {
+        if (node.children.length === 0) { texts.push(node.textContent); }
+        for (const name of ["aria-label", "title", "placeholder"]) { if (node.hasAttribute(name)) { texts.push(node.getAttribute(name)); } }
+      });
+      return texts.filter(text => !/[\uac00-\ud7a3]/.test(text) && /[a-z]{4,}/.test(text));
+    }"""
+    page.evaluate("BI.i18n.setLocale('ko')")
+    expect(page.locator(".bi-nav[data-section='server']")).to_contain_text("서버 정보")
+    expect(panel.get_by_test_id("server-notice")).to_have_text("일부만 수집했습니다: 증거 상한에 도달했습니다")
+    data = {"nginx", "Cloudflare", "Laravel", "Livewire", "React", "Tomcat", "Microsoft", "Fastly", "CloudFront", "Vendor",
+            "example", "header", "Service", "NoSuchBucket", "aws-s3", "DMARC", "Example CA"}
+    for selector in ("[data-testid='server-panel']", "[data-testid='server-drawer']"):
+        left = [text for text in page.evaluate(leftovers, selector) if not any(word in text for word in data)]
+        assert left == [], selector
+    assert not errors
+
+
+def test_server_values_are_text_only_under_a_strict_policy(browser: Browser, tmp_path: Path) -> None:
+    html = DashboardReporter().generate(_server_report(**panel_domains()))
+    csp = (
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+        "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; "
+        "font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'\">\n"
+    )
+    artifact = tmp_path / "server-hostile.html"
+    artifact.write_text(html.replace("<head>\n", "<head>\n" + csp, 1), encoding="utf-8")
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, requests = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    panel = _open_server(page)
+    panel.get_by_role("button", name="Open server details for https://c.example").click()
+    drawer = page.get_by_test_id("server-drawer")
+    expect(drawer).to_contain_text(f"header:{HOSTILE}: {HOSTILE}")
+    expect(drawer).to_contain_text("cut to 256 characters")
+    expect(drawer).to_contain_text("x-{count}")
+    copy = drawer.locator("[data-product='nginx'] button").first
+    assert copy.get_attribute("aria-label") == f"Copy the value of header:{HOSTILE}"
+    page.evaluate("BI.i18n.setLocale('ko')")
+    expect(drawer).to_contain_text(f"{HOSTILE}: {HOSTILE}")
+    assert drawer.locator("img").count() == 0 and page.locator("[data-testid='server-panel'] img").count() == 0
+    assert page.evaluate("typeof window.pwned") == "undefined"
+    assert drawer.locator("a").count() == 0, "an address a server sent is never a link"
+    assert errors == [] and requests == [artifact.as_uri()]
+
+
+def test_server_summary_and_files_hold_the_shown_hosts(browser: Browser, tmp_path: Path) -> None:
+    report = _server_report(**panel_domains())
+    assert report.server_info is not None
+    report.server_info.hosts[1].products[1].name = "=cmd()"
+    _, _, page, errors, _ = _request_page(browser, tmp_path, "server-export.html", report=report)
+    panel = _open_server(page)
+    panel.get_by_test_id("server-copy").click()
+    copied = _clipboard_text(page, lambda text: text.startswith("https://")).splitlines()
+    assert copied[1] == ("https://a.example | edge: Cloudflare (strong) | origin: nginx (high)"
+                         " | app: Laravel (high), PHP (medium), Livewire (medium)")
+    assert len(copied) == 5
+
+    def save(kind: str) -> str:
+        with page.expect_download() as download_info:
+            panel.get_by_test_id(f"server-save-{kind}").click()
+        assert download_info.value.suggested_filename == f"bundleinspector-server-info.{kind}"
+        return Path(download_info.value.path()).read_bytes().decode("utf-8")
+
+    text = save("csv")
+    assert text.startswith("\ufeff")
+    rows = list(csv.reader(io.StringIO(text[1:])))
+    assert rows[0] == ["origin", "layer", "category", "product", "vendor", "level", "score_per_mille", "version",
+                       "families", "notes", "evidence"]
+    found = {(row[0], row[1], row[3]): row for row in rows[1:]}
+    assert len(rows) == 12 and len(found) == 11
+    nginx = found["https://a.example", "origin", "nginx"]
+    assert nginx[7] == ">=1.21.1" and nginx[10].startswith("header:server=nginx/0 | header:server=nginx/1")
+    assert ("https://b.example:8443", "origin", "'=cmd()") in found, "a spreadsheet must not run a product name"
+    page.get_by_test_id("global-search").fill("laravel")
+    expect(panel.get_by_test_id("server-count")).to_have_text("Showing 1 of 5 hosts")
+    saved = json.loads(save("json"))
+    assert [host["origin"] for host in saved["hosts"]] == ["https://a.example:443"] and len(saved["domains"]) == 1
+    assert saved["catalog_version"] == "2026.12.0" and saved["counts"]["products"] == 11
+    assert errors == []
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("absent", "This report has no server information."), ("local", "Local file analysis has no server responses."),
+    ("not_collected", "Server information was not collected: turned off in the settings"),
+    ("error", "Server information could not be shown."),
+    ("nothing", "4 responses were checked, but nothing in them identifies the server."),
+    ("partial", "Collected in part: the evidence limit was reached"),
+    ("unanswered", "Collected in part: some extra requests got no answer"),
+])
+def test_server_panel_explains_missing_information(
+    browser: Browser, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: str,
+) -> None:
+    changes: dict[str, dict[str, object]] = {
+        "not_collected": {"state": "not_collected", "reason_code": "disabled", "hosts": [], "counts": {}},
+        "nothing": {"hosts": [], "counts": {"responses": 4}},
+        "partial": {"state": "partial", "reason_code": "evidence_limit", "dropped": {"hosts": 3, "evidence": 12}},
+        "unanswered": {"state": "partial", "reason_code": None}}
+    report = _server_report(**changes.get(case, {}))
+    if case in {"absent", "local"}:
+        report.server_info = None
+        report.config = {"mode": "local_analysis"} if case == "local" else {}
+    if case == "error":
+        # A section that cannot be built is the error state of this panel, not of the dashboard.
+        monkeypatch.setattr(dashboard_viewmodel, "_build_server_info", lambda report, errors: {"state": "error"})
+    artifact = _write_dashboard(tmp_path / "server-state.html", report)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri(), wait_until="load")
+    panel, badge = _open_server(page), page.locator(".bi-nav[data-section='server'] .bi-nav-count")
+    expect(panel.get_by_test_id("server-notice")).to_contain_text(expected)
+    shown = case in {"partial", "unanswered"}
+    expect(badge).to_have_count(1 if shown or case == "nothing" else 0)
+    expect(panel.get_by_test_id("server-hosts")).to_have_count(1 if shown else 0)
+    if case == "partial":
+        expect(panel).to_contain_text("Left out because a limit was reached: hosts 3, evidence 12")
+    page.locator(".bi-nav[data-section='overview']").click()
+    expect(page.get_by_test_id("server-overview")).to_have_count(1 if shown else 0)
+    assert not errors
+
+
+@pytest.mark.parametrize("locale", ["en", "ko"])
+def test_server_panel_fits_every_width_and_paper(browser: Browser, tmp_path: Path, locale: str) -> None:
+    report = _server_report(**panel_domains())
+    assert report.server_info is not None
+    report.server_info.hosts[1].origin = "https://" + "long-name-" * 9 + "x.example:8443"
+    artifact = _write_dashboard(tmp_path / "server-widths.html", report, locale=locale)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    errors, _ = _observe_page(page)
+    page.goto(artifact.as_uri() + "#view=server", wait_until="load")
+    # Every box of the panel stays inside its container and no text is cut off.
+    overflow = """root => [...document.querySelectorAll(root + " *")].filter(node => {
+      const box = node.getBoundingClientRect(), outer = document.querySelector(root).getBoundingClientRect();
+      if (!box.width || getComputedStyle(node).position === "absolute" || node.closest("thead")) { return false; }
+      return box.right > outer.right + 1 || (node.matches("td,span,button") && node.scrollWidth > node.clientWidth + 1
+        && getComputedStyle(node).display !== "inline");
+    }).map(node => node.className + ": " + node.textContent.slice(0, 60))"""
+    for width in (320, 390, 768, 821, 1024, 1100, 1101, 1440):
+        page.set_viewport_size({"width": width, "height": 900})
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1"), width
+        assert page.evaluate(overflow, "[data-testid='server-panel']") == [], width
+        cards = page.locator(".bi-server-table tbody tr").first.evaluate("node => getComputedStyle(node).display")
+        assert cards == ("block" if width <= 1100 else "table-row"), width
+        page.locator(".bi-server-open").nth(1).click()
+        assert page.evaluate(overflow, "[data-testid='server-drawer']") == [], width
+        page.keyboard.press("Escape")
+
+    # Paper: every host with its five best pieces of evidence, each with the name of its product.
+    page.set_viewport_size({"width": 718, "height": 1000})
+    page.emulate_media(media="print")
+    page.evaluate("window.dispatchEvent(new Event('beforeprint'))")
+    printed = page.locator(".bi-server-print")
+    expect(printed).to_have_count(5)
+    first = printed.nth(1)
+    expect(first.locator(".bi-server-evidence")).to_have_count(5)
+    assert all(first.locator(".bi-server-evidence-product").all_text_contents())
+    assert first.locator("button").count() == 0
+    expect(page.locator(".bi-server-controls")).to_be_hidden()
+    assert page.locator(".bi-server-table tbody tr").first.evaluate("node => getComputedStyle(node).display") == "table-row"
+    assert page.evaluate(overflow, "[data-testid='server-panel']") == []
+    page.evaluate("window.dispatchEvent(new Event('afterprint'))")
+    expect(printed).to_have_count(0)
+    assert not errors
+
+
+def test_server_panel_at_the_limits_stays_quick(browser: Browser, tmp_path: Path) -> None:
+    report = _server_report()
+    assert report.server_info is not None
+    template = report.server_info.hosts[0]
+    evidence = [template.evidence[0].model_copy(update={"id": f"e-{index:012x}"}) for index in range(128)]
+    products = [template.products[0].model_copy(update={
+        "product_id": f"product-{index}", "name": f"Product {index}", "evidence_ids": [item.id for item in evidence[index:index + 8]],
+        "layer": ("edge", "front", "origin", "app")[index % 4]}) for index in range(48)]
+    report.server_info.hosts = [template.model_copy(update={
+        "origin": f"https://host-{index}.example:443", "host": f"host-{index}.example", "products": products, "evidence": evidence})
+        for index in range(64)]
+    artifact = _write_dashboard(tmp_path / "server-large.html", report)
+    page = browser.new_page(viewport={"width": 1440, "height": 1000})
+    page.goto(artifact.as_uri(), wait_until="load")
+    timed = """action => { const start = performance.now(); action(); document.body.getBoundingClientRect(); return performance.now() - start; }"""
+    opened = page.evaluate(f"({timed})(() => document.querySelector(\".bi-nav[data-section='server']\").click())")
+    details = page.evaluate(f"({timed})(() => document.querySelector('.bi-server-open').click())")
+    expect(page.get_by_test_id("server-count")).to_have_text("Showing 64 of 64 hosts")
+    expect(page.get_by_test_id("server-drawer").locator("[data-product]")).to_have_count(48)
+    # Measured at about 40 ms and 25 ms; the limits leave room for a loaded test machine.
+    assert opened < 1500 and details < 1500, (opened, details)
+    page.keyboard.press("Escape")
+    assert page.locator("[data-testid='server-panel'] *").count() < 9000

@@ -376,6 +376,56 @@ def test_legacy_complex_and_dynamic_segments_become_numbered_or_named_tokens():
     assert poc.build_fetch({"method": "GET", "url": "${dynamic}"}) == 'fetch("{{dynamic}}")'
 
 
+def test_legacy_segments_without_a_name_are_values_of_their_own():
+    model = poc.model_from_contract({
+        "method": "GET", "url": "https://h.example/a/${...}/b/${...}?x=${dynamic}&y=${id}&z=${id}&w=${dynamic}",
+        "headers": {"X-A": "${...}", "X-B": "${id}"},
+    })
+    assert model.template == (
+        "https://h.example/a/{{expr#1}}/b/{{expr#2}}?x={{dynamic}}&y={{id}}&z={{id}}&w={{expr#3}}"
+    )
+    assert [(item.name, item.value) for item in model.headers] == [("X-A", "{{expr#4}}"), ("X-B", "{{id}}")]
+    assert [(item.token, item.expr) for item in model.placeholders] == [
+        ("{{expr#1}}", "..."), ("{{expr#2}}", "..."), ("{{dynamic}}", "dynamic"), ("{{id}}", "id"),
+        ("{{expr#3}}", "dynamic"), ("{{expr#4}}", "..."),
+    ]
+
+
+@pytest.mark.parametrize(("template", "url", "expected"), [
+    ("/a/${...}/b/${...}", "https://h.example/a/${...}/b/${...}", "https://h.example/a/{{expr#1}}/b/{{expr#2}}"),
+    # An unknown value in the base is another one than the template's.
+    ("/a/${...}", "https://${...}/v1/a/${...}", "https://{{expr#2}}/v1/a/{{expr#1}}"),
+    ("/${dynamic}/a", "https://${dynamic}.h.example/${dynamic}/a", "https://{{expr#1}}.h.example/{{dynamic}}/a"),
+    ("${...}/a", "https://h.example/v1/a", "https://h.example/v1/a"),
+    ("/a/${...}?q=1", "https://h.example/a/${...}?q=2", "https://h.example/a/{{expr#2}}?q=2"),
+])
+def test_legacy_absolute_urls_share_the_segments_of_their_template(template: str, url: str, expected: str):
+    model = poc.model_from_contract({"method": "GET", "url": template}, {
+        "url_resolution": {"absolute": [{"url": url, "basis": "static_binding", "confidence": "high"}]},
+    })
+    assert [item.url for item in model.urls] == [expected]
+
+
+def test_what_a_client_does_with_an_unknown_value_reaches_the_fragment():
+    model = _model(
+        query=[
+            {"name": "id", "value": "{{e}}", "source": "unresolved", "expr": "e",
+             "omitted_if": ["undefined", "null", "<b>"], "params_serializer": "axios"},
+            {"name": "q", "value": "{{e}}", "source": "unresolved", "params_serializer": "opaque"},
+            {"name": "r", "value": "1", "source": "literal", "omitted_if": "null", "params_serializer": "other"},
+        ],
+        headers=[{"name": "X-A", "value": "{{e}}", "source": "unresolved", "omitted_if": ["null", "undefined", "false"]}],
+    )
+    fragment = poc.build_request_fragment(model)
+    assert fragment["query"] == [
+        {"name": "id", "value": "{{e}}", "source": "unresolved", "expr": "e",
+         "omitted_if": ["null", "undefined"], "params_serializer": "axios"},
+        {"name": "q", "value": "{{e}}", "source": "unresolved", "params_serializer": "opaque"},
+        {"name": "r", "value": "1", "source": "literal"},
+    ]
+    assert fragment["headers"][0]["omitted_if"] == ["null", "undefined", "false"]
+
+
 def test_non_replayable_findings_have_no_request_model():
     forged = {"request_reconstruction": _reconstruction()}
     assert poc.request_model(_finding(forged, value_type="client_route")) is None

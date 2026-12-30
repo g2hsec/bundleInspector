@@ -53,6 +53,7 @@ from bundleInspector.core.security import (
     is_session_ending_target,
     is_url_safe,
 )
+from bundleInspector.core.server_info.observer import ServerInfoObserver
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 from bundleInspector.parser.bundle_runtime import (
     RouteScan,
@@ -72,6 +73,9 @@ logger = logging.getLogger(__name__)
 # One page contributes at most this many route candidates (its links first, then the client
 # routes its bundles declare); `max_route_exploration` bounds the actions actually taken.
 _MAX_ROUTE_CANDIDATES = 50
+# The longest a page waits for the certificate and cookies of its responses.
+_OBSERVATION_DRAIN_S = 2.0
+_RUNTIME_SIGNALS_TIMEOUT_S = 2.0
 # Route patterns, and the scripts declaring them, remembered for one collector's lifetime.
 _MAX_SCRIPT_ROUTE_PATTERNS = 500
 _MAX_ROUTE_SCRIPTS = 256
@@ -1344,6 +1348,8 @@ class HeadlessCollector(BaseCollector):
         self._response_body_tasks: set[asyncio.Task[None]] = set()
         self._response_body_expected_cancellations: set[asyncio.Task[None]] = set()
         self._response_body_failure: BaseException | None = None
+        self._response_observer: ServerInfoObserver | None = None
+        self._observation_tasks: set[asyncio.Task[None]] = set()
         self._logged_progress_task_ids: set[int] = set()
         self._progress_failure: BaseException | None = None
         self._ref_progress_event_count = 0
@@ -1478,7 +1484,7 @@ class HeadlessCollector(BaseCollector):
         except BaseException as exc:
             failure = exc
         try:
-            if await self._cancel_tasks(self._progress_tasks, deadline):
+            if await self._cancel_tasks(self._progress_tasks | self._observation_tasks, deadline):
                 raise asyncio.TimeoutError("headless progress callbacks did not stop")
         except BaseException as exc:
             if failure is None:
@@ -1719,6 +1725,7 @@ class HeadlessCollector(BaseCollector):
             self._discovered_refs_complete = True
             await self._wait_for_response_bodies()
             await self._notify_progress()
+            await self._read_runtime_signals(page)
 
             async for ref in self._drain_discovered_refs(scope, seen_urls):
                 yield ref
@@ -2066,6 +2073,7 @@ class HeadlessCollector(BaseCollector):
                 self._cleanup_tasks,
                 self._response_body_tasks,
                 self._progress_tasks,
+                self._observation_tasks,
                 *(state.route_tasks for state in self._context_lifecycles.values()),
             )
             for task in tasks
@@ -2324,8 +2332,45 @@ class HeadlessCollector(BaseCollector):
         try:
             with observed_span("wait", component="headless_response_body_drain"):
                 await self._drain_response_bodies(deadline=deadline)
+                await self._finish_observations(deadline)
         finally:
             self._response_body_draining -= 1
+
+    def _observe_response(self, response: Response) -> None:
+        """Report a response the target really sent; reading its details must not hold up the page."""
+        if self._response_observer is None:
+            return
+        details = self._response_observer.observe_browser_response(
+            response, replayed=self._script_cache.replayed(response) is not None)
+        if details is not None:
+            task = asyncio.create_task(details)
+            self._observation_tasks.add(task)
+            task.add_done_callback(self._observation_tasks.discard)
+
+    async def _read_runtime_signals(self, page: Page) -> None:
+        """Read the page's own global names. It is the last thing a page is asked for: a page can
+        keep the answer from coming, and then nothing else is lost."""
+        if self._response_observer is None:
+            return
+        from bundleInspector.core.server_info.runtime_signals import (
+            RUNTIME_SIGNALS_SCRIPT,
+            decode_runtime_signals,
+        )
+
+        try:
+            payload = await asyncio.wait_for(page.evaluate(RUNTIME_SIGNALS_SCRIPT), _RUNTIME_SIGNALS_TIMEOUT_S)
+            self._response_observer.observe_runtime(page.url, decode_runtime_signals(payload))
+        except Exception:
+            logger.debug("page signals were not available", exc_info=True)
+
+    async def _finish_observations(self, deadline: float | None) -> None:
+        """Give the details of observed responses a short time; what is late is given up."""
+        if not self._observation_tasks:
+            return
+        limit = monotonic() + _OBSERVATION_DRAIN_S
+        deadline = limit if deadline is None else min(limit, deadline)
+        await asyncio.wait(self._observation_tasks, timeout=max(0.0, deadline - monotonic()))
+        await self._cancel_tasks(self._observation_tasks, deadline)
 
     async def _drain_response_bodies(self, *, deadline: float | None = None) -> None:
         """Drain bounded browser-body workers before publishing reference cursors."""
@@ -2859,6 +2904,10 @@ class HeadlessCollector(BaseCollector):
         """Use the scan's limit policy for every request decision of this collector."""
         self._limit_policy = policy
 
+    def bind_response_observer(self, observer: ServerInfoObserver) -> None:
+        """Report every response the browser receives for the server information of the scan."""
+        self._response_observer = observer if observer.active else None
+
     def _limits_for(self, scope: ScopePolicy | None) -> CollectionLimitPolicy:
         if self._limit_policy is not None:
             return self._limit_policy.bind_scope(scope)
@@ -2952,6 +3001,7 @@ class HeadlessCollector(BaseCollector):
                 connect_timeout=max(0.1, self.config.request_timeout),
                 max_clients=self.config.max_concurrent,
                 is_host_allowed=self._socks_host_allowed,
+                on_connected=None if self._response_observer is None else self._response_observer.observe_peer,
             )
             try:
                 await proxy.start()
@@ -3561,6 +3611,7 @@ class HeadlessCollector(BaseCollector):
         if self._collection_finished or self._admission_closed:
             return
         url = response.url
+        self._observe_response(response)
 
         # enh2: record API calls the running app actually made (dormant-endpoint baseline).
         # Capture xhr/fetch regardless of JS content-type or scope; the dormancy diff does
@@ -4604,6 +4655,10 @@ class HeadlessMultiPageCollector(BaseCollector):
     def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
         """Use the scan's limit policy for every page of the crawl."""
         self._collector.bind_limit_policy(policy)
+
+    def bind_response_observer(self, observer: ServerInfoObserver) -> None:
+        """Report the responses of every page of the crawl."""
+        self._collector.bind_response_observer(observer)
 
     @property
     def observed_requests(self) -> set[tuple[str, str]]:

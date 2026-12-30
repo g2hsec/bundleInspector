@@ -58,17 +58,17 @@ from bundleInspector.validation.metrics import (
 
 PIPELINE_PROFILE = "bundleinspector-operational-pipeline-v1"
 PIPELINE_RESULT_SCHEMA_VERSION = 1
-PIPELINE_CANONICALIZER_VERSION = 4
+PIPELINE_CANONICALIZER_VERSION = 5
 
-EXPECTED_CORPUS_FINGERPRINT = "5e55aa9b3d462d375c1920cbe59a9cc7765debdbd3467b1195191d337dec34fa"
+EXPECTED_CORPUS_FINGERPRINT = "df9f9cc1e699720f5fe8ca369ad468be96c44daaaea88916d901dc317bf82691"
 EXPECTED_CASE_COUNT = 53
-EXPECTED_LABEL_COUNT = 2_870
-EXPECTED_ALL_FINDING_COUNT = 3_307
+EXPECTED_LABEL_COUNT = 2_920
+EXPECTED_ALL_FINDING_COUNT = 3_357
 EXPECTED_UNADJUDICATED_COUNT = 437
-EXPECTED_SHARD_BYTES = (124836, 124731, 125073, 124706)
-EXPECTED_SHARD_FINDINGS = (712, 1_148, 549, 898)
-EXPECTED_SHARD_ADJUDICATED = (708, 1_123, 166, 873)
-EXPECTED_SHARD_UNADJUDICATED = (4, 25, 383, 25)
+EXPECTED_SHARD_BYTES = (125621, 125687, 125650, 125623)
+EXPECTED_SHARD_FINDINGS = (842, 1_224, 370, 921)
+EXPECTED_SHARD_ADJUDICATED = (788, 1_199, 37, 896)
+EXPECTED_SHARD_UNADJUDICATED = (54, 25, 333, 25)
 # Correlation caps as the completeness projection reports them. Every shard also caps the
 # same-file clique pass, which is implied by file grouping and therefore not projected
 # (CMP-02: `report_finalizer.correlation_graph_completeness_issue`, and the correlation-quality
@@ -81,7 +81,7 @@ EXPECTED_SUPPORT_MODULE_REQUEST_COUNT = 100
 EXPECTED_STATIC_DISCOVERY_COUNT = 98
 EXPECTED_MANIFEST_DISCOVERY_COUNT = 16
 EXPECTED_MANIFEST_ONLY_DISCOVERY_COUNT = 8
-EXPECTED_DIRECT_SEMANTIC_SHA256 = "73e86bac80796ab46253bb7081829cffc9ddce1dea87d71e5a0dcc8309a48bca"
+EXPECTED_DIRECT_SEMANTIC_SHA256 = "9db0bf26e25626c4b81330c70fe5049e76456bb6a1b3f870c952aac3a21b89e2"
 EXPECTED_GATE_PROFILE_FINGERPRINT = (
     "c32da097504024fffd96212d9a5032ca0a3e58bd4e4cba3e575566482c42e80a"
 )
@@ -159,7 +159,31 @@ EXPECTED_CASE_ANALYSIS_INCOMPLETE: Mapping[
                                     'phase': 'http_provenance',
                                     'reason': 'exposed_array_state_unresolved',
                                     'partial_results': True,
-                                    'limit': 0, 'coverage_preserved': True},),
+                                    'limit': 0, 'coverage_preserved': True},
+                                   {'component': 'endpoint_detector',
+                                    'rule_id': 'endpoint-detector',
+                                    'phase': 'http_provenance',
+                                    'reason': 'ambient_property_write_unresolved',
+                                    'partial_results': True,
+                                    'limit': 0, 'coverage_preserved': True},
+                                   {'component': 'endpoint_detector',
+                                    'rule_id': 'endpoint-detector',
+                                    'phase': 'http_provenance',
+                                    'reason': 'ambient_property_read_unresolved',
+                                    'partial_results': True,
+                                    'limit': 0, 'coverage_preserved': True},
+                                   {'component': 'endpoint_detector',
+                                    'rule_id': 'endpoint-detector',
+                                    'phase': 'http_provenance',
+                                    'reason': 'implicit_coercion_unresolved',
+                                    'partial_results': True,
+                                    'limit': 0, 'coverage_preserved': True},
+                                   {'component': 'endpoint_detector',
+                                    'rule_id': 'endpoint-detector',
+                                    'phase': 'http_provenance',
+                                    'reason': 'member_update_semantics_unresolved',
+                                    'partial_results': True,
+                                    'limit': 0, 'coverage_preserved': True}),
  'modern-tsx-multidetector-positive': ({'component': 'endpoint_detector',
                                         'rule_id': 'endpoint-detector',
                                         'phase': 'http_provenance',
@@ -275,6 +299,8 @@ _LANE_DERIVED_METADATA_KEYS = frozenset(
         "enclosing_scope",
         "export_scopes",
         "exports",
+        # Canonicalizer 5: names the finding that holds the keys above for its file, by a random id.
+        "file_metadata_ref",
         "fp_reason",
         "fp_reason_code",
         "import_bindings",
@@ -529,7 +555,7 @@ def _profile_payload() -> dict[str, Any]:
 
 PIPELINE_PROFILE_FINGERPRINT = _sha256_json(_profile_payload())
 EXPECTED_PIPELINE_PROFILE_FINGERPRINT = (
-    "a2c129b37cb70c3c787adf06fe39ee81da16aecb3ca04744cbd3e0a4983bfb57"
+    "cc4ced81c7a1517d39ef9ccdcd38c919c9e3b0e5610fe8ff7f0f7987515b1124"
 )
 
 
@@ -821,9 +847,16 @@ def _detector_metadata(metadata: object) -> dict[str, object]:
             raise _strict_ijson_failure("node_limit")
         _ijson_ascii_string_size(key)
         projected[key] = (
-            _without_page_derived_urls(value) if key == "request_reconstruction" else value
+            _without_page_derived_urls(value) if key == "request_reconstruction"
+            else _without_libm_digits(value) if type(value) is float
+            else value
         )
     return projected
+
+
+def _without_libm_digits(value: float) -> float:
+    """``value`` without its last digits, which differ between C libraries (``math.log2``)."""
+    return float(f"{value:.12g}") if math.isfinite(value) else value
 
 
 def _without_page_derived_urls(reconstruction: object) -> object:

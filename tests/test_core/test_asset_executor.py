@@ -462,3 +462,38 @@ def test_unreaped_slot_cannot_be_reused():
 
     with pytest.raises(executor.WorkerCleanupError):
         executor._stop_pool(Pool(), 0.01)
+
+
+@pytest.mark.parametrize("late_answers", [1, 5])
+def test_an_exit_code_stored_a_moment_later_is_an_exit(late_answers):
+    """POSIX: the pool's manager thread has collected the exit status and not stored it yet."""
+    import bundleInspector.core.asset_executor as executor
+
+    class Collected:
+        calls = []
+        answers = 0
+
+        def is_alive(self):
+            self.answers += 1
+            return self.answers <= 1 + late_answers
+
+        def terminate(self):
+            self.calls.append("terminate")
+
+        def join(self, *, timeout):
+            self.calls.append("join")
+
+        def kill(self):
+            self.calls.append("kill")  # the number can belong to another process by now
+
+    process = Collected()
+
+    class Pool:
+        _processes = {1: process}
+
+        def shutdown(self, **_kwargs):
+            pass
+
+    process.calls.clear()
+    executor._stop_pool(Pool(), 5)
+    assert process.calls == ["terminate", "join"]

@@ -25,8 +25,9 @@ from bundleInspector.core.multi_target import MANIFEST_NAME
 from bundleInspector.core.targets import target_id
 from tests.fixtures.fake_secrets import FAKE_GITHUB_PAT, FAKE_STRIPE_LIVE
 
-_ABSOLUTE_URL_TARGET_IDS = re.compile(
+_EMPTY_TARGET_IDS = re.compile(
     r"\.findings\[\d+\]\.metadata\.request_reconstruction\.url\.absolute\[\d+\]\.target_ids"
+    r"|\.server_info\.hosts\[\d+\]\.target_ids"
 )
 
 
@@ -209,12 +210,13 @@ def test_one_target_or_single_mode_reports_no_target_fields(
     assert report["findings"]
     assert "targets" not in report
     # No Report/JSAsset/Finding target fields (F01 §6, §16.3 item 3). The only `target_ids` left are
-    # the F02 §14.1 `AbsoluteUrl` entries of a request URL, which are empty outside a multi-target run.
+    # the F02 §14.1 `AbsoluteUrl` entries of a request URL and the hosts of the server information,
+    # which are empty outside a multi-target run.
     for item in (*report["findings"], *report["assets"]):
         assert "target_ids" not in item and "first_party_target_ids" not in item
     assert '"first_party_target_ids"' not in text
     for path, value in _target_id_fields(report, ""):
-        assert _ABSOLUTE_URL_TARGET_IDS.fullmatch(path), path
+        assert _EMPTY_TARGET_IDS.fullmatch(path), path
         assert value == [], path
     assert "multi_target" not in report["config"]
     assert not (tmp_path / "cache" / f"single-{mode}" / MANIFEST_NAME).exists()

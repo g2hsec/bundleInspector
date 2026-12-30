@@ -315,7 +315,7 @@ def test_actual_rule_engine_semantics_survive_safe_dashboard_and_privileged_proj
     assert _CREDENTIAL_ROUTE_PREFIX not in api_map_blob
     for route_item in dashboard["catalogs"]["routes"]:
         fragment = dashboard["fragments"][str(route_item["finding_index"])]
-        assert fragment.get("poc") is None
+        assert fragment.get("request") is None
         assert fragment.get("download") is None
 
     projector = PrivilegedAnalysisProjector(_KEY)

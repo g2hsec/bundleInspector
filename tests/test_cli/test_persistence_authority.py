@@ -240,13 +240,14 @@ def test_remote_cli_report_write_failure_keeps_html_without_join_refs(
     config_path = _write_config(tmp_path, cache_dir=cache_dir, output_path=output_path)
     private_error = "PRIVATE_REMOTE_REPORT_WRITE_ERROR_CANARY"
 
-    async def report_stage_only(self, urls):
+    async def report_stage_only(self, urls, **options):
         self._seed_urls = list(urls)
         return await self._stage_report(
             list(urls),
             [],
             [],
             CorrelationGraph(),
+            **options,
         )
 
     async def fail_report_write(self, report):

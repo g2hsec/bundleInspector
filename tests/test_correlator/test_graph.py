@@ -4844,6 +4844,38 @@ def test_correlator_caches_direct_dependency_edges_within_correlation_pass(monke
     assert call_count == calls_after_first
 
 
+def test_all_passes_of_one_correlation_share_one_file_alias_table(monkeypatch):
+    """Results are cached under the table's identity: a table per pass repeats them, and a freed one's
+    address may come back for the next table."""
+    tables = []
+    original = Correlator._resolve_inter_module_call_targets
+
+    def recorded(self, file_url, entry_scope, by_file, file_aliases, **kwargs):
+        tables.append(file_aliases)
+        return original(self, file_url, entry_scope, by_file, file_aliases, **kwargs)
+
+    monkeypatch.setattr(Correlator, "_resolve_inter_module_call_targets", recorded)
+    findings = [
+        _make_finding(
+            f"alias-table-{name}", f"file:///src/{name}.js", Category.ENDPOINT, f"/api/{name}",
+            metadata={
+                "imports": ["./api"], "enclosing_scope": "function:run",
+                "import_bindings": [{"local": "send", "imported": "send", "source": "./api", "kind": "named"}],
+                "scoped_calls": {"function:run": ["send"]}, "exports": ["send"],
+                "initiator": "https://example.com/", "load_context": "https://example.com/",
+            },
+        )
+        for name in ("app", "page", "api")
+    ]
+    correlator = Correlator()
+    correlator.correlate(findings)
+    first = list(tables)
+    assert len(first) > 1 and len({id(table) for table in first}) == 1
+    tables.clear()
+    correlator.correlate(findings)
+    assert len({id(table) for table in tables}) == 1 and tables[0] is not first[0]
+
+
 def test_correlator_caches_runtime_execution_paths_within_correlation_pass(monkeypatch):
     """Repeated runtime path expansion in one pass should reuse the cached path map."""
     correlator = Correlator()

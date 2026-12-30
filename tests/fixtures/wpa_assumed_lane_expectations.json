@@ -1130,6 +1130,14 @@
     "medium"
    ]
   ],
+  "const target=fetch;globalThis.input;const bound=target.bind(null);bound('/wrong');": [
+   [
+    "api_endpoint",
+    "/wrong",
+    "GET",
+    "medium"
+   ]
+  ],
   "const value=globalThis.input;fetch(\"/after\");": [
    [
     "api_endpoint",
@@ -1297,7 +1305,25 @@
    ],
    [
     "api_endpoint",
+    "/us3-b2",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
     "/us3-t1",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
+    "/us3-t2",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
+    "/us3-t3",
     "GET",
     "medium"
    ]
@@ -1346,6 +1372,12 @@
    [
     "api_endpoint",
     "/uss-test1",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
+    "/uss-test2",
     "GET",
     "medium"
    ]
@@ -1481,7 +1513,7 @@
    ],
    [
     "api_endpoint",
-    "/api/key/${...}",
+    "/api/key/c",
     "GET",
     "medium"
    ]
@@ -1760,6 +1792,26 @@
    [
     "api_endpoint",
     "/som-after",
+    "GET",
+    "medium"
+   ]
+  ],
+  "function work(a=false,b=((a=true),a)?(fetch(\"/hed-live\"),d(\"L2FwaS9hZG1pbi1leHBvcnQ=\")):fetch(\"/hed-normal-dead\"),c=fetch(\"/hed-later-default-dead\")){fetch(\"/hed-body-dead\")}try{work()}catch{}let d=atob.bind(null);fetch(\"/hed-after\");": [
+   [
+    "api_endpoint",
+    "/hed-body-dead",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
+    "/hed-later-default-dead",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
+    "/hed-normal-dead",
     "GET",
     "medium"
    ]
@@ -3041,7 +3093,19 @@
    ],
    [
     "api_endpoint",
+    "/usu-body2-live",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
     "/usu-test1-live",
+    "GET",
+    "medium"
+   ],
+   [
+    "api_endpoint",
+    "/usu-test2-live",
     "GET",
     "medium"
    ]

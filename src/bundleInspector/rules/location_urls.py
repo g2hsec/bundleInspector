@@ -57,8 +57,11 @@ from bundleInspector.core.url_program import (
     program_variants,
     value_identity,
 )
-from bundleInspector.rules.base import AnalysisContext
+from bundleInspector.rules.base import AnalysisContext, RuleResult
+from bundleInspector.rules.client_urls import axios_joins_base
 from bundleInspector.rules.request_reconstruction import (
+    query_from_replaced_url,
+    reconcile_url_placeholders,
     resolve_request_values,
     static_member_path,
 )
@@ -118,13 +121,17 @@ MAX_ABSOLUTE: Final = 16
 # (`correlator.member_path_linker`), the key that marks a placeholder node of a request URL program
 # as a read of a global member path the file never writes (its value is the path, a list of keys),
 # and the absolute-URL basis of a value another asset wrote (README §4.3, rank 4).
-MEMBER_PATH_SUMMARY_VERSION: Final = 1
+MEMBER_PATH_SUMMARY_VERSION: Final = 2  # 2: positions of the delivered file
 # At most this many characters of recorded value programs (canonical JSON) per file summary.
 MAX_LINK_PROGRAM_CHARS: Final = 4 * 1024 * 1024
 # The sparse key under which a file's link summary (`AssetAnalyzer.module_export_summary`)
 # carries its member-path summary (:func:`member_path_summary`).
 MEMBER_PATH_SUMMARY_KEY: Final = "member_paths"
 MEMBER_PATH_READ_KEY: Final = "member_path"
+# Marks a read of such a path that ends an axios base URL: a `/` at the end of its value is dropped.
+BASE_URL_END_KEY: Final = "base_url_end"
+# Marks, in a file's link summary, a placeholder named after a variable only that file has.
+LOCAL_NAME_KEY: Final = "local_name"
 MEMBER_PATH_BASIS: Final = "member_path"
 EXT_DIRECT_BODY_TEMPLATE: Final = (
     '{"action":"{{action}}","method":"{{method}}","data":[],"type":"rpc","tid":1}'
@@ -188,6 +195,9 @@ _NAME_WORDS = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9]+")
 _LOCATION_TOKEN = re.compile(
     r"\b(?:location|documentURI|baseURI)\b|\bdocument\.URL\b|\b(?:window|self|globalThis)\.origin\b"
 )
+# The start of a URL that names its own host (`https://h/x`, `//h/x`).
+_ABSOLUTE_LEAD = re.compile(r"(?:[a-z][a-z0-9+.-]*:)?//", re.I)
+_DOLLAR_TOKEN = re.compile(r"\$\{[^{}]*\}")
 _ABSOLUTE_LITERAL = re.compile(r"^https?://[^/?#\s]+/[^?#\s]*[A-Za-z0-9]", re.I)
 _EXT_DIRECT_CALLEES = frozenset({
     ("Ext", "direct", "Manager", "addProvider"), ("Ext", "Direct", "addProvider"),
@@ -817,7 +827,7 @@ class _Compiler:
     program. URL programs never hold those: a URL never takes ``null`` or an object.
     """
 
-    def __init__(self, lane: _Lane, *, values: bool = False):
+    def __init__(self, lane: _Lane, *, values: bool = False, names: Mapping[str, int] | None = None):
         self.lane = lane
         self.syntax = lane.syntax
         self.visits = 0
@@ -825,13 +835,24 @@ class _Compiler:
         self.values = values
         # The object and array literals that compile to values (value mode).
         self.structures: set[int] = set()
+        # The variable each placeholder name stands for (`_Lane.variable_owner`). A second variable
+        # of the same name is numbered; ``names`` holds the names the request itself uses.
+        self.names: dict[str, int] = dict(names or {})
 
     def compile(self, node: Any) -> _Value:
         return self.visit(node, 0)
 
-    def placeholder(self, node: Any, token: str = "") -> _Value:
-        program = {"op": "placeholder", "token": token, "expr": self.lane.source_text(node)}
-        return _Value("unknown", program, unresolved=True)
+    def placeholder(self, node: Any, token: str = "", *, key: PathKey | None = None) -> _Value:
+        """An operand the file does not tell: named ``token`` (the path ``key``) or numbered."""
+        owner = key[0] if key is not None else self.lane.variable_owner(node) if token else 0
+        if token and self.names.setdefault(token, owner) != owner:
+            token = ""
+        program: Program = {"op": "placeholder", "token": token, "expr": self.lane.source_text(node)}
+        return _Value("unknown", self.named(program, owner), unresolved=True)
+
+    def named(self, program: Program, owner: int) -> Program:
+        """A placeholder of a variable ``owner`` declares."""
+        return program
 
     def visit(self, node: Any, depth: int) -> _Value:
         self.syntax.spend()
@@ -1041,15 +1062,15 @@ class _Compiler:
         token = ".".join(key[1])
         found = lane.paths.lookup(key)
         if found is None or not found.writes:
-            return self.placeholder(node, token)
+            return self.placeholder(node, token, key=key)
         if any(lane.url_object(write.value) for write in found.writes) and not lane.url_path_unchanged(key):
             # The file changes the `URL` object it wrote there (`api.searchParams.set(...)`).
-            return self.placeholder(node, token)
+            return self.placeholder(node, token, key=key)
         result = self._member_writes(key, token, found, node, depth)
         if self.values and result.program is not None and _structured(result.program):
             if lane.paths.structure_blocked(key):
                 # The file changes the object or array after writing it.
-                return self.placeholder(node, token)
+                return self.placeholder(node, token, key=key)
             # The object may still change through another reference to it.
             return _with_flags(result, assumptions=frozenset({MEMBER_PATH_NOT_ALIASED}))
         return result
@@ -1073,7 +1094,7 @@ class _Compiler:
         if len(values) == 1:
             return _with_flags(values[0][1], assumptions=found.assumptions, member_path=True)
         if any(value.program is None for _, value in values):
-            return self.placeholder(node, token)
+            return self.placeholder(node, token, key=key)
         # Every distinct value is a variant; the last write in source order is the first one.
         ordered = sorted(values, key=lambda item: item[0].offset, reverse=True)
         result = ordered[-1][1]
@@ -1098,8 +1119,7 @@ class _Compiler:
         left = self.visit(node.get("left"), depth)
         right = self.visit(node.get("right"), depth)
         if operator == "+":
-            stringish = {"string", "location", "url"}
-            if left.kind in stringish or right.kind in stringish:
+            if self._is_text(left) or self._is_text(right):
                 first, second = self.as_string(left), self.as_string(right)
                 return _joined(
                     "string", _concat([first.program or {}, second.program or {}]), first, second,
@@ -1122,6 +1142,10 @@ class _Compiler:
         if op in {"eq", "ne"}:
             program["strict"] = strict
         return _joined("boolean", program, left, right, location=False)
+
+    def _is_text(self, value: _Value) -> bool:
+        """Whether ``+`` with this operand joins texts."""
+        return value.kind in {"string", "location", "url"}
 
     def _arithmetic(self, op: str, node: dict[str, Any], left: _Value, right: _Value) -> _Value:
         program: Program = {"op": op, "left": left.program, "right": right.program}
@@ -1287,7 +1311,7 @@ class _Compiler:
                 return _joined("array", program, receiver, *values)
             return self.placeholder(node)
         if receiver.kind not in {"string", "unknown"} or (
-            receiver.kind == "unknown" and not receiver.location
+            receiver.kind == "unknown" and not receiver.location and not self._is_text(receiver)
         ):
             return self.placeholder(node)
         # The receiver is a string value (a location part or a composed string): a primitive.
@@ -1392,6 +1416,50 @@ class _Compiler:
         return value
 
 
+class _PathCompiler(_Compiler):
+    """Compile a request URL writing in the global paths this file gives a known text.
+
+    ``open_exprs`` are the operands of the URL the reconstruction could not read. A global path one
+    of them reads is written in only as a string known in full, as a value of another file is
+    (:mod:`correlator.member_path_linker`); it stays the named placeholder it is otherwise.
+    ``open_paths`` collects these paths: another call of the same request may spell one of them
+    otherwise (``window.CFG.api`` and ``CFG.api``).
+    """
+
+    def __init__(
+        self, lane: _Lane, open_exprs: Sequence[str], names: Mapping[str, int], open_paths: set[tuple[str, ...]],
+    ):
+        super().__init__(lane, names=names)
+        self.open_exprs = open_exprs
+        self.open_paths = open_paths
+        # The paths written in, each with the position of its (first) write.
+        self.resolved: dict[tuple[str, ...], tuple[int, int]] = {}
+
+    def _identifier(self, node: dict[str, Any], depth: int) -> _Value:
+        value = super()._identifier(node, depth)
+        token = name(node)
+        if value.program is not None and value.program.get("op") == "placeholder" and (
+            token and self.names.get(token) == self.lane.variable_owner(node)
+        ):
+            # ``const id = getId()``: the request already names this value after its variable.
+            return self.placeholder(node, token)
+        return value
+
+    def member_value(self, key: PathKey, node: dict[str, Any], depth: int) -> _Value:
+        value = super().member_value(key, node, depth)
+        text = self.lane.source_text(node)
+        if key[0] == 0 and any(text in expr for expr in self.open_exprs):
+            self.open_paths.add(key[1])
+        if key[0] != 0 or key[1] not in self.open_paths:
+            return value
+        if value.program is None or value.kind != "string" or value.unresolved or value.location:
+            return self.placeholder(node, ".".join(key[1]), key=key)
+        found = self.lane.paths.lookup(key)
+        if found is not None and found.writes:
+            self.resolved[key[1]] = found.writes[0].position
+        return value
+
+
 class _ReadCompiler(_Compiler):
     """Compile a request URL keeping its reads of global member paths the file never writes.
 
@@ -1401,11 +1469,20 @@ class _ReadCompiler(_Compiler):
     resolves, or stays unresolved, exactly as it does in-file: the file's own writes take
     precedence. A read inside a ``with`` body has no static path and is never a member-path read;
     elsewhere a ``with`` statement blocks only the paths its body may write (``with_writes``).
+    A placeholder named after a variable of the file carries ``LOCAL_NAME_KEY``: the same name in
+    another file is another variable.
     """
 
-    def __init__(self, lane: _Lane, *, values: bool = False):
-        super().__init__(lane, values=values)
+    def __init__(self, lane: _Lane, *, values: bool = False, names: Mapping[str, int] | None = None):
+        super().__init__(lane, values=values, names=names)
         self.reads: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+    def _is_text(self, value: _Value) -> bool:
+        # Another file's value is put into a URL only when every write of the path is a text.
+        return super()._is_text(value) or not self.values and MEMBER_PATH_READ_KEY in (value.program or {})
+
+    def named(self, program: Program, owner: int) -> Program:
+        return {**program, LOCAL_NAME_KEY: True} if program["token"] and owner else program
 
     def member_value(self, key: PathKey, node: dict[str, Any], depth: int) -> _Value:
         read = self._global_read(key, node)
@@ -1432,6 +1509,17 @@ class _ReadCompiler(_Compiler):
         return _Value("unknown", program, unresolved=True)
 
 
+class _IdentityCompiler(_ReadCompiler):
+    """Compile a request URL keeping every global path it reads, also those this file writes."""
+
+    def _global_read(self, key: PathKey, node: dict[str, Any]) -> _Value | None:
+        scope, path = key
+        if scope != 0 or not path:
+            return None
+        self.reads.append((path, node))
+        return _Value("unknown", {"op": "placeholder", MEMBER_PATH_READ_KEY: list(path)}, unresolved=True)
+
+
 def _root_value(root: str) -> _Value:
     if root in _GLOBAL_OBJECTS:
         return _Value("global")
@@ -1442,6 +1530,33 @@ def _root_value(root: str) -> _Value:
     if root == "document":
         return _Value("document")
     return _Value("string", {"op": "loc", "part": "origin"}, location=True)
+
+
+def _program_items(program: Program | None) -> list[Program]:
+    """The pieces of a composed text, in order, without an empty literal."""
+    if program is None:
+        return []
+    items = program["items"] if program.get("op") == "concat" else [program]
+    return [item for item in items if item.get("op") != "lit" or item.get("text")]
+
+
+def without_end_slash(program: Program) -> Program | None:
+    """``program`` without the `/` its text ends in; None when that depends on the page.
+
+    A read another script's value replaces is marked instead (``BASE_URL_END_KEY``).
+    """
+    op = program.get("op")
+    if op == "lit":
+        return {"op": "lit", "text": str(program.get("text") or "").rstrip("/")}
+    if op == "placeholder":
+        return {**program, BASE_URL_END_KEY: True} if MEMBER_PATH_READ_KEY in program else program
+    if op == "cond":
+        then, other = without_end_slash(program["then"]), without_end_slash(program["else"])
+        return None if then is None or other is None else {**program, "then": then, "else": other}
+    if op == "concat" and program["items"]:
+        end = without_end_slash(program["items"][-1])
+        return None if end is None else {**program, "items": [*program["items"][:-1], end]}
+    return program if program == {"op": "loc", "part": "origin"} else None
 
 
 def _concat(items: Sequence[Program]) -> Program:
@@ -1485,6 +1600,13 @@ class _Part:
 
 @dataclass
 class _Rendered:
+    """A rendered URL program.
+
+    ``location_named``: the template spells a part of the page address. ``location_encoded``: it
+    only reads one inside an encoding (`"/x?next=" + encodeURIComponent(location.href)`), behind
+    literal text of the page's own host.
+    """
+
     template: str
     dollar: str
     parts: list[dict[str, Any]]
@@ -1494,6 +1616,7 @@ class _Rendered:
     program: Program | None
     placeholders: list[dict[str, Any]]
     location_named: bool
+    location_encoded: bool = False
     lead: str = ""
     lead_text: str = ""
     path_literal: bool = False
@@ -1939,6 +2062,7 @@ class _Renderer:
             for part in representative
         ]
         first = representative[0] if representative else None
+        location_named = any(part.kind == "location" for part in representative)
         return _Rendered(
             template=_template_text(representative, dollar=False),
             dollar=_template_text(representative, dollar=True),
@@ -1948,7 +2072,12 @@ class _Renderer:
             variants_truncated=truncated,
             program=stored,
             placeholders=list(self.placeholders.values()),
-            location_named=any(part.kind == "location" for part in representative),
+            location_named=location_named,
+            location_encoded=(
+                not location_named and first is not None and first.kind == "literal"
+                and _ABSOLUTE_LEAD.match(first.text) is None
+                and any(node.get("op") == "encode" and _derived_part(node) for node in _program_nodes(program))
+            ),
             lead=(
                 first.token if first is not None and first.kind == "location"
                 else "contextPath" if first is not None and first.token == "contextPath"
@@ -2038,11 +2167,13 @@ class _Lane:
     def __init__(
         self,
         syntax: SourceSyntax,
+        ir: IntermediateRepresentation,
         context: AnalysisContext,
         findings: list[Finding],
-        engine: RuleEngine,
+        engine: RuleEngine | None,
     ):
         self.syntax = syntax
+        self.ir = ir
         self.context = context
         self.findings = findings
         self.engine = engine
@@ -2052,6 +2183,7 @@ class _Lane:
         self.events: list[dict[str, Any]] = []
         self.plan = _Plan()
         self._calls: dict[tuple[int, int], list[dict[str, Any]]] | None = None
+        self._base_nodes: dict[int, dict[str, Any]] | None = None
         self.with_spans = [
             node_span for node in syntax.nodes_by_type.get("WithStatement", [])
             if (node_span := span(node.get("body"))) is not None
@@ -2074,6 +2206,29 @@ class _Lane:
     def owner(self, node: dict[str, Any]) -> Any:
         scope = self.syntax.scopes.get(id(node))
         return None if scope is None else scope.owner(name(node))
+
+    def _scope_id(self, owner: Any) -> int:
+        """The first item of a :data:`PathKey`: 0 for a global variable."""
+        return 0 if owner is None or owner is self.syntax.root_scope and not self.is_module else id(owner)
+
+    def variable_owner(self, node: Any) -> int:
+        """The scope declaring the variable a static path starts at (0: a global one)."""
+        chain = self._chain(node)
+        return self._scope_id(self.owner(chain[0])) if chain is not None else 0
+
+    def request_names(self, finding: Finding, call: dict[str, Any]) -> dict[str, int]:
+        """The variable each placeholder name of a request stands for where the request is made."""
+        reconstruction = finding.metadata.get("request_reconstruction")
+        listed = reconstruction.get("placeholders") if isinstance(reconstruction, dict) else None
+        scope = self.syntax.scopes.get(id(call))
+        names: dict[str, int] = {}
+        for item in listed if isinstance(listed, list) else ():
+            token = item.get("token") if isinstance(item, dict) else None
+            path = token[2:-2] if isinstance(token, str) else ""
+            if scope is None or not _STATIC_PATH_EXPR.fullmatch(path):
+                continue
+            names[path] = self._scope_id(scope.owner(path.partition(".")[0]))
+        return names
 
     def global_identifier(self, node: dict[str, Any]) -> bool:
         return self.owner(node) is None and not self.syntax.has_direct_write(node)
@@ -2629,15 +2784,18 @@ class _Lane:
             ] or [(finding.evidence.line, finding.evidence.column)]
             if len(sites) > _MAX_SITES:
                 continue
-            resolved = self._site_value(sites[0], metadata.get("function"))
+            _own_site_first(sites, finding)
+            resolved = self._site_value(sites[0], finding)
             if resolved is None:
                 continue
             rendered, value = resolved
             literals = set(value.literals)
             agreed = True
             for site in sites[1:]:
-                other = self._site_value(site, metadata.get("function"))
-                if other is None or other[0].dollar != rendered.dollar:
+                other = self._site_value(site, finding)
+                if other is None or other[0].dollar != rendered.dollar and not _same_composition(
+                    other[1].program, value.program,
+                ):
                     agreed = False
                     break
                 literals |= other[1].literals
@@ -2646,90 +2804,69 @@ class _Lane:
             self.plan.updates.append((finding, self._retemplated(finding, rendered, value, detector)))
             self.plan.covered_literals[id(finding)] = frozenset(literals)
 
-    def _site_value(self, site: tuple[int, int], function: object) -> tuple[_Rendered, _Value] | None:
+    def _site_value(self, site: tuple[int, int], finding: Finding) -> tuple[_Rendered, _Value] | None:
         """The rendered location-composed URL argument of the request call at ``site``."""
-        call = self.request_call(site, function)
+        call = self.request_call(site, finding.metadata.get("function"))
         argument = self.url_argument(call) if call is not None else None
         if call is None or argument is None:
             return None
-        if argument.get("type") in {"Literal", "TemplateLiteral"} and not self.has_location_token(argument):
-            value = self._client_base(call, self.compile_url(argument))
-            if value is None:
-                return None
-        elif self.has_location_token(argument) or self._reads_paths(argument):
-            value = self.compile_url(argument)
-        else:
+        names = self.request_names(finding, call)
+        base = self._base_node(call)
+        if not any(self.has_location_token(node) or self._reads_paths(node) for node in (argument, base) if node):
             return None
+        value = self.request_url(call, argument, _Compiler(self, names=names))
         if not value.location or value.program is None:
             return None
         rendered = _Renderer(self).render(value)
-        return (rendered, value) if rendered.location_named else None
+        named = rendered.location_named or rendered.location_encoded and not value.unresolved
+        return (rendered, value) if named else None
 
-    def _bound_value(self, node: Any) -> dict[str, Any] | None:
-        """The single value a binding or static member path is given, if it has exactly one."""
-        node = self.syntax.unwrap(node)
-        if not isinstance(node, dict):
-            return None
-        if node.get("type") == "Identifier" and self.owner(node) is not None:
-            initial = self.syntax.initializer(node)
-            if isinstance(initial, dict):
-                return initial
-        key = self.static_path(node)
-        found = self.paths.lookup(key) if key is not None else None
-        if found is None or len(found.writes) != 1 or found.assumptions:
-            return None
-        return found.writes[0].value
+    def _base_node(self, call: dict[str, Any]) -> dict[str, Any] | None:
+        """The expression of the base URL axios joins a request call's target with, if it is one."""
+        if self._base_nodes is None:
+            from bundleInspector.rules.request_sites import request_site_inventory
 
-    def _client_base(self, call: dict[str, Any], url: _Value) -> _Value | None:
-        r"""A relative request URL of an ``axios.create({baseURL})`` instance, joined to the base.
+            inventory = request_site_inventory(self.ir, self.context)
+            self._base_nodes = {
+                id(site.node): site.base_node for site in (inventory.sites if inventory is not None else ())
+                if site.base_node is not None
+            }
+        return self._base_nodes.get(id(call))
 
-        axios joins ``baseURL.replace(/\/+$/, "") + "/" + url.replace(/^\/+/, "")``; the join is
-        reproduced only where it is exact without a regular expression.
+    def request_url(self, call: dict[str, Any], argument: dict[str, Any], compiler: _Compiler) -> _Value:
+        """The URL a request call sends: its target, after the base URL axios puts before it.
+
+        The value has no program when the joined text is not known: the base cannot be compiled, or
+        it ends in a location part that may end with `/`.
         """
-        text = (url.program or {}).get("text") if (url.program or {}).get("op") == "lit" else None
-        if not isinstance(text, str) or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|//", text):
-            return None
-        callee = self.syntax.unwrap(call.get("callee")) or {}
-        receiver = callee.get("object") if callee.get("type") == "MemberExpression" else callee
-        instance = self._bound_value(receiver)
-        if (
-            not isinstance(instance, dict) or instance.get("type") != "CallExpression"
-            or self.global_path(instance.get("callee")) != ("axios", "create")
-        ):
-            return None
-        config = self.syntax.unwrap((instance.get("arguments") or [None])[0])
-        base_node = (
-            self.object_property(config, "baseURL")
-            if isinstance(config, dict) and config.get("type") == "ObjectExpression" else None
-        )
-        if base_node is None:
-            return None
-        compiler = self.compiler()
+        url = self.compile_url(argument, compiler)
+        base_node = self._base_node(call)
+        items = _program_items(url.program)
+        first = items[0] if items else {"op": "lit", "text": ""}
+        text = str(first.get("text") or "") if first.get("op") == "lit" else None
+        if base_node is None or url.program is None or text is None or text and not axios_joins_base(text):
+            return url
         base = compiler.as_string(compiler.compile(base_node))
-        program = base.program or {}
-        if not base.location or not program:
-            return None
-        if not text:
+        head = _program_items(base.program)
+        if base.program is not None and not head:
+            # axios joins nothing to an empty base.
+            return url
+        if not items:
             return base
-        items = list(program["items"]) if program.get("op") == "concat" else [program]
-        last = items[-1] if items else {}
-        if last.get("op") == "lit":
-            trimmed = str(last.get("text") or "").rstrip("/")
-            if not trimmed:
-                return None
-            items[-1] = {"op": "lit", "text": trimmed}
-        elif last != {"op": "loc", "part": "origin"}:
-            return None
-        joined = _concat([*items, {"op": "lit", "text": "/" + text.lstrip("/")}])
-        return _joined("string", joined, base, url)
+        last = without_end_slash(head[-1]) if head else None
+        if last is None:
+            return _Value("string", None, location=base.location, unresolved=True)
+        head[-1] = last
+        path = {"op": "lit", "text": "/" + text.lstrip("/")}
+        return _joined("string", _concat([*head, path, *items[1:]]), base, url)
 
     def request_reads(self) -> tuple[list[dict[str, Any]], bool]:
         """The file's unresolved requests that read global member paths it never writes (§9.1-4).
 
         For each endpoint-detector ``api_endpoint`` whose URL is still a template, the URL argument
         of every call site is compiled with the reads kept named (:class:`_ReadCompiler`). A request
-        is recorded when all its sites compile to the same program and that program reads such a
-        path: ``finding_id``, the ``value`` it had (the linker leaves a finding that changed since
+        is recorded when all its sites compose the same URL (:func:`_same_composition`) and it reads
+        such a path: ``finding_id``, the ``value`` it had (the linker leaves a finding that changed since
         alone), its ``severity`` before IDOR evidence, the ``program``, the compiled value's
         ``analysis_assumptions`` and ``readers`` (each read's path, position and reader kind). The
         flag is True when more than 50,000 requests were found (the rest are not recorded).
@@ -2741,7 +2878,7 @@ class _Lane:
             if (
                 finding.rule_id != ENDPOINT_RULE_ID or finding.value_type != "api_endpoint"
                 or finding.category is not Category.ENDPOINT
-                or "${" not in finding.extracted_value
+                or not _open_url_text(finding)
                 or "decoded_payload" in metadata
             ):
                 continue
@@ -2751,21 +2888,18 @@ class _Lane:
             ] or [(finding.evidence.line, finding.evidence.column)]
             if len(sites) > _MAX_SITES:
                 continue
-            read = self._site_reads(sites, metadata.get("function"), requests)
+            _own_site_first(sites, finding)
+            read = self._site_reads(sites, finding, requests)
             if read is None:
                 continue
             if len(rows) >= MAX_MEMBER_PATHS:
                 self.event(MEMBER_PATH_BUDGET_EXHAUSTED, limit=MAX_MEMBER_PATHS)
                 return rows, True
             program, assumptions, readers = read
-            severity = finding.severity
-            if "idor_candidate" in finding.tags and severity is Severity.LOW:
-                # The endpoint detector reports INFO; only IDOR evidence raises it to LOW.
-                severity = Severity.INFO
             row: dict[str, Any] = {
                 "finding_id": finding.id,
                 "value": finding.extracted_value,
-                "severity": severity.value,
+                "severity": base_severity(finding).value,
                 "program": program,
                 "readers": readers,
             }
@@ -2775,25 +2909,26 @@ class _Lane:
         return rows, False
 
     def _site_reads(
-        self, sites: Sequence[tuple[int, int]], function: object, requests: set[tuple[int, int]],
+        self, sites: Sequence[tuple[int, int]], finding: Finding, requests: set[tuple[int, int]],
     ) -> tuple[Program, frozenset[str], list[dict[str, Any]]] | None:
         program: Program | None = None
-        canonical = ""
         assumptions: frozenset[str] = frozenset()
         positions: set[tuple[tuple[str, ...], int, int, str]] = set()
         for site in sites:
-            call = self.request_call(site, function)
+            call = self.request_call(site, finding.metadata.get("function"))
             argument = self.url_argument(call) if call is not None else None
-            if argument is None or not self._reads_paths(argument):
+            if call is None or argument is None:
                 return None
-            compiler = _ReadCompiler(self)
-            value = self.compile_url(argument, compiler)
+            base = self._base_node(call)
+            if not self._reads_paths(argument) and (base is None or not self._reads_paths(base)):
+                return None
+            compiler = _ReadCompiler(self, names=self.request_names(finding, call))
+            value = self.request_url(call, argument, compiler)
             if value.program is None:
                 return None
-            text = json.dumps(value.program, sort_keys=True)
             if program is None:
-                program, canonical, assumptions = value.program, text, value.assumptions
-            elif text != canonical:
+                program, assumptions = value.program, value.assumptions
+            elif not _same_composition(value.program, program):
                 # The sites of one finding compose different URLs: none of them speaks for it.
                 return None
             read_paths = {
@@ -3007,6 +3142,95 @@ class _Lane:
             })
         return rows, False
 
+    def resolve_urls(self) -> None:
+        """Plan the request URLs that read global paths this file writes with a known text (§9.1-4).
+
+        The counterpart of the cross-asset linker for a definition in the request's own file,
+        rendered the same way. A request is completed when every call site composes the same URL,
+        a path was written in, and nothing the reconstruction could read is lost.
+        """
+        planned = {id(finding) for finding, _ in self.plan.updates}
+        detector = self.detector()
+        for finding in self.findings:
+            if id(finding) in planned or not url_reads_globals(finding):
+                continue
+            metadata = finding.metadata
+            sites = [
+                (site[0], site[1]) for site in metadata.get("call_sites") or []
+                if isinstance(site, (list, tuple)) and len(site) == 2
+            ] or [(finding.evidence.line, finding.evidence.column)]
+            if len(sites) > _MAX_SITES:
+                continue
+            _own_site_first(sites, finding)
+            open_paths: set[tuple[str, ...]] = set()
+            open_exprs = _open_url_exprs(metadata)
+            composed: list[tuple[_Value, tuple[int, int]]] = []
+            for site in sites:
+                call = self.request_call(site, metadata.get("function"))
+                argument = self.url_argument(call) if call is not None else None
+                if call is None or argument is None:
+                    break
+                compiler = _PathCompiler(self, list(open_exprs), self.request_names(finding, call), open_paths)
+                value = self.request_url(call, argument, compiler)
+                if (
+                    value.program is None or value.location or not compiler.resolved
+                    or program_node_count(value.program, MAX_PROGRAM_NODES) is None
+                    or not (
+                        _same_composition(value.program, composed[0][0].program) if composed
+                        else not _adds_unknown(value.program, open_exprs)
+                    )
+                ):
+                    break
+                composed.append((value, compiler.resolved[min(compiler.resolved)]))
+            if len(composed) != len(sites):
+                continue
+            value, (line, column) = composed[0]
+            linked = render_linked_url(
+                value.program or {}, confidence="medium" if value.assumptions else "high",
+                basis_location={"line": line, "column": column},
+            )
+            if linked is not None:
+                self.plan.updates.append((finding, self._completed(finding, linked, value.assumptions, detector)))
+
+    def _completed(
+        self, finding: Finding, linked: LinkedUrl, assumptions: frozenset[str], detector: EndpointDetector | None,
+    ) -> dict[str, Any]:
+        old, new = finding.extracted_value, linked.value
+        metadata = self._with_url(finding, new, copy.deepcopy(linked.resolution))
+        reconstruction = metadata["request_reconstruction"]
+        reconstruction["confidence"]["url"] = linked.level(assumed=bool(assumptions))
+        add_analysis_assumptions(metadata, assumptions)
+        for event in linked.events:
+            if event not in self.events:
+                self.events.append(event)
+        changes: dict[str, Any] = {
+            "extracted_value": new,
+            "title": finding.title.replace(old, new),
+            "description": finding.description.replace(old, new),
+            "confidence": retemplated_confidence(
+                finding.confidence, unresolved=linked.unresolved, assumptions=bool(assumptions),
+            ),
+            "metadata": metadata,
+        }
+        if detector is not None:
+            changes |= refreshed_path_evidence(finding, metadata, new, base_severity(finding), detector)
+        return changes
+
+    def _with_url(self, finding: Finding, new: str, resolution: dict[str, Any]) -> dict[str, Any]:
+        """The finding's metadata with its request URL replaced wherever it is kept."""
+        metadata = copy.deepcopy(finding.metadata)
+        metadata["url_resolution"] = resolution
+        contract = metadata.get("request_contract")
+        if isinstance(contract, dict) and "url" in contract:
+            contract["url"] = new
+        reconstruction = metadata.get("request_reconstruction")
+        if isinstance(reconstruction, dict) and "url" in reconstruction:
+            replaced = reconstruction["url"]
+            reconstruction["url"] = copy.deepcopy(resolution)
+            query_from_replaced_url(metadata, replaced, value_read_tokens(finding).values())
+            reconcile_url_placeholders(metadata, replaced)
+        return metadata
+
     def _reads_paths(self, node: dict[str, Any]) -> bool:
         """Whether an expression may read a binding or member path (cheap syntactic test)."""
         return node.get("type") in {
@@ -3018,7 +3242,7 @@ class _Lane:
         """The registered endpoint detector, whose path-parameter analysis requests share."""
         from bundleInspector.rules.detectors.endpoints import EndpointDetector
 
-        for rule in self.engine.rules:
+        for rule in self.engine.rules if self.engine is not None else ():
             if type(rule) is EndpointDetector:
                 return rule
         return None
@@ -3028,15 +3252,11 @@ class _Lane:
     ) -> dict[str, Any]:
         old = finding.extracted_value
         new = rendered.dollar
-        metadata = copy.deepcopy(finding.metadata)
-        resolution = resolved_url(rendered, "location", [])
-        metadata["url_resolution"] = resolution
-        contract = metadata.get("request_contract")
-        if isinstance(contract, dict) and "url" in contract:
-            contract["url"] = new
-        reconstruction = metadata.get("request_reconstruction")
-        if isinstance(reconstruction, dict) and "url" in reconstruction:
-            reconstruction["url"] = copy.deepcopy(resolution)
+        if not rendered.location_named and _DOLLAR_TOKEN.sub("${}", old) == _DOLLAR_TOKEN.sub("${}", new):
+            # Nothing new to spell: the request keeps its value, and gains the program that gives
+            # its URL on each page.
+            new = old
+        metadata = self._with_url(finding, new, resolved_url(rendered, "location", []))
         for key in ("path_params", "path_parameter_inferred_type"):
             metadata.pop(key, None)
         tags = [tag for tag in finding.tags if tag != "path_parameter"]
@@ -3780,6 +4000,38 @@ def request_path_value(template: str) -> str:
     return _path_value(template)
 
 
+def base_severity(finding: Finding) -> Severity:
+    """A request's severity before IDOR evidence, which alone raises INFO to LOW."""
+    if "idor_candidate" in finding.tags and finding.severity is Severity.LOW:
+        return Severity.INFO
+    return finding.severity
+
+
+def refreshed_path_evidence(
+    finding: Finding, metadata: dict[str, Any], url: str, severity: Severity, detector: EndpointDetector,
+) -> dict[str, Any]:
+    """The ``tags``, ``severity`` and ``metadata`` of a request after its URL became ``url``.
+
+    Path parameters and IDOR evidence follow the new text (the module-export linker's rule);
+    location parts are not path segments (the location lane's rule). ``severity`` is the one
+    before IDOR evidence; one that something else set since is kept.
+    """
+    expected = Severity.LOW if "idor_candidate" in finding.tags and severity == Severity.INFO else severity
+    result = RuleResult(
+        rule_id=finding.rule_id, category=finding.category, severity=severity,
+        confidence=finding.confidence, title=finding.title, description=finding.description,
+        extracted_value=request_path_value(url), value_type=finding.value_type,
+        line=finding.evidence.line, column=finding.evidence.column,
+        tags=list(finding.tags), metadata=metadata,
+    )
+    detector.refresh_path_parameters(result)
+    return {
+        "tags": result.tags,
+        "severity": result.severity if finding.severity == expected else finding.severity,
+        "metadata": result.metadata,
+    }
+
+
 def retemplated_confidence(confidence: Confidence, *, unresolved: bool, assumptions: bool) -> Confidence:
     """The confidence of a request whose URL the lane (or the member-path linker) composed.
 
@@ -3806,10 +4058,12 @@ def location_lane_applies(context: AnalysisContext, findings: list[Finding]) -> 
     """Whether the file has anything the lane describes (a cheap check, no syntax work).
 
     Without a page-location token, an Ext.Direct provider, an absolute URL literal or a request
-    value that reads a global path (:func:`value_read_tokens`) the lane has nothing to describe,
-    so it neither runs nor discloses that it did not run.
+    that reads a global path (:func:`value_read_tokens`, :func:`url_reads_globals`) the lane has
+    nothing to describe, so it neither runs nor discloses that it did not run.
     """
-    return _describes_locations(context, findings) or any(value_read_tokens(finding) for finding in findings)
+    return _describes_locations(context, findings) or any(
+        value_read_tokens(finding) or url_reads_globals(finding) for finding in findings
+    )
 
 
 def apply_location_lane(
@@ -3827,17 +4081,20 @@ def apply_location_lane(
 
     locations = _describes_locations(context, findings)
     values = any(value_read_tokens(finding) for finding in findings)
-    if not locations and not values:
+    urls = any(url_reads_globals(finding) for finding in findings)
+    if not locations and not values and not urls:
         return findings
     syntax = source_syntax(ir, context)
     if syntax is None:
         return findings
-    lane = _Lane(syntax, context, findings, engine)
+    lane = _Lane(syntax, ir, context, findings, engine)
     try:
         if locations:
             lane.run()
+        # A file without page-location code only has its requests' URLs and values resolved.
+        if urls:
+            lane.resolve_urls()
         if values:
-            # A file without page-location code only has its request values resolved.
             lane.resolve_values()
     except SyntaxBudgetExceeded as error:
         record_syntax_incomplete(context, str(error))
@@ -3872,6 +4129,78 @@ def apply_location_lane(
     return result
 
 
+def open_url_identities(
+    ir: IntermediateRepresentation,
+    context: AnalysisContext,
+    calls: Sequence[tuple[tuple[int, int], object]],
+) -> list[str]:
+    """What tells the URLs of requests apart whose known text is the same.
+
+    ``calls`` are request calls (position, function name). Each one's identity is the URL program
+    with its reads of global paths and of the page location; it is empty when the URL reads
+    neither, because its unknown parts then say nothing about the request (``fetch(a+"/x")`` and
+    ``fetch(b+"/x")`` with two parameters). ``window.A+"/x"`` and ``window.B+"/x"`` are requests to
+    two servers: this file or another one of the page gives each path its value.
+    """
+    identities = [""] * len(calls)
+    syntax = source_syntax(ir, context)
+    if syntax is None:
+        return identities
+    lane = _Lane(syntax, ir, context, [], None)
+    try:
+        for index, (site, function) in enumerate(calls):
+            call = lane.request_call(site, function)
+            argument = lane.url_argument(call) if call is not None else None
+            if call is None or argument is None:
+                continue
+            compiler = _IdentityCompiler(lane)
+            value = lane.request_url(call, argument, compiler)
+            if value.program is not None and (compiler.reads or value.location):
+                identities[index] = json.dumps(_without_local_names(value.program), sort_keys=True)
+    except SyntaxBudgetExceeded as error:
+        record_syntax_incomplete(context, str(error))
+    return identities
+
+
+def _own_site_first(sites: list[tuple[int, int]], finding: Finding) -> None:
+    """Put the call the finding describes first: its reconstruction names that call's operands."""
+    sites.sort(key=(finding.evidence.line, finding.evidence.column).__ne__)
+
+
+def _same_composition(first: Program | None, second: Program | None) -> bool:
+    """Whether two calls compose the same URL, however they name what the analysis does not know.
+
+    ``fetch(API + "/users/" + id)`` and ``fetch(API + "/users/" + userId)`` are one request.
+    """
+    if first is None or second is None or first == second:
+        return first is second or first == second
+    return _without_local_names(first) == _without_local_names(second)
+
+
+def _without_local_names(program: Program) -> Program:
+    """The program with every operand numbered instead of named; a global path is its own number.
+
+    Equal names keep one number: ``"/" + a + "/" + a`` is not ``"/" + a + "/" + b``.
+    """
+    numbers: dict[str, int] = {}
+
+    def unnamed(node: Any) -> Any:
+        if isinstance(node, list):
+            return [unnamed(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        if node.get("op") == "placeholder":
+            if MEMBER_PATH_READ_KEY in node:
+                return {"op": "placeholder", MEMBER_PATH_READ_KEY: node[MEMBER_PATH_READ_KEY]}
+            # An operand without a name is a value of its own.
+            token = str(node.get("token") or f"#{len(numbers)}")
+            return {"op": "placeholder", "number": numbers.setdefault(token, len(numbers))}
+        return {key: unnamed(item) for key, item in node.items()}
+
+    result: Program = unnamed(program)
+    return result
+
+
 def member_path_table(ir: IntermediateRepresentation, context: AnalysisContext, engine: RuleEngine) -> dict[str, list[dict[str, Any]]]:
     """The global member-path table of one file (F-03 §9.1 item 4, for cross-asset linking).
 
@@ -3882,7 +4211,7 @@ def member_path_table(ir: IntermediateRepresentation, context: AnalysisContext, 
     syntax = source_syntax(ir, context)
     if syntax is None:
         return {}
-    lane = _Lane(syntax, context, [], engine)
+    lane = _Lane(syntax, ir, context, [], engine)
     try:
         return lane.paths.public_table()
     except SyntaxBudgetExceeded as error:
@@ -3960,7 +4289,7 @@ def member_path_summary(
     if syntax is None:
         summary["truncated"] = True
         return summary, new_notes()
-    lane = _Lane(syntax, context, list(findings), engine)
+    lane = _Lane(syntax, ir, context, list(findings), engine)
     try:
         reads, reads_truncated = lane.request_reads()
         value_rows, values_truncated = lane.value_read_rows()
@@ -4005,6 +4334,76 @@ def _program_unresolved(program: Program) -> bool:
 
 # A placeholder expression that is a static member path (`window.APP_ID`, `APP_ID`).
 _STATIC_PATH_EXPR = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
+# A string method of one that the compiler evaluates (`window.API_BASE.replace(/\/$/, "")`).
+_STATIC_PATH_TEXT_CALL = re.compile(
+    _STATIC_PATH_EXPR.pattern
+    + r"\.(?:concat|replace|split|toLowerCase|toString|toUpperCase|valueOf)\("
+)
+
+
+def _open_url_exprs(metadata: Mapping[str, Any]) -> dict[str, str]:
+    """``expression -> reason`` of the operands a request's URL template could not read."""
+    reconstruction = metadata.get("request_reconstruction")
+    url = reconstruction.get("url") if isinstance(reconstruction, dict) else None
+    listed = reconstruction.get("placeholders") if isinstance(reconstruction, dict) else None
+    template = url.get("template") if isinstance(url, dict) else None
+    if not isinstance(listed, list) or not isinstance(template, str):
+        return {}
+    return {
+        entry["expr"]: str(entry.get("reason")) for entry in listed
+        if isinstance(entry, dict) and isinstance(entry.get("token"), str) and entry["token"] in template
+        and isinstance(entry.get("expr"), str) and entry["expr"]
+    }
+
+
+def _open_url_text(finding: Finding) -> bool:
+    """Whether the request's text has an unknown part, or leaves out a base URL it does not know.
+
+    The text of a request whose axios base URL is not known is the path alone; the URL template of
+    its reconstruction has the base's expression before it.
+    """
+    if "${" in finding.extracted_value:
+        return True
+    reconstruction = finding.metadata.get("request_reconstruction")
+    url = reconstruction.get("url") if isinstance(reconstruction, dict) else None
+    template = url.get("template") if isinstance(url, dict) else None
+    return (
+        isinstance(template, str) and template.startswith("{{")
+        and template.endswith("}}/" + finding.extracted_value.lstrip("/"))
+    )
+
+
+def url_reads_globals(finding: Finding) -> bool:
+    """Whether a request's URL has an operand that may be a global path the file writes.
+
+    A cheap check on the finding alone: the operand's root is no binding of the file (reason
+    ``external_value``), or it is a string method of a static path.
+    """
+    metadata = finding.metadata
+    return (
+        finding.rule_id == ENDPOINT_RULE_ID and finding.value_type == "api_endpoint"
+        and finding.category is Category.ENDPOINT and "decoded_payload" not in metadata
+        and _open_url_text(finding) and any(
+            reason == "external_value" or reason == "call_result" and _STATIC_PATH_TEXT_CALL.match(expr)
+            for expr, reason in _open_url_exprs(metadata).items()
+        )
+    )
+
+
+def _adds_unknown(program: Program, open_exprs: Mapping[str, str]) -> bool:
+    """Whether a composed URL has an unknown operand that the reconstruction had read.
+
+    An operand the reconstruction could not read either keeps its expression, or a binding of the
+    file (``const t = f()``) is replaced by its value: one operand each.
+    """
+    unknown = {
+        str(node.get("expr")) for node in _program_nodes(program)
+        if node.get("op") == "placeholder" and node.get("reason") != MEMBER_PATH_LAST_WRITE_UNKNOWN
+    }
+    replaced = [
+        expr for expr, reason in open_exprs.items() if expr not in unknown and reason != "external_value"
+    ]
+    return len(unknown - set(open_exprs)) > len(replaced)
 
 
 def value_read_tokens(finding: Finding) -> dict[str, str]:
@@ -4132,6 +4531,12 @@ class LinkedUrl:
     unresolved: bool
     events: tuple[dict[str, Any], ...]
 
+    def level(self, *, assumed: bool) -> str:
+        """The confidence of the URL: an unknown host is low, a known one with unknown parts medium."""
+        if self.unresolved and not self.resolution["absolute"]:
+            return "low"
+        return "medium" if self.unresolved or assumed else "high"
+
 
 def render_linked_url(
     program: Program, *, confidence: str, basis_location: Mapping[str, Any] | None = None,
@@ -4139,11 +4544,12 @@ def render_linked_url(
     """Render a composed request URL program the way the lane re-templates in-file requests.
 
     A program that reads the page location is rendered only when its template names a location
-    part (as :meth:`_Lane._site_value` requires); its resolution is ``location`` and keeps the
+    part or encodes one behind literal text (as :meth:`_Lane._site_value` requires); its resolution is ``location`` and keeps the
     program for page-by-page concretization. Any other program is text: an absolute http(s) value
     (or the absolute value of each variant) is an ``absolute[]`` entry of basis ``member_path``
     (``confidence``; a variant is ``medium`` and names its ``condition``), resolution
-    ``resolved``; otherwise ``unresolved`` (an operand is unknown) or ``page_relative``. The
+    ``resolved``. So is a template whose host is known in full (``https://h.example.com/u/{{id}}``,
+    ``medium``). Otherwise the resolution is ``unresolved`` (an operand is unknown) or ``page_relative``. The
     program of a text URL is not stored, so page absolutization resolves its text.
     """
     sink = _CollectedEvents()
@@ -4151,11 +4557,11 @@ def render_linked_url(
     unresolved = _program_unresolved(program)
     value = _Value("string", copy.deepcopy(program), location=location, unresolved=unresolved)
     rendered = _Renderer(sink).render(value)
-    if location and not rendered.location_named:
+    if location and not rendered.location_named and (unresolved or not rendered.location_encoded):
         return None
     absolute: list[dict[str, Any]] = []
     if not location and rendered.program is not None:
-        absolute = _member_path_absolute(rendered.program, confidence, basis_location)
+        absolute = _member_path_absolute(rendered, confidence, basis_location)
     if location:
         kind = "location"
     elif absolute:
@@ -4170,9 +4576,14 @@ def render_linked_url(
     return LinkedUrl(rendered.dollar, resolution, location, unresolved, tuple(sink.events))
 
 
+# The host of a URL template, complete before its first placeholder.
+_KNOWN_HOST = re.compile(r"https?://[^/?#\\{}\s]+(?=[/?#])", re.IGNORECASE)
+
+
 def _member_path_absolute(
-    program: Program, confidence: str, basis_location: Mapping[str, Any] | None,
+    rendered: _Rendered, confidence: str, basis_location: Mapping[str, Any] | None,
 ) -> list[dict[str, Any]]:
+    program = rendered.program or {}
     rows, _ = program_variants(program)
     choices: list[tuple[str | None, tuple[bool, ...] | None]] = (
         [(f"V{index}", row) for index, row in enumerate(rows, 1)] if len(rows) > 1 else [(None, None)]
@@ -4180,14 +4591,22 @@ def _member_path_absolute(
     entries: list[dict[str, Any]] = []
     for condition, row in choices:
         text = evaluate_program(program, _NO_PAGE, variant_choices=row)
-        parts = location_parts(text) if text is not None and re.match(r"https?://", text, re.I) else None
-        if parts is None:
+        if text is not None:
+            parts = location_parts(text) if re.match(r"https?://", text, re.I) else None
+            url = parts["href"] if parts is not None else ""
+        else:
+            template = rendered.template if condition is None else next(
+                (item["template"] for item in rendered.variants if item["id"] == condition), "",
+            )
+            host = _KNOWN_HOST.match(template)
+            url = template if host is not None and location_parts(host.group(0)) is not None else ""
+        if not url:
             continue
-        entry: dict[str, Any] = {"url": parts["href"], "basis": MEMBER_PATH_BASIS}
+        entry: dict[str, Any] = {"url": url, "basis": MEMBER_PATH_BASIS}
         if condition is None and basis_location is not None:
             entry["basis_location"] = dict(basis_location)
         entry["target_ids"] = []
-        entry["confidence"] = confidence if condition is None else "medium"
+        entry["confidence"] = confidence if condition is None and text is not None else "medium"
         if condition is not None:
             entry["condition"] = condition
         entries.append(entry)

@@ -349,8 +349,11 @@ def test_complete_rule_results_match_two_pass_copy(monkeypatch, _name, source, _
         # The external flag Get can replace the later global fetch, so neither direct
         # fetch call is authenticated. Both are published under the external-code
         # assumption (pinned in the assumed-lane record, compared for both copies by
-        # `authenticated`); the conditional alias call keeps only its literal clue.
-        assert all(row["value_type"] == "api_path" for row in optimized["rows"])
+        # `authenticated`); the conditional alias may call either function, so its call is an
+        # unverified request site.
+        assert [(row["value_type"], row["extracted_value"]) for row in optimized["rows"]] == [
+            ("request_site_candidate", "/api/conditional"),
+        ]
         assert "ambient_property_read_unresolved" in {
             event["reason"] for event in optimized["metadata"]["analysis_incomplete"]
         }

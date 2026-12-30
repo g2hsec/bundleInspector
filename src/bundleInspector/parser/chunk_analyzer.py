@@ -26,7 +26,13 @@ from bundleInspector.parser.js_string_codec import (
     AST_SOURCE_SHA256_METADATA_KEY,
     authoritative_ast_source_coordinate_space,
 )
-from bundleInspector.parser.lexical_context import LexicalGoal, is_line_terminator
+from bundleInspector.parser.lexical_context import (
+    LexicalGoal,
+    is_line_terminator,
+    line_comment_end,
+    string_end,
+    template_run_end,
+)
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.detectors.routes import (
     RouteAstLink,
@@ -39,6 +45,9 @@ from bundleInspector.storage.models import (
     IntermediateRepresentation,
     Severity,
 )
+
+_NOT_LINE_FEED = re.compile(r"[^\n]")
+_NOT_LINE_TERMINATOR = re.compile("[^\r\n\u2028\u2029]")
 
 # DQ-D08: a bare `path: "..."` match yields many values that are NOT app routes -- asset/code
 # file paths, URLs (the endpoint detector's territory), and SVG path data / free text. Gating
@@ -384,23 +393,15 @@ class ChunkAnalyzer(BaseRule):
         retained; every ordinary block comment remains inert. The dynamic-import scan needs that
         one metadata form (`/* webpackChunkName: "x" */`) but must never execute arbitrary comment
         text as a dependency."""
-        out = list(source)
+        # Comments and regex bodies, in order; everything between them is kept as it is.
+        blanked: list[tuple[int, int, re.Pattern[str]]] = []
         i, n = 0, len(source)
-        ctx = "code"          # "code" | "sq" (') | "dq" (") | "tpl" (` template string)
+        ctx = "code"          # "code" | "tpl" (` template string)
         interp = []           # brace-depth counter per active ${ ... } interpolation (a stack)
         lexical_goal = LexicalGoal()
         while i < n:
             ch = source[i]
             nxt = source[i + 1] if i + 1 < n else ""
-            if ctx in ("sq", "dq"):
-                if ch == "\\":
-                    i += 2                       # skip escaped char inside the string
-                    continue
-                if ch == ("'" if ctx == "sq" else '"'):
-                    ctx = "code"
-                    lexical_goal.note_operand()
-                i += 1
-                continue
             if ctx == "tpl":
                 if ch == "\\":
                     i += 2                       # skip escaped char inside the template
@@ -416,16 +417,15 @@ class ChunkAnalyzer(BaseRule):
                     lexical_goal.enter_template_expression()
                     i += 2
                     continue
-                i += 1                           # ordinary template character
+                i = template_run_end(source, i + 1)  # ordinary template characters
                 continue
             # ctx == "code"
-            if ch == "'":
-                ctx = "sq"
-                i += 1
-                continue
-            if ch == '"':
-                ctx = "dq"
-                i += 1
+            if ch in "'\"":
+                end = string_end(source, i + 1, ch)
+                if end is None:
+                    break
+                lexical_goal.note_operand()
+                i = end
                 continue
             if ch == "`":
                 ctx = "tpl"
@@ -433,11 +433,9 @@ class ChunkAnalyzer(BaseRule):
                 continue
             if ch == "/" and nxt == "/":
                 # line comment: always a comment in any context; never carries magic info.
-                out[i] = out[i + 1] = " "
-                i += 2
-                while i < n and not is_line_terminator(source[i]):
-                    out[i] = " "
-                    i += 1
+                end = line_comment_end(source, i + 2)
+                blanked.append((i, end, _NOT_LINE_FEED))
+                i = end
                 # A comment is whitespace-equivalent: keep the lexical goal so a following `/`
                 # after an operand (a / b) remains division, not a regex start.
                 continue
@@ -445,19 +443,15 @@ class ChunkAnalyzer(BaseRule):
                 # Block comments are always inert. The dynamic-import view retains only the exact
                 # webpack chunk-name metadata grammar consumed by IMPORT_PATTERNS.
                 start = i
-                i += 2
-                while i < n and not (source[i] == "*" and (source[i + 1] if i + 1 < n else "") == "/"):
-                    i += 1
-                i = min(i + 2, n)                # consume the closing */ (or run to EOF)
+                close = source.find("*/", i + 2)
+                i = n if close < 0 else close + 2  # consume the closing */ (or run to EOF)
                 comment_text = source[start:i]
                 keep_magic = not mask_block and re.fullmatch(
                     r"/\*\s*webpackChunkName\s*:\s*[\"'][^\"']+[\"']\s*\*/",
                     comment_text,
                 )
                 if not keep_magic:
-                    for k in range(start, i):
-                        if source[k] != "\n":
-                            out[k] = " "
+                    blanked.append((start, i, _NOT_LINE_FEED))
                 # Keep the lexical goal so an inline block comment between an operand and `/`
                 # (a /* c */ / b) does not turn division into a regex and swallow later code.
                 continue
@@ -488,9 +482,7 @@ class ChunkAnalyzer(BaseRule):
                         lexical_goal.note_operand()
                         break
                     i += 1
-                for k in range(start, i):
-                    if not is_line_terminator(source[k]):
-                        out[k] = " "
+                blanked.append((start, i, _NOT_LINE_TERMINATOR))
                 continue
             if interp:
                 # inside a ${ ... } interpolation: balance braces so the matching } returns to the
@@ -506,9 +498,14 @@ class ChunkAnalyzer(BaseRule):
                         continue
                     interp[-1] -= 1
             # ordinary code char (includes a division `/`)
-            lexical_goal.observe_code_char(source, i)
-            i += 1
-        return "".join(out)
+            i = lexical_goal.consume(source, i)
+        parts: list[str] = []
+        kept = 0
+        for start, end, character in blanked:
+            parts += source[kept:start], character.sub(" ", source[start:end])
+            kept = end
+        parts.append(source[kept:])
+        return "".join(parts)
 
     @staticmethod
     def _looks_like_route(value: str) -> bool:
@@ -562,7 +559,10 @@ class ChunkAnalyzer(BaseRule):
         # Dynamic imports use the selective mask, which retains only the exact
         # `/* webpackChunkName */` metadata grammar that scan depends on.
         masked = self._mask_comments(source, mask_block=True)
-        masked_line = self._mask_comments(source, mask_block=False)
+        # Without that comment both masks are the same text.
+        masked_line = (
+            self._mask_comments(source, mask_block=False) if "webpackChunkName" in source else masked
+        )
 
         # Find chunk patterns (bundler detection is implicit via pattern matching)
         yield from self._find_webpack_patterns(masked, context, newline_offsets)

@@ -58,6 +58,7 @@ from bundleInspector.core.asset_executor import (
     WorkerFailure,
     configured_worker_count,
     run_configured_asset_slots,
+    stop_worker_processes,
 )
 from bundleInspector.core.checkpoint_schedule import (
     AdaptiveResumeCanaryPlanResultV1,
@@ -89,6 +90,7 @@ from bundleInspector.core.completeness_limits import (
 from bundleInspector.core.completeness_semantics import (
     CHECKPOINT_PERSISTENCE_FAILED_CODE,
     COVERAGE_PRESERVED_KEY,
+    analysis_event_issue,
     merge_coverage_preserved,
 )
 from bundleInspector.core.correlation_quality import (
@@ -182,10 +184,26 @@ from bundleInspector.core.safe_http import (
 )
 from bundleInspector.core.security import is_url_safe, url_block_hint
 from bundleInspector.core.semantic_sarg import SargMaterialization
+from bundleInspector.core.server_info.observer import (
+    ServerInfoObserver,
+    observe_download,
+    response_hooks,
+)
+from bundleInspector.core.server_info.report import build_server_info
+from bundleInspector.core.server_info.state import (
+    NOTE_CODE as SERVER_INFO_NOTE_CODE,
+)
+from bundleInspector.core.server_info.state import (
+    STATE_KEY as SERVER_INFO_STATE_KEY,
+)
+from bundleInspector.core.server_info.state import (
+    ServerInfoState,
+)
 from bundleInspector.core.source_limits import AstStorageLimit
 from bundleInspector.core.terminal_analysis import capture_terminal_analysis
 from bundleInspector.core.text_decode import asset_text_encoding, decode_js_bytes
 from bundleInspector.core.web_encoding import script_encoding as resolve_script_encoding
+from bundleInspector.core.worker_reserve import current_worker_reserve, shares_workers
 from bundleInspector.correlator.cluster import ClusterBuilder
 from bundleInspector.correlator.cross_module_taint import (
     CROSS_MODULE_COMPONENT,
@@ -244,6 +262,7 @@ from bundleInspector.storage.atomic import (
 from bundleInspector.storage.finding_store import (
     CheckpointSizeLimitError,
     FindingStore,
+    store_finding_copies,
     supports_analysis_finding_journal,
     supports_journal_report_storage,
 )
@@ -261,6 +280,7 @@ from bundleInspector.storage.models import (
     LoadMethod,
     PipelineCheckpoint,
     Report,
+    ServerInfoReport,
     TerminalAnalysisPublicationSnapshotV1,
     TerminalAnalysisPublicationSnapshotV2,
     merge_provenance,
@@ -269,8 +289,10 @@ from bundleInspector.storage.persisted_body_fallback import PersistedBodyFallbac
 from bundleInspector.storage.source_reference import SourceReference, SourceUnavailable
 from bundleInspector.storage.sourcemap_reference import SourceMapUnavailable
 from bundleInspector.storage.worker_transport import WorkerResourceError
+from bundleInspector.utils.process_tuning import tune_garbage_collection
 
 if TYPE_CHECKING:
+    from bundleInspector.core.server_info.probes.plan import ServerProbeCache
     from bundleInspector.reporter.journal_command import JournalCommandReport
     from bundleInspector.storage.report_source_reader import ReportSourceReader
 
@@ -697,6 +719,7 @@ _PARSE_WORKER: JSParser | None = None
 
 def _init_parse_worker(config: Config) -> None:
     """Build one parser per isolated parse worker process."""
+    tune_garbage_collection()
     global _PARSE_WORKER
     _PARSE_WORKER = JSParser.from_parser_config(
         config.parser,
@@ -722,16 +745,7 @@ def _parse_asset_task(payload: _ParseWorkerPayload) -> _ParseWorkerResult:
 
 def _terminate_process_pool(pool: ProcessPoolExecutor) -> None:
     """Terminate active workers before non-waiting shutdown after a bounded timeout."""
-    processes = list((getattr(pool, "_processes", None) or {}).values())
-    for process in processes:
-        if process.is_alive():
-            process.terminate()
-    for process in processes:
-        process.join(timeout=1)
-    for process in processes:
-        if process.is_alive():
-            process.kill()
-            process.join(timeout=1)
+    stop_worker_processes(pool, 1)
     pool.shutdown(wait=False, cancel_futures=True)
 
 
@@ -1331,6 +1345,11 @@ class Orchestrator:
         # F-05: what the first-party unbounded policy let through, for the summary note. Every
         # policy view of this scan (`_limits`, the collectors', the source map resolver's) shares it.
         self._bypass_ledger = BypassLedger()
+        self._server_info = ServerInfoState(config.server_info)
+        # Set by a multi-target run: probe results its sub-jobs share.
+        self.server_probe_cache: ServerProbeCache | None = None
+        self._response_observer = ServerInfoObserver(
+            self._server_info, lambda: self.scope, lambda url: bool(self._origin_bound_auth_headers(url)))
         # At most `LARGE_BODY_CONCURRENCY` downloads above `LARGE_BODY_SPOOL_BYTES` at once; made
         # for the event loop of the download stage that uses it.
         self._large_download_semaphore: asyncio.Semaphore | None = None
@@ -1476,6 +1495,7 @@ class Orchestrator:
             self._finding_store = None
 
     @observe_remote_run
+    @shares_workers
     async def run(
         self, seed_urls: list[str], *, retain_asset_bodies: bool = True,
     ) -> Report | JournalCommandReport:
@@ -1492,6 +1512,7 @@ class Orchestrator:
             raise ValueError("retain_asset_bodies must be boolean")
         self.progress.started_at = datetime.now(timezone.utc)
         self._seed_urls = list(seed_urls)
+        self._server_info.facts.seeds.update(filter(None, map(canonical_origin_identity, seed_urls)))
         bind_remote_identity(self.config, seed_urls)
 
         # Initialize scope from seed URLs
@@ -1639,6 +1660,10 @@ class Orchestrator:
                         PipelineStage.DOWNLOAD.value
                     )
 
+            workers = current_worker_reserve()
+            if workers is not None:
+                workers.expect(sum(asset.size for asset in assets))
+
             # Stage 3: Normalize. Only a committed normalize marker authorizes loading the
             # beautified source; stale metadata alone must replay the original bytes.
             normalize_reexecuted = False
@@ -1771,6 +1796,7 @@ class Orchestrator:
             # Parsed static/dynamic imports can reveal modules absent from the page/manifest crawl.
             # Expand download -> normalize -> parse to a deterministic fixed point before analysis.
             js_refs, assets = await self._expand_dependency_frontier(js_refs, assets)
+            await self._collect_server_information(seed_urls)
             remote_collection_complete(self, assets)
 
             # Stage 5: Analyze
@@ -1877,6 +1903,10 @@ class Orchestrator:
                     self._retry_barriers.discard(PipelineStage.NORMALIZE.value)
                     self._resolve_restored_retryable_stage(PipelineStage.ANALYZE.value)
 
+            # The remaining stages work in this process and can use the memory of the workers.
+            if workers is not None:
+                await workers.close()
+
             # Stage 6: Correlate
             journal_postprocessing = (
                 type(findings) is JournalFindings and self._journal_postprocessing_supported()
@@ -1967,11 +1997,14 @@ class Orchestrator:
             self._restore_cap_loss_ledger(checkpoint.stage_state)
             self._cross_module_summaries.restore(checkpoint.stage_state.get(SUMMARY_STATE_KEY))
             self._module_export_summaries.restore(checkpoint.stage_state.get(MODULE_EXPORT_STATE_KEY))
+            self._server_info.restore(checkpoint.stage_state.get(SERVER_INFO_STATE_KEY))
             frontier_by_phase: dict[str | None, bool] = {}
             restored_issues = normalize_collector_terminal_issues(
                 self._checkpoint_completeness_issues(checkpoint)
             )
             for issue in restored_issues:
+                if issue.code == SERVER_INFO_NOTE_CODE:
+                    continue  # rebuilt from the state (`_build_completeness`)
                 if issue.code == BYPASS_NOTE_CODE:
                     # The note is rebuilt from the ledger (`_build_completeness`); its stored
                     # counters become the ledger's baseline instead of a second note.
@@ -2295,6 +2328,11 @@ class Orchestrator:
             merged_state[SUMMARY_STATE_KEY] = self._cross_module_summaries.to_state()
         else:
             merged_state.pop(SUMMARY_STATE_KEY, None)
+        server_info_state = self._server_info.to_state()
+        if server_info_state is not None:
+            merged_state[SERVER_INFO_STATE_KEY] = server_info_state
+        else:
+            merged_state.pop(SERVER_INFO_STATE_KEY, None)
         if len(self._module_export_summaries):
             merged_state[MODULE_EXPORT_STATE_KEY] = self._module_export_summaries.to_state()
         else:
@@ -4601,6 +4639,59 @@ class Orchestrator:
             self._add_completeness_issue(**issue)
         return True
 
+    async def _collect_server_information(self, seed_urls: list[str]) -> None:
+        """Run the opted-in probes; without them nothing is sent and nothing is written.
+
+        They come after the collection, so what they provoke cannot cost the scan a script. Only a
+        storage-integrity failure ends the scan; everything else costs server information.
+        """
+        state = self._server_info
+        if not state.enabled or not state.probe_groups:
+            return
+        from bundleInspector.core.server_info.probes.plan import ProbeRunner, ServerProbeCache
+
+        async def save() -> None:
+            await self._store_checkpoint(PipelineStage.PARSE, seed_urls)
+
+        state.incomplete.discard("probe_deadline")  # a resumed scan has its own time
+        runner = ProbeRunner(
+            state, scope=lambda: self.scope, limiter=lambda: self.rate_limiter,
+            user_agent=self.config.crawler.user_agent, cache=self.server_probe_cache or ServerProbeCache(), save=save,
+            excluded=self.config.crawler.page_host_excluded, requests=self._observed_requests,
+            progress=self.progress.set_detail,
+        )
+        try:
+            await asyncio.wait_for(runner.run(), state.config.probe_deadline_s)
+        except (AtomicCommitError, UnsafePathError):
+            raise
+        except asyncio.CancelledError:
+            # The scan is being ended. What was sent stays known, so a resumed scan does not send it again.
+            try:
+                await save()
+            except Exception as error:
+                logger.warning("server_probes_not_saved", error_type=type(error).__name__)
+            raise
+        except asyncio.TimeoutError:
+            state.mark_incomplete("probe_deadline")
+        except Exception as error:
+            logger.warning("server_probes_failed", error_type=type(error).__name__)
+            state.mark_incomplete("internal_error")
+        await save()
+
+    def _build_server_info(self) -> ServerInfoReport | None:
+        """Judge the observed facts. A failure costs this field only."""
+        if not self._server_info.enabled:
+            return None
+        try:
+            report = build_server_info(self._server_info)
+        except Exception as error:
+            logger.warning("server_info_report_error", error_type=type(error).__name__)
+            self._server_info.mark_incomplete("internal_error")
+            return ServerInfoReport(state="partial", reason_code="internal_error")
+        if report is not None:
+            self._server_info.note_report(report)
+        return report
+
     def _build_completeness(self) -> AnalysisCompleteness:
         self._fold_journal_degradation()
         issues = list(self._completeness_issues)
@@ -4615,6 +4706,16 @@ class Orchestrator:
                 retryable=False,
                 affected_count=1,
                 details=bypass_details,
+            ))
+        server_info_details = self._server_info.note_details()
+        if server_info_details is not None:
+            issues.append(CompletenessIssue(
+                code=SERVER_INFO_NOTE_CODE,
+                stage="collect",
+                message="Server information was collected only in part",
+                retryable=False,
+                affected_count=1,
+                details=server_info_details,
             ))
         return AnalysisCompleteness(
             # The confidence-threshold note informs; it makes no analysis partial (R3-06).
@@ -4631,23 +4732,7 @@ class Orchestrator:
             key=lambda event: json.dumps(event, sort_keys=True, default=str, separators=(",", ":"))
         )
         for event in normalized:
-            component = str(event.get("component", "rule"))
-            reason = str(event.get("reason", "analysis_cap"))
-            if component == "asset_enrichment":
-                code = "finding_enrichment_failed"
-                message = "Finding source metadata could not be fully enriched"
-            elif component == "intermediate_representation":
-                code = "ir_truncated"
-                message = "Intermediate representation was truncated by an analysis cap"
-            elif component.startswith("custom_rule"):
-                code = "custom_rule_analysis_incomplete"
-                message = f"Rule analysis was incomplete ({component}: {reason})"
-            elif component.startswith("virtual_source"):
-                code = "virtual_source_analysis_incomplete"
-                message = f"Rule analysis was incomplete ({component}: {reason})"
-            else:
-                code = "rule_analysis_incomplete"
-                message = f"Rule analysis was incomplete ({component}: {reason})"
+            code, message = analysis_event_issue(event)
             self._add_completeness_issue(
                 code=code,
                 stage=PipelineStage.ANALYZE.value,
@@ -5374,6 +5459,9 @@ class Orchestrator:
         bind = getattr(collector, "bind_limit_policy", None)
         if callable(bind):
             bind(self._limits)
+        bind = getattr(collector, "bind_response_observer", None)
+        if callable(bind):
+            bind(self._response_observer)
         return collector
 
     def _large_download_slot(self) -> asyncio.Semaphore:
@@ -6538,6 +6626,7 @@ class Orchestrator:
                 max_connections=self.config.crawler.max_concurrent,
             ),
             trust_env=False,
+            **response_hooks(self._response_observer, "download"),
         )
 
         tasks: list[
@@ -7505,6 +7594,7 @@ class Orchestrator:
                     if received is None:
                         return None
                     content = received
+                    observe_download(self._response_observer, response, current_url, len(received))
                     response_status = response.status_code
                     # Persist only analysis-relevant, non-credential response headers.
                     response_headers = self._persisted_response_headers(response.headers)
@@ -7682,6 +7772,9 @@ class Orchestrator:
             max_redirects=self.config.crawler.max_redirects,
             limits=self._limits,
         )
+        bind_observer = getattr(sourcemap_resolver, "bind_response_observer", None)
+        if callable(bind_observer):
+            bind_observer(self._response_observer)
         await sourcemap_resolver.setup()
         # A resolver double that only implements the directive contract simply does not take
         # part in header / conventional-sibling discovery.
@@ -9419,6 +9512,7 @@ class Orchestrator:
                 unbounded=lambda request: analysis_unbounded(
                     self.config.crawler, request.is_first_party,
                 ),
+                text_fallback=True,
             )
         if len(received) != len(items):
             raise WorkerFailure("virtual_source_result_missing")
@@ -9470,7 +9564,7 @@ class Orchestrator:
             if self.config.performance.execution == "isolated"
             else _parallel_workers()
         )
-        injected_serial_collaborator = self.config.performance.execution == "legacy" and workers == 1 and any(
+        injected_serial_collaborator = self.config.performance.execution != "isolated" and workers == 1 and any(
             method in vars(collaborator)
             for collaborator, methods in (
                 (self.parser, ("parse",)),
@@ -9671,6 +9765,9 @@ class Orchestrator:
                 self._module_export_summaries.add(
                     getattr(worker_findings, "module_export_summary", None)
                 )
+                self._response_observer.observe_script(
+                    asset, getattr(worker_findings, "technology_summary", None)
+                )
                 if finding_groups is not None:
                     await settled_io(finding_groups.store, asset, worker_findings)
                 elif type(findings) is JournalFindings:
@@ -9809,6 +9906,7 @@ class Orchestrator:
                     unbounded=lambda request: analysis_unbounded(
                         self.config.crawler, request.payload[1].is_first_party,
                     ),
+                    text_fallback=True,
                 )
                 if next_index != len(payloads):
                     raise WorkerFailure("remote_analysis_result_missing")
@@ -10035,6 +10133,7 @@ class Orchestrator:
                     self._module_export_summaries.add(
                         self._analyzer.module_export_summary(
                             asset, ir, context, enrichment_events, asset_findings,
+                            self._line_mappers.get(asset.content_hash),
                         )
                     )
                     self._promote_analysis_events(
@@ -10089,6 +10188,10 @@ class Orchestrator:
                     asset.parse_errors.append(summary)
             if virtual_findings:
                 findings.extend(virtual_findings)
+            if ir is not None and self._response_observer.active:
+                self._response_observer.observe_script(asset, self._analyzer.technology_summary(
+                    asset, content, ir, [*asset_findings, *virtual_findings], sourcemap,
+                ))
             if not asset.parse_success or asset.parse_errors:
                 self._add_completeness_issue(
                     code="asset_analysis_incomplete",
@@ -10459,6 +10562,7 @@ class Orchestrator:
                         message="A stored report source is unavailable", retryable=True,
                         affected_count=1,
                     )
+        server_info = self._build_server_info()
         completeness = self._build_completeness()
         issue_warnings = [issue.message for issue in completeness.issues]
 
@@ -10500,6 +10604,7 @@ class Orchestrator:
             # lost coverage rather than reporting a silent, apparently-finished 0-result.
             warnings=list(dict.fromkeys([*self._crawl_warnings, *issue_warnings])),
             completeness=completeness,
+            server_info=server_info,
         )
 
         mark_runtime_observation(
@@ -10837,21 +10942,6 @@ class Orchestrator:
         if findings is not None and journal_findings is None:
             report.findings = await settled_io(list, findings)
 
-        async def _store_finding(
-            finding: Finding,
-        ) -> AtomicCommitError | UnsafePathError | None:
-            try:
-                await finding_store.store_finding(finding)
-            except (AtomicCommitError, UnsafePathError) as exc:
-                return exc
-            except Exception as e:
-                logger.warning(
-                    "finding_store_error",
-                    finding_id=finding.id,
-                    error=str(e),
-                )
-            return None
-
         finding_batch_size = 16
 
         def finding_batches() -> Iterable[list[Finding]]:
@@ -10865,12 +10955,10 @@ class Orchestrator:
                     yield report.findings[offset : offset + finding_batch_size]
 
         for batch in finding_batches():
-            errors = await asyncio.gather(
-                *(_store_finding(finding) for finding in batch)
-            )
-            for error in errors:
-                if error is not None:
+            for finding, error in await store_finding_copies(finding_store, batch):
+                if isinstance(error, (AtomicCommitError, UnsafePathError)):
                     raise error
+                logger.warning("finding_store_error", finding_id=finding.id, error=str(error))
             del batch
         try:
             store_options: _ReportSourceOptions = (
@@ -10923,6 +11011,7 @@ class BundleInspector:
         *,
         retain_asset_bodies: bool = True,
         rate_limiter: AdaptiveRateLimiter | None = None,
+        server_probe_cache: ServerProbeCache | None = None,
     ) -> Report | JournalCommandReport:
         """
         Scan URLs for JS security findings.
@@ -10935,6 +11024,8 @@ class BundleInspector:
                 one process-wide limiter to every sub-job so concurrent sub-jobs that reach the
                 same host (a shared CDN) still respect ``crawler.rate_limit`` together. ``None``
                 keeps the per-run limiter built from the configuration.
+            server_probe_cache: Results of the opted-in server probes that the sub-jobs of a
+                multi-target run share, so that an origin of several targets is probed once.
 
         Returns:
             Report with findings
@@ -10959,6 +11050,7 @@ class BundleInspector:
         if rate_limiter is not None:
             # Collectors read `orchestrator.rate_limiter` when they are built during the run.
             orchestrator.rate_limiter = rate_limiter
+        orchestrator.server_probe_cache = server_probe_cache
 
         # Attach progress callbacks
         if self._on_stage_start:

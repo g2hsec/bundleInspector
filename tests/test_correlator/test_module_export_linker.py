@@ -33,7 +33,7 @@ from bundleInspector.correlator.module_export_linker import (
 from bundleInspector.parser.ir_builder import IRBuilder
 from bundleInspector.parser.js_parser import JSParser
 from bundleInspector.rules.engine import RuleEngine
-from bundleInspector.rules.module_exports import RESOLUTION_METADATA_KEY, Reference
+from bundleInspector.rules.module_exports import RESOLUTION_METADATA_KEY, SUMMARY_VERSION, Reference
 from bundleInspector.storage.analysis_finding_journal import AnalysisFindingJournal, JournalFindings
 from bundleInspector.storage.models import Finding, JSAsset
 
@@ -252,7 +252,9 @@ def test_malformed_summaries_are_rejected() -> None:
 
     malformed = [
         "not a summary",
-        changed(consumer, ("version",), 2),
+        # Positions of version 1 are those of the beautified text.
+        changed(consumer, ("version",), 1),
+        changed(consumer, ("version",), SUMMARY_VERSION + 1),
         changed(consumer, ("file_hash",), ""),
         changed(consumer, ("rewrites", 0, "value"), "/elsewhere"),
         changed(consumer, ("rewrites", 0, "severity"), "urgent"),

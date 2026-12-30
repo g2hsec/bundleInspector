@@ -1,9 +1,13 @@
-"""How HTTP clients join a base option with a request's target, on text.
+"""How HTTP clients combine their defaults with a request: base URLs, on text, and header groups.
 
 ofetch joins its `baseURL` with ufo's `withBase`; ky joins `prefixUrl` (ky 1), `prefix` and
 `baseUrl` (ky 2). The request-site inventory (`rules.request_sites`) applies these joins to
 projected text, and the request reconstruction (`rules.request_reconstruction`) applies them to a
 URL template. In both, an unresolved part of a text starts with `${dynamic}`.
+
+axios joins `baseURL` with every target that is not absolute (`buildFullPath`), one `/` between
+them, and sends the members of two header groups with the other headers (checked against axios
+0.27.2, 1.6.0 and 1.13.2).
 
 The module imports nothing from the package, so both of its users can import it.
 """
@@ -11,6 +15,8 @@ The module imports nothing from the package, so both of its users can import it.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urljoin
 
 # The start of an unresolved part of a text.
@@ -18,6 +24,31 @@ DYNAMIC_TEXT = "${dynamic}"
 # ufo `hasProtocol` without options: two or more scheme characters and a colon.
 _UFO_PROTOCOL = re.compile(r"^[\s\w\x00+.-]{2,}:")
 _ABSOLUTE_HTTP = re.compile(r"^https?://[^/?#\\]", re.IGNORECASE)
+
+# axios `isAbsoluteURL`.
+_AXIOS_ABSOLUTE = re.compile(r"^(?:[a-z][a-z\d+\-.]*:)?//", re.IGNORECASE)
+# Members of an axios `headers` object that hold the headers of every request (`common`) or of one
+# method's requests. axios sends the headers of the groups that apply, never a group's name.
+AXIOS_HEADER_GROUPS = frozenset({"common", "delete", "get", "head", "post", "put", "patch"})
+
+
+@dataclass(frozen=True)
+class AxiosBase:
+    """What a file says about the base URL axios joins one request's target with."""
+
+    # The base as text, `${...}` for each part that is not known; "" when none of it is known.
+    text: str = ""
+    # The expression that gives it, when it is one expression.
+    node: Any = None
+    # Whether a base URL applies, or may apply, whose text is not fixed.
+    unresolved: bool = False
+    # What gives it: `create`, `assigned` or `call` (`rules.request_sites.RequestSite.base_origin`).
+    origin: str = ""
+
+
+def axios_joins_base(target: str) -> bool:
+    """Whether axios puts its `baseURL` before this target; False when its start is not known."""
+    return bool(target) and not target.startswith("${") and not _AXIOS_ABSOLUTE.match(target)
 
 
 def ufo_has_protocol(text: str) -> bool:

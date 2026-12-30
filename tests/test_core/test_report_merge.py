@@ -259,6 +259,36 @@ def test_a_shared_finding_keeps_its_first_target_and_records_per_target_values()
     assert len(report.findings) == 3
 
 
+def test_file_level_metadata_is_kept_once_across_targets() -> None:
+    """A target's report names the finding that carries a file's tables by that report's ids."""
+    tables = {"imports": ["./a"], "call_graph": {"global": ["load"]}}
+    plan = _plan()
+    one = _sub_report("job1", "https://one.example/", first_party_shared=True)
+    two = _sub_report("job2", "https://two.example/", first_party_shared=True)
+    # Only the second target reports more findings of the shared file; its carrier merges into the
+    # first target's finding.
+    one.findings[1].metadata.update(tables)
+    two.findings[1].metadata.update(tables)
+    two.findings += [
+        _finding(f"job2-more{index}", _SHARED_JS, _SHARED_HASH, value=f"AKIAEXAMPLEKEY00001{index}",
+                 metadata={"file_metadata_ref": "job2-shared", "own": index})
+        for index in range(2)
+    ]
+    before = two.model_dump_json()
+    report = merge_reports(
+        plan, _outcomes(plan, one=one, two=two), job_id="parent", config={}, started_at=_T0,
+    )
+    assert two.model_dump_json() == before
+    of_file = [f for f in report.findings if f.evidence.file_url == _SHARED_JS]
+    assert len(of_file) == 3
+    carrier = of_file[0]
+    assert {key: carrier.metadata[key] for key in tables} == tables
+    assert "file_metadata_ref" not in carrier.metadata
+    for index, finding in enumerate(of_file[1:]):
+        assert finding.metadata["file_metadata_ref"] == carrier.id and finding.metadata["own"] == index
+        assert not tables.keys() & finding.metadata.keys()
+
+
 def test_identical_absolute_url_items_union_their_targets() -> None:
     report, plan = _merged()
     one, two, _blocked = plan.targets

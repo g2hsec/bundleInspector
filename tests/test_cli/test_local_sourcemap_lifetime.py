@@ -17,6 +17,7 @@ from bundleInspector.core import performance_metrics as metrics
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.finding_store import FindingStore
 from bundleInspector.storage.sourcemap_reference import ParsedSourceMapReference
+from tests.fixtures.report_rows import comparable_metadata
 
 
 def _config(tmp_path, name, *, isolated=True):
@@ -72,7 +73,7 @@ def _signature(report):
              finding.evidence.model_dump(mode="json"),
              # Checkpoints use JSON: call_sites tuples restore as lists. Compare
              # the actual public JSON contract, preserving every field/value.
-             finding.model_dump(mode="json", include={"metadata"})["metadata"],
+             comparable_metadata(finding, report.findings),
              finding.severity.value, finding.confidence.value)
             for finding in report.findings
         ],

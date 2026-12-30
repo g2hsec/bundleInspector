@@ -27,6 +27,7 @@ from bundleInspector.reporter.json_reporter import JSONReporter
 from bundleInspector.reporter.sarif_reporter import SARIFReporter
 from bundleInspector.storage.finding_store import FindingStore
 from bundleInspector.storage.models import Finding, Report
+from tests.fixtures.report_rows import comparable_metadata
 
 _ORIGIN = "export const selected = location.hash.slice(1);\n"
 _VIEW = (
@@ -75,9 +76,12 @@ def _flows(report: Report) -> list[Finding]:
     return [finding for finding in report.findings if finding.metadata.get("cross_module") is True]
 
 
-def _stable(finding: Finding) -> dict[str, Any]:
+def _stable(report: Report, finding: Finding) -> dict[str, Any]:
     # `correlation_ids` name the (random) ids of other findings of the same run.
-    return finding.model_dump(mode="json", exclude={"created_at", "correlation_ids", "cluster_id"})
+    return {
+        **finding.model_dump(mode="json", exclude={"created_at", "correlation_ids", "cluster_id"}),
+        "metadata": comparable_metadata(finding, report.findings),
+    }
 
 
 def _cross_module_issues(report: Report) -> list[tuple[str, Any, Any]]:
@@ -216,7 +220,9 @@ async def test_file_order_inversion_gives_the_identical_flow(tmp_path: Path) -> 
 
     assert [asset.url for asset in forward.assets] == list(reversed([asset.url for asset in backward.assets]))
     assert len(_flows(forward)) == 1
-    assert [_stable(flow) for flow in _flows(forward)] == [_stable(flow) for flow in _flows(backward)]
+    assert [_stable(forward, flow) for flow in _flows(forward)] == [
+        _stable(backward, flow) for flow in _flows(backward)
+    ]
 
 
 @pytest.mark.asyncio
@@ -235,7 +241,9 @@ async def test_resume_neither_duplicates_nor_loses_the_flow(tmp_path: Path) -> N
     ) == ["origin.js", "view.js"]
     assert len(_flows(fresh)) == 1
     for report in (resumed, again):
-        assert [_stable(flow) for flow in _flows(report)] == [_stable(flow) for flow in _flows(fresh)]
+        assert [_stable(report, flow) for flow in _flows(report)] == [
+            _stable(fresh, flow) for flow in _flows(fresh)
+        ]
         assert len(report.findings) == len(fresh.findings)
         assert report.completeness.model_dump() == fresh.completeness.model_dump()
 
@@ -257,7 +265,10 @@ async def test_resume_after_an_input_change_links_only_current_files(tmp_path: P
 def _per_file(report: Report) -> list[dict[str, Any]]:
     return sorted(
         (
-            finding.model_dump(mode="json", exclude={"id", "created_at", "correlation_ids", "cluster_id"})
+            {
+                **finding.model_dump(mode="json", exclude={"id", "created_at", "correlation_ids", "cluster_id"}),
+                "metadata": comparable_metadata(finding, report.findings),
+            }
             for finding in report.findings
             if finding.metadata.get("cross_module") is not True
         ),
@@ -287,10 +298,10 @@ async def test_isolated_executor_never_analyzes_in_the_parent(
     delivers = "record_cross_module_summary" in inspect.signature(
         execution.run_local_isolated_analysis
     ).parameters
-    expected = [_stable(flow) for flow in _flows(legacy)] if delivers else []
+    expected = [_stable(legacy, flow) for flow in _flows(legacy)] if delivers else []
     for report in (isolated, resumed):
         assert _per_file(report) == _per_file(legacy)
-        assert [_stable(flow) for flow in _flows(report)] == expected
+        assert [_stable(report, flow) for flow in _flows(report)] == expected
         assert _cross_module_issues(report) == []
 
 
@@ -339,7 +350,7 @@ async def test_isolated_executor_that_hands_on_worker_summaries_links_and_resume
     assert delivered == [True, True]
     (expected,) = _flows(legacy)
     for report in (isolated, resumed, again):
-        assert [_stable(flow) for flow in _flows(report)] == [_stable(expected)]
+        assert [_stable(report, flow) for flow in _flows(report)] == [_stable(legacy, expected)]
         assert _per_file(report) == _per_file(legacy)
         assert len(report.findings) == len(legacy.findings)
 

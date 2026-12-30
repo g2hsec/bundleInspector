@@ -27,6 +27,7 @@ from bundleInspector.storage.atomic import (
 )
 from bundleInspector.storage.private_spool import spool_parent
 from bundleInspector.storage.report_record_spool import (
+    _MAX_DEPTH,
     MAX_RECORD_BYTES,
     SpoolIntegrityError,
     SpoolLimitError,
@@ -59,6 +60,8 @@ class FragmentSpoolIntegrityError(SpoolIntegrityError):
 
 
 class _FragmentEncoder(_Encoder):
+    hook_depth = _MAX_DEPTH + 1
+
     def value(self, value: object, depth: int = 0) -> None:
         kind = type(value)
         if value is not None and not any(
@@ -87,12 +90,14 @@ class _FragmentEncoder(_Encoder):
 
 
 class _FragmentDecoder(_Decoder):
+    hook_depth = _MAX_DEPTH + 1
+
     def value(self, depth: int = 0) -> object:
         if self.data[self.offset:self.offset + 1] not in _INERT_TAGS:
             raise FragmentSpoolIntegrityError("dashboard fragment tag is invalid")
         if self.data[self.offset:self.offset + 1] != b"j":
             return super().value(depth)
-        if depth > 128:
+        if depth > _MAX_DEPTH:
             raise FragmentSpoolIntegrityError("dashboard fragment nesting is invalid")
         self.take(1)
         count = self.integer(4)
@@ -244,11 +249,21 @@ class FragmentSpool:
         if self._directory is not None and _directory_identity(self._directory) != self._directory_id:
             raise UnsafePathError("dashboard fragment temporary directory changed")
 
+    @staticmethod
+    def _handle(owned: _OwnedFile) -> BinaryIO:
+        """The open handle that every fragment passes through.
+
+        No path is looked up for a fragment: each one is authenticated together with its place in
+        the files. That the paths still name these files is checked when they are made, when the
+        store is sealed and before they are removed (`_file`).
+        """
+        if owned.handle is None:
+            raise FragmentSpoolIntegrityError("dashboard fragment spool file is unavailable")
+        return owned.handle
+
     def _file(self, owned: _OwnedFile) -> BinaryIO:
         self._directories()
-        handle = owned.handle
-        if handle is None:
-            raise FragmentSpoolIntegrityError("dashboard fragment spool file is unavailable")
+        handle = self._handle(owned)
         metadata = _verify_regular_identity(owned.path, handle.fileno())
         if (metadata.st_dev, metadata.st_ino) != owned.identity or metadata.st_size != owned.size:
             raise FragmentSpoolIntegrityError("dashboard fragment spool file changed")
@@ -297,7 +312,8 @@ class FragmentSpool:
             if total > self.max_bytes:
                 raise FragmentSpoolLimitError(size_bytes=total, max_bytes=self.max_bytes, scope="total")
             try:
-                self._directories()
+                if not self._files:
+                    self._directories()
                 if self._directory is None:
                     self._directory = Path(tempfile.mkdtemp(prefix=".bundleinspector-fragments-", dir=self._base))
                     self._directory_id = _directory_identity(self._directory)
@@ -305,8 +321,8 @@ class FragmentSpool:
                     self._create_file("payload", _PAYLOAD_MAGIC)
                     self._create_file("index", _INDEX_MAGIC)
                 payload, index = self._files["payload"], self._files["index"]
-                payload_handle = self._file(payload)
-                index_handle = self._file(index)
+                payload_handle = self._handle(payload)
+                index_handle = self._handle(index)
                 header = _FRAME.pack(len(plaintext), self._count)
                 entry = _INDEX.pack(payload.size, len(plaintext))
                 ciphertext = cipher.encrypt(
@@ -323,8 +339,6 @@ class FragmentSpool:
                 index.size += _INDEX.size
                 self._count += 1
                 self.size_bytes = total
-                self._file(payload)
-                self._file(index)
             except BaseException:
                 self._failed = True
                 raise
@@ -335,9 +349,7 @@ class FragmentSpool:
             try:
                 self._directories()
                 for owned in self._files.values():
-                    if owned.handle is None:
-                        raise FragmentSpoolIntegrityError("dashboard fragment spool file is unavailable")
-                    owned.handle.flush()
+                    self._handle(owned).flush()
                     self._file(owned)
                 self._sealed = True
             except BaseException:
@@ -351,7 +363,9 @@ class FragmentSpool:
                 payload, index = self._files["payload"], self._files["index"]
                 handles: list[BinaryIO] = []
                 for owned, magic in ((payload, _PAYLOAD_MAGIC), (index, _INDEX_MAGIC)):
-                    handle = self._file(owned)
+                    handle = self._handle(owned)
+                    if os.fstat(handle.fileno()).st_size != owned.size:
+                        raise FragmentSpoolIntegrityError("dashboard fragment spool file changed")
                     handles.append(handle)
                     handle.seek(0)
                     if handle.read(len(magic)) != magic:
@@ -381,8 +395,6 @@ class FragmentSpool:
                 fragment = decoder.value()
                 if type(fragment) is not dict or decoder.offset != len(plaintext):
                     raise FragmentSpoolIntegrityError("dashboard fragment payload is invalid")
-                self._file(payload)
-                self._file(index)
                 return fragment
             except (InvalidTag, UnicodeError, struct.error, OverflowError, SpoolIntegrityError) as exc:
                 self._failed = True

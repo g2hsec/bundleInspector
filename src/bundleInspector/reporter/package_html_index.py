@@ -19,6 +19,7 @@ import stat
 import tempfile
 from collections.abc import Callable, Generator, ItemsView, Iterator, KeysView, Mapping, ValuesView
 from contextlib import closing
+from functools import lru_cache
 from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Literal, NoReturn, SupportsIndex, TypeAlias, TypeVar, cast, overload
@@ -63,8 +64,68 @@ def key(value: str) -> bytes:
     return value.encode("utf-8", "surrogatepass")
 
 
+_ENCODER = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+_SMALL_RECORD_VALUES = 65_536
+_SMALL_RECORD_CHARACTERS = 1024 * 1024
+
+
+def _is_small_record(value: Any) -> bool:
+    """Whether *value* is a tree of exact JSON types that `json` can encode as `dump` would.
+
+    It answers no for whatever `dump` must refuse, and for what is too large to encode in one step.
+    """
+    pending = [(value, 0)]
+    values = characters = 0
+    while pending:
+        item, depth = pending.pop()
+        kind = type(item)
+        if kind is dict:
+            for name in item:
+                if type(name) is not str:
+                    return False
+                characters += len(name)
+            children = item.values()
+        elif kind is list or kind is tuple:
+            children = item
+        else:
+            children = (item,)
+            depth -= 1
+        values += len(children)
+        if values > _SMALL_RECORD_VALUES or depth >= _MAX_DEPTH:
+            return False
+        for child in children:
+            kind = type(child)
+            if kind is str:
+                characters += len(child)
+            elif child is None or kind is bool:
+                continue
+            elif kind is int:
+                if child.bit_length() > 1024:
+                    return False
+            elif kind is float:
+                if not math.isfinite(child):
+                    return False
+            elif kind is dict or kind is list or kind is tuple:
+                pending.append((child, depth + 1))
+            else:
+                return False
+        if characters > _SMALL_RECORD_CHARACTERS:
+            return False
+    return True
+
+
 def dump(value: Any) -> bytes:
     """Encode exact inert JSON values without model or custom container hooks."""
+    if _is_small_record(value):
+        encoded = _ENCODER.encode(value).encode("ascii")
+        if len(encoded) > MAX_RECORD_BYTES:
+            raise PackageHTMLIndexRecordLimitError("HTML index record exceeds its byte limit")
+        return encoded
+    return _dump_checked(value)
+
+
+def _dump_checked(value: Any) -> bytes:
+    """`dump` value by value: it names what it refuses, and stops at the byte limit."""
     output = bytearray()
     active: set[int] = set()
 
@@ -157,11 +218,15 @@ def load(blob: bytes) -> Any:
     def constant(_value: str) -> NoReturn:
         raise PackageHTMLIndexError("HTML index number is invalid")
 
+    def number(text: str) -> float:
+        value = float(text)
+        if not math.isfinite(value):
+            raise PackageHTMLIndexError("HTML index number is invalid")
+        return value
+
     def validate(value: Any, depth: int = 0) -> None:
         if depth > _MAX_DEPTH:
             raise PackageHTMLIndexError("HTML index record nesting is invalid")
-        if type(value) is float and not math.isfinite(value):
-            raise PackageHTMLIndexError("HTML index number is invalid")
         if type(value) is list:
             for child in value:
                 validate(child, depth + 1)
@@ -170,8 +235,11 @@ def load(blob: bytes) -> Any:
                 validate(child, depth + 1)
 
     try:
-        result = json.loads(blob, object_pairs_hook=object_pairs, parse_constant=constant)
-        validate(result)
+        result = json.loads(
+            blob, object_pairs_hook=object_pairs, parse_constant=constant, parse_float=number,
+        )
+        if blob.count(b"[") + blob.count(b"{") > _MAX_DEPTH:
+            validate(result)
         return result
     except PackageHTMLIndexError:
         raise
@@ -200,6 +268,7 @@ def _sqlite_error(exc: sqlite3.Error) -> PackageHTMLIndexError:
     return PackageHTMLIndexError("HTML index query failed")
 
 
+@lru_cache(maxsize=256)
 def _statement_keyword(sql: str) -> str:
     remaining = sql.lstrip()
     while remaining.startswith(("--", "/*")):
@@ -226,6 +295,7 @@ class _Cursor:
     def __init__(self, owner: HTMLIndex, cursor: sqlite3.Cursor) -> None:
         self._owner = owner
         self._cursor: sqlite3.Cursor | None = cursor
+        self._finished = False
 
     @overload
     def _fetch(self, method: Literal["fetchone"]) -> _Row | None: ...
@@ -243,6 +313,7 @@ class _Cursor:
             raise _sqlite_error(exc) from None
         if result is None or (method == "fetchmany" and not result):
             self._owner._read_boundary()
+            self._finished = True
         return cast(_Row | None | list[_Row], result)
 
     def fetchone(self) -> _Row | None:
@@ -277,7 +348,7 @@ class _Cursor:
         self._owner._cursors.discard(self)
         if cursor is not None:
             failure = None
-            if not self._owner.closed:
+            if not self._owner.closed and not self._finished:
                 try:
                     self._owner._read_boundary()
                 except BaseException as exc:
@@ -588,9 +659,24 @@ class HTMLIndex:
             raise PackageHTMLIndexError("HTML index is closed")
 
     def _read_boundary(self) -> None:
+        """A read of the sealed index: the open file must be the one that was sealed.
+
+        SQLite opened the file once, so a changed path cannot redirect a read. `finish`, `validate`
+        and `close` check the path and its folders.
+        """
         self._available()
-        if self._sealed_metadata is not None:
-            self._check()
+        if self._sealed_metadata is None or self.descriptor is None:
+            return
+        try:
+            value = os.fstat(self.descriptor)
+        except OSError:
+            raise PackageHTMLIndexError("HTML index file is unavailable") from None
+        if _metadata(value) != self._sealed_metadata:
+            raise PackageHTMLIndexError("sealed HTML index file changed")
+
+    def validate(self) -> None:
+        """Check the file, its path and its folders, as the output ends."""
+        self._check()
 
     @staticmethod
     def _parameters(params: object) -> _Parameters:

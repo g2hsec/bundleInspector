@@ -751,10 +751,12 @@ class _FakeSocksProxy:
         connect_timeout: float,
         max_clients: int,
         is_host_allowed=None,
+        on_connected=None,
     ):
         self.connect_timeout = connect_timeout
         self.max_clients = max_clients
         self.is_host_allowed = is_host_allowed
+        self.on_connected = on_connected
         self.started = False
         self.closed = False
         self.url = "socks5://127.0.0.1:43123"
@@ -3829,8 +3831,8 @@ async def test_completed_response_body_base_exception_is_observed_exactly_once(
         "https://example.com",
         _scope(),
     )
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
+    for _ in range(10):  # Python 3.10's `asyncio.wait_for` takes one turn of the loop more
+        await asyncio.sleep(0)
 
     assert collector._response_body_tasks == set()
     with pytest.raises(_BodyAbort) as raised:

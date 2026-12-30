@@ -16,6 +16,7 @@ import pytest
 from bundleInspector.core.performance_metrics import PerformanceCollector
 from scripts import benchmark_pipeline as benchmark
 from scripts import isolated_memory_observer as isolated
+from tests.fixtures.helper_processes import running_resource_trackers
 from tests.fixtures.wpbf_condition_wait import GENEROUS_WAIT_SECONDS, wait_until
 
 
@@ -176,6 +177,7 @@ def test_prepared_unused_observer_closes_without_memory_or_thread_leak():
 
 @pytest.mark.skipif(sys.platform not in {"win32", "linux"}, reason="native backend unavailable")
 def test_native_cpu_load_keeps_sampling_and_excludes_observer(record_testsuite_property):
+    trackers = running_resource_trackers()
     observer = isolated.PreparedProcessSampler()
     collector = PerformanceCollector()
     started = time.perf_counter_ns()
@@ -196,7 +198,7 @@ def test_native_cpu_load_keeps_sampling_and_excludes_observer(record_testsuite_p
     assert summary["observer_process_excluded"] is True
     assert summary["sample_count"] == summary["received_sample_count"] == memory["sample_count"]
     assert memory["sample_count"] >= 5
-    assert memory["process_count"] == 1
+    assert memory["process_count"] == 1 + trackers
     assert started <= memory["first_sample_ns"] <= memory["last_sample_ns"]
     assert memory["last_sample_ns"] <= receipt["ended_monotonic_ns"]
     assert "PRIVATE_" not in json.dumps(summary)
@@ -215,6 +217,7 @@ def test_native_cpu_load_keeps_sampling_and_excludes_observer(record_testsuite_p
 
 @pytest.mark.skipif(sys.platform not in {"win32", "linux"}, reason="native backend unavailable")
 def test_native_owned_workload_child_is_counted_but_helper_is_not():
+    without_child = 1 + running_resource_trackers()
     observer = isolated.PreparedProcessSampler()
     saw_child = threading.Event()
     samples = []
@@ -223,7 +226,7 @@ def test_native_owned_workload_child_is_counted_but_helper_is_not():
         def memory_sample(self, rss_bytes, **kwargs):
             super().memory_sample(rss_bytes, **kwargs)
             samples.append((kwargs["process_count"], kwargs["complete"]))
-            if kwargs["process_count"] >= 2:
+            if kwargs["process_count"] > without_child:
                 saw_child.set()
 
     collector, child = Collector(), None
@@ -242,7 +245,7 @@ def test_native_owned_workload_child_is_counted_but_helper_is_not():
         # the 100 ms interval) taken after it; wait until it has delivered one.
         after_exit = len(samples)
         wait_until(
-            lambda: (1, True) in samples[after_exit:],
+            lambda: (without_child, True) in samples[after_exit:],
             "the helper never delivered a complete sample showing the child's real absence",
         )
         summary = observer.stop()
@@ -253,7 +256,7 @@ def test_native_owned_workload_child_is_counted_but_helper_is_not():
             child.wait(timeout=3)
         cleanup = observer.close()
     assert cleanup["complete"] is True
-    assert receipt["memory"]["process_count"] == 1
+    assert receipt["memory"]["process_count"] == without_child
     assert any(row["exited_observed_ns"] is not None for row in summary["lifetimes"])
 
 

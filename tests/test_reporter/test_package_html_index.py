@@ -133,6 +133,46 @@ def test_inert_json_rejects_hooks_cycles_ambiguous_values_and_exact_record_overf
         load(b" " * 65)
 
 
+def _nested(depth):
+    value = 1
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_small_records_encode_as_the_checked_encoder_does():
+    shared = {"same": [1]}
+    values = [
+        None, True, False, 0, -12, 2**1000, 1.0, -0.0, 1e300, 5e-324, "", "한글🙂\ud800\x00\u2028</script>\\\"",
+        [], {}, (), [[], {}, ()], {"": None, "키\udfff": (1, (2.5, "x"))}, [shared, shared], _nested(128),
+        "x" * 10_000, [0] * 70_000, ["y" * 5_000] * 300, 2**1025,
+    ]
+    for value in values:
+        assert dump(value) == indexing._dump_checked(value)
+        assert load(dump(value)) == json.loads(json.dumps(value))
+    assert not indexing._is_small_record(values[-1]) and not indexing._is_small_record(values[-2])
+    for value in (_nested(129), [{"deep": _nested(127)}]):
+        with pytest.raises(PackageHTMLIndexError, match="nesting"):
+            dump(value)
+        with pytest.raises(PackageHTMLIndexError, match="nesting"):
+            load(json.dumps(value).encode())
+
+
+def test_reads_check_the_open_file_and_the_end_checks_its_folders(monkeypatch):
+    with HTMLIndex() as index:
+        index.execute("CREATE TABLE numbers (n INTEGER)").close()
+        index.execute("INSERT INTO numbers VALUES (1),(2)").close()
+        index.finish()
+        folders = []
+        original = indexing._directory_identity
+        monkeypatch.setattr(indexing, "_directory_identity", lambda path: folders.append(path) or original(path))
+        for _ in range(100):
+            assert list(index.rows("SELECT n FROM numbers ORDER BY n")) == [(1,), (2,)]
+        assert folders == []
+        index.validate()
+        assert folders == [path for path, _identity in index.pins]
+
+
 def test_sqlite_page_quota_fails_closed_and_cleans_owned_files(tmp_path):
     with HTMLIndex(max_bytes=12_288) as index:
         index.execute("CREATE TABLE payloads (value BLOB)").close()

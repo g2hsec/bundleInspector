@@ -55,7 +55,7 @@ _COPY_HOOKS = tuple(
     for name in ("model_copy", "__copy__", "__deepcopy__")
 )
 _POLICY_HOOKS = tuple(
-    (name, getattr(_OutputPolicy, name)) for name in ("keeps", "transform", "project_finding")
+    (name, getattr(_OutputPolicy, name)) for name in ("keeps", "transform", "transform_stored", "project_finding")
 )
 _CROP = output_policy._crop_snippet
 _SEVERITY = output_policy.finding_effective_severity

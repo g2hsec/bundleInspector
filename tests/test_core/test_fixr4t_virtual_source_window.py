@@ -86,13 +86,13 @@ def test_the_vs_shape_gets_the_window_of_the_work_it_performs() -> None:
     config = Config()
     bundle = b"fetch('/api/vs-asset');\n//# sourceMappingURL=app.js.map\n"
 
-    assert _asset_work_timeout(config, bundle) == pytest.approx(30.0 + 90.0 * len(bundle) / _MIB)
-    # 30 + 90 s/MiB x 1.43 MiB is capped by FIX-T's 4 x base rule.
-    assert _asset_work_timeout(config, bundle, _vs_map()) == 120.0
+    assert _asset_work_timeout(config, bundle) == pytest.approx(150.0 + 600.0 * len(bundle) / _MIB)
+    # 150 + 600 s/MiB x 1.43 MiB is capped by FIX-T's 4 x base rule.
+    assert _asset_work_timeout(config, bundle, _vs_map()) == 600.0
     small = _info("z" * (256 * _KB))
-    assert _asset_work_timeout(config, bundle, small) == pytest.approx(30.0 + 90.0 * (len(bundle) + 256 * _KB) / _MIB)
+    assert _asset_work_timeout(config, bundle, small) == pytest.approx(150.0 + 600.0 * (len(bundle) + 256 * _KB) / _MIB)
     # Parsing passes no map: unchanged.
-    assert _asset_work_timeout(config, b"x" * 643_042) == pytest.approx(30.0 + 90.0 * 643_042 / _MIB)
+    assert _asset_work_timeout(config, b"x" * 643_042) == pytest.approx(150.0 + 600.0 * 643_042 / _MIB)
 
 
 async def test_legacy_analysis_gives_each_original_source_its_own_window(tmp_path, monkeypatch) -> None:
@@ -119,13 +119,13 @@ async def test_legacy_analysis_gives_each_original_source_its_own_window(tmp_pat
 
     # Each of the five 0.29 MB originals: its own window. The script: its own bytes only.
     assert source_windows == [
-        pytest.approx(30.0 + 90.0 * len(content.encode()) / _MIB)
+        pytest.approx(150.0 + 600.0 * len(content.encode()) / _MIB)
         for content in _vs_map().sources_content
         if content is not None
     ]
     assert windows == {
-        with_map.url: pytest.approx(30.0 + 90.0 * with_map.size / _MIB),
-        without_map.url: pytest.approx(30.0 + 90.0 * without_map.size / _MIB),
+        with_map.url: pytest.approx(150.0 + 600.0 * with_map.size / _MIB),
+        without_map.url: pytest.approx(150.0 + 600.0 * without_map.size / _MIB),
     }
 
 

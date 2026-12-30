@@ -64,6 +64,14 @@ def _candidate(source: str):
         ('$.getJSON("/internal/healthz",function(d){})', ("/internal/healthz", "GET", "jquery")),
         # The standard plugin wrapper passes jQuery as the `$` parameter.
         ('(function($){$.post("/api/plugin/save",{})})(jQuery)', ("/api/plugin/save", "POST", "jquery")),
+        # jQuery resolves any text against the page, also one without a slash.
+        ('$.post("getUserList",{a:1})', ("getUserList", "POST", "jquery")),
+        ('$.get("list.do",{a:1})', ("list.do", "GET", "jquery")),
+        ('window.jQuery.getJSON("a/b.json")', ("a/b.json", "GET", "jquery")),
+        ('import $ from "jquery";$.ajax({url:"getUserList",type:"POST"})', ("getUserList", "POST", "jquery")),
+        ('var $=require("jquery");$.getJSON("status?all=1")', ("status?all=1", "GET", "jquery")),
+        ('!function(e){e.post("getUserList",{a:1})}(jQuery)', ("getUserList", "POST", "jquery")),
+        ('jQuery(function($){$.post("getUserList",{a:1})})', ("getUserList", "POST", "jquery")),
         ('useSWR("/api/swr/profile",fetcher)', ("/api/swr/profile", "GET", "swr")),
         ('const {data}=useSWR(()=>"/api/swr/fn",fetcher)', ("/api/swr/fn", "GET", "swr")),
         ('useFetch("/api/nuxt/fetch",{method:"POST"})', ("/api/nuxt/fetch", "POST", "nuxt_fetch")),
@@ -79,10 +87,26 @@ def test_convention_client_request_is_an_unverified_candidate(source: str, expec
     assert literals(results) == []
 
 
+@pytest.mark.parametrize(("source", "method"), [
+    ('$.ajax({url:"getUserList"})', "GET"),
+    ('$.ajax({url:"getUserList",type:"POST"})', "POST"),
+    ('$.ajax("getUserList",{method:"PUT"})', "PUT"),
+])
+def test_jquery_ajax_requests_an_address_without_a_slash(source: str, method: str) -> None:
+    results, _ = analyze(source)
+
+    assert assumed(results) == [("getUserList", method)]
+    assert candidates(results) == [] and literals(results) == []
+
+
 @pytest.mark.parametrize(
     "source",
     [
         'const m=new Map();m.get("/api/not-http")',
+        # `$` is also a name minifiers give to anything.
+        'var $=new Map;$.get("theme")',
+        'function g(){const $=new URLSearchParams(location.search);return $.get("theme")}',
+        'export function f($){return $.get("theme")}',
         'cache.get("/api/cached")',
         'router.get("/api/route",handler)',
         'this.storage.get("/api/storage-key")',

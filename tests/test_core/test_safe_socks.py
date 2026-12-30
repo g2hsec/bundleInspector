@@ -273,10 +273,10 @@ async def test_proxy_close_cancels_and_awaits_incomplete_clients() -> None:
     await proxy.start()
     reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
     try:
-        for _ in range(20):
-            if proxy._client_tasks:
-                break
-            await asyncio.sleep(0)
+        # The proxy learns of the connection from the system, which takes time, not loop turns.
+        deadline = asyncio.get_running_loop().time() + 10
+        while not proxy._client_tasks and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert proxy._client_tasks
         await asyncio.wait_for(proxy.close(), timeout=2)
         assert proxy._client_tasks == set()

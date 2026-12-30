@@ -262,8 +262,9 @@ async def test_report_listing_and_latest_ignore_symbolic_links(tmp_path: Path) -
     assert await store.list_reports() == ["good"]
     latest = await store.get_latest_report()
     assert latest is not None and latest.id == "good"
-    with pytest.raises(UnsafePathError):
-        await store.get_report("linked")
+    # Once a report is committed only committed reports exist: the link is no report, and the
+    # file it leads to is not read. (Without one it is refused: the next test.)
+    assert await store.get_report("linked") is None
 
 
 @pytest.mark.asyncio
@@ -293,6 +294,32 @@ async def test_finding_and_report_symbolic_links_fail_closed_on_read_and_write(
 
     assert outside_finding.read_text(encoding="utf-8") == outside_finding_payload
     assert outside_report.read_text(encoding="utf-8") == outside_report_payload
+
+
+@pytest.mark.asyncio
+async def test_finding_copies_equal_stored_findings_and_report_each_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    single, copies = FindingStore(tmp_path / "single"), FindingStore(tmp_path / "copies")
+    findings = [_finding("a"), _finding("../escape"), _finding("b"), _finding("taken"), _finding("c")]
+    (copies.base_path / "findings" / "taken.json").mkdir()
+    for finding in (findings[0], findings[2], findings[4]):
+        await single.store_finding(finding)
+
+    synced: list[int] = []
+    monkeypatch.setattr(atomic_module.os, "fsync", synced.append)
+    failures = await finding_store_module.store_finding_copies(copies, findings)
+
+    assert [finding.id for finding, _error in failures] == ["../escape", "taken"]
+    assert type(failures[0][1]) is ValueError and type(failures[1][1]) is UnsafePathError
+    assert synced == []
+    for name in ("a.json", "b.json", "c.json"):
+        assert (copies.base_path / "findings" / name).read_bytes() == (
+            single.base_path / "findings" / name
+        ).read_bytes()
+    assert sorted(path.name for path in (copies.base_path / "findings").iterdir()) == [
+        "a.json", "b.json", "c.json", "taken.json",
+    ]
 
 
 @pytest.mark.asyncio

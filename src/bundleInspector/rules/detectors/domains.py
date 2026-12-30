@@ -960,7 +960,7 @@ class DomainDetector(BaseRule):
                         )
                         pending.extend((element, origin) for element in recovery.elements(node, initializer))
                     else:
-                        pending.append((initializer or syntax.straight_line_string(node), provenance))
+                        pending.append((initializer, provenance))
                 elif kind == "ConditionalExpression":
                     pending.extend(((node.get("consequent"), provenance), (node.get("alternate"), provenance)))
                 elif kind == "LogicalExpression" or (kind == "BinaryExpression" and node.get("operator") == "+"):

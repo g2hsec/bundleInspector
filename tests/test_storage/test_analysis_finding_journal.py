@@ -274,6 +274,7 @@ def test_checkpoint_schema_exclusivity_and_existing_state_quota(tmp_path, monkey
 
 
 def test_random_reader_snapshots_bounds_pages_cache_and_releases(tmp_path, monkeypatch):
+    monkeypatch.setattr(journal_module, "_READER_CACHE_MAX_RECORDS", 16)
     monkeypatch.setattr(journal_module, "ANALYSIS_FINDING_BLOCK_MAX_RECORDS", 20)
     journal = journal_module.AnalysisFindingJournal(
         tmp_path / "journal", job_id=_JOB_ID, cipher=AESGCM(_KEY),

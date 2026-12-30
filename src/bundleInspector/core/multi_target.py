@@ -27,11 +27,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import structlog
 
 from bundleInspector.config import Config
+from bundleInspector.core.execution_policy import concurrent_scans
 from bundleInspector.core.orchestrator import BundleInspector
 from bundleInspector.core.rate_limiter import AdaptiveRateLimiter
 from bundleInspector.core.report_finalizer import mark_report_presentation_only
@@ -59,10 +60,13 @@ from bundleInspector.storage.atomic import (
     atomic_read_bytes_bounded,
     atomic_write_text,
 )
-from bundleInspector.storage.finding_store import FindingStore
+from bundleInspector.storage.finding_store import FindingStore, store_finding_copies
 from bundleInspector.storage.identifiers import PORTABLE_COMPONENT_MAX_LENGTH, is_portable_component
 from bundleInspector.storage.job_repository import JobRepository
 from bundleInspector.storage.models import JSAsset, PipelineCheckpoint, Report
+
+if TYPE_CHECKING:
+    from bundleInspector.core.server_info.probes.plan import ServerProbeCache
 
 logger = structlog.get_logger()
 
@@ -279,6 +283,11 @@ class MultiTargetRunner:
             max_concurrent=self.config.crawler.max_concurrent,
             per_domain=True,
         )
+        probe_cache = None
+        if self.config.server_info.enabled and self.config.server_info.probes:
+            from bundleInspector.core.server_info.probes.plan import ServerProbeCache
+
+            probe_cache = ServerProbeCache()  # an origin several targets have in common is probed once
         semaphore = asyncio.Semaphore(self.concurrency)
         outcomes: dict[str, SubJobOutcome] = {}
 
@@ -287,13 +296,14 @@ class MultiTargetRunner:
                 entry = manifest.entries[spec.id]
                 prior = previous.entries.get(spec.id) if previous is not None else None
                 resume = _resumes(prior, entry)
-                outcome = await self._run_target(spec, configs[spec.id], limiter, resume=resume)
+                outcome = await self._run_target(spec, configs[spec.id], limiter, probe_cache, resume=resume)
                 outcomes[spec.id] = outcome
                 entry.status = outcome.status
                 await self._write_manifest(manifest, manifest_path)
 
         try:
-            await asyncio.gather(*(run_one(spec) for spec in self.plan.runnable))
+            with concurrent_scans(min(self.concurrency, len(self.plan.runnable))):
+                await asyncio.gather(*(run_one(spec) for spec in self.plan.runnable))
         except BaseException:
             # Interrupted (Ctrl+C) or a storage-integrity failure: every sub-job keeps its own
             # checkpoint, and the manifest records which targets finished for `--resume`.
@@ -326,6 +336,7 @@ class MultiTargetRunner:
         spec: TargetSpec,
         sub_config: Config,
         limiter: AdaptiveRateLimiter,
+        probe_cache: ServerProbeCache | None,
         *,
         resume: bool,
     ) -> SubJobOutcome:
@@ -339,7 +350,10 @@ class MultiTargetRunner:
             inspector = self._inspector_factory(sub_config, spec)
             # The merge needs every sub-job's findings as one native list.
             with journal_command_output(False):
-                result = await inspector.scan(sub_job_entry_urls(spec), rate_limiter=limiter)
+                entry_urls = sub_job_entry_urls(spec)
+                result = await (
+                    inspector.scan(entry_urls, rate_limiter=limiter) if probe_cache is None
+                    else inspector.scan(entry_urls, rate_limiter=limiter, server_probe_cache=probe_cache))
             report = result.materialize() if isinstance(result, JournalCommandReport) else result
         except (AtomicCommitError, UnsafePathError):
             # The job store's integrity contract: never continue past it.
@@ -419,10 +433,10 @@ class MultiTargetRunner:
             mark_report_presentation_only(report, reason="mcp_publication_unavailable")
         try:
             for start in range(0, len(report.findings), _FINDING_BATCH):
-                await asyncio.gather(*(
-                    finding_store.store_finding(finding)
-                    for finding in report.findings[start : start + _FINDING_BATCH]
-                ))
+                for _finding, failure in await store_finding_copies(
+                    finding_store, report.findings[start : start + _FINDING_BATCH],
+                ):
+                    raise failure
             await finding_store.store_report(report)
         except (AtomicCommitError, UnsafePathError):
             raise

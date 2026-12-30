@@ -108,16 +108,18 @@ def _assert_ambient_primitive_paths(source: str, expected: set[str]) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node is required for the authored getter oracle")
+    # The names come from an object in scope: the `vm` module of Node 24 drops what a getter of its
+    # context throws, and the source would then go on as if the getter had answered `undefined`.
     script = r"""
-const vm=require('node:vm'),fs=require('node:fs');
+const fs=require('node:fs');
 const sources=JSON.parse(fs.readFileSync(0,'utf8')),results=[];
 for(const source of sources)for(const replace of [false,true]){
  const all=new Set();for(const value of [false,true,'x','other','throw']){
-  const calls=[],context={fetch:x=>calls.push(String(x))};
+  const calls=[],context={fetch:x=>calls.push(String(x)),get globalThis(){return context}};
   for(const key of ['input','pick'])Object.defineProperty(context,key,{get(){
    if(replace)context.fetch=()=>{};if(value==='throw')throw 'getter';return value;
   }});
-  try{vm.runInNewContext(source,context,{timeout:1000})}catch(e){if(e!=='getter')throw e}
+  try{new Function('context','with(context){'+source+'}')(context)}catch(e){if(e!=='getter')throw e}
   calls.forEach(x=>all.add(x));
  }results.push([...all].sort());
 }process.stdout.write(JSON.stringify(results));

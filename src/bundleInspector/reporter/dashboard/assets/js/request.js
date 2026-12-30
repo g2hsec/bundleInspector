@@ -260,6 +260,32 @@
         "The base URL of the executing document"),
       body_unresolved: msg("request.reason.body_unresolved", "A request body the analysis did not resolve"),
       legacy_dynamic_segment: msg("request.reason.legacy_dynamic_segment", "A dynamic URL segment"),
+      call_result: msg("request.reason.call_result", "The result of a call"),
+      external_value: msg("request.reason.external_value", "A value another script or the page provides"),
+      dynamic_expression: msg("request.reason.dynamic_expression", "An expression that depends on runtime values"),
+      written_elsewhere: msg("request.reason.written_elsewhere", "A value the code also writes elsewhere"),
+      member_path_last_write_unknown: msg("request.reason.last_write_unknown",
+        "A value several files write; which one writes last is not known"),
+      conditional_value: msg("request.reason.conditional_value", "One of several values, depending on a condition"),
+      dynamic_scope: msg("request.reason.dynamic_scope", "A variable that eval or with may change"),
+      accessor: msg("request.reason.accessor", "The result of a getter"),
+      form_element: msg("request.reason.form_element", "The fields of a form on the page"),
+      environment_value: msg("request.reason.environment_value", "A build or environment value"),
+      page_location: msg("request.reason.page_location", "A part of the executing page's address"),
+      location_expression: msg("request.reason.location_expression",
+        "An expression that reads the page's address"),
+      location_condition: msg("request.reason.location_condition",
+        "A value that depends on the page's address"),
+      unresolved_operand: msg("request.reason.unresolved_operand",
+        "A part of an expression the analysis did not resolve"),
+      rpc_action: msg("request.reason.rpc_action", "One of the actions the code sends"),
+      rpc_method: msg("request.reason.rpc_method", "The method that belongs to the action"),
+      params_serialization: msg("request.reason.params_serialization",
+        "Parameters the client's serializer writes in its own form"),
+      body_serialization: msg("request.reason.body_serialization",
+        "A body the client writes in its own form"),
+      request_reconstruction_budget_exhausted: msg("request.reason.budget_exhausted",
+        "Not analyzed: the limit for one request was reached"),
     };
     return labels[reason] || reason;
   }
@@ -324,6 +350,20 @@
     return { node: el("code", "bi-req-value", value == null ? "" : String(value)), cls: "bi-req-cell" };
   }
 
+  // What the client does with a value the analysis does not know.
+  function entryNotes(item) {
+    var notes = [];
+    if (list(item.omitted_if).length) {
+      notes.push(msg("request.omitted_if", "Not sent when {values}", { values: item.omitted_if.join(", ") }));
+    }
+    if (item.params_serializer === "axios") {
+      notes.push(msg("request.serializer.axios", "An array or object becomes several parameters"));
+    } else if (item.params_serializer === "opaque") {
+      notes.push(msg("request.serializer.opaque", "The form of an array or object is not known"));
+    }
+    return notes;
+  }
+
   function namedTable(rows, label) {
     if (!rows.length) { return el("div", "bi-empty-inline", msg("request.none", "None")); }
     return BI.ui.table([
@@ -332,6 +372,7 @@
       var source = el("span", "bi-req-source");
       source.appendChild(el("span", null, sourceLabel(item.source)));
       if (isText(item.expr) && item.expr) { source.appendChild(el("code", "bi-req-expr", item.expr)); }
+      entryNotes(item).forEach(function (text) { source.appendChild(el("span", "bi-req-note", text)); });
       return [codeCell(item.name), codeCell(item.value), source];
     }), null, { label: label });
   }

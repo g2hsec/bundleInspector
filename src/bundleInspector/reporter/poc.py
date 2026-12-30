@@ -87,6 +87,10 @@ _CONFIDENCE_RANK: Final[Mapping[str, int]] = {"high": 0, "medium": 1, "low": 2}
 _RECONSTRUCTION_CONFIDENCE_KEYS: Final = ("method", "url", "headers", "body")
 _OPTION_KEYS: Final = ("credentials", "mode", "cache", "redirect")
 _LIMIT_KEYS: Final = ("query_truncated", "headers_truncated", "placeholders_truncated")
+# The values an entry's `omitted_if` lists and the names its `params_serializer` takes
+# (`rules.request_reconstruction`).
+_OMITTED_VALUES: Final = ("null", "undefined", "false")
+_PARAMS_SERIALIZERS: Final = frozenset({"axios", "opaque"})
 _BODY_KINDS: Final = frozenset({"none", "json", "text", "urlencoded", "form", "unknown"})
 # Legacy contracts name a request-body kind `raw`; the reconstruction calls the same thing `text`.
 _LEGACY_BODY_KINDS: Final[Mapping[str, str]] = {"raw": "text"}
@@ -126,7 +130,9 @@ class NamedValue:
     """One query parameter or header: README §4.2 ``NamedValue``.
 
     ``replaces``: a query entry that the client writes in place of the URL's own pairs of its
-    name (a request whose ``query_merge`` is ``set``).
+    name (a request whose ``query_merge`` is ``set``). ``omitted_if``: the values with which the
+    client leaves the entry out. ``params_serializer``: how an array or object the entry may hold
+    is written (``axios``: as entries of its own; ``opaque``: not known).
     """
 
     name: str
@@ -134,6 +140,8 @@ class NamedValue:
     source: str
     expr: str | None = None
     replaces: bool = False
+    omitted_if: tuple[str, ...] = ()
+    params_serializer: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,9 +352,16 @@ def _named_values(value: object) -> tuple[NamedValue, ...]:
         text = _scalar_text(item.get("value"))
         if not name or text is None:
             continue
+        omitted = item.get("omitted_if")
+        serializer = item.get("params_serializer")
         values.append(NamedValue(
             name=name, value=text, source=_text(item.get("source")) or "unresolved",
             expr=_text(item.get("expr")) or None, replaces=item.get("replaces") is True,
+            omitted_if=tuple(
+                word for word in _OMITTED_VALUES if word in omitted
+            ) if type(omitted) is list else (),
+            params_serializer=serializer
+            if type(serializer) is str and serializer in _PARAMS_SERIALIZERS else None,
         ))
     return tuple(values)
 
@@ -588,22 +603,27 @@ def _reconstruction_model(
 
 
 class _LegacyTokens:
-    """Turn a legacy ``${...}`` segment notation into named ``{{...}}`` placeholders."""
+    """Turn a legacy ``${...}`` segment notation into named ``{{...}}`` placeholders.
+
+    A name is one value wherever it is written. The notation spells every other unknown value
+    alike (``${...}``, ``${dynamic}``), so each of those is a placeholder of its own.
+    """
 
     def __init__(self) -> None:
         self.placeholders: list[Placeholder] = []
-        self._complex = 0
+        self._tokens: set[str] = set()
+        self._unnamed = 0
+        self._template = ""
+        # The template's segments: distance of the segment's start from the text's end -> token.
+        self._template_tokens: dict[int, str] = {}
 
     def placeholder(self, name: str, reason: str) -> str:
-        for existing in self.placeholders:
-            if existing.expr == name and existing.reason == reason:
-                return existing.token
-        if _PLACEHOLDER_NAME_RE.fullmatch(name):
-            token = "{{" + name + "}}"
-        else:
-            self._complex += 1
-            token = "{{expr#" + str(self._complex) + "}}"
-        if all(existing.token != token for existing in self.placeholders):
+        token = "{{" + name + "}}"
+        if not _PLACEHOLDER_NAME_RE.fullmatch(name) or (name == "dynamic" and token in self._tokens):
+            self._unnamed += 1
+            token = "{{expr#" + str(self._unnamed) + "}}"
+        if token not in self._tokens:
+            self._tokens.add(token)
             self.placeholders.append(Placeholder(token, name or token[2:-2], reason))
         return token
 
@@ -611,6 +631,30 @@ class _LegacyTokens:
         return _LEGACY_SEGMENT_RE.sub(
             lambda match: self.placeholder(match.group(1), "legacy_dynamic_segment"), text,
         )
+
+    def convert_template(self, text: str) -> str:
+        def token(match: re.Match[str]) -> str:
+            given = self.placeholder(match.group(1), "legacy_dynamic_segment")
+            self._template_tokens[len(text) - match.start()] = given
+            return given
+
+        self._template = text
+        return _LEGACY_SEGMENT_RE.sub(token, text)
+
+    def convert_url(self, url: str) -> str:
+        """An absolute URL of the template: the segments of the end they share are the same ones."""
+        shared = next(
+            (count for count, pair in enumerate(zip(reversed(url), reversed(self._template), strict=False))
+             if pair[0] != pair[1]),
+            min(len(url), len(self._template)),
+        )
+
+        def token(match: re.Match[str]) -> str:
+            distance = len(url) - match.start()
+            given = self._template_tokens.get(distance) if distance <= shared else None
+            return given or self.placeholder(match.group(1), "legacy_dynamic_segment")
+
+        return _LEGACY_SEGMENT_RE.sub(token, url)
 
 
 def _legacy_body(body: object, tokens: _LegacyTokens) -> RequestBody:
@@ -651,7 +695,7 @@ def model_from_contract(
     metadata = metadata or {}
     tokens = _LegacyTokens()
     method = (_text(contract.get("method")) or "").strip() or "GET"
-    template = tokens.convert(_text(contract.get("url")) or "")
+    template = tokens.convert_template(_text(contract.get("url")) or "")
     headers: list[NamedValue] = []
     raw_headers = contract.get("headers")
     if type(raw_headers) is dict:
@@ -678,7 +722,7 @@ def model_from_contract(
     # A local URL resolution written beside a legacy contract spells dynamic segments the
     # legacy way too; its URLs take the same tokens as the contract.
     urls = [
-        replace(item, url=tokens.convert(item.url))
+        replace(item, url=tokens.convert_url(item.url))
         for item in (
             absolute_urls_from(resolution.get("absolute")) if type(resolution) is dict else []
         )
@@ -1284,12 +1328,16 @@ def _request_url_entry(model: RequestModel, item: AbsoluteUrl) -> dict[str, Any]
     return entry
 
 
-def _named_entry(item: NamedValue) -> dict[str, str | bool]:
-    entry: dict[str, str | bool] = {"name": item.name, "value": item.value, "source": item.source}
+def _named_entry(item: NamedValue) -> dict[str, str | bool | list[str]]:
+    entry: dict[str, str | bool | list[str]] = {"name": item.name, "value": item.value, "source": item.source}
     if item.expr is not None:
         entry["expr"] = item.expr
     if item.replaces:
         entry["replaces"] = True
+    if item.omitted_if:
+        entry["omitted_if"] = list(item.omitted_if)
+    if item.params_serializer is not None:
+        entry["params_serializer"] = item.params_serializer
     return entry
 
 
@@ -1467,11 +1515,6 @@ def build_fetch(contract: dict) -> str:
     return render_request(model, "fetch", url=model.urls[index].url if index >= 0 else None)
 
 
-def build_poc(contract: dict[str, Any]) -> dict[str, str]:
-    """``fragment.poc`` for one more release (F02 §15.5): curl and fetch of a legacy contract."""
-    return {"curl": build_curl(contract), "fetch": build_fetch(contract)}
-
-
 def iter_endpoint_contracts(report: Report) -> Iterator[tuple[Finding, dict[str, Any]]]:
     for finding in report.findings:
         contract = replayable_http_request_contract(finding)
@@ -1510,7 +1553,6 @@ __all__ = [
     "apply_placeholder_style",
     "build_curl",
     "build_fetch",
-    "build_poc",
     "build_request_fragment",
     "is_absolute_http_url",
     "iter_endpoint_contracts",

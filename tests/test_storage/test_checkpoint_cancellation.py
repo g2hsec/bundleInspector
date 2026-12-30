@@ -9,6 +9,7 @@ import pytest
 from bundleInspector.storage import finding_store
 from bundleInspector.storage.finding_store import FindingStore
 from bundleInspector.storage.models import PipelineCheckpoint
+from tests.fixtures.runtime_traits import originally_raised
 
 
 @pytest.mark.parametrize("blocked_boundary", ["seal", "write"])
@@ -61,7 +62,7 @@ async def test_cancelled_checkpoint_settles_before_next_writer(
         release.set()
         with pytest.raises(asyncio.CancelledError) as caught:
             await first
-        assert caught.value.args == ("original cancellation",)
+        assert originally_raised(caught.value).args == ("original cancellation",)
         assert await second == store._checkpoint_path
         assert [generation for boundary, generation in observations if boundary == "published"] == [
             1,

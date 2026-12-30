@@ -10,9 +10,11 @@ namespace in ESM interop: a verb on it stays a ky candidate. In-file evidence ag
 or the member keeps the call out of Lane A.
 
 `$fetch.raw(...)` sends the request `$fetch(...)` sends and returns the whole response: it is the
-same request site. ky's `.json()`, `.text()`, `.formData()`, `.arrayBuffer()` and `.blob()` set the
-`Accept` header before ky dispatches the request, unless it is already set; `.bytes()` exists only
-where the runtime has `Response.prototype.bytes`, so its header is a note, not a claim.
+same request site. ofetch's export `fetch` and a client's `.native` are the platform's `fetch`:
+the client's `baseURL` and headers do not apply (ofetch 1.0.0, 1.3.4 and 1.5.1). ky's `.json()`,
+`.text()`, `.formData()`, `.arrayBuffer()` and `.blob()` set the `Accept` header before ky
+dispatches the request, unless it is already set; `.bytes()` exists only where the runtime has
+`Response.prototype.bytes`, so its header is a note, not a claim.
 """
 
 from __future__ import annotations
@@ -180,6 +182,60 @@ def test_a_raw_request_through_nuxt_s_fetch_rests_on_the_app_base_url() -> None:
     finding = _request('$fetch.raw("/api/r");')
 
     assert "nuxt_app_base_url_is_root" in finding.metadata["projection_assumptions"]
+
+
+# ----------------------------------------------------------------------- .native and `fetch`
+
+
+@pytest.mark.parametrize(
+    ("source", "method", "identity"),
+    [
+        ('import {ofetch} from "ofetch"; ofetch.native("/api/n", {method: "POST"});', "POST", IMPORTED),
+        ('import {fetch} from "ofetch"; fetch("/api/n", {method: "PUT"});', "PUT", IMPORTED),
+        ('import * as m from "ofetch"; m.fetch("/api/n");', "GET", IMPORTED),
+        ('const {fetch: f} = require("ofetch"); f("/api/n");', "GET", IMPORTED),
+        ('import {ofetch} from "ofetch"; const f = ofetch.native; f("/api/n");', "GET", IMPORTED),
+        ('$fetch.native("/api/n");', "GET", NUXT_GLOBAL),
+        ('import {ofetch} from "ofetch"; const api = ofetch.create({baseURL: "https://a.example", headers: {x: "1"}});'
+         ' api.native("/api/n");', "GET", IMPORTED),
+    ],
+)
+def test_the_native_fetch_of_ofetch_sends_the_call_alone(source: str, method: str, identity: str) -> None:
+    row = _request(source)
+
+    assert (row.extracted_value, row.metadata["method"]) == ("/api/n", method)
+    assert row.metadata["provenance_assumptions"] == [identity, EXTERNAL]
+    assert "nuxt_app_base_url_is_root" not in row.metadata.get("projection_assumptions", [])
+    assert _headers(row) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'ofetch.native("/api/n");',
+        'import {ofetch} from "ofetch"; const api = ofetch.create({}, {fetch: custom}); api.native("/api/n");',
+    ],
+)
+def test_the_native_fetch_of_an_unknown_client_stays_a_candidate(source: str) -> None:
+    results, _ = analyze(source)
+
+    assert lane_a(results) == []
+    assert candidates(results) == [("/api/n", "GET", "fetch")]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'window.fetch = custom; $fetch.native("/api/n");',
+        'import {ofetch} from "ofetch"; ofetch.native = custom; ofetch.native("/api/n");',
+        'window.fetch = custom; $fetch = custom; $fetch.native("/api/n");',
+        'device.native("/api/n");',
+    ],
+)
+def test_a_replaced_native_fetch_is_no_request(source: str) -> None:
+    results, _ = analyze(source)
+
+    assert lane_a(results) == [] and candidates(results) == []
 
 
 # ---------------------------------------------------------------------- ky body shortcuts

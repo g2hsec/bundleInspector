@@ -27,6 +27,7 @@ def _encoder_indents_members_lazily() -> bool:
 
 
 _LAZY_OBJECT_MEMBER_INDENT = _encoder_indents_members_lazily()
+_CHUNK_CHARACTERS = 4096
 
 
 def _bounded_native_record(value: object) -> bool:
@@ -135,12 +136,41 @@ def iter_text_chunks(parts: Iterable[str]) -> Generator[str, None, None]:
     iterator = iter(parts)
     try:
         for piece in iterator:
-            for offset in range(0, len(piece), 4096):
-                yield piece[offset:offset + 4096]
+            for offset in range(0, len(piece), _CHUNK_CHARACTERS):
+                yield piece[offset:offset + _CHUNK_CHARACTERS]
     finally:
         close = getattr(iterator, "close", None)
         if callable(close):
             close()
+
+
+def _iter_joined_chunks(parts: Iterable[str]) -> Generator[str, None, None]:
+    """`iter_text_chunks` with short neighbours joined, up to the same size.
+
+    An empty part hands on what was joined so far.
+    """
+    joined: list[str] = []
+    size = 0
+    for piece in parts:
+        length = len(piece)
+        if not length:
+            if joined:
+                yield "".join(joined)
+                joined.clear()
+                size = 0
+            continue
+        if size + length > _CHUNK_CHARACTERS:
+            if joined:
+                yield "".join(joined)
+                joined.clear()
+                size = 0
+            if length > _CHUNK_CHARACTERS:
+                yield from iter_text_chunks((piece,))
+                continue
+        joined.append(piece)
+        size += length
+    if joined:
+        yield "".join(joined)
 
 
 def iter_json_chunks(
@@ -211,6 +241,19 @@ def iter_json_chunks(
             raise ValueError("Out of range float values are not JSON compliant: " + repr(number))
         return result
 
+    def short_text(item: Any) -> str | None:
+        """The whole text of a small plain value, or nothing if `visit` must write it."""
+        kind = type(item)
+        if kind is str:
+            return string_codec(item) if len(item) <= 1024 else None
+        if item is None:
+            return "null"
+        if kind is bool:
+            return "true" if item else "false"
+        if kind is int:
+            return int.__repr__(item)
+        return float_text(item) if kind is float else None
+
     def enter(item: Any) -> None:
         if markers is not None:
             if id(item) in markers:
@@ -244,6 +287,10 @@ def iter_json_chunks(
             enter(item)
             try:
                 yield "["
+                # What precedes a record leaves before a lazy list is asked for that record.
+                lazy = type(item) is not list and type(item) is not tuple
+                if lazy:
+                    yield ""
                 next_level = level + 1 if indentation is not None else level
                 newline = "\n" + indentation * next_level if indentation is not None else ""
                 separator = encoder.item_separator + newline
@@ -254,7 +301,13 @@ def iter_json_chunks(
                     if not first:
                         yield separator
                     first = False
-                    yield from visit(child, next_level)
+                    text = short_text(child)
+                    if text is not None:
+                        yield text
+                    else:
+                        yield from visit(child, next_level)
+                    if lazy:
+                        yield ""
                     # A lazy ProjectedArray may allocate its next record when
                     # advanced. Release this record before asking for that one.
                     del child
@@ -305,7 +358,11 @@ def iter_json_chunks(
                         yield separator
                     yield from string_parts(key)
                     yield encoder.key_separator
-                    yield from visit(child, next_level)
+                    text = short_text(child)
+                    if text is not None:
+                        yield text
+                    else:
+                        yield from visit(child, next_level)
                 if indentation is not None and not (first and _LAZY_OBJECT_MEMBER_INDENT):
                     yield "\n" + indentation * level
                 yield "}"
@@ -318,4 +375,4 @@ def iter_json_chunks(
             finally:
                 leave(item)
 
-    yield from iter_text_chunks(visit(value, 0))
+    yield from _iter_joined_chunks(visit(value, 0))

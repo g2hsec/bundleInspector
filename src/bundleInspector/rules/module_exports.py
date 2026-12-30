@@ -22,7 +22,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, TypeAlias
 from urllib.parse import urljoin, urlsplit
 
@@ -37,14 +37,14 @@ from bundleInspector.rules.source_syntax import (
     span,
     syntax_index,
 )
-from bundleInspector.rules.string_ops import js_array_index
+from bundleInspector.rules.string_ops import js_array_index, js_number_to_string
 from bundleInspector.storage.models import Confidence, FunctionCall, IntermediateRepresentation
 
 if TYPE_CHECKING:
     from bundleInspector.rules.base import AnalysisContext, RuleResult
     from bundleInspector.storage.models import Finding
 
-SUMMARY_VERSION = 1
+SUMMARY_VERSION = 2  # 2: positions of the delivered file
 MODULE_EXPORT_BASIS = "module_export"
 REFERENCE_KIND = "module_export"
 # Finding metadata key recording which request text an export supplied (sparse).
@@ -92,7 +92,7 @@ def value_text(value: Scalar) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
-        return js_number_text(value)
+        return js_number_to_string(value)
     return value
 
 
@@ -901,6 +901,8 @@ class _IndexBuilder:
         self.evaluator = _Evaluator(syntax, context)
         self.index = ModuleExportIndex()
         self.exports = 0
+        # Assignment targets whose value `_registrations` read as the export's.
+        self.registered_targets: set[int] = set()
         # Nodes whose value is an export (an escape check does not count them as an escape).
         self.export_nodes: set[int] = set()
         self.getters: set[int] = set()
@@ -982,8 +984,74 @@ class _IndexBuilder:
             )
             for item in expressions:
                 for path, value_node in self._registrations(function, syntax.unwrap(item)):
+                    whole = exports.get(())
+                    if path and whole is not None and whole.forward is None:
+                        # `module.exports = {b: 1}; module.exports.b = v`
+                        self._drop_member(exports, (), path)
                     self._register(module_id, exports, path, value_node)
+        self._drop_overwritten(function, exports)
         return exports
+
+    def _drop_overwritten(self, function: dict[str, Any], exports: dict[ExportPath, ModuleExport]) -> None:
+        """Take out what a write other than a registration may replace.
+
+        `t.L.b = v` changes a member of an export; `t.L = v` in a branch or a function runs at an
+        unknown time. A computed name (`t[k] = v`, `export *`) may be any export or a new one: the
+        values stay, as an assumption.
+        """
+        syntax = self.syntax
+        params = [name(param) for param in function.get("params") or []]
+        sites = syntax.reference_write_sites.get(id(syntax.scopes[id(function)]), {})
+        for position, root in ((1, 1), (0, 2)):
+            if len(params) <= position or not params[position]:
+                continue
+            for path, target in sites.get(params[position], ()):
+                syntax.spend()
+                if len(path) < root or id(target) in self.registered_targets:
+                    continue
+                if root == 2 and path[1] != "exports":
+                    continue
+                written = path[root:]
+                if not written and (root == 1 or self._own_exports(function, target)):
+                    # `t = v` rebinds the parameter; `e.exports = t.default` hands on the exports.
+                    continue
+                if written and written[0] == "*":
+                    self._assume(exports)
+                else:
+                    self._drop_written(exports, written)
+
+    def _own_exports(self, function: dict[str, Any], target: dict[str, Any]) -> bool:
+        """Whether a write of `module.exports` stores the exports object or a member of it."""
+        value = self.syntax.unwrap(self.syntax.parents.get(id(target), {}).get("right"))
+        if isinstance(value, dict) and value.get("type") == "MemberExpression" and not self._exports_object(
+            function, value,
+        ):
+            value = value.get("object")
+        return self._exports_object(function, value)
+
+    @staticmethod
+    def _assume(exports: dict[ExportPath, ModuleExport]) -> None:
+        for path, export in exports.items():
+            exports[path] = replace(export, confidence="medium")
+
+    def _drop_written(self, exports: dict[ExportPath, ModuleExport], written: ExportPath) -> None:
+        """Drop the values a write to ``written`` may replace; `*` is a key that is not known."""
+        if "*" in written:
+            written = written[: written.index("*")]
+        for path in list(exports):
+            shared = min(len(path), len(written))
+            if path[:shared] == written[:shared]:
+                self._drop_member(exports, path, written[shared:])
+
+    @staticmethod
+    def _drop_member(exports: dict[ExportPath, ModuleExport], path: ExportPath, member: ExportPath) -> None:
+        """Remove the values of the export ``path`` below ``member``; the rest become an assumption."""
+        export = exports[path]
+        leaves = {leaf: value for leaf, value in export.leaves.items() if leaf[: len(member)] != member}
+        if export.forward is not None or not leaves:
+            del exports[path]
+        elif len(leaves) != len(export.leaves):
+            exports[path] = replace(export, leaves=leaves, confidence="medium")
 
     def _registrations(
         self, function: dict[str, Any], node: Any,
@@ -1036,7 +1104,8 @@ class _IndexBuilder:
             return
         if node.get("type") != "AssignmentExpression" or node.get("operator") != "=":
             return
-        left = syntax.unwrap(node.get("left"))
+        # `t.a = t.b = v` gives every target of the chain the last value.
+        targets = [node.get("left")]
         right = node.get("right")
         for _ in range(16):
             inner = syntax.unwrap(right)
@@ -1044,17 +1113,24 @@ class _IndexBuilder:
                 "operator"
             ) != "=":
                 break
+            targets.append(inner.get("left"))
             right = inner.get("right")
-        if not isinstance(left, dict) or left.get("type") != "MemberExpression":
-            return
-        key = evaluator._static_key(left)
-        if key is None:
-            return
-        owner = syntax.unwrap(left.get("object"))
-        if key == "exports" and self._module_object(function, owner):
-            yield (), right
-        elif self._exports_object(function, owner):
-            yield (key,), right
+        for target in targets:
+            left = syntax.unwrap(target)
+            if not isinstance(left, dict) or left.get("type") != "MemberExpression":
+                continue
+            key = evaluator._static_key(left)
+            if key is None:
+                continue
+            owner = syntax.unwrap(left.get("object"))
+            if key == "exports" and self._module_object(function, owner):
+                path: ExportPath = ()
+            elif self._exports_object(function, owner):
+                path = (key,)
+            else:
+                continue
+            self.registered_targets.add(id(left))
+            yield path, right
 
     def _module_object(self, function: dict[str, Any], node: Any) -> bool:
         return self.evaluator._parameter_of(self.syntax.unwrap(node), function, 0)
@@ -1142,10 +1218,23 @@ class _IndexBuilder:
                     identifier = declarator.get("id")
                     if isinstance(identifier, dict) and identifier.get("type") == "Identifier":
                         self._register(module_id, exports, (name(identifier),), declarator.get("init"))
+                        self._drop_reassigned(exports, identifier)
         for declaration in syntax.nodes_by_type.get("ExportDefaultDeclaration", ()):
             syntax.spend()
             self._register(module_id, exports, ("default",), declaration.get("declaration"))
         return exports
+
+    def _drop_reassigned(self, exports: dict[ExportPath, ModuleExport], identifier: dict[str, Any]) -> None:
+        """Take out what writes of an exported variable or of its members may replace."""
+        owner = self.evaluator._owner(identifier)
+        if owner is None:
+            return
+        exported = name(identifier)
+        if (id(owner), exported) in self.evaluator.defined_bindings():
+            self._drop_written(exports, (exported,))
+        for path, _ in self.syntax.reference_write_sites.get(id(owner), {}).get(exported, ()):
+            self.syntax.spend()
+            self._drop_written(exports, path)
 
     # -- assumptions --------------------------------------------------------------------
 

@@ -931,7 +931,7 @@ def test_fragments_never_contain_raw_secret() -> None:
 # --- Stream 3: api map + taint chains + endpoint PoC ---
 
 
-def test_view_model_has_api_map_chains_and_endpoint_poc() -> None:
+def test_view_model_has_api_map_chains_and_endpoint_request() -> None:
     report = Report(
         seed_urls=["https://api.example.com"],
         findings=[
@@ -965,8 +965,8 @@ def test_view_model_has_api_map_chains_and_endpoint_poc() -> None:
     model = json.loads(_island(DashboardReporter().generate(report), _MODEL_MARKER))
     assert isinstance(model["api_map"], dict)
     assert isinstance(model["chains"], list)
-    poc = model["fragments"]["0"].get("poc")
-    assert poc and "-X POST" in poc["curl"] and "fetch(" in poc["fetch"]
+    formats = model["fragments"]["0"]["request"]["formats_template"]
+    assert "-X POST" in formats["curl"] and "fetch(" in formats["fetch"]
 
 
 # --- Stream 4: correlation graph ---
@@ -1991,7 +1991,7 @@ def request_surface_report() -> Report:
 
 
 def test_request_fragment_is_built_from_the_reconstruction() -> None:
-    from bundleInspector.reporter.poc import build_poc, build_request_fragment, request_model
+    from bundleInspector.reporter.poc import build_request_fragment, request_model
 
     report = request_surface_report()
     model = build_view_model(report)
@@ -2009,9 +2009,9 @@ def test_request_fragment_is_built_from_the_reconstruction() -> None:
     assert fragment["placeholders"][0] == {
         "token": "{{e}}", "expr": "e", "reason": "parameter_of:Oe#0",
     }
-    # The legacy PoC stays one more release for existing consumers (F02 §15.5): it is built from
-    # the contract beside the reconstruction, and the request fragment does not use it.
-    assert model["fragments"]["0"]["poc"] == build_poc(report.findings[0].metadata["request_contract"])
+    # `request` is the one rendering of a request: the legacy `poc` texts are gone (F02 §15.5).
+    assert all("poc" not in item for item in model["fragments"].values())
+    assert all("poc" not in item for item in model["catalogs"]["endpoints"])
 
 
 def test_request_fragment_falls_back_to_the_legacy_contract() -> None:
@@ -2023,8 +2023,6 @@ def test_request_fragment_falls_back_to_the_legacy_contract() -> None:
         "curl -H 'Authorization: Bearer {{token}}'"
         " --globoff 'https://api.example.test/v1/users/{{id}}?page={{page}}'"
     )
-    assert fragment["poc"]["curl"].startswith("curl -H 'Authorization: Bearer {{token}}'")
-    assert model["catalogs"]["endpoints"][1]["poc"] == fragment["poc"]
 
 
 def test_request_fragment_over_64_kib_omits_its_texts() -> None:

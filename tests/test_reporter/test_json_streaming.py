@@ -142,7 +142,7 @@ def test_no_whole_report_array_dump_and_records_are_projected_lazily(monkeypatch
     pieces = JSONReporter(mask_secrets=False).iter_generate(report)
     assert projected == []
     for piece in pieces:
-        if piece == '"finding-0"':
+        if '"finding-0"' in piece:
             break
     assert projected == ["finding-0"]
     pieces.close()

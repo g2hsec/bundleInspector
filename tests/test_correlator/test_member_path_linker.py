@@ -35,6 +35,7 @@ from bundleInspector.rules.location_urls import (
     MEMBER_PATH_LAST_WRITE_UNKNOWN,
     MEMBER_PATH_NOT_ALIASED,
     MEMBER_PATH_SUMMARY_KEY,
+    MEMBER_PATH_SUMMARY_VERSION,
 )
 from bundleInspector.storage.models import AssetProvenance, Confidence, Finding, JSAsset
 
@@ -209,6 +210,23 @@ def test_cross_asset_result_matches_the_in_file_result() -> None:
     assert _request(findings).extracted_value == _request(in_file.findings).extracted_value == TEMPLATE
     for key in ("template", "parts", "resolution", "variants", "program", "absolute", "absolute_total"):
         assert cross["url_resolution"][key] == local["url_resolution"][key]
+
+
+def test_requests_of_one_file_to_two_servers_are_linked_apart() -> None:
+    run = _Run({
+        A: ('window.USERS = "https://users.example"; window.PAY = "https://pay.example";', (PAGE,)),
+        B: (
+            'function f(id) { return fetch(window.USERS + "/v1/" + id); }\n'
+            'function g(id) { return fetch(window.PAY + "/v1/" + id); }\n'
+            'function h(user) { return fetch(USERS + "/v1/" + user); }\n', (PAGE,),
+        ),
+    })
+    linked, _events, findings = run.link()
+    requests = [item for item in findings if item.value_type == "api_endpoint" and item.evidence.file_url == B]
+    assert linked == 2
+    assert [(item.extracted_value, len(item.metadata["call_sites"])) for item in requests] == [
+        ("https://users.example/v1/${id}", 2), ("https://pay.example/v1/${id}", 1),
+    ]
 
 
 def test_scripts_of_different_pages_do_not_link() -> None:
@@ -459,7 +477,7 @@ def test_budgets_and_incomplete_scripts_are_disclosed() -> None:
         B: (BASE_READ, (PAGE,)),
     })
     assert run.member_summary(C) == {
-        "version": 1, "pages": run.member_summary(A)["pages"], "truncated": True,
+        "version": MEMBER_PATH_SUMMARY_VERSION, "pages": run.member_summary(A)["pages"], "truncated": True,
     }
     linked, events, _findings = run.link()
     assert linked == 0

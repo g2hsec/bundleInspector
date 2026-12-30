@@ -27,6 +27,7 @@ from pydantic import (
     model_validator,
 )
 
+from bundleInspector.config import ServerProbeGroup
 from bundleInspector.core.evidence_meaning import FindingMeaning as FindingMeaning
 from bundleInspector.core.informational_events import is_informational_issue
 from bundleInspector.core.security import mask_sensitive_value
@@ -694,6 +695,13 @@ class Evidence(BaseModel):
     original_line: int | None = None
     original_column: int | None = None
 
+    @property
+    def reported_location(self) -> tuple[str, int]:
+        """The file and the line in it that a report names.
+
+        ``line`` counts the lines of the parsed text, which may be a reflowed copy of ``file_url``."""
+        return self.original_file_url or self.file_url, self.original_line or self.line
+
     @model_serializer(mode="wrap")
     def _sparse_column_offset(self, handler: SerializerFunctionWrapHandler):  # type: ignore[no-untyped-def]
         output = handler(self)
@@ -875,6 +883,231 @@ class ScanTarget(BaseModel):
     duration_seconds: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
 
 
+# --- Server information ------------------------------------------------------------------------
+# Closed sets are `Literal`s: an older version refuses a report with a value it does not know, so
+# adding one is a compatibility decision.
+ServerLayer = Literal["edge", "front", "origin", "app", "client", "service", "unknown"]
+ServerCategory = Literal[
+    "cdn", "waf", "bot_protection", "load_balancer", "reverse_proxy", "api_gateway", "paas", "cloud",
+    "object_storage", "web_server", "app_server", "language", "framework", "cms", "application",
+    "graphql_engine", "client_framework", "build_tool", "library", "hosting_panel", "os", "service",
+]
+ServerLevel = Literal["confirmed", "high", "medium", "low"]
+ServerEvidenceFamily = Literal[
+    "banner", "vendor_header", "proxy_header", "header_set", "header_order", "status_line",
+    "cookie_name", "cookie_value", "parser_error_page", "app_error_page", "block_page",
+    "waf_behaviour", "validator", "byterange", "protocol", "h2_settings", "tls", "certificate",
+    "html_marker", "asset_path", "js_marker", "source_map", "icon", "derived_name", "network",
+    "dns", "graphql",
+]
+ServerEvidenceKind = Literal["declared", "artefact", "behaviour", "external"]
+ServerInfoReason = Literal[
+    "probe_deadline", "probe_budget", "evidence_limit", "blocked_by_edge", "resolver_unavailable",
+    "internal_error", "local_analysis", "disabled",
+]
+ServerNote = Literal[
+    "declared_contradicted", "version_contradicted", "conflicting_evidence", "layer_uncertain",
+    "family_only", "content_only", "inconsistent_responses", "origin_hidden", "unknown_waf",
+    "soft_404", "development_page", "internal_address_exposed", "tls_interception_suspected",
+    "client_penalised",
+]
+ServerProbeOutcome = Literal["completed", "stopped", "skipped", "failed"]
+ServerTakeoverState = Literal[
+    "listed_claimable", "needs_owner_check", "mitigated_by_provider", "inconclusive",
+]
+ServerDmarcIssue = Literal[
+    "inconclusive", "policy_missing_or_invalid", "testing", "legacy_tag:pct", "legacy_tag:rf",
+    "legacy_tag:ri",
+]
+OriginCandidateSource = Literal["unproxied_host", "spf", "mx", "dns_record", "page_content"]
+OriginCandidateOutcome = Literal["not_contacted", "matches", "differs", "not_reachable"]
+
+
+class ServerInfoCounts(BaseModel):
+    responses: int = Field(default=0, ge=0)
+    evidence: int = Field(default=0, ge=0)
+    products: int = Field(default=0, ge=0)
+    probe_requests: int = Field(default=0, ge=0)
+
+
+class ServerInfoDropped(BaseModel):
+    """What the limits left out: origins, observations, evidence entries, DNS names."""
+
+    hosts: int = Field(default=0, ge=0)
+    facts: int = Field(default=0, ge=0)
+    evidence: int = Field(default=0, ge=0)
+    domains: int = Field(default=0, ge=0)
+
+
+class ServerAddress(BaseModel):
+    ip: str
+    product_id: str | None = None
+
+
+class ServerTls(BaseModel):
+    version: str | None = None
+    cipher: str | None = None
+    alpn: str | None = None
+    issuer: str | None = None
+    subject: str | None = None
+    san_count: int = Field(default=0, ge=0)
+    # Names of the certificate; the scan never contacts a host because it is listed here.
+    san_sample: list[str] = Field(default_factory=list, max_length=32)
+    default_certificate: str | None = None
+
+
+class ServerVersion(BaseModel):
+    """A half-open interval; ``text`` is the version string alone."""
+
+    text: str
+    minimum: str | None = None
+    maximum_exclusive: str | None = None
+    basis: ServerEvidenceKind
+
+
+class ServerProduct(BaseModel):
+    """The verdict for one product in one layer of one origin."""
+
+    product_id: str
+    name: str
+    vendor: str
+    categories: list[ServerCategory] = Field(default_factory=list)
+    layer: ServerLayer
+    level: ServerLevel
+    score_per_mille: int = Field(ge=0, le=990)
+    families: list[ServerEvidenceFamily] = Field(default_factory=list)
+    evidence_ids: list[str] = Field(default_factory=list)
+    version: ServerVersion | None = None
+    declared_only: bool = False
+    notes: list[ServerNote] = Field(default_factory=list)
+
+
+class ServerSupport(BaseModel):
+    product_id: str
+    layer: ServerLayer
+    weight: int = Field(ge=1, le=990)
+
+
+class ServerEvidence(BaseModel):
+    """One observed value that a catalogue signature matched."""
+
+    id: str
+    signature_id: str
+    family: ServerEvidenceFamily
+    kind: ServerEvidenceKind
+    source: Literal["passive", "active"] = "passive"
+    probe: ServerProbeGroup | None = None
+    lanes: list[str] = Field(default_factory=list)
+    field: str
+    value: str = Field(max_length=256)
+    truncated: bool = False
+    url: str
+    status: int | None = None
+    count: int = Field(default=1, ge=1)
+    supports: list[ServerSupport] = Field(default_factory=list)
+
+
+class ServerProbeRecord(BaseModel):
+    group: ServerProbeGroup
+    requests: int = Field(default=0, ge=0)
+    outcome: ServerProbeOutcome
+    reason_code: ServerInfoReason | None = None
+
+
+class ServerHost(BaseModel):
+    """One first-party origin and the servers behind it."""
+
+    origin: str
+    scheme: str
+    host: str
+    port: int
+    target_ids: list[str] = Field(default_factory=list)
+    addresses: list[ServerAddress] = Field(default_factory=list, max_length=8)
+    http_versions: list[str] = Field(default_factory=list)
+    tls: ServerTls | None = None
+    responses: dict[str, int] = Field(default_factory=dict)
+    products: list[ServerProduct] = Field(default_factory=list, max_length=48)
+    evidence: list[ServerEvidence] = Field(default_factory=list, max_length=128)
+    unknown_headers: list[str] = Field(default_factory=list, max_length=96)
+    notes: list[ServerNote] = Field(default_factory=list)
+    probes: list[ServerProbeRecord] = Field(default_factory=list)
+    truncated: bool = False
+
+
+class ServerDnsName(BaseModel):
+    name: str
+    product_id: str | None = None
+
+
+class ServerCnameChain(BaseModel):
+    """``hop_products`` has one entry per hop, empty for a name no product is known for."""
+
+    name: str
+    hops: list[str] = Field(default_factory=list)
+    hop_products: list[str] = Field(default_factory=list)
+    rcode: str = ""
+    wildcard: bool = False
+
+
+class ServerSpf(BaseModel):
+    policy: str | None = None
+    lookups: int = Field(default=0, ge=0)
+    void_lookups: int = Field(default=0, ge=0)
+    over_limit: bool = False
+    providers: list[str] = Field(default_factory=list)
+
+
+class ServerDmarc(BaseModel):
+    policy: str | None = None
+    subdomain_policy: str | None = None
+    source_domain: str | None = None
+    issues: list[ServerDmarcIssue] = Field(default_factory=list)
+
+
+class ServerTakeoverCandidate(BaseModel):
+    name: str
+    service: str
+    state: ServerTakeoverState
+    evidence: str
+
+
+class ServerDomain(BaseModel):
+    domain: str
+    target_ids: list[str] = Field(default_factory=list)
+    cname_chains: list[ServerCnameChain] = Field(default_factory=list)
+    nameservers: list[ServerDnsName] = Field(default_factory=list)
+    mail_exchangers: list[ServerDnsName] = Field(default_factory=list)
+    spf: ServerSpf | None = None
+    dmarc: ServerDmarc | None = None
+    txt_services: list[str] = Field(default_factory=list)
+    takeover_candidates: list[ServerTakeoverCandidate] = Field(default_factory=list)
+
+
+class OriginCandidate(BaseModel):
+    host: str
+    address: str
+    target_ids: list[str] = Field(default_factory=list)
+    source: OriginCandidateSource
+    contacted: bool = False
+    outcome: OriginCandidateOutcome = "not_contacted"
+
+
+class ServerInfoReport(BaseModel):
+    """What the responses of a scan say about the servers. Never a finding."""
+
+    schema_version: Literal[1] = 1
+    state: Literal["collected", "partial", "not_collected"] = "collected"
+    reason_code: ServerInfoReason | None = None
+    catalog_version: str = ""
+    catalog_digest: str = ""
+    probes: list[ServerProbeGroup] = Field(default_factory=list)
+    hosts: list[ServerHost] = Field(default_factory=list, max_length=64)
+    domains: list[ServerDomain] = Field(default_factory=list, max_length=64)
+    origin_candidates: list[OriginCandidate] = Field(default_factory=list, max_length=32)
+    counts: ServerInfoCounts = Field(default_factory=ServerInfoCounts)
+    dropped: ServerInfoDropped = Field(default_factory=ServerInfoDropped)
+
+
 class Report(BaseModel):
     """Complete analysis report."""
 
@@ -901,6 +1134,8 @@ class Report(BaseModel):
         data = handler(self)
         if not data.get("targets"):
             data.pop("targets", None)
+        if data.get("server_info") is None:
+            data.pop("server_info", None)
         return data
 
     # Summary
@@ -916,6 +1151,7 @@ class Report(BaseModel):
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+    server_info: ServerInfoReport | None = None
     # See Finding.dashboard_join_context. This state is intentionally absent from every ordinary
     # model dump and is serialized only by FindingStore's trusted-at-rest path.
     dashboard_join_context: DashboardAnalysisJoinContext | None = Field(
@@ -952,6 +1188,11 @@ class Report(BaseModel):
             total_clusters=len(self.clusters),
         )
         return self.summary
+
+
+def report_field_type(name: str) -> Any:
+    """The declared type of one report field, for an adapter of that field alone."""
+    return Report.model_fields[name].annotation
 
 
 # =============================================================================
@@ -1178,6 +1419,7 @@ class TerminalAnalysisPublicationSnapshotV1(BaseModel):
     errors: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+    server_info: ServerInfoReport | None = None
 
     @field_validator("assets", mode="before")
     @classmethod
@@ -1238,7 +1480,7 @@ class TerminalAnalysisPublicationSnapshotV1(BaseModel):
     def _projection(self) -> dict[str, Any]:
         # Explicit projection avoids recursive calls into this model's checked
         # serializer and never includes excluded native proof/join fields.
-        return {
+        projection = {
             "schema_version": self.schema_version,
             "report_id": self.report_id,
             "job_id": self.job_id,
@@ -1258,6 +1500,11 @@ class TerminalAnalysisPublicationSnapshotV1(BaseModel):
             "warnings": self.warnings,
             "completeness": self.completeness.model_dump(mode="json", exclude_computed_fields=True),
         }
+        if self.server_info is not None:
+            projection["server_info"] = self.server_info.model_dump(
+                mode="json", exclude_computed_fields=True,
+            )
+        return projection
 
     def _expected_revision(self) -> str:
         # Import lazily: reporter package initialization also imports models.
@@ -1305,7 +1552,10 @@ class TerminalAnalysisPublicationSnapshotV1(BaseModel):
     @model_serializer(mode="wrap")
     def _checked_serialization(self, handler: SerializerFunctionWrapHandler) -> Any:
         self.validate_snapshot()
-        return handler(self)
+        data = handler(self)
+        if data.get("server_info") is None:
+            data.pop("server_info", None)
+        return data
 
     @classmethod
     def _capture_inputs(cls, values: dict[str, Any]) -> TerminalAnalysisPublicationSnapshotV1:
@@ -1366,6 +1616,7 @@ class TerminalAnalysisPublicationSnapshotV2(BaseModel):
     errors: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     completeness: AnalysisCompleteness = Field(default_factory=AnalysisCompleteness)
+    server_info: ServerInfoReport | None = None
 
     @field_validator("assets", mode="before")
     @classmethod
@@ -1381,7 +1632,7 @@ class TerminalAnalysisPublicationSnapshotV2(BaseModel):
         return [asset.content_hash for asset in self.assets]
 
     def _projection(self) -> dict[str, Any]:
-        return {
+        projection = {
             "schema_version": self.schema_version,
             "report_id": self.report_id,
             "job_id": self.job_id,
@@ -1400,6 +1651,11 @@ class TerminalAnalysisPublicationSnapshotV2(BaseModel):
             "warnings": self.warnings,
             "completeness": self.completeness.model_dump(mode="json", exclude_computed_fields=True),
         }
+        if self.server_info is not None:
+            projection["server_info"] = self.server_info.model_dump(
+                mode="json", exclude_computed_fields=True,
+            )
+        return projection
 
     def _expected_revision(self) -> str:
         from bundleInspector.reporter.streaming import iter_json_chunks
@@ -1452,7 +1708,10 @@ class TerminalAnalysisPublicationSnapshotV2(BaseModel):
     @model_serializer(mode="wrap")
     def _checked_serialization(self, handler: SerializerFunctionWrapHandler) -> Any:
         self.validate_snapshot()
-        return handler(self)
+        data = handler(self)
+        if data.get("server_info") is None:
+            data.pop("server_info", None)
+        return data
 
     @classmethod
     def _capture_inputs(cls, values: dict[str, Any]) -> TerminalAnalysisPublicationSnapshotV2:

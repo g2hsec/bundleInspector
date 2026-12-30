@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -110,8 +111,8 @@ def _analysis_engine_fingerprint() -> str:
 
 def _performance_resume_settings(config: Config) -> dict[str, Any]:
     settings = config.performance.model_dump(mode="json")
-    if config.performance.worker_memory_limit_mib is None:
-        # No backend is created without a cap. An unused delegated path must
+    if not isinstance(config.performance.worker_memory_limit_mib, int):
+        # Only a configured limit uses the backend. An unused delegated path must
         # neither invalidate resume nor add a new key to the default policy.
         settings.pop("worker_cgroup_parent", None)
     return settings
@@ -127,6 +128,8 @@ def build_remote_resume_signature(config: Config) -> str:
         "parser": config_dict.get("parser", {}),
         "rules": config_dict.get("rules", {}),
     }
+    if "server_info" in config_dict:
+        resume_config["server_info"] = config_dict["server_info"]
     payload = {
         "schema": RESUME_SIGNATURE_SCHEMA,
         "mode": "remote_scan",
@@ -134,9 +137,51 @@ def build_remote_resume_signature(config: Config) -> str:
         "analysis_engine_fingerprint": _analysis_engine_fingerprint(),
         "custom_rules_fingerprint": _custom_rules_fingerprint(config),
     }
-    if config.performance.execution != "legacy":
+    if config.performance.execution == "isolated":
         resume_config["performance"] = _performance_resume_settings(config)
     return _hash_resume_payload(payload)
+
+
+def _local_candidates(raw: str, *, recursive: bool) -> Iterable[Path] | None:
+    """The paths a local input names (file, directory or glob); None when it names nothing."""
+    path = Path(raw)
+    if path.is_file():
+        return [path]
+    if path.is_dir():
+        return path.glob("**/*" if recursive else "*")
+    if "*" not in raw:
+        return None
+    prefix = raw.split("*")[0]
+    sep = max(prefix.rfind("/"), prefix.rfind("\\"))
+    base = Path(prefix[:sep] or raw[0]) if sep >= 0 else Path(".")
+    return base.glob(raw[sep + 1:] if sep >= 0 else raw) if base.exists() else []
+
+
+def _local_input_extensions(include_json: bool) -> set[str]:
+    from bundleInspector.collector.local import LocalCollector
+
+    extensions = {
+        extension.lower()
+        for extension in (*LocalCollector.JS_EXTENSIONS, *LocalCollector.COMPONENT_EXTENSIONS)
+    }
+    extensions.add(".map")  # source maps are collected by default
+    if include_json:
+        extensions.add(".json")
+    return extensions
+
+
+def local_input_sizes(input_paths: Iterable[str], *, recursive: bool, include_json: bool) -> list[int]:
+    """Sizes in bytes of the files a local analysis of ``input_paths`` would read."""
+    extensions = _local_input_extensions(include_json)
+    sizes: dict[str, int] = {}
+    for raw in input_paths:
+        try:
+            for path in _local_candidates(str(raw), recursive=recursive) or ():
+                if path.suffix.lower() in extensions and path.is_file():
+                    sizes[str(path.resolve())] = path.stat().st_size
+        except OSError:
+            continue  # the run itself reports an unreadable input
+    return list(sizes.values())
 
 
 def _local_input_inventory(
@@ -151,16 +196,7 @@ def _local_input_inventory(
     re-analysis instead of returning a stale report (DQ-C05). Mirrors the LocalCollector selection
     (JS/source-map/optional-json extensions, recursive dir walk, glob expansion). Missing/unreadable
     inputs get a stable sentinel so their disappearance also changes the signature."""
-    from bundleInspector.collector.local import LocalCollector
-
-    exts = {
-        extension.lower()
-        for extension in (*LocalCollector.JS_EXTENSIONS, *LocalCollector.COMPONENT_EXTENSIONS)
-    }
-    exts.add(".map")  # source maps are collected by default
-    if include_json:
-        exts.add(".json")
-
+    exts = _local_input_extensions(include_json)
     inventory: dict[str, str] = {}
 
     def _record(fp: Path) -> None:
@@ -175,24 +211,13 @@ def _local_input_inventory(
             inventory[str(fp).replace("\\", "/")] = "unreadable"
 
     for raw in input_paths or []:
-        p = Path(raw)
         try:
-            if p.is_file():
-                _record(p)
-            elif p.is_dir():
-                for fp in p.glob("**/*" if recursive else "*"):
-                    _record(fp)
-            elif "*" in str(raw):
-                s = str(raw)
-                prefix = s.split("*")[0]
-                sep = max(prefix.rfind("/"), prefix.rfind("\\"))
-                base = Path(prefix[:sep] or s[0]) if sep >= 0 else Path(".")
-                pattern = s[sep + 1:] if sep >= 0 else s
-                if base.exists():
-                    for fp in base.glob(pattern):
-                        _record(fp)
-            else:
+            candidates = _local_candidates(str(raw), recursive=recursive)
+            if candidates is None:
                 inventory[str(raw).replace("\\", "/")] = "missing"
+            else:
+                for fp in candidates:
+                    _record(fp)
         except OSError:
             inventory[str(raw).replace("\\", "/")] = "unreadable"
 
@@ -240,7 +265,7 @@ def build_local_resume_signature(
         "analysis_engine_fingerprint": _analysis_engine_fingerprint(),
         "custom_rules_fingerprint": _custom_rules_fingerprint(config),
     }
-    if config.performance.execution != "legacy":
+    if config.performance.execution == "isolated":
         resume_config["performance"] = _performance_resume_settings(config)
     return _hash_resume_payload(payload)
 

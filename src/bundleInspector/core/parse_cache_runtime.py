@@ -283,9 +283,13 @@ class CachedWorkerParser:
         return result.parser_used == preferred
 
     def parse(self, source: str, *, language_hint: LanguageHint | None = None) -> ParseResult:
-        if not self._config.performance.parse_cache_enabled:
+        if (
+            not self._config.performance.parse_cache_enabled
+            or self._parser.text_analysis_reason(source) is not None
+        ):
             # IR-only reuse still needs exact parser identity and source binding,
-            # but must not consume or produce the optional parse cache.
+            # but must not consume or produce the optional parse cache. A source that is read as
+            # text (`parser.text_mode`) must not get a full tree from it.
             return self._parser.parse(source, language_hint=language_hint)
         with ExitStack() as leases:
             identity = None

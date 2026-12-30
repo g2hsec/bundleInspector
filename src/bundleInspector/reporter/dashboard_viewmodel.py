@@ -56,7 +56,6 @@ from bundleInspector.reporter.explain import (
 )
 from bundleInspector.reporter.poc import (
     absolute_urls_from,
-    build_poc,
     order_absolute_urls,
     request_fragment,
     url_entry,
@@ -643,14 +642,6 @@ def _build_facets_and_fragments(
             fragment.update(group_ref)
         if join_references is not None:
             fragment["ai_finding_ref"] = join_references.finding_refs[i]
-        # Endpoint replayable PoC (enh3): built from the extracted request contract.
-        # Render available literals; placeholders represent unresolved expressions only.
-        contract = replayable_http_request_contract(finding)
-        if contract is not None:
-            try:
-                fragment["poc"] = build_poc(contract)
-            except Exception as exc:
-                _record_derived_error(errors, "endpoint_poc", exc)
         # F02 §15.5: the request the drawer, the endpoint table and the exports show, with its
         # texts rendered here so both dashboard builders emit the same bytes. Built from
         # `request_reconstruction`, or the legacy contract for an older report.
@@ -1201,10 +1192,7 @@ def _base_url_entry(finding: Finding, md: dict[str, Any]) -> dict[str, Any]:
 
 def _build_catalogs(
     report: Report,
-    fragments: Mapping[str, dict[str, Any]],
     errors: list[dict[str, str]],
-    *,
-    _strict_fragment_reads: bool = False,
 ) -> dict[str, Any]:
     catalogs: dict[str, Any] = {
         "endpoints": [],
@@ -1218,17 +1206,17 @@ def _build_catalogs(
         "access_control": {"gated": [], "dormant": [], "runtime": []},
         "debug": [],
     }
-    reading_fragment = False
     try:
         for index, finding in enumerate(report.findings):
             md = _metadata(finding)
             value_type = finding.value_type or ""
             value = finding.extracted_value or ""
             tags = sorted(set(finding.tags or []))
+            file, line = finding.evidence.reported_location
             source = {
                 "finding_index": index,
-                "file": finding.evidence.file_url or "",
-                "line": finding.evidence.line,
+                "file": file,
+                "line": line,
             }
 
             if is_route_inventory_finding(finding):
@@ -1286,9 +1274,6 @@ def _build_catalogs(
                 contract = replayable_http_request_contract(finding) or {}
                 parts = _endpoint_parts(value)
                 method = str(contract.get("method") or md.get("method") or "GET").upper()
-                reading_fragment = True
-                fragment = fragments.get(str(index), {})
-                reading_fragment = False
                 catalogs["endpoints"].append(
                     {
                         **source,
@@ -1302,7 +1287,6 @@ def _build_catalogs(
                         "auth": contract.get("auth") or md.get("auth") or "none",
                         "parameters": _parameter_names(md, contract),
                         "request_contract": contract,
-                        "poc": fragment.get("poc"),
                         "static_runtime": (
                             "observed_only"
                             if _is_runtime_only(finding)
@@ -1342,10 +1326,6 @@ def _build_catalogs(
                     }
                 )
     except Exception as exc:
-        if _strict_fragment_reads and reading_fragment:
-            # A derived catalog may tolerate malformed finding metadata, but
-            # an owned spool read failure must abort the complete output.
-            raise
         _record_derived_error(errors, "catalogs", exc)
     return catalogs
 
@@ -1390,6 +1370,7 @@ def _build_secret_views(
                 continue
             md = _metadata(finding)
             tags = finding.tags or []
+            file, line = finding.evidence.reported_location
             entry = {
                 "finding_index": index,
                 "value_type": finding.value_type or "",
@@ -1397,8 +1378,8 @@ def _build_secret_views(
                 "confidence": _enum_value(finding.confidence, "low"),
                 "extracted_value": finding.extracted_value,
                 "masked_value": finding.extracted_value,
-                "file": finding.evidence.file_url or "",
-                "line": finding.evidence.line,
+                "file": file,
+                "line": line,
                 "tags": sorted(set(tags)),
                 **finding_group_refs[index],
             }
@@ -1449,12 +1430,13 @@ def _build_infrastructure(
             value = finding.extracted_value or ""
             md = _metadata(finding)
             tags = finding.tags or []
+            file, line = finding.evidence.reported_location
             entry = {
                 "finding_index": index,
                 "value_type": value_type,
                 "value": value,
-                "file": finding.evidence.file_url or "",
-                "line": finding.evidence.line,
+                "file": file,
+                "line": line,
                 "bucket": md.get("bucket") or "",
             }
             if "internal" in value_type or value_type in {
@@ -1896,7 +1878,7 @@ def _build_access_scope(report: _ReportCollectionSizes, errors: list[dict[str, s
                 "Code snippets and highlighted matched text (evidence.snippet, metadata.matched_text)",
                 "Finding metadata: PoC / request contracts, sink details, IDOR params, original snippets",
                 "Raw asset bytes and sourcemap content (content, sourcemap_content)",
-                "Response headers, provenance, and load context",
+                "Response headers, server information, provenance, and load context",
                 "Correlation edge metadata (import source, chain, context)",
                 "The raw-secret hash (value_hash) and cluster common traits",
             ],
@@ -1904,6 +1886,57 @@ def _build_access_scope(report: _ReportCollectionSizes, errors: list[dict[str, s
     except Exception as exc:
         _record_derived_error(errors, "access_scope", exc)
         return {"available": False, "kinds": [], "transforms": [], "withheld_classes": []}
+
+
+def _build_server_info(report: Report, errors: list[dict[str, str]]) -> dict[str, Any] | None:
+    """Counts and host indexes of `report.server_info`; the evidence itself stays in Island 1.
+
+    Facet values are closed-set members or catalog slugs only: they become object keys in the browser.
+    """
+    info = report.server_info
+    if info is None:
+        return None
+    try:
+        levels = dict.fromkeys(("confirmed", "high", "medium", "low"), 0)
+        by_target: dict[str, list[int]] = {}
+        facets: dict[str, dict[str, list[int]]] = {"category": {}, "product": {}, "level": {}, "note": {}}
+        products = evidence = 0
+        for index, host in enumerate(info.hosts):
+            for target_id in host.target_ids:
+                _add_index(by_target, target_id, index)
+            for note in dict.fromkeys(host.notes):
+                _add_index(facets["note"], note, index)
+            evidence += len(host.evidence)
+            for product in host.products:
+                products += 1
+                levels[product.level] += 1
+                for axis, values in (
+                    ("category", product.categories), ("product", [product.product_id]),
+                    ("level", [product.level]), ("note", product.notes),
+                ):
+                    for value in values:
+                        members = facets[axis].setdefault(value, [])
+                        if not members or members[-1] != index:
+                            members.append(index)
+        return {
+            "state": info.state,
+            "reason_code": info.reason_code,
+            "counts": {
+                "hosts": len(info.hosts), "products": products, "evidence": evidence,
+                "probe_requests": info.counts.probe_requests,
+            },
+            "levels": levels,
+            "by_target": by_target,
+            "facets": facets,
+        }
+    except Exception as exc:
+        _record_derived_error(errors, "server_info", exc)
+        return {
+            "state": "error", "reason_code": None,
+            "counts": {"hosts": 0, "products": 0, "evidence": 0, "probe_requests": 0},
+            "levels": dict.fromkeys(("confirmed", "high", "medium", "low"), 0),
+            "by_target": {}, "facets": {"category": {}, "product": {}, "level": {}, "note": {}},
+        }
 
 
 def build_view_model(
@@ -2047,22 +2080,12 @@ def _build_view_model(
         secret_group_refs,
         ownership_by_finding_id,
     )
-    if fragment_spool is None:
-        facets, fragments = _build_facets_and_fragments(
-            report, findings, derived_errors, join_references,
-            finding_group_refs, ownership_by_finding_id,
-            explanation_catalog=explanation_catalog,
-        )
-        catalogs = _build_catalogs(report, fragments, derived_errors)
-    else:
-        facets, fragments = _build_facets_and_fragments(
-            report, findings, derived_errors, join_references,
-            finding_group_refs, ownership_by_finding_id, fragment_spool=fragment_spool,
-            explanation_catalog=explanation_catalog,
-        )
-        catalogs = _build_catalogs(
-            report, fragments, derived_errors, _strict_fragment_reads=True,
-        )
+    facets, fragments = _build_facets_and_fragments(
+        report, findings, derived_errors, join_references,
+        finding_group_refs, ownership_by_finding_id, fragment_spool=fragment_spool,
+        explanation_catalog=explanation_catalog,
+    )
+    catalogs = _build_catalogs(report, derived_errors)
     secret_views = _build_secret_views(report, derived_errors, finding_group_refs)
     infrastructure = _build_infrastructure(report, derived_errors)
     static_runtime = _build_static_runtime(report, derived_errors)
@@ -2177,6 +2200,9 @@ def _build_view_model(
 
         model["schema"] = 2
         model.update(dashboard_target_fields(report, finding_group_refs, facets))
+    server_info = _build_server_info(report, derived_errors)
+    if server_info is not None:
+        model["server_info"] = server_info
     if defer_size_measurement:
         _apply_size_telemetry(model, defer_measurement=True)
     else:

@@ -12,6 +12,7 @@ from bundleInspector.core import performance_cli
 from bundleInspector.parser.js_parser import JSParser
 from bundleInspector.storage.artifact_store import ArtifactStore
 from bundleInspector.storage.finding_store import FindingStore
+from tests.fixtures.runtime_traits import originally_raised
 
 
 @pytest.fixture
@@ -101,7 +102,7 @@ def test_native_collection_failure_preserves_its_exception_and_axis(
     monkeypatch.setattr(cli_module.LocalCollector, "collect", fail_collection)
     with pytest.raises(type(error)) as observed:
         _invoke(tmp_path, config, [source])
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     receipt = _receipt(tmp_path, "run")
     assert receipt["terminal"]["collection"] == ("cancelled" if cancelled else "failed")
     assert receipt["terminal"]["publication"] is None
@@ -119,7 +120,7 @@ def test_consumer_storage_abort_is_partial_collection_not_native_collector_failu
     monkeypatch.setattr(ArtifactStore, "store_asset_meta", fail_store)
     with pytest.raises(type(error)) as observed:
         _invoke(tmp_path, config, [source])
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     receipt = _receipt(tmp_path, "run")
     assert receipt["terminal"]["collection"] == "partial"
     assert receipt["terminal"]["analysis"] == "failed"
@@ -170,7 +171,7 @@ def test_native_report_store_failure_preserves_prepublication_analysis(
     else:
         with pytest.raises(error_type) as observed:
             _invoke(tmp_path, config, [source])
-        assert observed.value is error
+        assert originally_raised(observed.value) is error
     receipt = _receipt(tmp_path, "run")
     assert receipt["terminal"]["collection"] == "completed"
     assert receipt["terminal"]["analysis"] == "completed"
@@ -189,7 +190,7 @@ def test_report_preparation_failure_does_not_reclassify_analysis(tmp_path, local
     monkeypatch.setattr(cli_module, "finalize_report", fail_finalize)
     with pytest.raises(RuntimeError) as observed:
         _invoke(tmp_path, config, [source])
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     receipt = _receipt(tmp_path, "run")
     assert receipt["terminal"]["analysis"] == "completed"
     assert receipt["terminal"]["publication"] == "failed"

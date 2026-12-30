@@ -17,7 +17,7 @@ from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.reporter.dashboard_reporter import DashboardReporter
 from bundleInspector.reporter.json_reporter import JSONReporter
-from bundleInspector.reporter.poc import build_poc
+from bundleInspector.reporter.poc import build_curl, build_fetch
 from bundleInspector.reporter.public_view import PublicReportProjector
 from bundleInspector.reporter.redaction import (
     redact_text,
@@ -202,12 +202,11 @@ async def test_persistence_roundtrip_keeps_originals_and_needs_no_mask_proof(tmp
 
 def test_poc_preserves_known_body_and_quotes_original_url():
     contract = _endpoint(_report()).metadata["request_contract"]
-    poc = build_poc(contract)
-    for value in poc.values():
+    for value in (build_curl(contract), build_fetch(contract)):
         assert BODY in value and HEADER in value and QUERY in value
     quoted = dict(contract, url='https://example.test/"quoted"')
     # F02 §14.3: the contract's query parameters are appended to the quoted request URL.
-    assert json.dumps(quoted["url"] + "?token=" + QUERY) in build_poc(quoted)["fetch"]
+    assert json.dumps(quoted["url"] + "?token=" + QUERY) in build_fetch(quoted)
 
 
 async def test_authorized_source_service_returns_original_with_disclosure_budget():

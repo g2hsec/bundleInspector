@@ -22,6 +22,7 @@ _JS_MANIFEST: tuple[str, ...] = (
     "vtable.js",  # BI.vtable (virtualized table)
     "facets.js",  # BI.facets (bitset engine + facet bar)
     "drawer.js",  # BI.drawer (drill-down)
+    "server.js",  # BI.server (server information panel)
     "flow.js",  # BI.flow (API-map tree + taint flow diagram)
     "graph.js",  # BI.graph (Canvas correlation node graph)
     "app.js",  # composition root (loaded last)

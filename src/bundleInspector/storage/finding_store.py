@@ -10,7 +10,7 @@ import hashlib
 import hmac
 import json
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from functools import partial
@@ -33,6 +33,7 @@ from bundleInspector.storage.atomic import (
     AtomicReadLimitError,
     UnsafePathError,
     atomic_file_transaction,
+    atomic_publish_copy,
     atomic_read_bytes_bounded,
     atomic_read_text,
     atomic_write_bytes,
@@ -1783,16 +1784,27 @@ class FindingStore:
 
     async def store_finding(self, finding: Finding) -> None:
         """Store a finding."""
+        file_path, payload = self._encode_finding(finding)
+        await asyncio.to_thread(atomic_write_text, file_path, payload)
+
+    def _encode_finding(self, finding: Finding) -> tuple[Path, str]:
+        """The path and the redacted JSON text of a finding's own file."""
         validate_portable_component(finding.id, label="finding id")
         file_path = self._findings_path / f"{finding.id}.json"
         sanitized = sanitize_finding_copy(finding)
         payload = sanitized.model_dump(mode="json")
         self._inject_trusted_finding_join_context(sanitized, payload)
-        await asyncio.to_thread(
-            atomic_write_text,
-            file_path,
-            json.dumps(payload, indent=2, ensure_ascii=True),
-        )
+        return file_path, json.dumps(payload, indent=2, ensure_ascii=True)
+
+    def _store_finding_copies(self, findings: Sequence[Finding]) -> list[tuple[Finding, Exception]]:
+        failures: list[tuple[Finding, Exception]] = []
+        for finding in findings:
+            try:
+                file_path, payload = self._encode_finding(finding)
+                atomic_publish_copy(file_path, payload.encode("utf-8"))
+            except Exception as error:
+                failures.append((finding, error))
+        return failures
 
     async def get_finding(self, finding_id: str) -> Finding | None:
         """Get a finding by ID."""
@@ -2958,6 +2970,7 @@ class FindingStore:
 
 
 _NATIVE_STORE_REPORT = FindingStore.store_report
+_NATIVE_STORE_FINDING = FindingStore.store_finding
 _NATIVE_STORAGE_SNAPSHOT = snapshot_report_for_storage
 
 _NATIVE_ANALYSIS_JOURNAL_METHODS = {
@@ -3028,3 +3041,32 @@ def supports_report_source_reader(store: object) -> TypeGuard[FindingStore]:
         and "store_report" not in vars(store)
         and getattr(store.store_report, "__func__", None) is _NATIVE_STORE_REPORT
     )
+
+
+async def store_finding_copies(
+    store: FindingStore, findings: Sequence[Finding],
+) -> list[tuple[Finding, Exception]]:
+    """Write the findings of a report that is about to be stored as files of their own.
+
+    Returns the findings that could not be written, in order, each with its error. The files repeat
+    what the report holds, so they are not synced one by one. A store with a `store_finding` of its
+    own gets every finding through that method.
+    """
+    if (
+        type(store) is FindingStore
+        and FindingStore.store_finding is _NATIVE_STORE_FINDING
+        and "store_finding" not in vars(store)
+    ):
+        return await asyncio.to_thread(store._store_finding_copies, findings)
+
+    async def stored(finding: Finding) -> Exception | None:
+        try:
+            await store.store_finding(finding)
+        except Exception as error:
+            return error
+        return None
+
+    errors = await asyncio.gather(*map(stored, findings))
+    return [
+        (finding, error) for finding, error in zip(findings, errors, strict=True) if error is not None
+    ]

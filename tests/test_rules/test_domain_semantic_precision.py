@@ -93,9 +93,13 @@ def test_network_field_uses_the_string_at_the_read_after_straight_line_assignmen
     assert hosts('let candidate="qa.current.corpnet";const cfg={hostname:candidate};candidate="dev.later.corpnet";') == {
         "qa.current.corpnet"
     }
+    # A function made after the last assignment reads what that assignment stored.
+    assert hosts(
+        'let candidate="test.old.corpnet";candidate="qa.current.corpnet";const f=()=>({hostname:candidate});'
+    ) == {"qa.current.corpnet"}
     for uncertain in (
         'let candidate="test.old.corpnet";if(flag)candidate="qa.branch.corpnet";const cfg={hostname:candidate};',
-        'let candidate="test.old.corpnet";candidate="qa.current.corpnet";const f=()=>({hostname:candidate});',
+        'let candidate="test.old.corpnet";const f=()=>({hostname:candidate});candidate="qa.current.corpnet";',
         'const candidate="test.old.corpnet";candidate="qa.unreachable.corpnet";const cfg={hostname:candidate};',
         'let candidate="test.old.corpnet";candidate=getValue();const cfg={hostname:candidate};',
     ):

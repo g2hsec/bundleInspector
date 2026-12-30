@@ -1517,6 +1517,11 @@ def _close_job(job: int) -> None:
     _JOB_CLOSE_EVENTS.append(job)
 
 
+def _add_note(error: BaseException, note: str) -> None:
+    """``BaseException.add_note`` of Python 3.11, which 3.10 does not have."""
+    error.__notes__ = [*getattr(error, "__notes__", []), note]  # type: ignore[attr-defined]
+
+
 def _create_kill_on_close_job(
     *,
     win32_api_factory: Callable[[], Any] | None = None,
@@ -1548,7 +1553,7 @@ def _create_kill_on_close_job(
             except BaseException as cleanup_error:
                 if active_error is None:
                     raise
-                active_error.add_note(f"job initialization cleanup error: {cleanup_error!r}")
+                _add_note(active_error, f"job initialization cleanup error: {cleanup_error!r}")
 
 
 def _assign_job(
@@ -1575,7 +1580,7 @@ def _assign_job(
         if close_error is not None:
             if active_error is None:
                 raise close_error
-            active_error.add_note(f"assignment handle cleanup error: {close_error!r}")
+            _add_note(active_error, f"assignment handle cleanup error: {close_error!r}")
 
 
 class _InjectedHarnessFailure(RuntimeError):
@@ -1604,7 +1609,7 @@ def _signal_worker_tree(
         try:
             exited = process.poll() is not None
         except BaseException as poll_error:
-            termination_error.add_note(f"worker status poll error: {poll_error!r}")
+            _add_note(termination_error, f"worker status poll error: {poll_error!r}")
             raise termination_error from None
         if not exited:
             raise termination_error
@@ -1639,7 +1644,7 @@ def _raise_cleanup_errors(errors: list[BaseException]) -> None:
         return
     primary = errors[0]
     for secondary in errors[1:]:
-        primary.add_note(f"additional cleanup error: {secondary!r}")
+        _add_note(primary, f"additional cleanup error: {secondary!r}")
     raise primary
 
 
@@ -1732,7 +1737,7 @@ def _launch_worker(
             except BaseException as cleanup_error:
                 if active_error is None:
                     raise
-                active_error.add_note(f"launch cleanup error: {cleanup_error!r}")
+                _add_note(active_error, f"launch cleanup error: {cleanup_error!r}")
 
 
 def _join_ready_reader(ready_reader: threading.Thread) -> None:
@@ -1850,10 +1855,16 @@ def _run_worker(
         assert process.stdin is not None
         assert process.stdout is not None
         ready_queue: queue.Queue[str | BaseException] = queue.Queue(maxsize=1)
+        ready_descriptor = process.stdout.fileno()
 
         def read_ready() -> None:
+            # Exactly one line: a buffered `readline` also takes a result that is already in the
+            # pipe, and `communicate` on POSIX reads the pipe itself, past that buffer.
+            line = bytearray()
             try:
-                ready_queue.put(process.stdout.readline())
+                while not line.endswith(b"\n") and (byte := os.read(ready_descriptor, 1)):
+                    line += byte
+                ready_queue.put(line.decode("utf-8"))
             except BaseException as error:
                 ready_queue.put(error)
 
@@ -1908,7 +1919,7 @@ def _run_worker(
         except BaseException as cleanup_error:
             if active_error is None:
                 raise
-            active_error.add_note(f"worker cleanup error: {cleanup_error!r}")
+            _add_note(active_error, f"worker cleanup error: {cleanup_error!r}")
 
 
 def _assert_worker_resources(result: dict[str, Any], *, ladders: int) -> dict[str, Any]:
@@ -1974,7 +1985,7 @@ def _process_is_running(
         except BaseException as close_error:
             if status_error is None:
                 raise
-            status_error.add_note(f"process status handle cleanup error: {close_error!r}")
+            _add_note(status_error, f"process status handle cleanup error: {close_error!r}")
         if status_error is not None:
             raise status_error
         assert running is not None

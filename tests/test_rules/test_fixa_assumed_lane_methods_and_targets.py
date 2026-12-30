@@ -203,9 +203,12 @@ def test_candidate_lane_also_reports_each_target_alternative() -> None:
 
 
 def test_definition_flow_budget_degrades_to_the_previous_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = _CHUNK % 'var m = "PUT"; if (cold) m = "DELETE"; fetch("/orders/budget", { method: m });'
+    results, _ = analyze(source)
+    assert assumed(results) == [("/orders/budget", "PUT"), ("/orders/budget", "DELETE")]
     monkeypatch.setattr(source_syntax, "_FLOW_WORK_FLOOR", 1)
     monkeypatch.setattr(source_syntax, "_FLOW_WORK_PER_NODE", 0)
-    results, _ = analyze(_CHUNK % 'var m = "PUT"; m = "DELETE"; fetch("/orders/budget", { method: m });')
+    results, _ = analyze(source)
     # The site is kept; only the refinement is abandoned.
     assert assumed(results) == [("/orders/budget", "UNKNOWN")]
 

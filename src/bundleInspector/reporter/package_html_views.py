@@ -264,7 +264,7 @@ def build_views(
     i18n = native.build_i18n_contract(default_locale)
     occurrences = _groups(index, records, secret_group_refs)
     errors: dict[str, list[dict[str, str]]] = {
-        name: [] for name in ("fragments", "catalogs", "secrets", "infrastructure", "access_scope", "search_index")
+        name: [] for name in ("fragments", "catalogs", "secrets", "infrastructure", "access_scope", "search_index", "server_info")
     }
     halted: set[str] = set()
     first_party_sev: dict[str, int] = {}
@@ -291,7 +291,7 @@ def build_views(
             _execute(index, "INSERT INTO html_facet_keys VALUES ('target',?,?)", (key(tid), facet_sequence))
             facet_sequence += 1
     singleton = header.model_copy(deep=False, update={"findings": [], "assets": [], "correlations": [], "clusters": []})
-    empty_catalogs = native._build_catalogs(singleton, {}, [])
+    empty_catalogs = native._build_catalogs(singleton, [])
     empty_secrets = native._build_secret_views(singleton, [], {})
     empty_infrastructure = native._build_infrastructure(singleton, [])
 
@@ -309,7 +309,7 @@ def build_views(
         facet_sequence = _store_facets(index, facets, ordinal, facet_sequence)
         _execute(index, "INSERT INTO html_view_rows VALUES ('fragments',?,0,?)", (ordinal, dump(fragments["0"])))
         builders: tuple[tuple[str, Callable[[], Any]], ...] = (
-            ("catalogs", partial(native._build_catalogs, singleton, fragments, errors["catalogs"])),
+            ("catalogs", partial(native._build_catalogs, singleton, errors["catalogs"])),
             ("secrets", partial(native._build_secret_views, singleton, errors["secrets"], {0: group_ref})),
             ("infrastructure", lambda: native._build_infrastructure(singleton, errors["infrastructure"])),
             ("search_index", lambda: native._build_search_index(singleton, errors["search_index"])),
@@ -387,6 +387,7 @@ def build_views(
         meta["ai_analysis_ref"] = analysis_ref
     access_report = SimpleNamespace(**{name: _CountOnly(counts[name]) for name in ("findings", "assets", "correlations", "clusters")})
     access_scope = native._build_access_scope(access_report, errors["access_scope"])
+    server_info = native._build_server_info(header, errors["server_info"])
     return {
         "schema": 2 if targets is not None else 1, "i18n": i18n,
         "facets": _facet_views(index, include_targets=targets is not None),
@@ -413,4 +414,5 @@ def build_views(
             "severity_split": severity_split,
         },
         **(targets.dashboard_fields() if targets is not None else {}),
+        **({"server_info": server_info} if server_info is not None else {}),
     }

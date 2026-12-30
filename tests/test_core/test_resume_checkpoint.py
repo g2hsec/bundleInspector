@@ -688,7 +688,7 @@ def test_shadow_codec_has_no_io_and_only_closed_resume_consumers() -> None:
             continue
         if "resume_checkpoint" in path.read_text(encoding="utf-8"):
             consumers.append(path.relative_to(root).as_posix())
-    assert consumers == [
+    assert sorted(consumers) == [
         "src/bundleInspector/core/asset_analysis_coverage.py",
         "src/bundleInspector/core/checkpoint_schedule.py",
         "src/bundleInspector/core/correlation_frontier_resume.py",

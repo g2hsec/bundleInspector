@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -14,6 +14,7 @@ import bundleInspector.parser.js_parser as js_parser_module
 import bundleInspector.rules.detectors.public_config as public_config_module
 import bundleInspector.rules.detectors.routes as route_module
 from bundleInspector.config import Config
+from bundleInspector.parser import ast_identity
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.parser.js_string_codec import attach_ast_source_coordinate_metadata
@@ -42,6 +43,13 @@ _Tier = Literal[
     "mutated_value",
     "mutated_coordinate",
 ]
+
+
+@pytest.fixture(autouse=True)
+def _trees_of_another_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No tree counts as one this process parsed, so every verdict here comes from a re-parse."""
+    monkeypatch.setattr(ast_identity, "_MAX_PARSED_TREES", 0)
+    monkeypatch.setattr(ast_identity, "_parsed", OrderedDict())
 
 
 @dataclass(frozen=True)

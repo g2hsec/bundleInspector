@@ -477,7 +477,8 @@ def lease_command_spool(
     try:
         with ExitStack() as resources:
             generation: _Generation | None
-            if stored is not None and policy.passthrough and visible_chars == 4:
+            omits_ast = visible_chars == 4 and policy.omits_only_ast
+            if stored is not None and (omits_ast or policy.passthrough and visible_chars == 4):
                 generation = stored.generation
             else:
                 selected = stored.policy(key) if stored is not None and key is not None else None
@@ -488,8 +489,12 @@ def lease_command_spool(
                         selected = stored.publish_policy(key, prepared, resources)
                 generation = selected.generation if selected is not None else None
             if generation is not None:
+                records = generation.report
+                if omits_ast:
+                    # The stored records hold what this output shows, and two fields more.
+                    records = records.project(policy.transform_stored)
                 prepared = _PreparedCommandSpool(
-                    generation.report, MappingProxyType(dict(generation.secret_groups)),
+                    records, MappingProxyType(dict(generation.secret_groups)),
                 )
             prepared.report.validate_completed()
             yield prepared

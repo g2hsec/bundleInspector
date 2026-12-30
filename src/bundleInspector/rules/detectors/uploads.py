@@ -19,6 +19,7 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
+from bundleInspector.parser.lexical_context import string_end
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.string_ops import js_array_index
 from bundleInspector.storage.models import (
@@ -124,57 +125,32 @@ _FILE_INPUT_ATTRS = frozenset(
 )
 
 
+_QUOTE_OR_COMMENT = re.compile(r"['\"`]|//|/\*")
+_NOT_LINE_BREAK = re.compile(r"[^\r\n]")
+_LINE = re.compile(r"[^\r\n]*")
+
+
 def _mask_comments(source: str) -> str:
     """Replace JavaScript comments with spaces while preserving offsets and newlines."""
-    chars = list(source)
-    state = "code"
-    quote = ""
-    escaped = False
-    index = 0
-    while index < len(chars):
-        ch = chars[index]
-        nxt = chars[index + 1] if index + 1 < len(chars) else ""
-        if state == "string":
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == quote:
-                state = "code"
-            index += 1
+    parts: list[str] = []
+    kept = position = 0
+    while (found := _QUOTE_OR_COMMENT.search(source, position)) is not None:
+        start, body, token = found.start(), found.end(), found[0]
+        if token not in ("//", "/*"):
+            end = string_end(source, body, token)
+            if end is None:
+                break
+            position = end
             continue
-        if state == "line":
-            if ch in "\r\n":
-                state = "code"
-            else:
-                chars[index] = " "
-            index += 1
-            continue
-        if state == "block":
-            if ch == "*" and nxt == "/":
-                chars[index] = chars[index + 1] = " "
-                index += 2
-                state = "code"
-            else:
-                if ch not in "\r\n":
-                    chars[index] = " "
-                index += 1
-            continue
-        if ch in "'\"`":
-            state = "string"
-            quote = ch
-            index += 1
-        elif ch == "/" and nxt == "/":
-            chars[index] = chars[index + 1] = " "
-            index += 2
-            state = "line"
-        elif ch == "/" and nxt == "*":
-            chars[index] = chars[index + 1] = " "
-            index += 2
-            state = "block"
+        if token == "//":
+            position = _LINE.match(source, body).end()  # type: ignore[union-attr]
         else:
-            index += 1
-    return "".join(chars)
+            close = source.find("*/", body)
+            position = len(source) if close < 0 else close + 2
+        parts += source[kept:start], _NOT_LINE_BREAK.sub(" ", source[start:position])
+        kept = position
+    parts.append(source[kept:])
+    return "".join(parts)
 
 
 class _LexicalScopeIndex:

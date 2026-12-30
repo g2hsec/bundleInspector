@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from bundleInspector.config import Config, PerformanceConfig
+from bundleInspector.core import execution_policy
 from bundleInspector.core.asset_executor import configured_worker_count
 from bundleInspector.core.resume_policy import (
     build_local_resume_signature,
@@ -11,9 +12,11 @@ from bundleInspector.core.resume_policy import (
 )
 
 
-def test_legacy_is_default():
-    assert Config().performance.execution == "legacy"
-    assert Config().performance.worker_memory_limit_mib is None
+def test_the_machine_decides_by_default():
+    settings = Config().performance
+    assert (settings.execution, settings.workers) == ("auto", "auto")
+    assert (settings.job_memory_mib, settings.input_memory_multiplier) == ("auto", "auto")
+    assert Config().performance.worker_memory_limit_mib == "auto"
     assert Config().performance.worker_cgroup_parent is None
     assert Config().performance.parse_cache_enabled is False
     assert Config().performance.ir_cache_enabled is False
@@ -127,6 +130,30 @@ def test_worker_memory_cap_is_part_of_isolated_resume_identity(mode):
     ) != signature(Config(performance={"execution": "isolated"}))
 
 
+@pytest.mark.parametrize("mode", ["local", "remote"])
+def test_the_computed_memory_limit_is_no_part_of_the_resume_identity(mode, monkeypatch):
+    """A scan can be continued on another machine, or after its memory changed."""
+    def signature():
+        config = Config(performance={"execution": "isolated"})
+        if mode == "remote":
+            return build_remote_resume_signature(config)
+        return build_local_resume_signature(config, recursive=False, include_json=False)
+
+    signatures = set()
+    for total in (4, 64):
+        monkeypatch.setattr(execution_policy, "machine_memory", lambda total=total: (total << 30, None))
+        signatures.add(signature())
+    assert len(signatures) == 1
+
+
+@pytest.mark.parametrize("value", ["AUTO", "", "512", 0, -1, 65537, True, 1.5])
+def test_the_memory_limit_is_a_number_auto_or_nothing(value):
+    with pytest.raises(ValidationError):
+        PerformanceConfig(worker_memory_limit_mib=value)
+    for accepted in ("auto", None, 1, 65536):
+        assert PerformanceConfig(worker_memory_limit_mib=accepted).worker_memory_limit_mib == accepted
+
+
 @pytest.mark.parametrize(
     "value",
     [
@@ -210,3 +237,16 @@ def test_execution_policy_changes_resume_identity_but_unused_legacy_options_do_n
     previous = signature(isolated)
     isolated.performance.result_timeout_s = 42
     assert signature(isolated) != previous
+
+
+def test_what_the_machine_offers_never_enters_the_configuration_or_the_resume_identity(monkeypatch):
+    isolated = Config(performance={"execution": "isolated"})
+    seen = set()
+    for cpus, memory in ((2, 4), (64, 512)):
+        monkeypatch.setattr(execution_policy, "effective_cpu_count", lambda value=cpus: value)
+        monkeypatch.setattr(execution_policy, "machine_memory", lambda value=memory: (value << 30, value << 30))
+        execution_policy.resolve_execution_plan(isolated)
+        dumped = isolated.to_report_dict()["performance"]
+        assert (dumped["workers"], dumped["job_memory_mib"], dumped["input_memory_multiplier"]) == ("auto",) * 3
+        seen.add(str(build_remote_resume_signature(isolated)))
+    assert len(seen) == 1

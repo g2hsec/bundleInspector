@@ -3,8 +3,9 @@
 Sorting and graph passes revisit rows many times. The reader's second level keeps a
 compact copy of every row decoded after the first out-of-order access and stores large
 metadata values once per exact encoding. These tests pin exactness (every row equals a
-fresh decode), the sharing contract (only rows rebuilt from compact copies share those
-values; page decodes and sequential consumers never share), budgets, validation and release.
+fresh decode), the sharing contract (the file-level tables a page stores once are one object
+in all its rows; other large values are shared only by rows rebuilt from compact copies),
+budgets, validation and release.
 """
 
 from __future__ import annotations
@@ -83,6 +84,12 @@ def _rows() -> list[Finding]:
     return rows
 
 
+@pytest.fixture(autouse=True)
+def small_row_cache(monkeypatch):
+    """Sixteen decoded rows, so that these tests' few rows are evicted and rebuilt."""
+    monkeypatch.setattr(journal_module, "_READER_CACHE_MAX_RECORDS", 16)
+
+
 @pytest.fixture
 def journal_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(journal_module, "ANALYSIS_FINDING_BLOCK_MAX_RECORDS", 8)
@@ -113,13 +120,32 @@ def _same_row(actual: Finding, expected: Finding) -> None:
     assert actual.model_dump() == expected.model_dump()
 
 
+def _inline(record: bytes, encodings: list[bytes]) -> object:
+    """Decode a record with the plain codec after writing its page values into it."""
+    positions: list[tuple[int, int]] = []
+
+    class References(journal_module._RecordDecoder):
+        def value(self, depth: int = 0) -> object:
+            start = self.offset
+            if depth == 2 and self.data[start:start + 1] == journal_module._VALUE_REFERENCE:
+                positions.append((start, int.from_bytes(self.data[start + 1:start + 5], "big")))
+            return super().value(depth)
+
+    References(record, [journal_module._SharedValue(encoded) for encoded in encodings]).value()
+    for start, index in reversed(positions):
+        record = record[:start] + encodings[index] + record[start + 5:]
+    return _Decoder(record).value()
+
+
 def test_span_decoder_decodes_exactly_like_the_codec(journal_rows):
     source, _originals, _loads = journal_rows
     journal = source.journal
     for block in source.blocks:
-        for plaintext in journal._authenticated_records(block):
-            plain = _Decoder(plaintext[1:]).value()
-            spanned, decoder = journal_module._decode_record(plaintext, journal_module._SpanDecoder)
+        records, encodings = journal._authenticated_records(block)
+        values = [journal_module._SharedValue(encoded) for encoded in encodings]
+        for plaintext in records:
+            plain = _inline(plaintext[1:], encodings)
+            spanned, decoder = journal_module._decode_record(plaintext, journal_module._SpanDecoder, values)
             assert decoder.offset == len(plaintext) - 1
             assert type(plain) is Finding
             assert plain.model_dump() == spanned.model_dump()
@@ -128,18 +154,36 @@ def test_span_decoder_decodes_exactly_like_the_codec(journal_rows):
                 assert end - start >= journal_module._READER_SHARED_MIN_BYTES
 
 
-def test_ascending_consumer_never_compacts_or_shares(journal_rows):
+def test_the_rows_of_an_ordinary_scan_stay_decoded(journal_rows, monkeypatch):
+    monkeypatch.undo()
+    source, originals, _loads = journal_rows
+    assert journal_module._READER_CACHE_MAX_RECORDS == 4096
+    rebuild = journal_module._rebuild_record
+    rebuilt = []
+    monkeypatch.setattr(
+        journal_module, "_rebuild_record", lambda row: rebuilt.append(row) or rebuild(row),
+    )
+    with journal_module.AnalysisFindingReader(source) as reader:
+        rows = [reader.get(index) for index in range(len(originals))]
+        for _sweep in range(3):
+            assert all(reader.get(index) is row for index, row in enumerate(rows))
+    assert rebuilt == []
+
+
+def test_ascending_consumer_never_compacts(journal_rows):
     source, originals, loads = journal_rows
     with journal_module.AnalysisFindingReader(source) as reader:
         rows = [reader.get(index) for index in range(len(originals))]
         assert not reader._compacting
-        assert reader._compact == {} and reader._shared == {}
+        assert reader._compact == {}
+        # Only the tables of the two files, which the pages store.
+        assert len(reader._shared) == 8
         assert len(loads) == len(source.blocks)
     for row, original in zip(rows, originals, strict=True):
         assert row.model_dump() == original.model_dump()
-    # Every row owns its tables, exactly as before the second level existed.
-    assert rows[0].metadata["call_graph"] is not rows[1].metadata["call_graph"]
-    assert rows[0].metadata["call_graph"] == rows[1].metadata["call_graph"]
+    # The rows of a file share its tables, as the findings of the analysis did.
+    assert rows[0].metadata["call_graph"] is rows[1].metadata["call_graph"]
+    assert rows[0].metadata is not rows[1].metadata
 
 
 def test_repeated_random_access_rebuilds_exact_rows_without_pages(journal_rows):
@@ -194,7 +238,7 @@ def test_rebuilt_rows_do_not_alias_per_row_state(journal_rows):
         decoded_again = reader.get(3)  # evicted from the LRU: an out-of-order page decode
         assert reader._compacting and 3 in reader._compact
         decoded_again.metadata["rank"] = "consumer mutation"
-        decoded_again.metadata["call_graph"]["function:main0"].append("consumer mutation")
+        decoded_again.tags.append("consumer mutation")
         for index in range(25, 43):
             reader.get(index)
         rebuilt = reader.get(3)
@@ -220,18 +264,24 @@ def test_compact_and_shared_budgets_bound_memory_and_keep_exactness(journal_rows
     with journal_module.AnalysisFindingReader(source) as reader:
         for index in order * 3:
             _same_row(reader.get(index), expected[index])
+        # A compact copy would keep the page values it refers to: without budget there is none.
         assert reader._shared == {} and reader._shared_bytes == 0
+        assert reader._compact == {} and reader._compact_bytes == 0
+    monkeypatch.undo()
+    monkeypatch.setattr(journal_module, "_READER_COMPACT_MAX_BYTES", 3 * len(_rows_plaintext(source)[0]))
+    with journal_module.AnalysisFindingReader(source) as reader:
+        for index in order * 3:
+            _same_row(reader.get(index), expected[index])
         assert 0 < len(reader._compact) < len(originals)
         assert reader._compact_bytes == sum(len(row.data) for row in reader._compact.values())
         assert reader._compact_bytes <= journal_module._READER_COMPACT_MAX_BYTES
-        assert all(row.substitutions == () for row in reader._compact.values())
 
 
 def _rows_plaintext(source: journal_module.JournalFindings) -> list[bytes]:
     return [
         plaintext
         for block in source.blocks
-        for plaintext in source.journal._authenticated_records(block)
+        for plaintext in source.journal._authenticated_records(block)[0]
     ]
 
 
@@ -252,16 +302,19 @@ def test_shared_budget_is_charged_once_per_exact_encoding(journal_rows, monkeypa
 def test_compact_rows_validate_their_substitutions(journal_rows):
     source, _originals, _loads = journal_rows
     with journal_module.AnalysisFindingReader(source) as reader:
-        for index in [2, 1, 0, 1, 2]:
+        for index in [42, 40, 1, 40, 42]:
             reader.get(index)
-        row = reader._compact[1]
-        assert row.substitutions
-        missing = journal_module._CompactRow(row.flag, row.data, row.substitutions[:-1])
+        row = reader._compact[40]  # its large per-row value was cut out
+        assert row.substitutions and row.values
+        lost = journal_module._CompactRow(row.flag, row.data, row.substitutions, row.values[:-1])
+        with pytest.raises(journal_module.AnalysisFindingIntegrityError, match="cannot be decoded"):
+            journal_module._rebuild_record(lost)
+        missing = journal_module._CompactRow(row.flag, row.data, row.substitutions[:-1], row.values)
         with pytest.raises(journal_module.AnalysisFindingIntegrityError, match="cannot be decoded"):
             journal_module._rebuild_record(missing)
         shifted = journal_module._CompactRow(
             row.flag, row.data,
-            ((row.substitutions[0][0] + 1, row.substitutions[0][1]), *row.substitutions[1:]),
+            ((row.substitutions[0][0] + 1, row.substitutions[0][1]), *row.substitutions[1:]), row.values,
         )
         with pytest.raises(journal_module.AnalysisFindingIntegrityError, match="cannot be decoded"):
             journal_module._rebuild_record(shifted)
@@ -269,10 +322,10 @@ def test_compact_rows_validate_their_substitutions(journal_rows):
             (row.substitutions[0][0],
              journal_module._SharedValue(row.substitutions[0][1].encoded[:-1])),
             *row.substitutions[1:],
-        ))
+        ), row.values)
         with pytest.raises(journal_module.AnalysisFindingIntegrityError, match="cannot be decoded"):
             journal_module._rebuild_record(truncated)
-        assert reader.get(1).id == "row-001"
+        assert reader.get(40).id == "row-040"
 
 
 def test_close_releases_compact_rows_and_shared_values(journal_rows):

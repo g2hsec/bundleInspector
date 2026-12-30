@@ -64,6 +64,7 @@ from bundleInspector.mcp_server.privileged.service import (
     RevisionConflict,
 )
 from bundleInspector.storage.models import Category, Confidence, EdgeType, RiskTier, Severity
+from bundleInspector.utils.process_tuning import tune_garbage_collection
 
 __all__ = [
     "PrivilegedToolError",
@@ -1256,6 +1257,7 @@ def main() -> None:
             "configuration and its dedicated key via --config/--config-key or "
             "BUNDLEINSPECTOR_PRIVILEGED_CONFIG/BUNDLEINSPECTOR_PRIVILEGED_CONFIG_KEY"
         )
+    tune_garbage_collection()
     runtime = load_privileged_runtime(Path(config_path), key_path=Path(key_path))
     try:
         server = create_privileged_server(runtime.passive, runtime.collaboration)

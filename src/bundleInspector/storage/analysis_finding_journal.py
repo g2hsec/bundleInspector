@@ -4,6 +4,11 @@ Only declared native fields and verified redaction provenance cross this
 boundary. Proof bytes never persist: an authenticated flag records whether the
 exact encoded snapshot carried a valid process-local proof. The caller supplies
 the existing checkpoint cipher; no key is stored here.
+
+The file-level metadata every finding of a file carries (`core.asset_analyzer._FILE_METADATA_KEYS`:
+its call graph, import tables, ...) is usually far larger than the finding. A page stores each
+such value once, in a frame of its own, and its records refer to it; findings read from one page
+share the decoded value, as the findings of one analysis do.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ import sys
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -61,10 +66,10 @@ from bundleInspector.storage.report_record_spool import (
 MAX_BLOCK_BYTES = ANALYSIS_FINDING_BLOCK_MAX_BYTES
 MAX_JOURNAL_BYTES = ANALYSIS_FINDING_JOURNAL_MAX_BYTES
 MAX_DIRECTORY_ENTRIES = ANALYSIS_FINDING_JOURNAL_MAX_BLOCKS + 64
-_MAGIC = b"BI-AF\x02"
+_MAGIC = b"BI-AF\x03"
 _CODEC_FINGERPRINT = hashlib.sha256(json.dumps(
     {
-        "record": "native-finding-verified-redaction-flag/v1",
+        "record": "native-finding-verified-redaction-flag/v2-page-values",
         "models": [(model.__name__, fields) for model, fields in zip(_MODELS, _FIELDS, strict=True)],
         "enums": [(enum.__name__, [(member.name, member.value) for member in members])
                   for enum, members in zip(_ENUMS, _ENUM_MEMBERS, strict=True)],
@@ -80,7 +85,14 @@ _TEMP_NAME = re.compile(r"[0-9a-f]{32}\.block\.[A-Za-z0-9_-]{1,64}\.tmp\Z")
 _GENERATION_TEMP = re.compile(r"journal-generation\.[A-Za-z0-9_-]{1,64}\.tmp\Z")
 _AAD_DOMAIN = b"bundleinspector.analysis-finding-journal.v2\0"
 _PROOF_FIELD = "__bundleinspector_redaction_proof"
-_READER_CACHE_MAX_RECORDS = 16
+# The first byte of a frame: a finding without/with a verified redaction proof, or a page value.
+_FINDING_FLAGS = (0, 1)
+_PAGE_VALUE_FLAG = 2
+# A record's reference to a page value (the codec has no such tag): the tag and the value's index.
+_VALUE_REFERENCE = b"r"
+# Correlation reads each row about twenty times. A decoded row takes some 9 KB, so the rows of an
+# ordinary scan stay decoded in a few megabytes and those of a large one in about 40.
+_READER_CACHE_MAX_RECORDS = 4096
 _READER_CACHE_MAX_BYTES = 8 * 1024 * 1024
 # Second reader level (see AnalysisFindingReader): compact row copies and the
 # exact metadata value encodings they share. Both budgets count encoded bytes.
@@ -147,12 +159,37 @@ def _descriptors(blocks: Iterable[AnalysisFindingBlock]) -> tuple[AnalysisFindin
     return tuple(result)
 
 
-def _decode_record(plaintext: bytes, decoder_type: type[_Decoder]) -> tuple[Finding, _Decoder]:
-    """Decode one authenticated record; ``decoder_type`` must decode exactly like ``_Decoder``."""
+class _RecordDecoder(_Decoder):
+    """The codec decoder of one record: a reference takes its value from the page's ``values``.
+
+    Only a metadata value (depth 2) may be a reference. Every use of a page value whose owner
+    keeps it is the same decoded object.
+    """
+
+    hook_depth = 2
+
+    def __init__(self, data: bytes, values: Sequence[_SharedValue] = ()) -> None:
+        super().__init__(data)
+        self.values = values
+
+    def value(self, depth: int = 0) -> object:
+        if depth == 2 and self.data[self.offset:self.offset + 1] == _VALUE_REFERENCE:
+            self.offset += 1
+            index = self.integer(4)
+            if index >= len(self.values):
+                raise AnalysisFindingIntegrityError("analysis finding page value is missing")
+            return self.values[index].value()
+        return super().value(depth)
+
+
+def _decode_record(
+    plaintext: bytes, decoder_type: type[_RecordDecoder], values: Sequence[_SharedValue] = (),
+) -> tuple[Finding, _RecordDecoder]:
+    """Decode one authenticated record of a page with ``values``."""
     try:
-        if not plaintext or plaintext[0] not in (0, 1):
+        if not plaintext or plaintext[0] not in _FINDING_FLAGS:
             raise AnalysisFindingIntegrityError("analysis finding provenance flag is invalid")
-        decoder = decoder_type(plaintext[1:])
+        decoder = decoder_type(plaintext[1:], values)
         finding = decoder.value()
         if type(finding) is not Finding or decoder.offset != len(plaintext) - 1:
             raise AnalysisFindingIntegrityError("analysis finding record is invalid")
@@ -165,20 +202,21 @@ def _decode_record(plaintext: bytes, decoder_type: type[_Decoder]) -> tuple[Find
         raise AnalysisFindingIntegrityError("analysis finding record cannot be decoded") from exc
 
 
-class _SpanDecoder(_Decoder):
-    """The codec decoder that also records where large second-level values lie.
+class _SpanDecoder(_RecordDecoder):
+    """The record decoder that also records where large second-level values lie.
 
     Second-level values are the members of the finding's container fields, for
     example each metadata value. Each one is decoded by a plain codec decoder at
     the same depth, so decoding, limits and validation are exactly ``_Decoder``'s.
+    A reference to a page value has no span: the row already shares it.
     """
 
-    def __init__(self, data: bytes) -> None:
-        super().__init__(data)
+    def __init__(self, data: bytes, values: Sequence[_SharedValue] = ()) -> None:
+        super().__init__(data, values)
         self.spans: dict[int, tuple[int, int]] = {}
 
     def value(self, depth: int = 0) -> object:
-        if depth != 2:
+        if depth != 2 or self.data[self.offset:self.offset + 1] == _VALUE_REFERENCE:
             return super().value(depth)
         start = self.offset
         nested = _Decoder(self.data)
@@ -317,19 +355,14 @@ class _DecodedSharedValues:
         self._row.add(entry)
         return value
 
-    def transient_bytes(self, row: _CompactRow) -> int:
-        """Decoded bytes of a just rebuilt row's shared values that this cache may drop.
+    def transient_bytes(self) -> int:
+        """Decoded bytes of the current row's shared values that this cache may drop.
 
         Those values stay alive through the row while a caller holds it. A value
-        substituted twice is one object, since a rebuild never evicts its own values.
+        used twice is one object, since a rebuild never evicts its own values.
         """
-        total = 0
-        for entry in {entry for _offset, entry in row.substitutions}:
-            if entry not in self._resident:
-                size = entry.decoded_size
-                assert size is not None  # measured when the rebuild obtained it
-                total += size
-        return total
+        # Each was measured when the row obtained it.
+        return sum(entry.decoded_size or 0 for entry in self._row)
 
     def clear(self) -> None:
         self._resident.clear()
@@ -343,20 +376,23 @@ class _CompactRow:
     """An authenticated record whose shared metadata values were cut out of its encoding.
 
     ``substitutions`` lists, in encoding order, the offset in ``data`` where each
-    removed metadata value started and the shared entry that replaces it.
+    removed metadata value started and the shared entry that replaces it. ``values``
+    are the values of the record's page, which its references name.
     """
 
-    __slots__ = ("flag", "data", "substitutions")
+    __slots__ = ("flag", "data", "substitutions", "values")
 
     def __init__(
         self, flag: int, data: bytes, substitutions: tuple[tuple[int, _SharedValue], ...],
+        values: Sequence[_SharedValue] = (),
     ) -> None:
         self.flag = flag
         self.data = data
         self.substitutions = substitutions
+        self.values = values
 
 
-class _CompactDecoder(_Decoder):
+class _CompactDecoder(_RecordDecoder):
     """Decode a compact row: each removed metadata value comes from its shared entry.
 
     A removed value's offset is the position where the metadata dictionary
@@ -366,7 +402,7 @@ class _CompactDecoder(_Decoder):
     """
 
     def __init__(self, row: _CompactRow) -> None:
-        super().__init__(row.data)
+        super().__init__(row.data, row.values)
         self.substitutions = row.substitutions
         self.substituted = 0
 
@@ -380,6 +416,8 @@ class _CompactDecoder(_Decoder):
         ):
             self.substituted = position + 1
             return self.substitutions[position][1].value()
+        if self.data[self.offset:self.offset + 1] == _VALUE_REFERENCE:
+            return super().value(depth)
         nested = _Decoder(self.data)
         nested.offset = self.offset
         result = nested.value(depth)
@@ -566,10 +604,141 @@ def _file_metadata_keys() -> tuple[str, ...]:
     return _FILE_METADATA_KEYS
 
 
-def _encode_finding(finding: Finding) -> bytes:
-    encoder = _Encoder(MAX_RECORD_BYTES - 1)
+class _PageValue(_SharedValue):
+    """A file-level metadata value of the page being written; ``index`` once a frame holds it.
+
+    ``source`` is the object it was encoded from: findings of one analysis, and findings read
+    from one page, share it. It is kept alive so that its identity stays its own.
+    """
+
+    __slots__ = ("source", "index")
+
+    def __init__(self, source: object, encoded: bytes, owner: _DecodedSharedValues) -> None:
+        super().__init__(encoded, owner)
+        self.source = source
+        self.index: int | None = None
+
+
+class _PageValues:
+    """The file-level metadata values of the page being written, each encoded and stored once."""
+
+    def __init__(self) -> None:
+        self._decoded = _DecodedSharedValues()
+        self._by_identity: dict[int, _PageValue | None] = {}
+        self._by_encoding: dict[bytes, _PageValue] = {}
+        self._alive: list[object] = []
+        # The values the page holds, by index.
+        self.stored: list[_SharedValue] = []
+
+    def find(self, value: object) -> _PageValue | None:
+        """The page value of a metadata value; ``None`` for one a reference would not shorten."""
+        if id(value) in self._by_identity:
+            return self._by_identity[id(value)]
+        encoder = _Encoder(MAX_RECORD_BYTES - 1)
+        encoder.value(value, 2)
+        encoded = bytes(encoder.data)
+        found = self._by_encoding.get(encoded)
+        if found is None and len(encoded) >= _READER_SHARED_MIN_BYTES:
+            found = self._by_encoding[encoded] = _PageValue(value, encoded, self._decoded)
+        self._by_identity[id(value)] = found
+        self._alive.append(value)
+        return found
+
+    def missing(self, used: Iterable[_PageValue]) -> list[_PageValue]:
+        """The values of ``used`` the page does not hold yet, in their first order."""
+        return [entry for entry in dict.fromkeys(used) if entry.index is None]
+
+    def adopt(self, used: Iterable[_PageValue]) -> None:
+        """Take over the values of a record that did not fit the previous page."""
+        for entry in dict.fromkeys(used):
+            entry.index = None
+            entry._owner = self._decoded
+            self._by_identity[id(entry.source)] = entry
+            self._by_encoding[entry.encoded] = entry
+
+    def store(self, entry: _PageValue) -> None:
+        entry.index = len(self.stored)
+        self.stored.append(entry)
+
+    def decode(self, plaintext: bytes) -> object:
+        """Decode a record written for this page (its values may still wait for their frames)."""
+        self._decoded.start_row()
+        decoder = _RecordDecoder(plaintext, self.stored)
+        snapshot = decoder.value()
+        if decoder.offset != len(plaintext):
+            raise AnalysisFindingIntegrityError("analysis finding snapshot is invalid")
+        return snapshot
+
+
+class _RecordEncoder(_Encoder):
+    """The codec encoder of one record; a page value is written as a reference."""
+
+    hook_depth = 2
+
+    def __init__(self, limit: int, values: Mapping[int, _PageValue]) -> None:
+        super().__init__(limit)
+        self.values = values
+        self.used: list[_PageValue] = []
+        # (offset of the index, value) of each reference: the index is known when it is stored.
+        self.references: list[tuple[int, _PageValue]] = []
+
+    def value(self, value: object, depth: int = 0) -> None:
+        entry = self.values.get(id(value)) if depth == 2 else None
+        if entry is None:
+            super().value(value, depth)
+            return
+        self.write(_VALUE_REFERENCE)
+        self.references.append((len(self.data), entry))
+        self.write(_U32.pack(0))
+
+
+class _Record:
+    """One encoded finding and the page values it refers to."""
+
+    __slots__ = ("data", "references")
+
+    def __init__(self, encoder: _RecordEncoder) -> None:
+        self.data = encoder.data
+        self.references = encoder.references
+
+    @property
+    def values(self) -> list[_PageValue]:
+        return [entry for _offset, entry in self.references]
+
+    def frame_bytes(self, missing: Sequence[_PageValue]) -> int:
+        """The page bytes of the record's frame and of the frames of its ``missing`` values."""
+        return 1 + len(self.data) + _FRAME_OVERHEAD + sum(
+            1 + len(entry.encoded) + _FRAME_OVERHEAD for entry in missing
+        )
+
+    def plaintext(self) -> bytes:
+        """The encoding, once the page holds every value it refers to."""
+        for offset, entry in self.references:
+            assert entry.index is not None
+            _U32.pack_into(self.data, offset, entry.index)
+        return bytes(self.data)
+
+
+def _encode_finding(finding: Finding, page: _PageValues) -> _Record:
+    """Encode a finding for ``page``; the record limit counts the values it refers to."""
+    metadata = finding.metadata
+    values: dict[int, _PageValue] = {}
+    if type(metadata) is dict:
+        for key in _file_metadata_keys():
+            value = metadata.get(key)
+            if type(value) is dict or type(value) is list:
+                entry = page.find(value)
+                if entry is not None:
+                    values[id(value)] = entry
+    limit = MAX_RECORD_BYTES - 1
+    encoder = _RecordEncoder(limit, values)
     encoder.value(finding)
-    return bytes(encoder.data)
+    size = len(encoder.data) + sum(
+        len(entry.encoded) - 1 - _U32.size for _offset, entry in encoder.references
+    )
+    if size > limit:
+        raise SpoolLimitError(size_bytes=size, max_bytes=limit, scope="record")
+    return _Record(encoder)
 
 
 def _file_key(finding: Finding) -> bytes:
@@ -688,7 +857,8 @@ class AnalysisFindingJournal:
     def _record_plaintext(
         finding: Finding, carriers: dict[bytes, str], found: dict[bytes, str],
         elided: dict[bytes, int], dropped: dict[str, int], record_limit_rule: bool,
-    ) -> tuple[bytes | None, bytes | None]:
+        page: _PageValues,
+    ) -> tuple[_Record | None, bytes | None]:
         """The record of one finding; over the record limit, R2-01b's rule (see
         `AnalysisFindingDegradation`); ``None`` when the finding cannot be stored at all. The second
         value is the file key the record was counted under in ``elided`` (``None`` otherwise).
@@ -699,14 +869,14 @@ class AnalysisFindingJournal:
         metadata = finding.metadata
         keys = _file_metadata_keys()
         try:
-            plaintext = _encode_finding(finding)
+            record = _encode_finding(finding, page)
         except SpoolLimitError as error:
             if error.scope != "record" or not record_limit_rule:
                 raise
         else:
             if type(metadata) is dict and any(key in metadata for key in keys):
                 found.setdefault(_file_key(finding), finding.id)
-            return plaintext, None
+            return record, None
         from bundleInspector.core.report_budget import FILE_METADATA_REF_KEY
 
         if type(metadata) is dict and any(key in metadata for key in keys):
@@ -719,13 +889,13 @@ class AnalysisFindingJournal:
             # removed keys are never part of its redaction profile.
             candidate = finding.model_copy(update={"metadata": reduced})
             try:
-                plaintext = _encode_finding(candidate)
+                record = _encode_finding(candidate, page)
             except SpoolLimitError as error:
                 if error.scope != "record":
                     raise
             else:
                 elided[file_key] = elided.get(file_key, 0) + 1
-                return plaintext, file_key
+                return record, file_key
         category = finding.category.value if isinstance(finding.category, Enum) else str(finding.category)
         dropped[category] = dropped.get(category, 0) + 1
         return None, None
@@ -789,7 +959,8 @@ class AnalysisFindingJournal:
                 published = 0
                 generation = secrets.token_hex(16)
                 page = bytearray(_PAGE_PREFIX + _U32.pack(0))
-                count = 0
+                page_values = _PageValues()
+                count = frames = 0
 
                 def room(page_bytes: int, records: int) -> str | None:
                     """The quota publishing a page of ``page_bytes`` would exceed (``None``: none)."""
@@ -807,7 +978,7 @@ class AnalysisFindingJournal:
                     return None
 
                 def publish() -> None:
-                    nonlocal retained, published, page, count, generation
+                    nonlocal retained, published, page, page_values, count, frames, generation
                     if count == 0:
                         return
                     _U32.pack_into(page, len(_PAGE_PREFIX), count)
@@ -844,8 +1015,18 @@ class AnalysisFindingJournal:
                     self._known_stamp = self._directory_stamp()
                     self._known_retained = retained
                     page = bytearray(_PAGE_PREFIX + _U32.pack(0))
-                    count = 0
+                    page_values = _PageValues()
+                    count = frames = 0
                     generation = secrets.token_hex(16)
+
+                def write_frame(plaintext: bytes) -> None:
+                    nonlocal frames
+                    nonce = os.urandom(12)
+                    ciphertext = self._cipher.encrypt(nonce, plaintext, self._aad(generation, frames))
+                    page.extend(_U32.pack(len(ciphertext)))
+                    page.extend(nonce)
+                    page.extend(ciphertext)
+                    frames += 1
 
                 for finding in findings:
                     if type(finding) is not Finding:
@@ -859,11 +1040,27 @@ class AnalysisFindingJournal:
                         continue
                     captured_proof = dict.get(values, _PROOF_FIELD)
                     record, elided_key = self._record_plaintext(
-                        finding, carriers, found, elided, dropped, record_limit_rule,
+                        finding, carriers, found, elided, dropped, record_limit_rule, page_values,
                     )
                     if record is None:
                         continue
-                    plaintext = record
+                    missing = page_values.missing(record.values)
+                    required = record.frame_bytes(missing)
+                    if count and (
+                        len(page) + required > MAX_BLOCK_BYTES
+                        or count >= ANALYSIS_FINDING_BLOCK_MAX_RECORDS
+                    ):
+                        publish()
+                        page_values.adopt(record.values)
+                        missing = page_values.missing(record.values)
+                        required = record.frame_bytes(missing)
+                    if len(page) + required > MAX_BLOCK_BYTES:
+                        raise AnalysisFindingLimitError("analysis finding record exceeds page limit")
+                    # The values' indexes are known now; their frames are written with the record.
+                    stored = len(page_values.stored)
+                    for entry in missing:
+                        page_values.store(entry)
+                    plaintext = record.plaintext()
                     verified = False
                     if type(captured_proof) is bytes:
                         from bundleInspector.reporter.redaction import _has_finding_redaction_proof
@@ -871,24 +1068,14 @@ class AnalysisFindingJournal:
                         # Bind trust to the encoded fields, not a mutable original
                         # checked before or after serialization. Only this bounded
                         # temporary receives the captured, still-untrusted bytes.
-                        decoder = _Decoder(plaintext)
-                        snapshot = decoder.value()
-                        if type(snapshot) is not Finding or decoder.offset != len(plaintext):
+                        snapshot = page_values.decode(plaintext)
+                        if type(snapshot) is not Finding:
                             raise AnalysisFindingIntegrityError("analysis finding snapshot is invalid")
                         dict.__setitem__(
                             object.__getattribute__(snapshot, "__dict__"), _PROOF_FIELD, captured_proof,
                         )
                         verified = _has_finding_redaction_proof(snapshot)
-                        del snapshot, decoder
-                    plaintext = bytes((verified,)) + plaintext
-                    required = len(plaintext) + _FRAME_OVERHEAD
-                    if count and (
-                        len(page) + required > MAX_BLOCK_BYTES
-                        or count >= ANALYSIS_FINDING_BLOCK_MAX_RECORDS
-                    ):
-                        publish()
-                    if len(page) + required > MAX_BLOCK_BYTES:
-                        raise AnalysisFindingLimitError("analysis finding record exceeds page limit")
+                        del snapshot
                     reason = room(len(page) + required, count + 1)
                     if reason is not None:
                         if strict:
@@ -909,13 +1096,10 @@ class AnalysisFindingJournal:
                             admission.refuse(reason)
                         quota_dropped[reason] = quota_dropped.get(reason, 0) + 1
                         continue
-                    nonce = os.urandom(12)
-                    ciphertext = self._cipher.encrypt(nonce, plaintext, self._aad(generation, count))
-                    del plaintext
-                    page.extend(_U32.pack(len(ciphertext)))
-                    page.extend(nonce)
-                    page.extend(ciphertext)
-                    del ciphertext
+                    for value in page_values.stored[stored:]:
+                        write_frame(bytes((_PAGE_VALUE_FLAG,)) + value.encoded)
+                    write_frame(bytes((verified,)) + plaintext)
+                    del plaintext, record
                     count += 1
                     if finding_set is not None:
                         finding_set._accepted += 1
@@ -955,7 +1139,8 @@ class AnalysisFindingJournal:
     def count(self, blocks: Iterable[AnalysisFindingBlock]) -> int:
         return sum(block.count for block in _descriptors(blocks))
 
-    def _authenticated_records(self, block: AnalysisFindingBlock) -> list[bytes]:
+    def _authenticated_records(self, block: AnalysisFindingBlock) -> tuple[list[bytes], list[bytes]]:
+        """The plaintext finding records of a page, and the encodings of the values they refer to."""
         self._directories()
         payload = _read_existing_regular_bytes_bounded(
             self.directory / (block.generation + ".block"), max_bytes=MAX_BLOCK_BYTES,
@@ -971,9 +1156,11 @@ class AnalysisFindingJournal:
         ):
             raise AnalysisFindingIntegrityError("analysis finding page header is invalid")
         offset = _HEADER_BYTES
-        records = []
+        records: list[bytes] = []
+        values: list[bytes] = []
+        ordinal = 0
         try:
-            for ordinal in range(block.count):
+            while len(records) < block.count:
                 if offset + _U32.size + 12 > len(payload):
                     raise AnalysisFindingIntegrityError("analysis finding frame is truncated")
                 length = _U32.unpack_from(payload, offset)[0]
@@ -982,26 +1169,31 @@ class AnalysisFindingJournal:
                 offset += 12
                 if not 17 <= length <= MAX_RECORD_BYTES + 16 or offset + length > len(payload):
                     raise AnalysisFindingIntegrityError("analysis finding frame length is invalid")
-                records.append(self._cipher.decrypt(
+                plaintext = self._cipher.decrypt(
                     nonce, payload[offset:offset + length], self._aad(block.generation, ordinal),
-                ))
+                )
+                if plaintext[0] == _PAGE_VALUE_FLAG:
+                    values.append(plaintext[1:])
+                else:
+                    records.append(plaintext)
+                ordinal += 1
                 offset += length
         except InvalidTag as exc:
             raise AnalysisFindingIntegrityError("analysis finding page authentication failed") from exc
         if offset != len(payload):
             raise AnalysisFindingIntegrityError("analysis finding page has trailing records")
-        return records
-
-    @staticmethod
-    def _decode(plaintext: bytes) -> Finding:
-        return _decode_record(plaintext, _Decoder)[0]
+        return records, values
 
     def iter_findings(self, blocks: Iterable[AnalysisFindingBlock]) -> Iterator[Finding]:
         for block in _descriptors(blocks):
-            records = self._authenticated_records(block)
+            records, encodings = self._authenticated_records(block)
+            decoded = _DecodedSharedValues()
+            values = [_SharedValue(encoded, decoded) for encoded in encodings]
+            del encodings
             for plaintext in records:
-                yield self._decode(plaintext)
-            del records
+                decoded.start_row()
+                yield _decode_record(plaintext, _RecordDecoder, values)[0]
+            del records, values, decoded
 
     def validate(self, blocks: Iterable[AnalysisFindingBlock]) -> None:
         """Check every referenced page and record without retaining decoded models."""
@@ -1168,6 +1360,8 @@ class AnalysisFindingReader:
         self._count = count
         self._page_index: int | None = None
         self._records: list[bytes] | None = None
+        self._values: tuple[_SharedValue, ...] = ()
+        self._values_kept = True
         self._cache: OrderedDict[int, tuple[Finding, int]] = OrderedDict()
         self._cache_bytes = 0
         self._highest_decoded = -1
@@ -1198,7 +1392,7 @@ class AnalysisFindingReader:
             finding = _rebuild_record(compact)
             # Shared values the decoded cache may drop stay alive through a cached row,
             # so they count toward the row's size.
-            size_bytes = 1 + len(compact.data) + self._decoded.transient_bytes(compact)
+            size_bytes = 1 + len(compact.data) + self._decoded.transient_bytes()
             if self._make_room(size_bytes):
                 self._cache[index] = finding, size_bytes
                 self._cache_bytes += size_bytes
@@ -1207,27 +1401,50 @@ class AnalysisFindingReader:
         if page_index != self._page_index:
             # Drop the previous plaintext before authenticating another page.
             self._records = None
+            self._values = ()
             self._page_index = None
-            self._records = journal._authenticated_records(self._blocks[page_index])
+            self._records, encodings = journal._authenticated_records(self._blocks[page_index])
+            self._values, self._values_kept = self._page_values(encodings)
+            del encodings
             self._page_index = page_index
         assert self._records is not None
         page_start = self._ends[page_index - 1] if page_index else 0
         plaintext = self._records[index - page_start]
-        size_bytes = len(plaintext)
-        cacheable = self._make_room(size_bytes)
+        self._decoded.start_row()
         if not self._compacting and index <= self._highest_decoded:
             self._compacting = True
         self._highest_decoded = max(self._highest_decoded, index)
         if self._compacting:
-            finding, decoder = _decode_record(plaintext, _SpanDecoder)
+            finding, decoder = _decode_record(plaintext, _SpanDecoder, self._values)
             assert isinstance(decoder, _SpanDecoder)
             self._keep_compact(index, plaintext[0], decoder, finding)
         else:
-            finding = journal._decode(plaintext)
-        if cacheable:
+            finding = _decode_record(plaintext, _RecordDecoder, self._values)[0]
+        size_bytes = len(plaintext) + self._decoded.transient_bytes()
+        if self._make_room(size_bytes):
             self._cache[index] = finding, size_bytes
             self._cache_bytes += size_bytes
         return finding
+
+    def _page_values(self, encodings: Iterable[bytes]) -> tuple[tuple[_SharedValue, ...], bool]:
+        """A page's values, one entry per exact encoding while the shared budget allows it.
+
+        The flag is False when a value is not among the kept ones: rows of such a page keep the
+        page path, because a compact copy would hold that value beyond the budget.
+        """
+        values: list[_SharedValue] = []
+        kept = True
+        for encoded in encodings:
+            shared = self._shared.get(encoded)
+            if shared is None:
+                shared = _SharedValue(encoded, self._decoded)
+                if self._shared_bytes + len(encoded) <= _READER_SHARED_MAX_BYTES:
+                    self._shared[encoded] = shared
+                    self._shared_bytes += len(encoded)
+                else:
+                    kept = False
+            values.append(shared)
+        return tuple(values), kept
 
     def _make_room(self, size_bytes: int) -> bool:
         """Evict least recently used rows until a row of ``size_bytes`` fits the LRU."""
@@ -1246,6 +1463,8 @@ class AnalysisFindingReader:
         self, index: int, flag: int, decoder: _SpanDecoder, finding: Finding,
     ) -> None:
         """Keep a compact copy of one decoded record when both budgets allow it."""
+        if not self._values_kept:
+            return
         body = decoder.data
         metadata = finding.metadata
         planned: list[tuple[int, int, bytes]] = []
@@ -1283,11 +1502,12 @@ class AnalysisFindingReader:
             removed += end - start
             cursor = end
         pieces.append(body[cursor:])
-        self._compact[index] = _CompactRow(flag, b"".join(pieces), tuple(substitutions))
+        self._compact[index] = _CompactRow(flag, b"".join(pieces), tuple(substitutions), self._values)
         self._compact_bytes += size_bytes
 
     def close(self) -> None:
         self._records = None
+        self._values = ()
         self._page_index = None
         self._cache.clear()
         self._cache_bytes = 0

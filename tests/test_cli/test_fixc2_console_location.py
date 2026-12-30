@@ -9,6 +9,7 @@ its evidence location. Credential-shaped values are synthetic fixtures assembled
 from __future__ import annotations
 
 import io
+import json
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,9 @@ from rich.console import Console
 import bundleInspector.cli as cli_module
 from bundleInspector.config import Config
 from bundleInspector.core.dedup import STRONGEST_CONTENT_LOCATION_METADATA_KEY
+from bundleInspector.correlator.api_map import build_api_map
+from bundleInspector.reporter.dashboard_viewmodel import build_view_model
+from bundleInspector.reporter.json_reporter import JSONReporter
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -72,6 +76,20 @@ def test_without_a_valid_strongest_location_the_evidence_location_is_shown(
     assert cli_module._format_cli_finding_line(finding).endswith("@ creds.test.js:7")
 
 
+@pytest.mark.parametrize("strongest", [None, _SRC_URL])
+def test_the_line_counts_the_named_file_and_a_source_map_names_the_original(strongest: str | None) -> None:
+    finding = _finding({STRONGEST_CONTENT_LOCATION_METADATA_KEY: strongest} if strongest else None)
+    finding.evidence.original_line, finding.evidence.original_column = 2, 40
+    name = "config.js" if strongest else "creds.test.js"
+    assert cli_module._finding_row(finding)[3] == f"{name}:2"
+    assert cli_module._format_cli_finding_line(finding).endswith(f"@ {name}:2")
+
+    finding.evidence.original_file_url = "webpack:///src/keys.ts"
+    finding.evidence.original_line = 31
+    assert cli_module._finding_row(finding)[3] == "keys.ts:31"
+    assert cli_module._format_cli_finding_line(finding).endswith("@ keys.ts:31")
+
+
 def test_missing_evidence_url_still_renders_a_placeholder() -> None:
     finding = _finding(file_url="")
 
@@ -108,10 +126,10 @@ async def test_local_analyze_console_table_names_the_source_copy(
 
     secrets = [f for f in report.findings if f.category == Category.SECRET]
     assert {f.evidence.file_url.rsplit("/", 1)[-1] for f in secrets} == {"creds.test.js"}
-    # The CLI reports beautified line numbers; every copy has the same bytes, so the same lines.
+    # The parser read a reflowed copy; the file itself has one line.
+    assert max(f.evidence.line for f in secrets) > 1
     rows = {cli_module._finding_row(f)[3] for f in secrets}
-    assert {row.rsplit(":", 1)[0] for row in rows} == {"config.js"}
-    assert rows == {f"config.js:{f.evidence.line}" for f in secrets}
+    assert rows == {"config.js:1"}
     assert {cli_module._format_cli_finding_line(f).rsplit(" @ ", 1)[1] for f in secrets} == rows
 
     cli_module.finalize_report_for_output(report)
@@ -121,3 +139,53 @@ async def test_local_analyze_console_table_names_the_source_copy(
     rendered = output.getvalue()
     assert all(row in rendered for row in rows)
     assert "creds.test.js:" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_every_output_names_one_position_for_one_finding(tmp_path: Path) -> None:
+    """The lists of the dashboard and the API map name the place that the finding itself names."""
+    lines = (
+        f'const base="https://api.example.com/v1",key="{_STRIPE_LIVE}";'
+        'fetch(base+"/users",{method:"POST"});',
+        'const files="https://media-uploads.s3.amazonaws.com/a.png",host="db.corp.internal";'
+        'var send=q?fetch:other;send("/settings/save",{method:"PUT"});',
+    )
+    path = tmp_path / "repo" / "app.js"
+    path.parent.mkdir()
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    config = Config(cache_dir=tmp_path / "cache", job_id="places")
+    config.ensure_dirs()
+    report = await cli_module._run_local_analysis(
+        [str(path)], recursive=False, include_json=False, verbose=False, quiet=True, config=config,
+    )
+    assert isinstance(report, Report)
+    assert any(f.evidence.original_line and f.evidence.original_line != f.evidence.line for f in report.findings)
+    assert {f.evidence.reported_location[1] for f in report.findings} == {1, 2}
+
+    shown = json.loads(JSONReporter().generate(report))["findings"]
+    places = [(f["evidence"]["file_url"], f["evidence"]["line"]) for f in shown]
+    model = build_view_model(report)
+    rows: list[dict[str, object]] = []
+
+    def collect(value: object) -> None:
+        if isinstance(value, dict):
+            if "finding_index" in value and "line" in value:
+                rows.append(value)
+            for item in value.values():
+                collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+
+    for section in ("catalogs", "secrets", "infrastructure"):
+        before = len(rows)
+        collect(model[section])
+        assert len(rows) > before, section
+    assert [(row["file"], row["line"]) for row in rows] == [places[int(str(row["finding_index"]))] for row in rows]
+
+    api_map = build_api_map(report)
+    assert [(site.source, site.line) for site in api_map.unverified_request_sites] == [
+        places[site.finding_index] for site in api_map.unverified_request_sites
+    ] == [(places[0][0], 2)]
+    for finding, (_file, line) in zip(report.findings, places, strict=True):
+        assert cli_module._finding_row(finding)[3] == f"app.js:{line}"

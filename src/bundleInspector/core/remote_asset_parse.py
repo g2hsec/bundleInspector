@@ -98,7 +98,7 @@ class RemoteParseSummary:
 def initialize_remote_parse_worker(config: Config, artifact_path: Path | None) -> None:
     global _parser, _builder, _artifacts, _parse_config
     _parse_config = config
-    _artifacts = ArtifactStore(artifact_path) if artifact_path is not None else None
+    _artifacts = ArtifactStore.attach(artifact_path) if artifact_path is not None else None
     _parser = worker_parser(config, _artifacts)
     _builder = IRBuilder.from_parser_config(config.parser)
 
@@ -453,6 +453,7 @@ async def run_remote_parse_stage(
         unbounded=lambda request: analysis_unbounded(
             owner.config.crawler, eligible[request.index].is_first_party,
         ),
+        text_fallback=True,
     )
     owner._parse_stage_state = {"parse_complete_hashes": sorted(processed)}
     if checkpoint_enabled and not pending:

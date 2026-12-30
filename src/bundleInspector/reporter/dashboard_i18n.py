@@ -11,7 +11,23 @@ from importlib.resources import files
 from typing import Any, get_args
 
 from bundleInspector.reporter.explain import BUILTIN_EXPLANATION_IDS, BUILTIN_FLOW_SOURCE_KINDS
-from bundleInspector.storage.models import FindingMeaning, ScanTarget
+from bundleInspector.storage.models import (
+    FindingMeaning,
+    OriginCandidateOutcome,
+    OriginCandidateSource,
+    ScanTarget,
+    ServerCategory,
+    ServerDmarcIssue,
+    ServerEvidenceFamily,
+    ServerEvidenceKind,
+    ServerInfoReason,
+    ServerLayer,
+    ServerLevel,
+    ServerNote,
+    ServerProbeGroup,
+    ServerProbeOutcome,
+    ServerTakeoverState,
+)
 
 CATALOG_SCHEMA = 1
 SUPPORTED_LOCALES = ("en", "ko")
@@ -26,6 +42,7 @@ _DYNAMIC_MESSAGE_KEYS = frozenset(
         "app.title",
         "nav.targets",
         "nav.overview",
+        "nav.server",
         "nav.findings",
         "nav.attack_surface",
         "nav.secrets",
@@ -82,6 +99,21 @@ _DYNAMIC_MESSAGE_KEYS = frozenset(
             f"targets.status.{value}"
             for value in get_args(ScanTarget.model_fields["status"].annotation)
         },
+        *{f"server.category.{value}" for value in get_args(ServerCategory)},
+        *{f"server.layer.{value}" for value in get_args(ServerLayer)},
+        *{f"server.level.{value}" for value in get_args(ServerLevel)},
+        *{f"server.level_meaning.{value}" for value in get_args(ServerLevel)},
+        *{f"server.note.{value}" for value in get_args(ServerNote)},
+        *{f"server.reason.{value}" for value in get_args(ServerInfoReason)},
+        *{f"server.family.{value}" for value in get_args(ServerEvidenceFamily)},
+        *{f"server.kind.{value}" for value in get_args(ServerEvidenceKind)},
+        *{f"server.probe.{value}" for value in get_args(ServerProbeGroup)},
+        *{f"server.outcome.{value}" for value in get_args(ServerProbeOutcome)},
+        *{f"server.candidate_source.{value}" for value in get_args(OriginCandidateSource)},
+        *{f"server.takeover_state.{value}" for value in get_args(ServerTakeoverState)},
+        *{f"server.dmarc_issue.{value}" for value in get_args(ServerDmarcIssue)},
+        *{f"server.candidate_outcome.{value}" for value in get_args(OriginCandidateOutcome)},
+        *{f"server.lane.{value}" for value in ("static", "manifest", "download", "sourcemap", "headless", "script")},
     }
 )
 _PYTHON_MESSAGE_KEYS = frozenset(

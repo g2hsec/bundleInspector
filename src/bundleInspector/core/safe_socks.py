@@ -73,7 +73,8 @@ class ValidatingSocksProxy:
     The browser retains the original hostname inside its TLS tunnel, so certificate validation and
     SNI stay end-to-end. Destinations are not restricted by address. ``is_host_allowed``, when
     given, is asked first for every requested host (a name or an IP literal): a refused host gets
-    "connection not allowed" without any DNS lookup or dial.
+    "connection not allowed" without any DNS lookup or dial. ``on_connected``, when given, is told
+    the requested host and port and the address that was dialled.
     """
 
     def __init__(
@@ -83,11 +84,13 @@ class ValidatingSocksProxy:
         handshake_timeout: float = 10.0,
         max_clients: int = _DEFAULT_MAX_CLIENTS,
         is_host_allowed: Callable[[str], bool] | None = None,
+        on_connected: Callable[[str, int, str], None] | None = None,
     ) -> None:
         self.connect_timeout = max(0.1, float(connect_timeout))
         self.handshake_timeout = max(0.1, float(handshake_timeout))
         self.max_clients = max(1, int(max_clients))
         self.is_host_allowed = is_host_allowed
+        self.on_connected = on_connected
         self._server: asyncio.AbstractServer | None = None
         self._client_tasks: set[asyncio.Task[None]] = set()
         self._closing = False
@@ -208,6 +211,9 @@ class ValidatingSocksProxy:
                 port,
                 deadline=deadline,
             )
+            peer = upstream_writer.get_extra_info("peername")
+            if self.on_connected is not None and peer:
+                self.on_connected(host, port, str(peer[0]))
             await self._send_reply(client_writer, 0, upstream_writer)
             await self._relay_bidirectionally(
                 client_reader,

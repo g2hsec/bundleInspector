@@ -1,35 +1,39 @@
-"""Fit a finalized report into the report projection budget before it is captured (R2-01b).
+"""Give a finalized report its stored form, within the report projection budget (R2-01b).
+
+Until here each finding carries the file-level metadata of its file
+(`core.asset_analyzer._FILE_METADATA_KEYS`: imports, exports, call graph, ...), which correlation
+reads. In a report the same tables on every finding of a file only cost time, memory and disk (half
+a megabyte of minified script: about 300 KB on each of 97 findings), so every report keeps them
+once: within each file the first finding (canonical order) carries them, and every other finding of
+that file names it in ``metadata["file_metadata_ref"]`` (the id of that finding). A finding whose
+values differ (a rule may write one of these keys itself) keeps its own.
 
 Every report projection (storage snapshot, renderer sanitizer, journal capture) walks the report
 under one request-wide traversal budget (`reporter.redaction._MODEL_PROJECTION_FIELD_LIMIT` units:
-one per model field and one per container entry). Each finding carries the file-level metadata of
-its file (`core.asset_analyzer._FILE_METADATA_KEYS`), so a report of an ordinary large scan can
-exceed the budget; the projection then fails closed and the scan ends without any report.
-
-This module estimates the units a report will consume (`projection_units`, never below the
-redaction layer's own count) and, only for a report that would otherwise fail, shrinks it:
+one per model field and one per container entry); above it the projection fails closed and the scan
+would end without any report. This module estimates the units a report will consume
+(`projection_units`, never below the redaction layer's own count) and shrinks a report that would
+fail:
 
 * stage 0, only when the header alone (everything but the findings) would fail every projection:
   the header lists clusters, correlations and assets (assets no finding references first) are
   shortened from their end until the header leaves the findings up to half of the target --
   coverage loss (`report_entries_dropped`);
-* stage 1, lossless for findings: within each file, only the first finding (canonical order)
-  keeps the file-level metadata keys; every other finding of that file gets
-  ``metadata["file_metadata_ref"]`` (the id of that finding) instead -- an analysis note;
-* stage 2, only if still over the target: the lowest-value findings are dropped (effective risk
+* stage 1, only if over the budget with its file-level metadata kept once: the lowest-value findings are dropped (effective risk
   tier, effective severity, confidence, category, then the later finding first); the canonical
   order of the kept findings is unchanged -- coverage loss. In a multi-target report each target
   first keeps its own top ``TARGET_PROTECTED_FINDINGS`` findings (same order): a protected
   finding is dropped only once every unprotected one is gone (F01 §9.6), and the drop issue
   counts the dropped findings per target.
 
-A report below the threshold is returned untouched. The redaction budget and its fail-closed
-backstop are unchanged: nothing here bypasses redaction.
+The redaction budget and its fail-closed backstop are unchanged: nothing here bypasses redaction.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
+import hashlib
+import marshal
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, TypeVar, cast
 
@@ -69,7 +73,7 @@ FIT_TARGET_RATIO: Final = 0.8
 # A report is fitted only when its estimate exceeds the limit minus this headroom (later header
 # additions such as presentation markers and the fit issue itself), i.e. when it would fail.
 FIT_TRIGGER_HEADROOM: Final = 32_768
-# Stage 2 of a multi-target report: the findings of each target protected from dropping until
+# Stage 1 of a multi-target report: the findings of each target protected from dropping until
 # every unprotected finding is gone (its highest-value ones, at most this many).
 TARGET_PROTECTED_FINDINGS: Final = 200
 
@@ -96,6 +100,24 @@ def _file_metadata_keys() -> tuple[str, ...]:
     from bundleInspector.core.asset_analyzer import _FILE_METADATA_KEYS
 
     return _FILE_METADATA_KEYS
+
+
+def file_level_metadata(findings: Iterable[Finding]) -> dict[str, dict[str, Any]]:
+    """Finding id -> the file-level metadata values of its file, as before the report shared them.
+
+    A finding that names a carrier (`FILE_METADATA_REF_KEY`) gets that finding's own objects.
+    """
+    keys = _file_metadata_keys()
+    own: dict[str, dict[str, Any]] = {}
+    references: dict[str, str] = {}
+    for finding in findings:
+        metadata = finding.metadata
+        values = {key: metadata[key] for key in keys if key in metadata}
+        if values:
+            own[finding.id] = values
+        elif type(reference := metadata.get(FILE_METADATA_REF_KEY)) is str:
+            references[finding.id] = reference
+    return own | {name: own[carrier] for name, carrier in references.items() if carrier in own}
 
 
 class _Estimator:
@@ -192,15 +214,15 @@ class ReportFit:
     """What a fit changed; empty (`changed` False) for a report that already fits."""
 
     findings_total: int = 0
-    units_before: int = 0
     units_after: int = 0
     projection_limit: int = 0
-    elided_groups: int = 0
+    # Findings that name the finding of their file that carries the file-level metadata. This is the
+    # ordinary form of a report, not an issue.
     elided_findings: int = 0
     dropped: int = 0
     dropped_by_category: dict[str, int] = field(default_factory=dict)
     dropped_by_effective_tier: dict[str, int] = field(default_factory=dict)
-    # Stage 2 of a multi-target report: target id -> dropped findings attributed to it.
+    # Stage 1 of a multi-target report: target id -> dropped findings attributed to it.
     dropped_by_target: dict[str, int] = field(default_factory=dict)
     # Stage 0: header list name -> (entries before, entries left out).
     header_dropped: dict[str, tuple[int, int]] = field(default_factory=dict)
@@ -226,19 +248,6 @@ class ReportFit:
                     "projection_limit": self.projection_limit,
                 },
             })
-        if self.elided_findings:
-            issues.append({
-                "code": FILE_METADATA_ELIDED_CODE,
-                "message": "File-level finding metadata is kept once per file to fit the report",
-                "affected_count": self.elided_findings,
-                "details": {
-                    "groups": self.elided_groups,
-                    "findings_affected": self.elided_findings,
-                    "units_before": self.units_before,
-                    "units_after": self.units_after,
-                    "projection_limit": self.projection_limit,
-                },
-            })
         if self.dropped:
             details: dict[str, Any] = {
                 "findings_total": self.findings_total,
@@ -260,34 +269,128 @@ class ReportFit:
         return issues
 
 
+# File, content and the digest of the file-level metadata values.
+_Group = tuple[str, str, bytes]
+
+
+class _FileValues:
+    """The file-level metadata values of rows read one after the other.
+
+    The rows of a file share one object per value (journal rows within a page), so each value is
+    digested and counted once: by identity while the row that owns it is recent, else by digest.
+    """
+
+    _MAX_UNITS: Final = 1 << 18
+
+    def __init__(self, keys: tuple[str, ...]) -> None:
+        self.keys = keys
+        self._recent: dict[tuple[tuple[str, int], ...], tuple[bytes, list[Any]]] = {}
+        self._recent_units = 0
+        self._units: dict[bytes, int] = {}
+
+    def of(self, metadata: Mapping[str, Any]) -> tuple[bytes, int]:
+        """The digest of a row's file-level values (empty without any) and their units."""
+        present = [key for key in self.keys if key in metadata]
+        if not present:
+            return b"", 0
+        values = [metadata[key] for key in present]
+        identity = tuple((key, id(value)) for key, value in zip(present, values, strict=True))
+        known = self._recent.get(identity)
+        if known is not None:
+            return known[0], self._units[known[0]]
+        content = list(zip(present, values, strict=True))
+        try:
+            encoded = marshal.dumps(content, 2)  # version 2: a value's bytes depend on its content only
+        except ValueError:  # not plain JSON-shaped data
+            encoded = repr(content).encode("utf-8", errors="surrogatepass")
+        digest = hashlib.sha256(encoded).digest()
+        units = self._units.get(digest)
+        if units is None:
+            estimator = _Estimator()
+            units = self._units[digest] = len(present) + sum(map(estimator.value, values))
+        while self._recent and self._recent_units + units > self._MAX_UNITS:
+            oldest = next(iter(self._recent))
+            self._recent_units -= self._units[self._recent.pop(oldest)[0]]
+        self._recent[identity] = digest, values
+        self._recent_units += units
+        return digest, units
+
+
+def _group(finding: Finding, digest: bytes) -> _Group:
+    return finding.evidence.file_url or "", finding.evidence.file_hash or "", digest
+
+
+def _referring(metadata: Mapping[str, Any], keys: tuple[str, ...], carrier: str) -> dict[str, Any]:
+    """A finding's metadata with its file's values left to the finding ``carrier``."""
+    reduced = {key: value for key, value in metadata.items() if key not in keys}
+    reduced[FILE_METADATA_REF_KEY] = carrier
+    return reduced
+
+
+class FileMetadataSharing:
+    """The stored form of findings read one after the other: a file's metadata on its first one."""
+
+    def __init__(self) -> None:
+        self._files = _FileValues(_file_metadata_keys())
+        self._carriers: dict[_Group, str] = {}
+        self._last: tuple[_Group, str] | None = None
+
+    def share(self, finding: Finding) -> None:
+        """Leave the file-level metadata of ``finding`` to its carrier, when the file has one."""
+        self._last = None
+        digest, _units = self._files.of(finding.metadata)
+        if not digest:
+            return
+        group = _group(finding, digest)
+        carrier = self._carriers.get(group)
+        if carrier is None:
+            self._last = group, finding.id
+        else:
+            finding.metadata = _referring(finding.metadata, self._files.keys, carrier)
+
+    def stored(self) -> None:
+        """The last finding was kept: from now on it is the carrier of its file, if it has the values."""
+        if self._last is not None:
+            self._carriers.setdefault(*self._last)
+            self._last = None
+
+
 @dataclass(slots=True)
 class _Row:
     index: int
-    group: tuple[str, str]
+    id: str
+    group: _Group
     units: int
     metadata_units: int
     has_metadata: bool
+    # A finding stored without its file's values names the one that has them.
+    reference: str | None
     value: tuple[int, int, int, int, int]
     category: str
     tier: str
     targets: tuple[str, ...] = ()
 
 
-def _row(estimator: _Estimator, index: int, finding: Finding, keys: tuple[str, ...]) -> _Row:
+def _row(files: _FileValues, index: int, finding: Finding) -> _Row:
     from bundleInspector.core.triage import finding_effective_risk_tier, finding_effective_severity
 
     metadata = finding.metadata if isinstance(finding.metadata, dict) else {}
-    present = [key for key in keys if key in metadata]
-    metadata_units = len(present) + sum(estimator.value(metadata[key]) for key in present)
+    digest, metadata_units = files.of(metadata)
+    reference = metadata.get(FILE_METADATA_REF_KEY)
+    # Rows are read one at a time: a memo of its own keeps no decoded row alive.
+    estimator = _Estimator()
+    own = {key: value for key, value in metadata.items() if not digest or key not in files.keys}
     tier = finding_effective_risk_tier(finding)
     severity = finding_effective_severity(finding)
     category = finding.category.value
     return _Row(
         index=index,
-        group=(finding.evidence.file_url or "", finding.evidence.file_hash or ""),
-        units=estimator.model(finding, Finding) + 1,
+        id=finding.id,
+        group=_group(finding, digest),
+        units=estimator.model(finding, Finding, skip="metadata") + estimator.value(own) + metadata_units + 1,
         metadata_units=metadata_units,
-        has_metadata=bool(present),
+        has_metadata=bool(digest),
+        reference=reference if not digest and type(reference) is str else None,
         value=(
             _TIER_VALUE.get(tier or "", 0),
             _SEVERITY_VALUE.get(severity, 0),
@@ -299,6 +402,16 @@ def _row(estimator: _Estimator, index: int, finding: Finding, keys: tuple[str, .
         tier=tier or "none",
         targets=tuple(finding.target_ids),
     )
+
+
+def _shared_units(row: _Row) -> int:
+    """A row's units when another finding carries its file-level metadata."""
+    return row.units - row.metadata_units + (1 if row.has_metadata else 0)
+
+
+def _group_units(rows: Iterable[_Row]) -> dict[_Group, int]:
+    """What each file adds to `_shared_units`: its values on one finding, which names no other."""
+    return {row.group: row.metadata_units - 1 for row in rows if row.has_metadata}
 
 
 def _protected_rows(rows: list[_Row]) -> set[int]:
@@ -330,16 +443,10 @@ def _fit_header(
     if header_units <= limit - FIT_TRIGGER_HEADROOM:
         return header_units, {}
     target = int(limit * FIT_TARGET_RATIO)
-    group_metadata: dict[tuple[str, str], int] = {}
-    for row in rows:
-        if row.has_metadata:
-            group_metadata[row.group] = max(group_metadata.get(row.group, 0), row.metadata_units)
-    findings_units = sum(
-        row.units - row.metadata_units + (1 if row.has_metadata else 0) for row in rows
-    ) + sum(group_metadata.values())
+    findings_units = sum(map(_shared_units, rows)) + sum(_group_units(rows).values())
     header_target = target - min(findings_units, target // 2)
     children = redaction._STORAGE_MODEL_CHILD_FIELDS.get(Report, {})
-    named = {row.group for row in rows}
+    named = {row.group[:2] for row in rows}
     dropped: dict[str, tuple[int, int]] = {}
     for name in HEADER_LISTS:
         if header_units <= header_target:
@@ -380,70 +487,94 @@ def _recount_header(header: Report, header_dropped: dict[str, tuple[int, int]]) 
 class _Plan:
     fit: ReportFit
     kept: set[int]
-    carriers: dict[tuple[str, str], int]
-    ids: dict[int, str]
+    # Row index -> id of the finding that carries its file-level metadata.
+    references: dict[int, str]
+    # Row index -> index of the left out row whose file-level metadata it carries from now on.
+    moved: dict[int, int]
+
+    @property
+    def changes_rows(self) -> bool:
+        return bool(self.references or self.moved or self.fit.dropped)
 
 
-def _plan(header_units: int, rows: list[_Row], ids: dict[int, str]) -> _Plan | None:
-    limit = _projection_limit()
-    total = header_units + sum(row.units for row in rows)
-    fit = ReportFit(findings_total=len(rows), units_before=total, units_after=total, projection_limit=limit)
-    if total <= limit - FIT_TRIGGER_HEADROOM:
-        return None
-    target = int(limit * FIT_TARGET_RATIO)
-    # Stage 1: one carrier of the file-level metadata per file (the first kept finding).
-    group_metadata: dict[tuple[str, str], int] = {}
+def _join_references(rows: list[_Row]) -> dict[int, _Group]:
+    """The group of each row that names a carrier (`reference`), when that row has the metadata."""
+    by_id = {row.id: row for row in rows}
+    joined: dict[int, _Group] = {}
     for row in rows:
-        if row.has_metadata:
-            group_metadata[row.group] = max(group_metadata.get(row.group, 0), row.metadata_units)
-    elided = header_units + sum(
-        row.units - row.metadata_units + (1 if row.has_metadata else 0) for row in rows
-    ) + sum(group_metadata.values())
+        carrier: _Row | None = row
+        seen: set[str] = set()
+        while carrier is not None and carrier.reference is not None and carrier.id not in seen:
+            seen.add(carrier.id)
+            carrier = by_id.get(carrier.reference)
+        if carrier is not None and carrier is not row and carrier.has_metadata:
+            joined[row.index] = carrier.group
+    return joined
+
+
+def _plan(header_units: int, rows: list[_Row]) -> _Plan:
+    limit = _projection_limit()
+    fit = ReportFit(findings_total=len(rows), projection_limit=limit)
+    group_metadata = _group_units(rows)
+    joined = _join_references(rows)
+    groups = {row.index: row.group for row in rows if row.has_metadata} | joined
+    units = header_units + sum(map(_shared_units, rows)) + sum(group_metadata.values())
     kept = {row.index for row in rows}
-    if elided > target:
-        # Stage 2: drop the lowest-value findings until the estimate is below the target.
-        members: dict[tuple[str, str], int] = {}
-        for row in rows:
-            if row.has_metadata:
-                members[row.group] = members.get(row.group, 0) + 1
+    if units > limit - FIT_TRIGGER_HEADROOM:
+        # Stage 1: drop the lowest-value findings until the estimate is below the target.
+        target = int(limit * FIT_TARGET_RATIO)
+        members: dict[_Group, int] = {}
+        for group in groups.values():
+            members[group] = members.get(group, 0) + 1
         protected = _protected_rows(rows)
         for row in sorted(rows, key=lambda item: (item.index in protected, item.value)):
-            if elided <= target:
+            if units <= target:
                 break
             kept.discard(row.index)
-            elided -= row.units - row.metadata_units + (1 if row.has_metadata else 0)
-            if row.has_metadata:
-                members[row.group] -= 1
-                if not members[row.group]:
-                    elided -= group_metadata[row.group]
+            units -= _shared_units(row)
+            if row.index in groups:
+                group = groups[row.index]
+                members[group] -= 1
+                if not members[group]:
+                    units -= group_metadata[group]
             fit.dropped += 1
             fit.dropped_by_category[row.category] = fit.dropped_by_category.get(row.category, 0) + 1
             fit.dropped_by_effective_tier[row.tier] = fit.dropped_by_effective_tier.get(row.tier, 0) + 1
             for target_id in row.targets:
                 fit.dropped_by_target[target_id] = fit.dropped_by_target.get(target_id, 0) + 1
-    carriers: dict[tuple[str, str], int] = {}
-    groups_with_others: set[tuple[str, str]] = set()
+    # The first kept row with the values carries them; without one, the first row that named them.
+    carriers: dict[_Group, _Row] = {}
     for row in rows:
-        if row.index not in kept or not row.has_metadata:
+        if row.index in kept and row.has_metadata:
+            carriers.setdefault(row.group, row)
+    moved: dict[int, int] = {}
+    sources = {row.group: row.index for row in reversed(rows) if row.has_metadata}
+    references: dict[int, str] = {}
+    for row in rows:
+        if row.index not in kept or row.index not in groups:
             continue
-        if row.group in carriers:
-            fit.elided_findings += 1
-            groups_with_others.add(row.group)
-        else:
-            carriers[row.group] = row.index
-    fit.elided_groups = len(groups_with_others)
-    fit.units_after = elided
-    return _Plan(fit=fit, kept=kept, carriers=carriers, ids=ids)
+        group = groups[row.index]
+        if group not in carriers:
+            carriers[group] = row
+            moved[row.index] = sources[group]
+        elif carriers[group] is not row and row.reference != carriers[group].id:
+            references[row.index] = carriers[group].id
+            fit.elided_findings += row.has_metadata
+    fit.units_after = units
+    return _Plan(fit=fit, kept=kept, references=references, moved=moved)
 
 
-def _fitted(finding: Finding, index: int, row: _Row, plan: _Plan, keys: tuple[str, ...]) -> Finding:
-    carrier = plan.carriers.get(row.group)
-    if not row.has_metadata or carrier is None or carrier == index:
+def _fitted(
+    finding: Finding, index: int, plan: _Plan, keys: tuple[str, ...], source: Callable[[int], Finding],
+) -> Finding:
+    if index in plan.moved:
+        carrier = source(plan.moved[index]).metadata
+        metadata = {key: value for key, value in finding.metadata.items() if key != FILE_METADATA_REF_KEY}
+        metadata.update((key, carrier[key]) for key in keys if key in carrier)
+    elif index in plan.references:
+        metadata = _referring(finding.metadata, keys, plan.references[index])
+    else:
         return finding
-    metadata = dict(finding.metadata)
-    for key in keys:
-        metadata.pop(key, None)
-    metadata[FILE_METADATA_REF_KEY] = plan.ids[carrier]
     finding.metadata = metadata
     return finding
 
@@ -500,7 +631,7 @@ def journal_degradation_issues(degradation: AnalysisFindingDegradation) -> list[
 
 
 def fit_report_to_projection_budget(report: Report) -> ReportFit:
-    """Fit a native finalized report in place; returns what changed (nothing when it fits).
+    """Give a native finalized report its stored form in place; returns what changed.
 
     The caller records `ReportFit.issues()` in the report's completeness and recomputes the
     summary when `changed` is set.
@@ -509,52 +640,43 @@ def fit_report_to_projection_budget(report: Report) -> ReportFit:
     estimator = _Estimator()
     header_units = estimator.model(report, Report, skip="findings")
     findings = list(report.findings)
-    rows = [_row(estimator, index, finding, keys) for index, finding in enumerate(findings)]
+    files = _FileValues(keys)
+    rows = [_row(files, index, finding) for index, finding in enumerate(findings)]
     header_units, header_dropped = _fit_header(estimator, report, header_units, rows)
-    plan = _plan(header_units, rows, {index: finding.id for index, finding in enumerate(findings)})
-    if plan is None:
-        return ReportFit(
-            findings_total=len(findings), header_dropped=header_dropped,
-            projection_limit=_projection_limit() if header_dropped else 0,
-        )
+    plan = _plan(header_units, rows)
     plan.fit.header_dropped = header_dropped
-    report.findings = [
-        _fitted(finding, index, rows[index], plan, keys)
-        for index, finding in enumerate(findings)
-        if index in plan.kept
-    ]
+    if plan.changes_rows:
+        # A moved carrier's values are read from the row that is left out, which stays as it was.
+        report.findings = [
+            _fitted(finding, index, plan, keys, findings.__getitem__)
+            for index, finding in enumerate(findings)
+            if index in plan.kept
+        ]
     return plan.fit
 
 
 def fit_journal_report_to_projection_budget(
     header: Report, findings: JournalFindings,
 ) -> tuple[JournalFindings, ReportFit]:
-    """Fit a finalized journal report: the fitted rows go to new journal rows.
+    """The same for a finalized journal report: the changed rows go to new journal rows.
 
-    Returns the input `JournalFindings` unchanged when the report fits; otherwise a new
-    `JournalFindings` over the same journal with the kept (and elided) rows, and the header's
-    summary recounted for them.
+    Returns the input `JournalFindings` when no row changes; otherwise a new `JournalFindings` over
+    the same journal with the kept rows, and the header's summary recounted for them.
     """
     from bundleInspector.storage.analysis_finding_journal import JournalFindings
 
     keys = _file_metadata_keys()
     estimator = _Estimator()
     header_units = estimator.model(header, Report, skip="findings")
-    rows: list[_Row] = []
-    ids: dict[int, str] = {}
-    for index, finding in enumerate(findings):
-        # Rows are decoded one at a time: a fresh memo per row keeps no decoded row alive.
-        rows.append(_row(_Estimator(), index, finding, keys))
-        ids[index] = finding.id
+    files = _FileValues(keys)
+    rows = [_row(files, index, finding) for index, finding in enumerate(findings)]
+    del files
     header_units, header_dropped = _fit_header(estimator, header, header_units, rows)
-    plan = _plan(header_units, rows, ids)
-    if plan is None:
-        _recount_header(header, header_dropped)
-        return findings, ReportFit(
-            findings_total=len(rows), header_dropped=header_dropped,
-            projection_limit=_projection_limit() if header_dropped else 0,
-        )
+    plan = _plan(header_units, rows)
     plan.fit.header_dropped = header_dropped
+    if not plan.changes_rows:
+        _recount_header(header, header_dropped)
+        return findings, plan.fit
     summary = ReportSummary(
         total_js_files=len(header.assets),
         findings_by_severity={severity.value: 0 for severity in Severity},
@@ -587,7 +709,7 @@ def fit_journal_report_to_projection_budget(
             settle()
             if index not in plan.kept:
                 continue
-            fitted = _fitted(finding, index, rows[index], plan, keys)
+            fitted = _fitted(finding, index, plan, keys, findings.__getitem__)
             pending.append((fitted, fitted_findings.accepted))
             yield fitted
         settle()
@@ -602,7 +724,7 @@ def fit_report_for_projection(
     findings: _Findings,
     record_issue: Callable[..., None],
 ) -> tuple[_Findings, ReportFit]:
-    """Fit a finalized report (native list or journal rows) and record the stages used.
+    """Give a finalized report (native list or journal rows) its stored form; record the stages used.
 
     `record_issue(code=..., message=..., affected_count=..., details=...)` adds one completeness
     issue (the caller's own issue store); the caller then rebuilds the report's completeness when

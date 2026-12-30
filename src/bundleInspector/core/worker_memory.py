@@ -125,7 +125,10 @@ def _set(api: ct.CDLL, job: int, information_class: int, value: ct.Structure) ->
         raise WorkerResourceError("asset_os_memory_limit_unavailable")
 
 
-def _query(api: ct.CDLL, job: int, information_class: int, structure: type[_StructureT]) -> _StructureT:
+def _query(
+    api: ct.CDLL, job: int | None, information_class: int, structure: type[_StructureT],
+) -> _StructureT:
+    """One piece of information about a job; ``None`` is the job of this process."""
     value = structure()
     returned = _DWORD()
     if not api.QueryInformationJobObject(
@@ -143,7 +146,7 @@ class MemoryJobSpec:
 
 class MemoryJob(Protocol):
     @property
-    def spec(self) -> MemoryJobSpec | LinuxMemoryJobSpec: ...
+    def spec(self) -> MemoryJobSpec | LinuxMemoryJobSpec | None: ...
 
     def check(self) -> None: ...
 

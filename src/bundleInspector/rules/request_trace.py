@@ -13,6 +13,7 @@ from bundleInspector.rules.source_syntax import (
     UNKNOWN_STRING,
     SourceSyntax,
     StringProjection,
+    SyntaxScope,
     name,
     span,
 )
@@ -196,19 +197,23 @@ class RequestRelations:
             return cached
         parent = self.facts.parents.get(id(function), {})
         references = [function]
-        binding = None
+        identifier = ""
+        scopes: list[SyntaxScope] = []
         if function.get("type") == "FunctionDeclaration":
-            scope = self.facts.scopes[id(function)].parent
-            binding = (id(scope), name(function.get("id")))
+            identifier = name(function.get("id"))
+            scopes = self.facts.declaration_scopes(function)
         elif parent.get("type") == "VariableDeclarator" and parent.get("init") is function:
             ident = parent.get("id") or {}
             if ident.get("type") == "Identifier":
-                scope = self.facts.scopes[id(ident)].owner(name(ident))
-                binding = (id(scope), name(ident))
-        definitions = scope.bindings.get(binding[1], []) if binding is not None and scope is not None else []
-        if binding is not None and len(definitions) == 1 and definitions[0] is function and binding not in self.facts.writes:
-            self._index_references()
-            references.extend(self._references.get(binding, ()))
+                identifier = name(ident)
+                owner = self.facts.scopes[id(ident)].owner(identifier)
+                scopes = [owner] if owner is not None else []
+        for scope in scopes:
+            binding = (id(scope), identifier)
+            definitions = scope.bindings.get(identifier, [])
+            if len(definitions) == 1 and definitions[0] is function and binding not in self.facts.writes:
+                self._index_references()
+                references.extend(self._references.get(binding, ()))
         links: list[dict[str, object]] = []
         seen: set[tuple[int, str]] = set()
         truncated = False

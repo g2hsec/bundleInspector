@@ -17,8 +17,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from bundleInspector.parser.esprima_characters import import_esprima
+
 try:
-    import esprima
+    esprima = import_esprima()
     ESPRIMA_AVAILABLE = True
 except ImportError:
     ESPRIMA_AVAILABLE = False
@@ -32,8 +34,12 @@ except ImportError:
 from bundleInspector.core.analysis_deadline import ANALYSIS_DEADLINE_REASON, current_deadline
 from bundleInspector.core.text_decode import loads_json_text
 from bundleInspector.parser import native_acorn, tree_sitter_backend
+from bundleInspector.parser.ast_identity import ParsedTree, remember_parsed_tree
 from bundleInspector.parser.js_string_codec import (
+    AST_SOURCE_SHA256_METADATA_KEY,
+    AST_STRUCTURAL_SHA256_METADATA_KEY,
     attach_ast_source_coordinate_metadata,
+    capture_ast_seal,
     js_numeric_literal_value,
 )
 from bundleInspector.parser.lexical_context import (
@@ -41,6 +47,14 @@ from bundleInspector.parser.lexical_context import (
     code_context_offsets,
     is_line_terminator,
     line_comment_end,
+    string_end,
+    template_run_end,
+)
+from bundleInspector.parser.text_mode import (
+    INPUT_SIZE,
+    TEXT_ANALYSIS_KEY,
+    active_text_analysis,
+    exceeds_process_memory,
 )
 from bundleInspector.parser.tree_sitter_backend import LanguageHint
 
@@ -248,6 +262,32 @@ class JSParser:
         Returns:
             ParseResult with AST and metadata
         """
+        with capture_ast_seal() as sealed:
+            result = self._parse(source, language_hint=language_hint)
+            digest = sealed.of(result.ast)
+        if result.ast is not None and digest is not None and digest.sha256 is not None:
+            remember_parsed_tree(
+                result.ast,
+                ParsedTree(
+                    source_sha256=result.ast[AST_SOURCE_SHA256_METADATA_KEY],
+                    language_hint=language_hint,
+                    structural_sha256=digest.sha256,
+                    structural_work=digest.work,
+                ),
+                seal=AST_STRUCTURAL_SHA256_METADATA_KEY,
+            )
+        return result
+
+    def text_analysis_reason(self, source: str) -> str | None:
+        """Why this source is read as text only (`parser.text_mode`), or ``None`` to parse it."""
+        return active_text_analysis() or (
+            INPUT_SIZE if exceeds_process_memory(source, self._scan_js_literals) else None
+        )
+
+    def _parse(self, source: str, *, language_hint: LanguageHint | None) -> ParseResult:
+        text_reason = self.text_analysis_reason(source)
+        if text_reason is not None:
+            return self._read_as_text(source, text_reason)
         if language_hint is not None:
             prepared = tree_sitter_backend.prepare_tree_sitter(
                 source,
@@ -1086,15 +1126,40 @@ class JSParser:
 
     # Security limits for regex fallback
     MAX_STRINGS_EXTRACTED = 10000
+    # All string literals of a source that is analyzed as text only. With more of them the pseudo-tree
+    # exceeds the detectors' work limit (4,000,000; a literal takes 47), and no secret is found at all.
+    MAX_TEXT_ANALYSIS_STRINGS = 80000
     MAX_STRING_LENGTH = 10000
 
-    def _parse_regex_fallback(self, source: str) -> ParseResult:
+    def _read_as_text(self, source: str, reason: str) -> ParseResult:
+        """The string literals of a source that is not parsed (`parser.text_mode`)."""
+        if not self.partial_on_error:
+            return ParseResult(
+                success=False,
+                ast=None,
+                errors=[f"Not parsed ({reason})"],
+                partial=False,
+                parser_used="regex",
+                completeness="failed",
+            )
+        result = self._parse_regex_fallback(source, text_analysis=True)
+        assert result.ast is not None
+        result.ast["parse_completeness"][TEXT_ANALYSIS_KEY] = reason
+        result.errors[0] = f"Analyzed as text only ({reason}) - structural AST unavailable"
+        return self._with_source_coordinate_metadata(result, source)
+
+    def _parse_regex_fallback(self, source: str, *, text_analysis: bool = False) -> ParseResult:
         """
         Fallback parser using regex for string extraction.
 
         This doesn't produce a real AST but extracts useful data.
-        Security: Limited to prevent memory exhaustion attacks.
+        Security: Limited to prevent memory exhaustion attacks: ``MAX_STRINGS_EXTRACTED`` literals
+        per quote. A ``text_analysis`` reads up to ``MAX_TEXT_ANALYSIS_STRINGS`` in all, and the
+        second half of them only from values that it has not seen: two thirds of the literals of a
+        bundle repeat an earlier one.
         """
+        max_strings = self.MAX_TEXT_ANALYSIS_STRINGS if text_analysis else self.MAX_STRINGS_EXTRACTED
+        seen: set[int] = set()
         # Extract string literals with limits: (literal node, source start, source end).
         strings: list[tuple[dict[str, Any], int, int]] = []
 
@@ -1122,10 +1187,17 @@ class JSParser:
         counts = {'"': 0, "'": 0, "`": 0}
         truncation_reasons: set[str] = set()
         for start, end, quote in self._scan_js_literals(source):
-            if counts[quote] >= self.MAX_STRINGS_EXTRACTED:
-                truncation_reasons.add(f"{quote}-literal count cap {self.MAX_STRINGS_EXTRACTED}")
+            read = len(strings) if text_analysis else counts[quote]
+            if read >= max_strings:
+                truncation_reasons.add(f"{quote}-literal count cap {max_strings}")
                 continue
             raw = source[start:end]
+            if text_analysis:
+                identity = hash(raw)
+                if identity in seen and read * 2 >= max_strings:
+                    truncation_reasons.add(f"repeated literals after {max_strings // 2}")
+                    continue
+                seen.add(identity)
             raw_value = raw[1:-1]
             value = raw_value
             if len(value) > self.MAX_STRING_LENGTH:
@@ -1145,10 +1217,8 @@ class JSParser:
             # in comments/ordinary prose remain excluded while serialized endpoint values survive.
             if quote != '"' and len(raw_value) <= self.MAX_STRING_LENGTH:
                 for nested_value in self._json_string_values(raw_value):
-                    if counts['"'] >= self.MAX_STRINGS_EXTRACTED:
-                        truncation_reasons.add(
-                            f'"-literal count cap {self.MAX_STRINGS_EXTRACTED}'
-                        )
+                    if (len(strings) if text_analysis else counts['"']) >= max_strings:
+                        truncation_reasons.add(f'"-literal count cap {max_strings}')
                         break
                     nested = nested_value
                     if len(nested) > self.MAX_STRING_LENGTH:
@@ -1245,18 +1315,18 @@ class JSParser:
                     state = "code"
                     lexical_goal.note_operand()
                     continue
-                cursor += 1
+                cursor = template_run_end(source, cursor + 1)
                 continue
 
-            if source.startswith("//", cursor):
+            char = source[cursor]
+            if char == "/" and source.startswith("//", cursor):
                 cursor = line_comment_end(source, cursor + 2)
                 continue
-            if source.startswith("/*", cursor):
+            if char == "/" and source.startswith("/*", cursor):
                 close = source.find("*/", cursor + 2)
                 cursor = length if close < 0 else close + 2
                 continue
 
-            char = source[cursor]
             if char == "/" and lexical_goal.can_start_regex(source, cursor):
                 cursor += 1
                 in_class = False
@@ -1309,23 +1379,14 @@ class JSParser:
                 cursor += 1
                 continue
             if char not in {'"', "'"}:
-                lexical_goal.observe_code_char(source, cursor)
-                cursor += 1
+                cursor = lexical_goal.consume(source, cursor)
                 continue
-            quote = char
-            start = cursor
-            cursor += 1
-            while cursor < length:
-                current = source[cursor]
-                if current == "\\" and cursor + 1 < length and source[cursor + 1] != "\n":
-                    cursor += 2
-                    continue
-                if current == quote:
-                    cursor += 1
-                    lexical_goal.note_operand()
-                    yield start, cursor, quote
-                    break
-                cursor += 1
+            start, end = cursor, string_end(source, cursor + 1, char)
+            if end is None:
+                return
+            cursor = end
+            lexical_goal.note_operand()
+            yield start, cursor, char
 
     @staticmethod
     def _json_string_values(value: str) -> Iterator[str]:

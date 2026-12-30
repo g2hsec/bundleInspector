@@ -71,6 +71,7 @@ from bundleInspector.storage.models import (
     Report,
     Severity,
 )
+from tests.fixtures.server_info import filled_server_info
 
 
 def _make_directory_alias(link: Path, target: Path) -> Literal["symlink", "junction"]:
@@ -640,6 +641,16 @@ def test_public_completeness_normalizes_negative_and_oversized_counters() -> Non
     assert "PRIVATE_PASS_CANARY" not in page.model_dump_json()
 
 
+def test_server_information_never_reaches_the_public_pages() -> None:
+    report = _report()
+    without = PublicReportProjector(b"k" * 32).project(report, limit=5)
+    report.server_info = filled_server_info()
+    page = PublicReportProjector(b"k" * 32).project(report, limit=5)
+
+    assert page == without
+    assert "server_info" not in page.model_dump_json() and "nginx" not in page.model_dump_json()
+
+
 def test_public_completeness_preserves_typed_collection_resume_and_graph_loss() -> None:
     reason_codes = (
         "ast_persistence_skipped_large",
@@ -675,6 +686,9 @@ def test_public_completeness_preserves_typed_collection_resume_and_graph_loss() 
         "headless_response_body_admission_cap",
         "first_party_asset_storage_ceiling",
         "first_party_limits_bypassed",
+        "server_info_incomplete",
+        # F10-f: a script that was read as text because its full analysis did not fit.
+        "asset_analyzed_as_text",
         "resume_parse_source_missing",
         "resume_cap_loss_ledger_invalid",
         # F01 §9.5: a multi-target merge's per-target coverage loss is a closed public code too.

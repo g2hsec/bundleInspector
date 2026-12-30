@@ -38,6 +38,7 @@ _FIELD_ORDER = (
     "secrets", "infrastructure", "static_runtime", "fuzzing", "search_index",
     "coverage", "correlation_quality", "derived_errors", "meta", "rollups",
     "targets", "rollups_by_target", "rollups_by_group", "coverage_by_target", "coverage_run_wide",
+    "server_info",
 )
 
 
@@ -91,7 +92,7 @@ def _view_model(source: HTMLRecordSource, locale: str) -> dict[str, Any]:
     # Native construction derives fragments/catalogs/secret/infrastructure
     # before graphs, then access scope and search. Preserve error encounter
     # order even though the independent sections have separate producers.
-    trailing = {"access_scope", "search_index"}
+    trailing = {"access_scope", "search_index", "server_info"}
     errors = (
         [error for error in views["derived_errors"] if error["component"] not in trailing]
         + graphs.pop("derived_errors")
@@ -155,9 +156,9 @@ def iter_record_html(source: _RecordSource, *, locale: str | None = "en") -> Gen
             report_data = _report_projection(indexed)
             view_model = _view_model(indexed, effective_locale)
             index.finish()
-            native._apply_size_telemetry(view_model)
-            snapshot_bytes = renderer._json_sizes(report_data)[1]
-            revision = renderer._json_revision(report_data, html=True)
+            # `_render_built_parts` measures the final model, with its binding.
+            native._apply_size_telemetry(view_model, defer_measurement=True)
+            snapshot_bytes, revision = renderer._snapshot_measure(report_data)
             binding = _join_binding(indexed)
             reporter = _REPORTER(locale=effective_locale, recordwise_redaction=True)
             _check_native()
@@ -167,6 +168,7 @@ def iter_record_html(source: _RecordSource, *, locale: str | None = "en") -> Gen
                 report_snapshot_bytes=snapshot_bytes, report_revision=revision,
                 prepared_join_binding=binding,
             )
+            index.validate()
             # The index is a disposable projection, never a replacement for
             # the pinned native package authority at the atomic output boundary.
             source.validate()

@@ -6,6 +6,7 @@ import copy
 import json
 import subprocess
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from typing import Any
@@ -16,6 +17,7 @@ import bundleInspector.rules.detectors.endpoints as endpoints_module
 import bundleInspector.rules.detectors.public_config as public_config_module
 import bundleInspector.rules.detectors.sinks as sinks_module
 import bundleInspector.rules.detectors.taint as taint_module
+from bundleInspector.parser import ast_identity
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.parser.js_string_codec import (
@@ -37,6 +39,13 @@ from bundleInspector.rules.detectors.taint import TaintFlowDetector
 _DECODED = "/api/admin-export"
 _ENCODED = "L2FwaS9hZG1pbi1leHBvcnQ="
 _FILE_HASH = "authenticated-source-fixture-hash"
+
+
+@pytest.fixture(autouse=True)
+def _trees_of_another_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No tree counts as one this process parsed, so every verdict here comes from a re-parse."""
+    monkeypatch.setattr(ast_identity, "_MAX_PARSED_TREES", 0)
+    monkeypatch.setattr(ast_identity, "_parsed", OrderedDict())
 
 
 def _first_node(root: dict[str, Any], node_type: str) -> dict[str, Any]:

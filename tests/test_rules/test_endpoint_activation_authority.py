@@ -207,16 +207,17 @@ def bigint_reflective_oracle():
     if node is None:
         pytest.skip("Node is required for the authored reflective getter oracle")
     script = r"""
-const vm=require('node:vm'),fs=require('node:fs'),results={};
+// Not in a `vm` context: Node 24 loses an exception that a getter of its global object throws.
+const fs=require('node:fs'),results={};
 for(const [name,source] of Object.entries(JSON.parse(fs.readFileSync(0,'utf8')))){
- const calls=[],callers=[],sandbox={fetch:x=>calls.push(x)};let entered=false;
- Object.defineProperty(sandbox,'pick',{get:function pickGet(){
+ const calls=[],callers=[];let entered=false;
+ Object.defineProperty(globalThis,'pick',{configurable:true,get:function pickGet(){
   if(entered)return false;
   entered=true;
   const active=pickGet.caller;callers.push(active&&active.name);
   active();throw 0;
  }});
- vm.runInNewContext(source,sandbox,{timeout:1000});results[name]={calls,callers};
+ new Function('fetch',source)(x=>calls.push(x));results[name]={calls,callers};
 }
 process.stdout.write(JSON.stringify(results));
 """

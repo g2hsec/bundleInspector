@@ -21,6 +21,7 @@ from bundleInspector.storage.models import (
     FindingSourceProtectionInterval,
     JSAsset,
     LoadMethod,
+    Severity,
 )
 from bundleInspector.storage.report_record_spool import (
     ReportRecordSpool,
@@ -112,6 +113,107 @@ def test_inert_codec_roundtrips_core_fields_and_fresh_replays(tmp_path, monkeypa
         assert spool.size_bytes == sum(path.stat().st_size for path in tmp_path.iterdir())
     assert not list(tmp_path.iterdir())
     assert spool.closed and spool._cipher is None
+
+
+# The finding journal keeps these bytes on disk: a changed encoding needs a new journal format.
+_STORED_VALUE = {
+    "plain": [None, True, False, 0, 1023, 1024, -1, 2**70, 1.5, "", "한\ud800", b"\xff\x00"],
+    "nested": ({"severity": Severity.HIGH, "edge": EdgeType.CONFIG}, ()),
+    "time": [
+        datetime(2024, 11, 3, 1, 2, 3, 4, fold=1),
+        datetime(2024, 1, 1, tzinfo=timezone(timedelta(hours=-5), "west")),
+        timezone.utc,
+    ],
+}
+_STORED_BYTES = bytes.fromhex(
+    "6f000000037300000005706c61696e6c0000000c6e746669000001006900000203ff6900000204006901000101690000"
+    "09400000000000000000643ff800000000000073000000007300000006ed959ceda0806200000002ff0073000000066e"
+    "657374656471000000026f00000002730000000873657665726974796500000001730000000465646765650007000371"
+    "00000000730000000474696d656c000000034407e80b0301020300000004016e4407e8010100000000000000007a6901"
+    "00050430e234007300000004776573747a69000001007300000003555443"
+)
+
+
+class _HookedEncoder(spool_module._Encoder):
+    """A subclass that sees every value, as the journal's does down to a depth."""
+
+    hook_depth = 2
+
+    def value(self, value, depth=0):
+        super().value(value, depth)
+
+
+class _HookedDecoder(spool_module._Decoder):
+    hook_depth = 2
+
+    def value(self, depth=0):
+        return super().value(depth)
+
+
+@pytest.mark.parametrize("encoder_type", [spool_module._Encoder, _HookedEncoder])
+def test_the_encoding_of_a_stored_value_does_not_change(encoder_type):
+    encoder = encoder_type(1 << 20)
+    encoder.value(_STORED_VALUE)
+    assert bytes(encoder.data) == _STORED_BYTES
+    # The limit counts every byte, wherever in the value it is passed.
+    for limit in range(len(_STORED_BYTES)):
+        with pytest.raises(SpoolLimitError) as raised:
+            encoder_type(limit).value(_STORED_VALUE)
+        assert raised.value.scope == "record" and raised.value.size_bytes > limit
+    encoder_type(len(_STORED_BYTES)).value(_STORED_VALUE)
+
+
+@pytest.mark.parametrize("decoder_type", [spool_module._Decoder, _HookedDecoder])
+def test_a_stored_value_is_read_exactly_and_never_past_its_end(decoder_type):
+    decoder = decoder_type(_STORED_BYTES + b"next record")
+    assert decoder.value() == _STORED_VALUE
+    assert decoder.offset == len(_STORED_BYTES)
+    for end in range(len(_STORED_BYTES)):
+        with pytest.raises((SpoolIntegrityError, UnicodeError)):
+            decoder_type(_STORED_BYTES[:end]).value()
+
+
+@pytest.mark.parametrize("hook_depth", [-1, 2])
+def test_nesting_is_limited_in_both_directions(monkeypatch, hook_depth):
+    monkeypatch.setattr(_HookedEncoder, "hook_depth", hook_depth)
+    monkeypatch.setattr(_HookedDecoder, "hook_depth", hook_depth)
+    value: list = []
+    for _ in range(spool_module._MAX_DEPTH):
+        value = [value]
+    encoder = _HookedEncoder(1 << 20)
+    encoder.value(value)
+    assert _HookedDecoder(bytes(encoder.data)).value() == value
+    with pytest.raises(SpoolUnsupported, match="nesting"):
+        _HookedEncoder(1 << 20).value([value])
+    too_deep = b"l\0\0\0\1" + bytes(encoder.data)
+    with pytest.raises(SpoolIntegrityError, match="nesting"):
+        _HookedDecoder(too_deep).value()
+    loop: list = []
+    loop.append(loop)
+    with pytest.raises(SpoolUnsupported, match="cycles"):
+        _HookedEncoder(1 << 20).value(loop)
+
+
+def test_records_are_read_without_looking_up_a_path(tmp_path, monkeypatch):
+    checks = []
+    identity = spool_module._directory_identity
+    monkeypatch.setattr(
+        spool_module, "_directory_identity", lambda path: checks.append(path) or identity(path),
+    )
+
+    def checked(count):
+        checks.clear()
+        with ReportRecordSpool(tmp_path, max_bytes=1024 * 1024) as spool:
+            for index in range(count):
+                spool.append("clusters", Cluster(name=f"cluster-{index}"))
+            spool.seal()
+            assert [item.name for item in spool.iter_records("clusters")] == [
+                f"cluster-{index}" for index in range(count)
+            ]
+        return len(checks)
+
+    # Creation, seal, both ends of the iteration and removal: the same for any number of records.
+    assert checked(1) == checked(40) > 0
 
 
 def test_unsupported_shapes_do_not_call_unknown_hooks(tmp_path, monkeypatch):

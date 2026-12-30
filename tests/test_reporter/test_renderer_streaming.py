@@ -111,10 +111,24 @@ _GOLDEN = {
     # "[object Object]"). Both pages were rendered with the previous and the new `drawer.js`; with
     # the embedded `drawer.js` text replaced by a marker the two renders are byte-identical, so the
     # asset text is the only change.
-    ("html-en", False): "11984df504a1b311ad74c1f460ec6432176c89523363b6f98afe51e42b962898",
-    ("html-en", True): "11984df504a1b311ad74c1f460ec6432176c89523363b6f98afe51e42b962898",
-    ("html-ko", False): "e3af00b4fdff83ba1eabc022877bbfe95a9ac41ef8592653250fd96f4710e84f",
-    ("html-ko", True): "e3af00b4fdff83ba1eabc022877bbfe95a9ac41ef8592653250fd96f4710e84f",
+    # The server information panel (2026-12-28). Both pages were compared with the previous revision
+    # block by block; the HTML outside the four embedded blocks and the SARIF output are unchanged.
+    #   - the script block changes only by its asset files: `server.js` is new (the panel), and
+    #     `app.js` (navigation, search, scope, the Overview line) and `drawer.js` (a panel drawer)
+    #     change; the style block changes only by `base.css`;
+    #   - the embedded `en` and `ko` catalogs each gain 234 keys (`server.*` 228, `aria.*` 5,
+    #     `nav.server`) and lose none;
+    #   - the fourth entry of `access_scope.withheld_classes` now also names server information,
+    #     which the model leaves out and the page reads from the report itself;
+    #   - the report payload is byte-identical apart from the two derived revision digests, and
+    #     `size.*` and the revision digests of the model are derived from the above. This report has
+    #     no server information, so the model has no `server` entry.
+    # Related findings of a server (2026-12-28): `server.js` reads the delivered file of a finding
+    # from the finding itself. With the previous `server.js` both pages keep their previous digests.
+    ("html-en", False): "b7df0530856393b377ce977ca916d17c6de7959797bbc7ab6e4f433e8da13094",
+    ("html-en", True): "b7df0530856393b377ce977ca916d17c6de7959797bbc7ab6e4f433e8da13094",
+    ("html-ko", False): "b5bb80fd877a9ad6a3c776d0dc0f8942899c3efcca434cccfd47830668ac6122",
+    ("html-ko", True): "b5bb80fd877a9ad6a3c776d0dc0f8942899c3efcca434cccfd47830668ac6122",
 }
 
 

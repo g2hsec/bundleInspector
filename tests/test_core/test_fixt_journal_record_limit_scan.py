@@ -133,7 +133,10 @@ async def _report_stage(tmp_path, monkeypatch, *, grow):
     owner._artifact_store = None
     assets = _assets(1)
     source = JournalFindings(await owner._finding_store.create_analysis_finding_journal(owner.job_id))
-    source.extend([_finding("first", assets[0], graph=4096), _finding("second", assets[0], graph=4096)])
+    # Finalization leaves equal file-level metadata to the first finding; a second finding with values
+    # of its own keeps them, so the grown record is over the limit.
+    second = 4097 if grow == "finalization" else 4096
+    source.extend([_finding("first", assets[0], graph=4096), _finding("second", assets[0], graph=second)])
     assert owner._finding_store.drain_analysis_finding_degradation() is None
     published = []
 
@@ -194,7 +197,10 @@ async def test_a_terminal_record_over_the_limit_is_not_stored_and_the_report_is_
     ]
     assert REPORT_PERSISTENCE_FAILED_CODE in {issue.code for issue in report.completeness.issues}
     # The report's own findings were never degraded: only the terminal copy did not fit.
-    assert all("call_graph" in finding.metadata for finding in report.findings)
+    first, second = report.findings
+    assert "call_graph" in first.metadata
+    assert "call_graph" not in second.metadata
+    assert second.metadata[FILE_METADATA_REF_KEY] == "finding-first"
     assert FILE_METADATA_ELIDED_CODE not in {issue.code for issue in report.completeness.issues}
     stored = await owner._finding_store.get_checkpoint()
     assert stored is None or stored.terminal_analysis_snapshot is None

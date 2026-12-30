@@ -32,6 +32,11 @@ from bundleInspector.core.safe_http import (
     origin_bound_auth_headers,
     response_text,
 )
+from bundleInspector.core.server_info.observer import (
+    ServerInfoObserver,
+    observe_response_body,
+    response_hooks,
+)
 from bundleInspector.core.text_decode import loads_json_text
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 from bundleInspector.storage.models import JSReference, LoadMethod
@@ -94,6 +99,11 @@ class ManifestCollector(BaseCollector):
         # F-05: the scan's limit policy (shared bypass ledger); without one the collector judges
         # with a policy of its own crawler configuration and the scope it is given.
         self._limit_policy: CollectionLimitPolicy | None = None
+        self._response_observer: ServerInfoObserver | None = None
+
+    def bind_response_observer(self, observer: ServerInfoObserver) -> None:
+        """Report every response of this collector to the scan's server information."""
+        self._response_observer = observer
 
     def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
         """Use the scan's limit policy for every request of this collector."""
@@ -118,6 +128,7 @@ class ManifestCollector(BaseCollector):
             max_redirects=self.config.max_redirects,
             transport=build_pinned_transport(max_connections=self.config.max_concurrent),
             trust_env=False,
+            **response_hooks(self._response_observer, "manifest"),
         )
 
     async def teardown(self) -> None:
@@ -264,6 +275,7 @@ class ManifestCollector(BaseCollector):
             raise RuntimeError("ManifestCollector must be set up before parsing a manifest")
         try:
             response = await self._request(manifest_url, scope)
+            observe_response_body(self._response_observer, "manifest", response)
             if response.status_code != 200:
                 if self._is_redirect_http_status(response.status_code):
                     self._record_terminal_failure(
@@ -485,6 +497,7 @@ class ManifestCollector(BaseCollector):
             # Try to list directory (unlikely to work but worth trying)
             try:
                 response = await self._request(dir_url, scope)
+                observe_response_body(self._response_observer, "manifest", response)
                 if response.status_code == 200:
                     response_url = str(getattr(response, "url", "") or dir_url)
                     # Look for JS file references in directory listing

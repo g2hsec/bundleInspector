@@ -1352,7 +1352,7 @@ class Correlator:
         by_file: dict[str, list[Finding]],
     ) -> None:
         """Add runtime edges for imported call chains reached through initiator-loaded descendants."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        file_aliases = self._build_all_file_aliases(by_file)
         initiator_children = self._build_initiator_children_map(self._build_initiator_map(by_file))
         reachable_by_source = {
             source_url: self._collect_initiator_descendant_paths(
@@ -1517,7 +1517,7 @@ class Correlator:
         by_file: dict[str, list[Finding]],
     ) -> None:
         """Add runtime edges for downstream-module imported call chains on mixed execution paths without load-context metadata."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        file_aliases = self._build_all_file_aliases(by_file)
         direct_dependency_edges = self._build_direct_dependency_edges(by_file)
         initiator_children = self._build_initiator_children_map(self._build_initiator_map(by_file))
         scope_target_cache: dict[tuple[str, str], list[tuple[Finding, list[str]]]] = {}
@@ -1983,7 +1983,7 @@ class Correlator:
         context_prefix: str,
     ) -> None:
         """Add runtime edges for downstream-module imported call chains reached from load-context roots."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        file_aliases = self._build_all_file_aliases(by_file)
         file_load_contexts = self._build_file_load_contexts(by_file)
         scope_target_cache: dict[tuple[str, str], list[tuple[Finding, list[str]]]] = {}
 
@@ -2052,7 +2052,7 @@ class Correlator:
         context_prefix: str,
     ) -> None:
         """Add runtime edges for downstream-module imported call chains without load-context metadata."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        file_aliases = self._build_all_file_aliases(by_file)
         scope_target_cache: dict[tuple[str, str], list[tuple[Finding, list[str]]]] = {}
 
         def candidates_for(
@@ -2256,7 +2256,7 @@ class Correlator:
         by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Add call-chain edges for imported symbols actually invoked by scope."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        file_aliases = self._build_all_file_aliases(by_file)
         scope_target_cache: dict[
             tuple[str, str, str],
             list[tuple[Finding, list[str]]],
@@ -2305,7 +2305,7 @@ class Correlator:
         by_asset: dict[_AssetKey, list[Finding]],
     ) -> None:
         """Add runtime edges for load-context-rooted imported call chains."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        file_aliases = self._build_all_file_aliases(by_file)
         asset_load_contexts = {
             asset_key: {
                 load_context
@@ -3610,6 +3610,13 @@ class Correlator:
             paths.pop(entry_scope, None)
             return paths
 
+    def _build_all_file_aliases(self, by_file: dict[str, list[Finding]]) -> dict[str, set[str]]:
+        """Return the one alias table of a correlate() call; other results are cached under its identity."""
+        return self._cache_result(
+            ("all_file_aliases", id(by_file)),
+            lambda: {file_url: self._build_file_aliases(file_url) for file_url in by_file},
+        )
+
     def _build_file_aliases(self, file_url: str) -> set[str]:
         """Build import-match aliases for a finding file URL."""
         return self._cache_result(
@@ -4028,7 +4035,7 @@ class Correlator:
         by_file: dict[str, list[Finding]],
     ) -> dict[str, list[tuple[str, str]]]:
         """Build direct dependency edges between files from import and binding metadata."""
-        file_aliases = {file_url: self._build_file_aliases(file_url) for file_url in by_file}
+        file_aliases = self._build_all_file_aliases(by_file)
         direct_edges: dict[str, list[tuple[str, str]]] = defaultdict(list)
 
         for file_url in sorted(by_file):

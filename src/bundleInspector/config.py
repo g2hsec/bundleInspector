@@ -10,7 +10,7 @@ import math
 from collections.abc import Collection, Mapping
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, TypeAlias, get_args
 
 from pydantic import (
     BaseModel,
@@ -675,14 +675,15 @@ class ParserConfig(StrictConfigModel):
     # coverage. Disable to avoid the extra speculative request per script.
     probe_sourcemaps: bool = True
     beautify_max_bytes: int = 1_000_000
-    # Base wall-clock window of one asset's parse or analysis worker. At 75 % of its effective window
+    # Base wall-clock window of one asset's parse or analysis worker. It stops work that hangs; normal
+    # analysis needs 75 to 100 s per MiB of minified code on a fast desktop CPU. At 75 % of its window
     # the worker stops starting rules and returns everything that completed (the rules that did not
     # complete are reported as coverage loss); the process is stopped only if it has not returned when
     # the window ends.
-    analysis_worker_timeout: float = 30.0
+    analysis_worker_timeout: float = 150.0
     # Size allowance of that window: every MiB of input adds this many seconds, bounded by
     # min(600, 4 x analysis_worker_timeout). 0 keeps one flat window for every asset.
-    analysis_worker_timeout_per_mib: float = 90.0
+    analysis_worker_timeout_per_mib: float = 600.0
     # Upper bound of that window for a first-party asset collected without limits
     # (`crawler.first_party_unbounded`): the 4 x base and 600 s terms do not apply to it, so a
     # large first-party bundle gets base + per_mib x MiB seconds up to this ceiling.
@@ -943,19 +944,29 @@ class AdmissionProfileConfig(StrictConfigModel):
         return value
 
 
-class PerformanceConfig(StrictConfigModel):
-    """Opt-in execution policy; legacy behavior remains the default.
+_JobMemoryMiB: TypeAlias = Annotated[int, Field(ge=1, le=1048576, strict=True)]
+_WorkerMemoryMiB: TypeAlias = Annotated[int, Field(ge=1, le=65536, strict=True)]
+_InputMultiplier: TypeAlias = Annotated[int, Field(ge=1, le=4096, strict=True)]
 
+
+class PerformanceConfig(StrictConfigModel):
+    """How analysis runs: in this process or in worker processes, how many, and their budget.
+
+    ``execution: auto`` lets the commands choose (`core.execution_policy.automatic_execution`); a
+    program that embeds the engine runs it in its own process unless it asks for ``isolated``.
+    ``auto`` numbers are read from the machine when a run starts and never stored.
     Work deadlines retain parser.analysis_worker_timeout. Reservations are not
     hard caps. Optional worker-tree limits use OS-specific accounting, not
     whole-application RSS, a performance profile or release-gate approval.
     """
 
-    execution: Literal["legacy", "isolated"] = "legacy"
-    workers: int | Literal["auto"] = 1
-    worker_start_timeout_s: float = Field(default=15.0, gt=0, le=600, allow_inf_nan=False, strict=True)
-    result_timeout_s: float = Field(default=15.0, gt=0, le=600, allow_inf_nan=False, strict=True)
-    commit_timeout_s: float = Field(default=30.0, gt=0, le=600, allow_inf_nan=False, strict=True)
+    execution: Literal["auto", "legacy", "isolated"] = "auto"
+    workers: int | Literal["auto"] = "auto"
+    # These stop a worker that hangs. The first start of a worker reads every module from disk, which
+    # takes long on a slow disk or under a virus scanner.
+    worker_start_timeout_s: float = Field(default=60.0, gt=0, le=600, allow_inf_nan=False, strict=True)
+    result_timeout_s: float = Field(default=60.0, gt=0, le=600, allow_inf_nan=False, strict=True)
+    commit_timeout_s: float = Field(default=120.0, gt=0, le=600, allow_inf_nan=False, strict=True)
     cancel_grace_s: float = Field(default=1.0, gt=0, le=30, allow_inf_nan=False, strict=True)
     infrastructure_retries: int = Field(default=1, ge=0, le=1, strict=True)
     checkpoint_interval_s: float | None = Field(
@@ -975,14 +986,19 @@ class PerformanceConfig(StrictConfigModel):
     report_package_quota_mib: int = Field(default=8192, ge=1, le=1048576, strict=True)
     # Admission reservations are policy estimates, not an OS RSS cap. They only
     # apply to isolated analysis; collection/report retention remain separate.
-    job_memory_mib: int = Field(default=8192, ge=1, le=1048576, strict=True)
+    # Under an automatic budget an input estimated above it runs alone; under a
+    # configured one it is refused.
+    job_memory_mib: _JobMemoryMiB | Literal["auto"] = "auto"
     controller_reserve_mib: int = Field(default=512, ge=1, le=1048576, strict=True)
     worker_reserve_mib: int = Field(default=256, ge=1, le=65536, strict=True)
-    worker_memory_limit_mib: int | None = Field(default=None, ge=1, le=65536, strict=True)
+    # An integer is an exact limit of the operating system for each worker (a Windows job, a Linux
+    # cgroup). "auto" watches the worker instead: half of the machine's memory, or more where 4 GiB
+    # stay free. A script that reaches a limit is analyzed as text only. None: no limit.
+    worker_memory_limit_mib: _WorkerMemoryMiB | Literal["auto"] | None = "auto"
     # An existing, explicitly delegated Linux cgroup-v2 parent. Validation here
     # is lexical and platform-independent; the native backend verifies access.
     worker_cgroup_parent: str | None = Field(default=None, strict=True)
-    input_memory_multiplier: int = Field(default=32, ge=1, le=1024, strict=True)
+    input_memory_multiplier: _InputMultiplier | Literal["auto"] = "auto"
     admission_profile: AdmissionProfileConfig | None = None
     queue_body_mib: int = Field(default=64, ge=1, le=1024, strict=True)
     ipc_message_kib: int = Field(default=2048, ge=32, le=2048, strict=True)
@@ -1012,6 +1028,38 @@ class PerformanceConfig(StrictConfigModel):
         return value
 
 
+# The closed set of the active probe groups, in the order they run. ``storage.models`` imports it
+# from here: this module may not import another project module (`validation.release_evidence`).
+ServerProbeGroup = Literal[
+    "icon", "notfound", "range", "tls", "methods", "rawhttp", "h2", "tls_anomaly", "confirm",
+    "graphql", "waf", "dns", "origin",
+]
+SERVER_PROBE_GROUPS: tuple[str, ...] = get_args(ServerProbeGroup)
+# Names the command line accepts for a set of groups; a configuration file lists the groups.
+SERVER_PROBE_PRESETS: dict[str, tuple[str, ...]] = {
+    "none": (), "basic": SERVER_PROBE_GROUPS[:4], "extended": SERVER_PROBE_GROUPS[:9], "all": SERVER_PROBE_GROUPS,
+}
+
+
+class ServerInfoConfig(StrictConfigModel):
+    """Server identification. An empty ``probes`` list sends no request."""
+
+    enabled: bool = Field(default=True, strict=True)
+    probes: list[ServerProbeGroup] = Field(default_factory=list)
+    max_requests_per_origin: int = Field(default=40, ge=1, le=64, strict=True)
+    max_origins: int = Field(default=10, ge=1, le=64, strict=True)
+    probe_interval_s: float = Field(default=1.0, ge=0.5, le=60, allow_inf_nan=False)
+    probe_timeout_s: float = Field(default=10.0, gt=0, le=60, allow_inf_nan=False)
+    probe_deadline_s: float = Field(default=300.0, gt=0, le=3600, allow_inf_nan=False)
+    doh_resolver: Literal["cloudflare", "google"] = "cloudflare"
+    min_level: Literal["low", "medium", "high"] = "low"
+
+    @field_validator("probes")
+    @classmethod
+    def _canonical_probes(cls, value: list[str]) -> list[str]:
+        return [group for group in SERVER_PROBE_GROUPS if group in value]
+
+
 class Config(StrictConfigModel):
     """Main configuration for BundleInspector."""
     # Sub-configurations
@@ -1022,6 +1070,14 @@ class Config(StrictConfigModel):
     rules: RuleConfig = Field(default_factory=RuleConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
     performance: PerformanceConfig = Field(default_factory=PerformanceConfig)
+    server_info: ServerInfoConfig = Field(default_factory=ServerInfoConfig)
+
+    @model_serializer(mode="wrap")
+    def _serialize_pinned_shape(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if not self.server_info.model_dump(exclude_defaults=True):
+            data.pop("server_info", None)
+        return data
 
     # Logging
     log_level: LogLevel = LogLevel.INFO

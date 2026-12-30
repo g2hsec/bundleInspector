@@ -252,6 +252,14 @@ def _wait_file(path, seconds=5):
     raise AssertionError("bounded fixture did not publish readiness")
 
 
+def _assert_denied(path, status):
+    """The allocation was refused: the child says so, unless the limit stopped it before it could."""
+    if status == "resource_limit":
+        assert not path.exists() or path.read_text() in {"", '{"denied": true}'}
+    else:
+        assert _wait_file(path) == {"denied": True}
+
+
 def _assert_gone(pid):
     api = ct.WinDLL("kernel32", use_last_error=True)
     api.OpenProcess.argtypes = [ct.c_uint32, ct.c_int32, ct.c_uint32]
@@ -364,8 +372,8 @@ sys.exit(0 if not address else 3)
         result = envelope.run_command(
             (_PYTHON, "-c", _child_code(allocation), str(direct)), 256 * _MIB, stop_grace=2,
         )
-        assert _wait_file(direct) == {"denied": True}
         assert result.status in {"process_exited", "resource_limit"}, result
+        _assert_denied(direct, result.status)
         if result.status == "process_exited":
             assert result.exit_code == 0
         else:
@@ -376,15 +384,18 @@ sys.exit(0 if not address else 3)
         # Keep that attempted nested peak below the outer threshold as well.
         inner = _child_code(allocation.replace("1024 * 1024 * 1024", str(512 * _MIB)))
         body = f"""
+import json, pathlib
 from bundleInspector.core.command_envelope import run_command
 result = run_command((sys.executable, '-c', {inner!r}, sys.argv[1]), {256 * _MIB}, stop_grace=2)
+pathlib.Path(sys.argv[2]).write_text(json.dumps(result.status))
 assert result.status in ('process_exited', 'resource_limit') and result.cleanup_confirmed
 """
         outer = envelope.run_command(
-            (_PYTHON, "-c", _child_code(body), str(nested)), 1024 * _MIB, stop_grace=2,
+            (_PYTHON, "-c", _child_code(body), str(nested), str(tmp_path / "status.json")),
+            1024 * _MIB, stop_grace=2,
         )
-        assert _wait_file(nested) == {"denied": True}
         assert outer.status == "process_exited" and outer.exit_code == 0, outer
+        _assert_denied(nested, _wait_file(tmp_path / "status.json"))
         assert outer.cleanup_confirmed and outer.peak_committed_bytes < 1024 * _MIB * 9 // 10
         assert sibling.poll() is None
     finally:

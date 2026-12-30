@@ -27,29 +27,62 @@ concurrency:
 
 jobs:
   tests:
-    name: Tests (Python ${{ matrix.python-version }})
+    name: Tests (Python ${{ matrix.python-version }}, part ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.15.0"
       - name: Install project and test dependencies
         run: |
           python -m pip install --upgrade "pip==26.1.2"
           python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"
           python -m pip check
-      - name: Run full test suite
-        run: python -m pytest -q -p no:cacheprovider --tb=short
+      - name: Run part ${{ matrix.shard }} of the full test suite
+        run: >-
+          python -m pytest -q -p no:cacheprovider --tb=short
+          -p scripts.branch_coverage --test-shard=${{ matrix.shard }}/12
 
   windows-tests:
-    name: Windows filesystem and full regression suite
+    name: Windows filesystem and full regression suite (part ${{ matrix.shard }})
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+          cache: pip
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.15.0"
+      - name: Install project and test dependencies
+        run: |
+          python -m pip install --upgrade "pip==26.1.2"
+          python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"
+          python -m pip check
+      - name: Run part ${{ matrix.shard }} of the Windows full test suite
+        run: >-
+          python -m pytest -q -p no:cacheprovider --tb=short
+          -p scripts.branch_coverage --test-shard=${{ matrix.shard }}/16
+
+  windows-wheel:
+    name: Installed Windows wheel
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -58,13 +91,11 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - name: Install project and test dependencies
+      - name: Install project and package dependencies
         run: |
           python -m pip install --upgrade "pip==26.1.2"
           python -m pip install -c benchmarks/packaging-constraints.txt -e ".[dev,mcp]"
           python -m pip check
-      - name: Run Windows full test suite
-        run: python -m pytest -q -p no:cacheprovider --tb=short
       - name: Build and smoke-test the installed Windows wheel
         shell: pwsh
         run: |
@@ -305,6 +336,9 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.15.0"
       - name: Install project and coverage dependencies
         run: |
           python -m pip install --upgrade "pip==26.1.2"
@@ -315,7 +349,7 @@ jobs:
           python -m pytest --collect-only -q -p no:cacheprovider
           -p scripts.branch_coverage
           --branch-coverage-plan-dir="${RUNNER_TEMP}/branch-coverage-plan"
-          --branch-coverage-shard-count=12
+          --branch-coverage-shard-count=24
       - name: Upload authenticated branch-coverage plan
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -332,13 +366,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.13"
           cache: pip
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.15.0"
       - name: Install project and coverage dependencies
         run: |
           python -m pip install --upgrade "pip==26.1.2"
@@ -359,7 +396,7 @@ jobs:
             --branch-coverage-plan-dir="${RUNNER_TEMP}/branch-coverage-plan" \
             --branch-coverage-manifest="${RUNNER_TEMP}/branch-coverage-plan/shard-${{ matrix.shard }}.json" \
             --branch-coverage-ledger="${RUNNER_TEMP}/branch-coverage-result/ledger-${{ matrix.shard }}.json" \
-            --branch-coverage-shard-count=12 \
+            --branch-coverage-shard-count=24 \
             --branch-coverage-shard-index=${{ matrix.shard }} \
             --cov=bundleInspector --cov-branch --cov-report=
           python scripts/branch_coverage.py finalize-shard \
@@ -368,7 +405,7 @@ jobs:
             --ledger "${RUNNER_TEMP}/branch-coverage-result/ledger-${{ matrix.shard }}.json" \
             --coverage-file "${COVERAGE_FILE}" \
             --receipt "${RUNNER_TEMP}/branch-coverage-result/receipt-${{ matrix.shard }}.json" \
-            --shard-count 12 \
+            --shard-count 24 \
             --shard-index ${{ matrix.shard }}
       - name: Upload exact branch-coverage shard
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -415,7 +452,7 @@ jobs:
           python scripts/branch_coverage.py validate-results \
             --plan-dir "${RUNNER_TEMP}/branch-coverage-plan" \
             --results-dir "${RUNNER_TEMP}/branch-coverage-results" \
-            --shard-count 12
+            --shard-count 24
           mkdir -p "${RUNNER_TEMP}/branch-coverage-combined"
           python -m coverage combine --keep "${RUNNER_TEMP}/branch-coverage-results"
           python -m coverage report --show-missing --fail-under=80
@@ -439,6 +476,8 @@ jobs:
         run: python -m ruff check --no-cache src tests scripts
       - name: Type check
         run: python -m mypy --no-incremental src/bundleInspector
+      - name: Server signature catalogue
+        run: python scripts/update_server_catalog.py --check
       - name: Detection quality gates
         run: >-
           python scripts/run_detection_metrics.py --corpus tests/corpus

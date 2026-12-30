@@ -111,6 +111,8 @@ def test_detector_coverage_preserved_flag_makes_any_reason_an_analysis_note(
         ("virtual_source_analysis_incomplete", "virtual_source_provenance", "occurrence_cap"),
         # F02-7/F02-9 (modify_plan README §5.2): the finding is kept; reconstruction values stay placeholders.
         ("rule_analysis_incomplete", "endpoint_detector", "request_reconstruction_budget_exhausted"),
+        # F10-a: one request component that failed is a placeholder; the finding is kept.
+        ("rule_analysis_incomplete", "endpoint_detector", "request_reconstruction_component_failed"),
     ],
 )
 def test_verified_precision_only_reasons_are_analysis_notes(
@@ -129,6 +131,8 @@ def test_allowlist_is_exactly_the_verified_entries_with_justifications() -> None
         ("rule_engine", "confidence_threshold_filtered"),
         # F02-7/F02-9 (modify_plan README §5.2): request reconstruction allowance, precision only.
         ("endpoint_detector", "request_reconstruction_budget_exhausted"),
+        # F10-a: a failed request component becomes its fallback, precision only.
+        ("endpoint_detector", "request_reconstruction_component_failed"),
     }
     assert all(len(text) > 40 for text in PRECISION_NOTE_REASONS.values())
 

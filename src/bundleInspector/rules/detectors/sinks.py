@@ -776,18 +776,21 @@ class DomSinkDetector(BaseRule):
             )
             return nearest_scope(node, function_only=function_only)
 
-        def visible_scope_ids(node: Any) -> list[int]:
-            visible: list[int] = []
-            current = parents.get(id(node)) if isinstance(node, dict) else None
-            while isinstance(current, dict):
-                if current.get("type") in lexical_scope_types:
-                    scope_id = 0 if current.get("type") == "Program" else id(current)
-                    if scope_id not in visible:
-                        visible.append(scope_id)
-                current = parents.get(id(current))
-            if 0 not in visible:
-                visible.append(0)
-            return visible
+        scope_chains: dict[int, tuple[int, ...]] = {}
+
+        def visible_scope_ids(node: Any) -> tuple[int, ...]:
+            """Scopes a name used at ``node`` can refer to, the innermost first."""
+            scope = parents.get(id(node)) if isinstance(node, dict) else None
+            while isinstance(scope, dict) and scope.get("type") not in lexical_scope_types:
+                scope = parents.get(id(scope))
+            if not isinstance(scope, dict):
+                return (0,)
+            chain = scope_chains.get(id(scope))
+            if chain is None:
+                scope_id = 0 if scope.get("type") == "Program" else id(scope)
+                chain = (scope_id, *(outer for outer in visible_scope_ids(scope) if outer != scope_id))
+                scope_chains[id(scope)] = chain
+            return chain
 
         def identifier_names(pattern: Any) -> set[str]:
             if not isinstance(pattern, dict):

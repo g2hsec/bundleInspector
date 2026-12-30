@@ -47,8 +47,8 @@ parser:
   resolve_sourcemaps: true
   probe_sourcemaps: true           # request <script>.map when no map is declared (first-party only)
   beautify_max_bytes: 1000000
-  analysis_worker_timeout: 30.0          # base per-asset deadline (s); see CONFIG_REFERENCE "Per-asset work deadline"
-  analysis_worker_timeout_per_mib: 90.0  # seconds added per MiB of input (0 = flat; effective <= min(600, 4 x base))
+  analysis_worker_timeout: 150.0         # base per-asset deadline (s); see CONFIG_REFERENCE "Per-asset work deadline"
+  analysis_worker_timeout_per_mib: 600.0 # seconds added per MiB of input (0 = flat; effective <= min(600, 4 x base))
 
 rules:
   enabled_categories:
@@ -77,3 +77,16 @@ output:
   snippet_context_lines: 3
   min_severity: "info"             # info | low | medium | high
   min_risk_tier: "P3"              # P0 | P1 | P2 | P3
+
+# Which servers, frameworks and services answer. By default only the responses the scan receives
+# anyway are read; `probes` adds requests, so name groups only for systems you may test.
+server_info:
+  enabled: true
+  probes: []                       # icon | notfound | range | tls | methods | rawhttp | h2 | tls_anomaly | confirm | graphql | waf | dns | origin
+  max_requests_per_origin: 40      # 1 to 64, for all probe groups together
+  max_origins: 10
+  probe_interval_s: 1.0            # pause between two probe requests to one origin
+  probe_timeout_s: 10.0
+  probe_deadline_s: 300.0          # for all probes of the scan
+  doh_resolver: "cloudflare"       # cloudflare | google; used by the dns group only
+  min_level: "low"                 # low | medium | high; weaker products are left out of the report

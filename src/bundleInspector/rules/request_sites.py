@@ -23,7 +23,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from bundleInspector.reporter.redaction import redact_url_query_values
 from bundleInspector.rules.base import AnalysisContext, RuleResult
@@ -72,6 +72,7 @@ _STRONG_CLIENTS = frozenset({
 })
 _CLIENT_SUFFIXES = ("httpclient", "apiclient", "restclient", "axios")
 _JQUERY_NAMES = frozenset({"$", "jQuery"})
+_JQUERY_MODULES = frozenset({"jquery", "jquery/slim"})
 # jQuery's Ajax shorthands; `get`/`post` are also every HTTP client's verbs.
 _JQUERY_ONLY_MEMBERS = frozenset({"ajax", "getJSON", "getScript"})
 # A webpack module factory is called as `(module, exports, require)`; minifiers rename the three
@@ -189,6 +190,14 @@ _EVIDENCE_ORDER = ("none", "guarded", "ambiguous", "explicit")
 _XHR_PROTOTYPE_METHODS = ("open", "send")
 
 
+FETCH_GLOBALS = frozenset({"fetch", "$fetch", "ofetch"})
+# Values that never give way to the other side of `||` and `??`.
+_ALWAYS_TRUTHY = frozenset({
+    "ArrayExpression", "ArrowFunctionExpression", "ClassDeclaration", "ClassExpression",
+    "FunctionDeclaration", "FunctionExpression", "NewExpression", "ObjectExpression",
+})
+
+
 def _strongest_evidence(*classes: str) -> str:
     return max(classes, key=lambda item: _EVIDENCE_ORDER.index(item) if item in _EVIDENCE_ORDER else 2)
 
@@ -234,11 +243,19 @@ class RequestSite:
     # A call of the Fetch API (the global `fetch`, a ponyfill): its init object has no member
     # that adds to the query.
     fetch_api: bool = False
-    # Defaults of the client instance the call goes through (`ky.create(d)`, `$fetch.create(d)`),
-    # oldest layer first: the static objects of the `create` / `extend` calls that apply.
+    # Defaults of the client instance the call goes through (`ky.create(d)`, `$fetch.create(d)`,
+    # `axios.create(d)`), oldest layer first: the static objects of the `create` / `extend` calls
+    # that apply.
     client_defaults: tuple[Node, ...] = ()
+    # axios: the expression of the base URL the target is joined to (None when it is not one
+    # expression), whether that base is not fixed by this file, and what gives it: `create` (the
+    # instance's config), `assigned` (`<client>.defaults.baseURL = ...`) or `call` (the call's config).
+    base_node: Node | None = None
+    base_unresolved: bool = False
+    base_origin: str = ""
     # Callee bases whose identity the request rests on when there are several (`useFetch` sending
-    # through an instance of Nuxt's global `$fetch`); empty: `callee_basis` alone.
+    # through an instance of Nuxt's global `$fetch`) or when the global `fetch` is read from a
+    # library (`ofetch.native`); empty: `callee_basis` alone.
     identity_bases: tuple[str, ...] = ()
     # The body shortcut called on a ky request (`ky.get(u).json()`): ky sets its `Accept` header
     # before the request is sent (`_KY_RESPONSE_SHORTCUTS`); empty for none.
@@ -259,6 +276,18 @@ class RequestSite:
         return bool(LIBERAL_ONLY_ASSUMPTIONS.intersection(self.assumptions))
 
 
+class _FetchClient(NamedTuple):
+    """The global fetch client behind a value (`_fetch_global`); no ``reference``: another value."""
+
+    name: str = ""
+    conditional: bool = False
+    reference: Node | None = None
+    # In-file evidence that the value is, or is not, that client.
+    evidence: str = "none"
+    # What names the library the global was read from (`ofetch.native`); empty: the global itself.
+    identity: str = ""
+
+
 @dataclass(frozen=True)
 class _ClientChain:
     """A ky or ofetch instance: its client and the defaults its calls merge (`_client_chain`)."""
@@ -271,6 +300,21 @@ class _ClientChain:
     layers: tuple[Node, ...]
     # The client is Nuxt's `$fetch`, which joins a target with the app base URL.
     nuxt: bool
+
+
+@dataclass(frozen=True)
+class _AxiosDefaults:
+    """What applies to a request of axios or of one of its instances before the call's own config."""
+
+    # The base URL's text as far as this file fixes it, and the expression that gives it.
+    base: StringProjection | None = None
+    node: Node | None = None
+    # A base URL applies (or may apply) whose text this file does not fix.
+    unresolved: bool = False
+    # What gives the base URL (`RequestSite.base_origin`).
+    origin: str = ""
+    # The static object the instance was created with.
+    config: Node | None = None
 
 
 @dataclass(eq=False)
@@ -298,6 +342,14 @@ def _order(node: Node) -> tuple[int, int, int]:
     line, column = _position(node)
     offset = span[0] if isinstance(span, (list, tuple)) and span and type(span[0]) is int else 0
     return offset, line, column
+
+
+def _is_undefined(node: Any) -> bool:
+    """`undefined` or `void <expr>`: an option axios reads as not given."""
+    return isinstance(node, dict) and (
+        node.get("type") == "Identifier" and name(node) == "undefined"
+        or node.get("type") == "UnaryExpression" and node.get("operator") == "void"
+    )
 
 
 def _join(base: str, path: str) -> str:
@@ -380,13 +432,14 @@ class _Builder:
         self.socket_option_keys = SPECIFIC_SOCKET_IO_OPTION_KEYS
         # This session's projections serve the request lanes, which drop asset requests.
         facts.asset_suffixes = self.asset_extensions
-        self._axios_default_base: StringProjection | None = None
+        # Assignments to `defaults.baseURL`: of axios itself, and of each instance by the id of
+        # the `create` call that made it.
+        self._axios_base_writes: tuple[list[Node], dict[int, list[Node]]] | None = None
         # Module factories of this file by module id, and the axios identity of each module id.
         self._module_factories: dict[str, list[Node]] | None = None
         self._module_scans: dict[str, tuple[bool, str | None] | None] = {}
         self._module_writes: dict[str, set[tuple[str, ...]]] | None = None
         self._module_assignments: dict[str, list[tuple[tuple[str, ...], Node]]] = {}
-        self._axios_default_known = False
         self.plain_receiver_calls: set[tuple[int, int]] = set()
 
     # ---- shared syntax helpers -----------------------------------------------------------
@@ -411,6 +464,113 @@ class _Builder:
                 if member and scope is not None and scope.owner(name(owner)) is None:
                     return member, conditional, node
         return "", False, None
+
+    def _fetch_global(self, node: Any, *, depth: int = 0) -> _FetchClient:
+        """The global fetch client behind a value and the evidence that the value is that client.
+
+        A stand-in for a missing one leaves it "guarded": `window.fetch || polyfill`,
+        `typeof fetch === "function" ? fetch : polyfill`. Where something else comes first or
+        decides (`options.fetch || fetch`), the value may be another function: "ambiguous".
+        """
+        facts = self.facts
+        node = facts.declaration_origin(node)
+        global_name, conditional, reference = self._global(node)
+        nothing = _FetchClient()
+        if reference is not None or depth > 3:
+            if global_name in FETCH_GLOBALS:
+                return _FetchClient(global_name, conditional, reference)
+            value = facts.undeclared_value(node) if depth <= 3 else None
+            return self._fetch_global(value, depth=depth + 1) if value is not None else nothing
+        kind = node.get("type")
+        if kind in {"Identifier", "MemberExpression"}:
+            return self._ofetch_native(node) or nothing
+
+        def client(part: Any) -> _FetchClient:
+            return self._fetch_global(part, depth=depth + 1)
+
+        def weakened(found: _FetchClient, evidence: str) -> _FetchClient:
+            return found._replace(evidence=_strongest_evidence(found.evidence, evidence))
+
+        if kind == "CallExpression":
+            owner, member, _ = facts.member(node.get("callee") or {})
+            if member == "bind" and isinstance(owner, dict) and len(node.get("arguments") or []) == 1:
+                return client(owner)
+        elif kind == "LogicalExpression":
+            left, right = node.get("left"), node.get("right")
+            if node.get("operator") == "&&":
+                found = client(right)
+                if found.reference is None:
+                    return nothing
+                return weakened(found, "guarded" if facts.existence_test(left, found.reference) else "ambiguous")
+            found = client(left)
+            if found.reference is not None:
+                return weakened(found, "guarded")
+            if facts.value_node(left).get("type") not in _ALWAYS_TRUTHY:
+                return weakened(client(right), "ambiguous")
+        elif kind == "ConditionalExpression":
+            chosen, other = client(node.get("consequent")), client(node.get("alternate"))
+            present = chosen.reference is not None
+            if not present:
+                chosen, other = other, chosen
+            if chosen.reference is None:
+                return nothing
+            decided = (
+                other.reference is not None and other.name == chosen.name
+                or facts.existence_test(node.get("test"), chosen.reference) is present
+            )
+            return weakened(chosen, "guarded" if decided else "ambiguous")
+        return nothing
+
+    def _ofetch_native(self, node: Node) -> _FetchClient | None:
+        """The global fetch read from ofetch; None for any other value.
+
+        ofetch exports it as `fetch`, and a client's `native` calls it: with the arguments of the
+        call alone, not with the `baseURL`, headers or other defaults of the client.
+        """
+        facts = self.facts
+        module, export = self._library_export(node)
+        identity = MODULE_IMPORT_BASIS
+        if module in _OFETCH_MODULES and export == "fetch":
+            evidence = self._export_evidence(node)
+        else:
+            owner, member, _ = facts.member(node)
+            if member != "native" or owner is None:
+                return None
+            client = self._library_client(owner)
+            if client is not None:
+                if client[0] != "ofetch":
+                    return None
+                evidence = self._export_evidence(owner)
+            else:
+                chain = self._client_chain(owner, root_only=True)
+                if chain is None or chain.kind != "ofetch":
+                    return None
+                evidence = _strongest_evidence(chain.evidence, "none" if chain.established else "ambiguous")
+                identity = chain.basis
+            evidence = _strongest_evidence(evidence, facts.callee_evidence(node)[0])
+        evidence = _strongest_evidence(evidence, facts.global_path_evidence(("fetch",)))
+        return _FetchClient("fetch", False, node, evidence, identity)
+
+    def _fetch_global_call(
+        self, node: Node, callee: Node, arguments: list[Any], *, alias_evidence: str = "none", call_name: str = "",
+        projected: bool = False,
+    ) -> bool:
+        """A call of the global fetch client through an alias or an expression that yields it."""
+        global_name, conditional, reference, evidence, identity = self._fetch_global(callee)
+        if reference is None:
+            return False
+        evidence = _strongest_evidence(evidence, alias_evidence)
+        conditional = conditional or projected
+        if global_name == "fetch":
+            self._fetch(
+                node, reference, arguments, conditional=conditional, alias_evidence=evidence, identity=identity,
+            )
+        else:
+            self._ofetch(
+                node, reference, arguments, conditional=conditional, global_name=global_name,
+                call_name=call_name or global_name, extra_evidence=evidence,
+            )
+        return True
 
     def _import(self, node: Any) -> tuple[str, str]:
         """Module and imported name behind an identifier bound by an import declaration."""
@@ -649,6 +809,14 @@ class _Builder:
             return self._jquery_binding(target.get("callee"), depth=depth + 1)
         return None
 
+    def _is_jquery(self, node: Any) -> bool:
+        """Whether a receiver is jQuery itself, not only named like it.
+
+        jQuery resolves any text against the page: `$.post("getUserList")` is a request. `$` is
+        also a name minifiers give to a `Map` or a `URLSearchParams`, whose `get("theme")` is none.
+        """
+        return self._jquery_binding(node) is not None or self._library_export(node)[0] in _JQUERY_MODULES
+
     def _request_config(self, node: Any) -> bool:
         """An axios-style request config: a `url` and a key that only a request carries."""
         if node is None or self.facts.value_node(node).get("type") != "ObjectExpression":
@@ -783,13 +951,13 @@ class _Builder:
             return current.get("callee")
         return callee
 
-    def _bundled_axios_base(self, instance: Any) -> StringProjection | None:
-        """`<instance>.defaults.baseURL = ...` of a bundled axios export when this file assigns
-        it exactly once, through any binding of the module (as `_axios_base` for named axios)."""
+    def _bundled_axios_base(self, instance: Any) -> _AxiosDefaults:
+        """The base URL this file assigns to `<instance>.defaults.baseURL` of a bundled axios
+        export, through any binding of the module (as `_axios_module_defaults` for named axios)."""
         located = self._module_paths(instance)
         chain = self._axios_chain(located[0]) if located is not None else None
         if located is None or chain is None:
-            return None
+            return _AxiosDefaults()
         self._module_write_index()
         targets = {(*path, "defaults", key) for path in located[1] for key in ("baseURL", "baseUrl")}
         found = {
@@ -798,13 +966,7 @@ class _Builder:
             for path, assignment in self._module_assignments.get(member_id, ())
             if path in targets
         }
-        if len(found) != 1:
-            return None
-        (assignment,) = found.values()
-        if assignment.get("operator") != "=" or self.facts.is_dead(assignment):
-            return None
-        projected = self.facts.request_shape(assignment.get("right"))
-        return projected if projected.shape_kind != "dynamic" else None
+        return self._written_axios_base(list(found.values())) or _AxiosDefaults()
 
     def _module_write_index(self) -> dict[str, set[tuple[str, ...]]]:
         """Paths of bundler modules' exports objects this file writes, by module id, through any
@@ -1100,7 +1262,7 @@ class _Builder:
         basis: str = "library_convention",
         assumed_kind: str = "",
         projection: StringProjection | None = None,
-        base: StringProjection | None = None,
+        base: StringProjection | _AxiosDefaults | None = None,
         transport: str = "http",
         conditional: bool = False,
         guarded_factory: bool = False,
@@ -1128,6 +1290,10 @@ class _Builder:
         facts = self.facts
         if evidence == "explicit" or target is None or target.get("type") == "SpreadElement":
             return
+        axios = base if isinstance(base, _AxiosDefaults) else _AxiosDefaults()
+        if isinstance(base, _AxiosDefaults):
+            base = base.base
+            client_defaults = (axios.config,) if axios.config is not None else ()
         if facts.is_dead(node):
             return
         methods = (method,) if isinstance(method, str) else (tuple(method) or ("UNKNOWN",))
@@ -1246,6 +1412,7 @@ class _Builder:
                     name=call_name, full_name=full_name, fetch_api=fetch_api,
                     client_defaults=client_defaults, identity_bases=identity_bases,
                     response_type=response_type,
+                    base_node=axios.node, base_unresolved=axios.unresolved, base_origin=axios.origin,
                 ))
         target_count = len({row.value for row in rows})
         method_count = len({row.method for row in rows})
@@ -1259,12 +1426,13 @@ class _Builder:
     def _fetch(
         self, node: Node, reference: Node, arguments: list[Any], *, conditional: bool,
         basis: str = "native_global", strong: bool = True, fetch_api: bool = True,
-        alias_evidence: str = "none",
+        alias_evidence: str = "none", identity: str = "",
     ) -> None:
         """A `fetch(target, init)` call; ``fetch_api`` unless some object's `fetch` member.
 
         ``alias_evidence``: in-file evidence about the binding the call goes through when it is
-        an alias of the global (`var f = fetch; f(u)`).
+        an alias of the global (`var f = fetch; f(u)`). ``identity``: what names the library the
+        global was read from (`ofetch.native`).
         """
         facts = self.facts
         evidence = alias_evidence
@@ -1297,34 +1465,93 @@ class _Builder:
             assumed_kind="fetch" if basis == "native_global" else "",
             conditional=conditional or method_conditional, options=options, body=fields.get("body"),
             strong=strong, call_name="fetch", fetch_api=fetch_api,
+            identity_bases=(identity,) if identity else (),
         )
 
-    def _axios_base(self) -> StringProjection | None:
-        """`axios.defaults.baseURL = ...` when the file assigns it exactly once."""
-        if self._axios_default_known:
-            return self._axios_default_base
-        self._axios_default_known = True
-        facts = self.facts
-        found: list[Node] = []
-        for assignment in facts.nodes_by_type.get("AssignmentExpression", ()):
-            facts.spend()
-            left = facts.unwrap(assignment.get("left"))
-            if not isinstance(left, dict) or left.get("type") != "MemberExpression":
-                continue
-            if name(left.get("property")) not in {"baseURL", "baseUrl"} or left.get("computed"):
-                continue
-            defaults = facts.unwrap(left.get("object"))
-            if (
-                isinstance(defaults, dict) and defaults.get("type") == "MemberExpression"
-                and name(defaults.get("property")) == "defaults"
-                and self._axios_module(defaults.get("object"))[0]
-            ):
-                found.append(assignment)
-        if len(found) == 1 and found[0].get("operator") == "=" and not facts.is_dead(found[0]):
-            projected = facts.request_shape(found[0].get("right"))
-            if projected.shape_kind != "dynamic":
-                self._axios_default_base = projected
-        return self._axios_default_base
+    def _axios_writes(self) -> tuple[list[Node], dict[int, list[Node]]]:
+        """The assignments to `axios.defaults.baseURL`, and those of each instance's defaults."""
+        if self._axios_base_writes is None:
+            facts = self.facts
+            module: list[Node] = []
+            instances: dict[int, list[Node]] = {}
+            self._axios_base_writes = module, instances
+            for assignment in facts.nodes_by_type.get("AssignmentExpression", ()):
+                facts.spend()
+                left = facts.unwrap(assignment.get("left"))
+                if not isinstance(left, dict) or left.get("type") != "MemberExpression":
+                    continue
+                if name(left.get("property")) not in {"baseURL", "baseUrl"} or left.get("computed"):
+                    continue
+                defaults = facts.unwrap(left.get("object"))
+                if (
+                    not isinstance(defaults, dict) or defaults.get("type") != "MemberExpression"
+                    or name(defaults.get("property")) != "defaults"
+                ):
+                    continue
+                # `window.api.defaults`, and an alias (`const a = axios; a.defaults`).
+                owner = facts.declaration_origin(defaults.get("object"))
+                if self._axios_module(owner)[0]:
+                    module.append(assignment)
+                elif (created := self._create_call(owner)) is not None:
+                    instances.setdefault(id(created[0]), []).append(assignment)
+        return self._axios_base_writes
+
+    def _written_axios_base(self, writes: list[Node]) -> _AxiosDefaults | None:
+        """The base URL the assignments, each of which can run, give; None without one."""
+        if not writes:
+            return None
+        if len(writes) != 1 or writes[0].get("operator") != "=":
+            return _AxiosDefaults(unresolved=True, origin="assigned")
+        return replace(self._axios_base_value(writes[0].get("right")), origin="assigned")
+
+    def _axios_base_value(self, node: Any) -> _AxiosDefaults:
+        """The base URL an expression gives; axios joins nothing to a falsy one."""
+        value = self.facts.unwrap(node)
+        projected = self.facts.request_shape(value)
+        if projected.shape_kind == "dynamic":
+            absent = isinstance(value, dict) and value.get("type") == "Literal" and not value.get("value")
+            return _AxiosDefaults() if absent else _AxiosDefaults(node=value, unresolved=True)
+        return _AxiosDefaults(base=projected, node=value, unresolved="${" in projected.value)
+
+    def _axios_module_defaults(self) -> _AxiosDefaults:
+        """The base URL `axios.defaults.baseURL = ...` gives the requests of axios itself."""
+        writes = [write for write in self._axios_writes()[0] if not self.facts.is_dead(write)]
+        return self._written_axios_base(writes) or _AxiosDefaults()
+
+    def _axios_instance_defaults(self, origin: Node, config: Node | None, receiver: Any) -> _AxiosDefaults:
+        """What an instance's `create` call and the assignments to its `defaults.baseURL` give.
+
+        An assignment is what a request sends from then on. When the instance was created with
+        another base URL, which of the two the request on ``receiver`` uses is known only where
+        straight-line code fixes the order.
+        """
+        fields, incomplete = self._fields(config) if config is not None else ({}, bool(origin.get("arguments")))
+        static = None if incomplete or config is None else self.facts.value_node(config)
+        own = fields.get("baseURL", fields.get("baseUrl"))
+        if own is not None and not _is_undefined(self.facts.unwrap(own)):
+            created = replace(self._axios_base_value(own), origin="create")
+        elif incomplete:
+            created = _AxiosDefaults(unresolved=True, origin="create")
+        else:
+            created = self._axios_module_defaults()
+        writes = [write for write in self._axios_writes()[1].get(id(origin), []) if not self.facts.is_dead(write)]
+        written = self._written_axios_base(writes)
+        if written is not None and (own is not None or incomplete):
+            applied = self.facts.runs_before(writes[0], origin, receiver) if len(writes) == 1 else None
+            if applied is None:
+                written = _AxiosDefaults(unresolved=True, origin="assigned")
+            elif not applied:
+                written = None
+        if written is not None:
+            created = written
+        return replace(created, config=static)
+
+    def _axios_call_defaults(self, options: Node | None, defaults: _AxiosDefaults) -> _AxiosDefaults:
+        """``defaults`` with the `baseURL` of the call's own config, which replaces theirs."""
+        own = self._fields(options)[0].get("baseURL") if options is not None else None
+        if own is None or _is_undefined(self.facts.unwrap(own)):
+            return defaults
+        return replace(self._axios_base_value(own), config=defaults.config, origin="call")
 
     def _axios_module(self, node: Any) -> tuple[bool, str, Node | None]:
         """(is axios module, callee basis, global reference node)."""
@@ -1335,6 +1562,9 @@ class _Builder:
         if node.get("type") == "MemberExpression" and not node.get("computed"):
             if name(node.get("property")) == "default":
                 return self._axios_module(node.get("object"))
+            global_name, conditional, reference = self._global(node)
+            if global_name == "axios" and not conditional:
+                return True, "native_global", reference
             return False, "", None
         if node.get("type") != "Identifier":
             return False, "", None
@@ -1360,7 +1590,9 @@ class _Builder:
             return None
         return origin, owner
 
-    def _client_instance(self, receiver: Any) -> tuple[str, str, Node | None, StringProjection | None, str] | None:
+    def _client_instance(
+        self, receiver: Any,
+    ) -> tuple[str, str, Node | None, StringProjection | _AxiosDefaults | None, str] | None:
         """(family, basis, reference, base, evidence) of a created HTTP client instance."""
         facts = self.facts
         created = self._create_call(receiver)
@@ -1378,8 +1610,7 @@ class _Builder:
             evidence = "none"
             if reference is not None:
                 evidence = facts.callee_evidence(reference)[0]
-            base = facts.request_shape(fields[base_key]) if base_key else self._axios_base()
-            return "axios", basis, reference, base, evidence
+            return "axios", basis, reference, self._axios_instance_defaults(origin, config, receiver), evidence
         if factory_tail == "ky" or prefix_key:
             base = facts.request_shape(fields[prefix_key]) if prefix_key else None
             return "ky", "library_convention", None, base, "none"
@@ -1401,7 +1632,7 @@ class _Builder:
 
     def _client_request(
         self, node: Node, family: str, member: str, arguments: list[Any], *, basis: str,
-        evidence: str, assumed_kind: str, base: StringProjection | None, conditional: bool,
+        evidence: str, assumed_kind: str, base: StringProjection | _AxiosDefaults | None, conditional: bool,
         strong: bool, relative: bool,
     ) -> None:
         """`client.get(url, config)`, `client.post(url, body, config)`, `client.request(...)`."""
@@ -1444,6 +1675,8 @@ class _Builder:
                 call_name=member, forced=verb,
             )
             return
+        if isinstance(base, _AxiosDefaults):
+            base = self._axios_call_defaults(options, base)
         self._add(
             node, family, verb, target, evidence=evidence, basis=basis, assumed_kind=assumed_kind,
             base=base, conditional=conditional, options=options, body=body, strong=strong,
@@ -1452,7 +1685,7 @@ class _Builder:
 
     def _config_request(
         self, node: Node, family: str, config: Node, *, basis: str, evidence: str,
-        assumed_kind: str, base: StringProjection | None, conditional: bool, default: str,
+        assumed_kind: str, base: StringProjection | _AxiosDefaults | None, conditional: bool, default: str,
         strong: bool, relative: bool, call_name: str, forced: str = "",
         url_argument: Node | None = None,
     ) -> None:
@@ -1463,7 +1696,9 @@ class _Builder:
             (fields[key] for key in ("url", "uri", "endpoint", "path") if key in fields), None,
         )
         own_base = next((fields[key] for key in ("baseURL", "baseUrl", "prefixUrl") if key in fields), None)
-        if own_base is not None:
+        if isinstance(base, _AxiosDefaults):
+            base = self._axios_call_defaults(config, base)
+        elif own_base is not None:
             base = facts.request_shape(own_base)
         body = next((fields[key] for key in ("data", "body", "json", "form") if key in fields), None)
         self._add(
@@ -1622,6 +1857,8 @@ class _Builder:
             return
         if member == "raw" and self._ofetch_raw(node, callee, owner_node, arguments, conditional=projected):
             return
+        if member in {"native", "fetch"} and self._fetch_global_call(node, callee, arguments, projected=projected):
+            return
         if member in _OFETCH_EXPORTS or member in _NUXT_FETCH:
             client = self._library_client(callee)
             if client is not None:
@@ -1638,9 +1875,7 @@ class _Builder:
                 self._ofetch(node, callee, arguments, conditional=projected)
             return
         if member == "fetch":
-            if owner_name in _HOSTS and scope.owner(owner_name) is None:
-                self._fetch(node, callee, arguments, conditional=projected)
-            elif (
+            if (
                 not plain_receiver and owner_node.get("type") != "ThisExpression"
                 and self._tail(owner_node).lower() not in self.non_clients
             ):
@@ -1715,7 +1950,7 @@ class _Builder:
                 evidence = rooted if rooted in {"explicit", "ambiguous"} else evidence
             self._client_request(
                 node, "axios", member, arguments, basis=basis, evidence=evidence,
-                assumed_kind="axios", base=self._axios_base(), conditional=projected, strong=True,
+                assumed_kind="axios", base=self._axios_module_defaults(), conditional=projected, strong=True,
                 relative=True,
             )
             return
@@ -1728,7 +1963,8 @@ class _Builder:
         instance = self._client_instance(owner_node)
         if instance is not None:
             family, basis, reference, base, evidence = instance
-            if evidence != "explicit":
+            if evidence != "explicit" and (facts.unwrap(owner_node) or {}).get("type") != "CallExpression":
+                # `axios.create(d).get(url)` calls a method of an instance nothing else holds.
                 own = facts.callee_evidence(callee)[0]
                 evidence = own if own in {"explicit", "ambiguous"} else evidence
             self._client_request(
@@ -2200,6 +2436,7 @@ class _Builder:
         assumed_kind = "hint" if member == "ajax" and reference is not None and not bound_basis else ""
         basis = bound_basis or ("receiver_name_hint" if assumed_kind else "library_convention")
         shorthand_basis = bound_basis or "library_convention"
+        relative = self._is_jquery(owner)
         if member == "ajax":
             first = self._argument(arguments, 0)
             if first is None:
@@ -2207,7 +2444,7 @@ class _Builder:
             if facts.value_node(first).get("type") == "ObjectExpression":
                 self._config_request(
                     node, "jquery", first, basis=basis, evidence=evidence, assumed_kind=assumed_kind,
-                    base=None, conditional=conditional, default="GET", strong=True, relative=False,
+                    base=None, conditional=conditional, default="GET", strong=True, relative=relative,
                     call_name=member,
                 )
                 return
@@ -2215,12 +2452,12 @@ class _Builder:
             if settings is None:
                 self._add(
                     node, "jquery", "GET", first, evidence=evidence, basis=basis,
-                    assumed_kind=assumed_kind, conditional=conditional, call_name=member,
+                    assumed_kind=assumed_kind, conditional=conditional, relative=relative, call_name=member,
                 )
                 return
             self._config_request(
                 node, "jquery", settings, basis=basis, evidence=evidence, assumed_kind=assumed_kind,
-                base=None, conditional=conditional, default="GET", strong=True, relative=False,
+                base=None, conditional=conditional, default="GET", strong=True, relative=relative,
                 call_name=member, url_argument=first,
             )
             return
@@ -2229,14 +2466,14 @@ class _Builder:
         if first is not None and facts.value_node(first).get("type") == "ObjectExpression":
             self._config_request(
                 node, "jquery", first, basis=shorthand_basis, evidence=evidence, assumed_kind="",
-                base=None, conditional=conditional, default=verb, strong=True, relative=False,
+                base=None, conditional=conditional, default=verb, strong=True, relative=relative,
                 call_name=member, forced=verb,
             )
             return
         self._add(
             node, "jquery", verb, first, evidence=evidence, basis=shorthand_basis,
             conditional=conditional, body=self._argument(arguments, 1) if member == "post" else None,
-            strong=False, call_name=member,
+            strong=False, relative=relative, call_name=member,
         )
 
     def _has_socket_io_options(self, arguments: list[Any]) -> bool:
@@ -2395,7 +2632,7 @@ class _Builder:
                 self._callable_client(
                     node, "axios", arguments, basis="native_global",
                     evidence=facts.callee_evidence(callee)[0], assumed_kind="axios",
-                    base=self._axios_base(),
+                    base=self._axios_module_defaults(),
                 )
             elif identifier == "ky":
                 self._callable_client(
@@ -2404,7 +2641,13 @@ class _Builder:
                 )
             elif identifier == "io" or self._has_socket_io_options(arguments):
                 self._socket_io(node, callee, arguments)
-            else:
+            elif not (
+                # `f = fetch; f(url)` without a declaration.
+                facts.undeclared_value(callee) is not None
+                and self._fetch_global_call(
+                    node, callee, arguments, alias_evidence=facts.alias_evidence(callee), call_name=identifier,
+                )
+            ):
                 self._convention_call(node, identifier, arguments)
             return
         module, imported = facts.import_sources.get((id(owner_scope), identifier), ("", ""))
@@ -2412,7 +2655,7 @@ class _Builder:
             if module == "axios" and imported in {"default", "*"}:
                 self._callable_client(
                     node, "axios", arguments, basis="native_global", evidence="none",
-                    assumed_kind="axios", base=self._axios_base(),
+                    assumed_kind="axios", base=self._axios_module_defaults(),
                 )
             elif module in _KY_MODULES and imported == "default":
                 if not self._ky(node, "", arguments, evidence="none", conditional=False):
@@ -2424,6 +2667,8 @@ class _Builder:
                 self._socket_io(node, callee, arguments)
             elif module in _FETCH_PONYFILLS and imported in {"default", "fetch"}:
                 self._fetch(node, callee, arguments, conditional=False, basis="library_convention")
+            elif module in _OFETCH_MODULES and imported == "fetch":
+                self._fetch_global_call(node, callee, arguments)
             elif module in _OFETCH_MODULES and imported in _OFETCH_EXPORTS:
                 self._ofetch(node, callee, arguments, conditional=False, imported=True, call_name=identifier)
             elif module in _NUXT_FETCH_MODULES and imported == "$fetch":
@@ -2444,19 +2689,11 @@ class _Builder:
                     self._convention_call(node, convention, arguments)
             return
         origin = facts.declaration_origin(callee)
-        if origin is not callee:
-            global_name, conditional, reference = self._global(origin)
-            if global_name in {"fetch", "$fetch", "ofetch"} and reference is not None:
-                # An alias of the global: the alias's own writes are evidence too.
-                alias_evidence = facts.callee_evidence(callee)[0]
-                if global_name == "fetch":
-                    self._fetch(node, reference, arguments, conditional=conditional, alias_evidence=alias_evidence)
-                else:
-                    self._ofetch(
-                        node, reference, arguments, conditional=conditional, global_name=global_name,
-                        call_name=identifier, extra_evidence=alias_evidence,
-                    )
-                return
+        if (origin is not callee or self._library_export(callee)[1] == "fetch") and self._fetch_global_call(
+            # An alias of the global: the alias's own writes are evidence too.
+            node, origin, arguments, alias_evidence=facts.alias_evidence(callee), call_name=identifier,
+        ):
+            return
         client = self._library_client(callee)
         if client is not None:
             # A client required, destructured, read off a namespace or aliased (`_library_export`).
@@ -2481,7 +2718,7 @@ class _Builder:
             if self._required_module(callee) == "axios":
                 self._callable_client(
                     node, "axios", arguments, basis="native_global", evidence="none",
-                    assumed_kind="axios", base=self._axios_base(),
+                    assumed_kind="axios", base=self._axios_module_defaults(),
                 )
                 return
             if self._required_module(callee) == "socket.io-client":
@@ -2519,7 +2756,7 @@ class _Builder:
 
     def _callable_client(
         self, node: Node, family: str, arguments: list[Any], *, basis: str, evidence: str,
-        assumed_kind: str, base: StringProjection | None,
+        assumed_kind: str, base: StringProjection | _AxiosDefaults | None,
     ) -> None:
         """`axios(config)`, `axios(url, config)`, `ky(url, options)` and created instances."""
         facts = self.facts
@@ -2630,6 +2867,9 @@ class _Builder:
             owner, member, projected = facts.member(callee)
             if member and isinstance(owner, dict):
                 self._member_call(node, callee, owner, member, projected, arguments)
+        elif callee.get("type") in {"LogicalExpression", "ConditionalExpression"}:
+            # `(window.fetch || polyfill)(url)`
+            self._fetch_global_call(node, callee, arguments)
         elif callee.get("type") == "CallExpression" and self._module_export(callee):
             # `o()({url, method})`: the default export behind webpack 4's compat getter.
             self._module_export_config_call(node, callee, "default", arguments, conditional=False)

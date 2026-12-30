@@ -70,6 +70,40 @@ DETECTOR_EVENT_CODES: Final[frozenset[str]] = frozenset({
     "virtual_source_analysis_incomplete",
     "finding_enrichment_failed",
 })
+# The event of a script whose text alone was analyzed (``parser.text_mode``), and its issue code.
+TEXT_ANALYSIS_COMPONENT: Final = "text_analysis"
+TEXT_ANALYSIS_CODE: Final = "asset_analyzed_as_text"
+_TEXT_ANALYSIS_CAUSES: Final[Mapping[str, str]] = {
+    "memory_limit": "its full analysis reached the memory limit",
+    "time_limit": "its full analysis reached the time limit",
+    "worker_lost": "its worker process ended during the full analysis",
+    "input_size": "its full analysis needs more memory than the limit allows",
+}
+
+
+def analysis_event_issue(event: Mapping[str, Any]) -> tuple[str, str]:
+    """The issue code and message that every producer promotes an ``analysis_incomplete`` event to."""
+    component = str(event.get("component", "rule"))
+    reason = str(event.get("reason", "analysis_cap"))
+    if component == "asset_enrichment":
+        return "finding_enrichment_failed", "Finding source metadata could not be fully enriched"
+    if component == "intermediate_representation":
+        return "ir_truncated", "Intermediate representation was truncated by an analysis cap"
+    if component == TEXT_ANALYSIS_COMPONENT:
+        cause = _TEXT_ANALYSIS_CAUSES.get(reason, reason)
+        return TEXT_ANALYSIS_CODE, (
+            f"A JavaScript file was analyzed as text only: {cause}. "
+            "Secrets, URLs and paths in its strings are reported, requests and data flows are not"
+        )
+    if component.startswith("custom_rule"):
+        code = "custom_rule_analysis_incomplete"
+    elif component.startswith("virtual_source"):
+        code = "virtual_source_analysis_incomplete"
+    else:
+        code = "rule_analysis_incomplete"
+    return code, f"Rule analysis was incomplete ({component}: {reason})"
+
+
 # Aggregate per-asset issue ("A JavaScript asset was not fully analyzed"). It carries no event of
 # its own and may stand for parser errors or IR truncation, so it is coverage loss unless its
 # producer flags ``coverage_preserved`` -- a producer may do so only when every contribution behind
@@ -106,6 +140,10 @@ PRECISION_NOTE_REASONS: Final[Mapping[tuple[str, str], str]] = {
         "body kind and shape; only restored values beyond the per-request allowance (the "
         "request_reconstruction values and the body raw_preview) stay named placeholders or absent"
     ),
+    ("endpoint_detector", "request_reconstruction_component_failed"): (
+        "rules.request_reconstruction.RequestSite._guard replaces one request component it could "
+        "not build with its fallback; the finding and its request_contract are still published"
+    ),
     (CONFIDENCE_THRESHOLD_COMPONENT, CONFIDENCE_THRESHOLD_REASON): (
         "rules.engine.RuleEngine._apply_confidence_threshold removes only findings below the "
         "user's configured rules.min_confidence, on purpose; the event counts every removed "
@@ -129,11 +167,14 @@ NOTE_CODES: Final[Mapping[str, str]] = {
         "size, redirect and pacing limits (crawler.first_party_unbounded); the note counts what "
         "those limits would otherwise have left out, and nothing was lost"
     ),
+    "server_info_incomplete": (
+        "core.server_info: identifying the servers lost something; every script was collected and "
+        "analyzed as without it, and no finding depends on it"
+    ),
     "report_file_metadata_elided": (
-        "core.report_budget keeps every finding; the file-level metadata of a file is kept on its "
-        "first finding and the other findings of that file reference it (file_metadata_ref). "
-        "storage.analysis_finding_journal records it only when another finding of the file in the "
-        "same finding set carries that metadata (otherwise: analysis_file_metadata_dropped, a loss)"
+        "storage.analysis_finding_journal keeps every finding and records this only when another "
+        "finding of the file in the same finding set carries the file-level metadata a record had no "
+        "room for (otherwise: analysis_file_metadata_dropped, a loss)"
     ),
     CHECKPOINT_PERSISTENCE_FAILED_CODE: (
         "core.orchestrator (scan) and cli (local analyze) continue from their in-memory state when a "

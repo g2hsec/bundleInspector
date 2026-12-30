@@ -1,6 +1,6 @@
 # Remote Scan Profiles
 
-> Reviewed 2026-12-14 (first-party collection limits); 2026-12-01 (the confidence-threshold note; `graphql_document` clues). All profiles retain original report values; legacy mask settings cannot enable masking and now produce a warning. `ultra-safe` and `conservative` set `probe_chunk_directories: false` and `probe_sourcemaps: false`. First-party, in-scope requests are collected without request spacing, redirect-count or size limits by default; `ultra-safe` and `conservative` set `crawler.first_party_unbounded: false` so their limits still cover the target's own requests, and the other profiles keep the default. [Current configuration reference](../../docs/CONFIG_REFERENCE.md).
+> Reviewed 2026-12-28 (server information); 2026-12-14 (first-party collection limits); 2026-12-01 (the confidence-threshold note; `graphql_document` clues). All profiles retain original report values; legacy mask settings cannot enable masking and now produce a warning. `ultra-safe` and `conservative` set `probe_chunk_directories: false` and `probe_sourcemaps: false`. First-party, in-scope requests are collected without request spacing, redirect-count or size limits by default; `ultra-safe` and `conservative` set `crawler.first_party_unbounded: false` so their limits still cover the target's own requests, and the other profiles keep the default. [Current configuration reference](../../docs/CONFIG_REFERENCE.md).
 
 
 These are ready-to-use runtime config files for real website diagnosis.
@@ -49,6 +49,14 @@ Recommended usage:
   - no headless browser
   - no route exploration
   - explicitly trades beautify/source-map fidelity for faster turnaround
+
+## Server information (`server_info`)
+
+Every profile names the servers, frameworks and services behind the responses the scan receives anyway.
+No profile sends extra requests for it: `ultra-safe.yml` and `conservative.yml` state `server_info.probes: []`,
+and the others keep the same default. Add `--server-probes basic` (or `extended`, `all`, or group names) on
+the command line for a system you are authorized to test; what each group sends is listed in the
+[user guide](../../docs/USER_GUIDE.md#server-probes-default-off).
 
 ## Confidence threshold (`rules.min_confidence`)
 

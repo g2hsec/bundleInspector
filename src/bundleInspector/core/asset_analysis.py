@@ -30,6 +30,7 @@ from bundleInspector.normalizer.sourcemap import SourceMapInfo
 from bundleInspector.parser.ir_builder import IRBuilder
 from bundleInspector.rules.engine import RuleEngine
 from bundleInspector.storage.models import Finding, JSAsset
+from bundleInspector.utils.process_tuning import tune_garbage_collection
 
 if TYPE_CHECKING:
     from bundleInspector.storage.artifact_store import ArtifactStore
@@ -97,6 +98,7 @@ def _build_analyzer(config: Config, artifacts: ArtifactStore | None = None) -> A
 
 def init_worker(config: Config, artifacts: ArtifactStore | None = None) -> None:
     """ProcessPoolExecutor initializer: build the analyzer once per worker process."""
+    tune_garbage_collection()
     global _ANALYZER
     _ANALYZER = _build_analyzer(config, artifacts)
 

@@ -115,32 +115,20 @@
     return cell;
   }
 
-  D.open = function (finding, fragment) {
-    finding = finding || {};
-    fragment = fragment || {};
+  // The dialog shell: focus moves to Close, Tab stays inside, Escape / backdrop close, focus returns.
+  // `titleNode` is, or contains, the element with the id "bi-dr-title".
+  D.openPanel = function (titleNode, bodyNode, options) {
     close();
     lastFocus = document.activeElement;
-
     var overlay = el("div", "bi-drawer-overlay");
     overlay.addEventListener("click", function (e) { if (e.target === overlay) { close(); } });
     var panel = el("aside", "bi-drawer");
     panel.setAttribute("role", "dialog");
     panel.setAttribute("aria-modal", "true");
     panel.setAttribute("aria-labelledby", "bi-dr-title");
-
-    var ev = finding.evidence || {};
-    var md = finding.metadata || {};
-    var sev = BI.triage.severity(finding);
-    var riskTier = BI.triage.riskTier(finding) || "-";
-
-    // header
-    var head = el("div", "bi-dr-head");
-    var htitle = el("div", "bi-dr-titlewrap");
-    htitle.appendChild(BI.ui.sevLabel(sev));
-    var titleEl = el("h3", "bi-dr-title",
-      findingTitle(finding));
-    titleEl.id = "bi-dr-title";
-    htitle.appendChild(titleEl);
+    if (options && options.testid) { panel.setAttribute("data-testid", options.testid); }
+    var head = el("div", "bi-dr-head"), htitle = el("div", "bi-dr-titlewrap");
+    htitle.appendChild(titleNode);
     head.appendChild(htitle);
     var closeBtn = el("button", "bi-btn", msg("action.close", "Close"));
     closeBtn.type = "button";
@@ -148,6 +136,32 @@
     closeBtn.addEventListener("click", close);
     head.appendChild(closeBtn);
     panel.appendChild(head);
+    panel.appendChild(bodyNode);
+    overlay.appendChild(panel);
+    appRoot = document.getElementById("app");
+    if (appRoot) { appRoot.inert = true; appRoot.setAttribute("aria-hidden", "true"); }
+    document.body.appendChild(overlay);
+    current = overlay;
+    document.addEventListener("keydown", onKey, true);
+    closeBtn.focus();
+  };
+
+  D.open = function (finding, fragment) {
+    finding = finding || {};
+    fragment = fragment || {};
+
+    var ev = finding.evidence || {};
+    var md = finding.metadata || {};
+    var sev = BI.triage.severity(finding);
+    var riskTier = BI.triage.riskTier(finding) || "-";
+
+    // header
+    var heading = document.createDocumentFragment();
+    heading.appendChild(BI.ui.sevLabel(sev));
+    var titleEl = el("h3", "bi-dr-title",
+      findingTitle(finding));
+    titleEl.id = "bi-dr-title";
+    heading.appendChild(titleEl);
 
     var bodyWrap = el("div", "bi-dr-body");
 
@@ -406,14 +420,7 @@
       bodyWrap.appendChild(det);
     }
 
-    panel.appendChild(bodyWrap);
-    overlay.appendChild(panel);
-    appRoot = document.getElementById("app");
-    if (appRoot) { appRoot.inert = true; appRoot.setAttribute("aria-hidden", "true"); }
-    document.body.appendChild(overlay);
-    current = overlay;
-    document.addEventListener("keydown", onKey, true);
-    closeBtn.focus();
+    D.openPanel(heading, bodyWrap);
   };
 
   D.openAsset = function (asset) {

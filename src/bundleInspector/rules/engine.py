@@ -24,6 +24,7 @@ from bundleInspector.core.analysis_deadline import (
     finish_deadline_passed,
     soft_deadline_passed,
 )
+from bundleInspector.core.completeness_semantics import TEXT_ANALYSIS_COMPONENT
 from bundleInspector.core.performance_metrics import (
     activate_collector,
     current_collector,
@@ -33,6 +34,8 @@ from bundleInspector.core.performance_metrics import (
 from bundleInspector.core.text_decode import has_surrogate_code_point, usv_text
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
+from bundleInspector.parser.text_mode import recorded_text_analysis
+from bundleInspector.rules.analysis_lease import analysis_lease
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.eval_consumption import (
     capture_eval_result_finding,
@@ -303,6 +306,10 @@ class RuleEngine:
         Returns:
             List of findings
         """
+        with analysis_lease(ir, context, self.rules):
+            return self._analyze(ir, context)
+
+    def _analyze(self, ir: IntermediateRepresentation, context: AnalysisContext) -> list[Finding]:
         from bundleInspector.parser.js_string_codec import authoritative_ast_source_coordinate_space
 
         ast = getattr(ir, "raw_ast", None)
@@ -316,6 +323,7 @@ class RuleEngine:
             with eval_consumption_scope(ir, context):
                 findings = self._analyze_rules(ir, context)
             self._record_hinted_parse_fallback(ir, context)
+            self._record_text_analysis(ir, context)
             return self._apply_location_urls(ir, context, findings)
         # What `rules.min_confidence` removes from this file's own findings: a replayed
         # finding with the same key is already counted in the file's threshold note.
@@ -327,6 +335,7 @@ class RuleEngine:
         finally:
             _THRESHOLD_REMOVALS.reset(token)
         self._record_hinted_parse_fallback(ir, context)
+        self._record_text_analysis(ir, context)
         findings = self._recover_partial_parse(ir, context, findings, removed)
         findings = self._apply_location_urls(ir, context, findings)
         return self._rescan_base64(ir, context, findings)
@@ -461,6 +470,18 @@ class RuleEngine:
                 "backend": str(record.get("backend", "")),
             },
         )
+
+    def _record_text_analysis(self, ir: IntermediateRepresentation, context: AnalysisContext) -> None:
+        """Disclose that only the text of the file was analyzed (`parser.text_mode`)."""
+        reason = recorded_text_analysis(ir.raw_ast)
+        if reason is not None:
+            self._append_analysis_event(
+                context,
+                {
+                    "component": TEXT_ANALYSIS_COMPONENT, "phase": "parse", "reason": reason,
+                    "partial_results": True, "coverage_preserved": False,
+                },
+            )
 
     def _recover_partial_parse(
         self,

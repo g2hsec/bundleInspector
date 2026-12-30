@@ -7,7 +7,7 @@ Neither operation changes the caller's report or grants source authority.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from bundleInspector.core.triage import finding_effective_risk_tier, finding_effective_severity
@@ -54,6 +54,11 @@ class _OutputPolicy:
             and self.include_snippets and self.snippet_context_lines == 3 and self.include_ast
         )
 
+    @property
+    def omits_only_ast(self) -> bool:
+        """Every record stays, without its AST fields (the default output)."""
+        return self.include_ast is False and replace(self, include_ast=True).passthrough
+
     def keeps(self, finding: Finding) -> bool:
         severity = finding_effective_severity(finding)
         if severity not in _SEVERITIES or _SEVERITIES.index(severity) < self.severity_floor:
@@ -96,8 +101,28 @@ class _OutputPolicy:
                 finding.metadata["original_snippet"] = cropped
                 finding.metadata["original_snippet_lines"] = list(cropped_bounds)
         if not self.include_ast:
-            finding.evidence.ast_node_type = ""
-            finding.metadata.pop("ast_path", None)
+            self._omit_ast(finding)
+
+    def transform_stored(self, finding: Finding) -> None:
+        """`transform` where only the AST fields go (`omits_only_ast`), for a masked, stored record.
+
+        Its snippet normally covers the very lines this output shows. It is not cropped again then:
+        masking can leave the text with fewer lines than ``snippet_lines`` says.
+        """
+        evidence = finding.evidence
+        first, last = evidence.snippet_lines
+        context = self.snippet_context_lines
+        if evidence.snippet and 1 <= first <= evidence.line <= last and (
+            evidence.line - first <= context and last - evidence.line <= context
+        ):
+            self._omit_ast(finding)
+        else:
+            self.transform(finding)
+
+    @staticmethod
+    def _omit_ast(finding: Finding) -> None:
+        finding.evidence.ast_node_type = ""
+        finding.metadata.pop("ast_path", None)
 
     def project_finding(self, finding: Finding) -> Finding:
         """Borrow untouched fields only until one native sanitizer snapshot is made."""

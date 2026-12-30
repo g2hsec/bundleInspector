@@ -8,31 +8,22 @@ import heapq
 import json
 from collections.abc import Generator, Iterable, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 import pytest
 from coverage import CoverageData
 from coverage.exceptions import CoverageException
 
 PLAN_VERSION = 1
-DEFAULT_SHARD_COUNT = 12
-
-_WEIGHTED_NODE_PREFIXES = (
-    ("tests/test_scripts/test_heldout_governance_artifact.py::", 72),
-    ("tests/test_validation/test_detection_metrics.py::", 24),
-    ("tests/test_validation/test_pipeline_detection_metrics.py::", 20),
-    (
-        "tests/test_detection_quality/"
-        "test_static_atob_execution_authority_v2.py::",
-        2,
-    ),
-    (
-        "tests/test_detection_quality/"
-        "test_static_atob_write_summary_exact1i.py::",
-        4,
-    ),
-)
+DEFAULT_SHARD_COUNT = 24
+# Measured milliseconds: `files` is the mean of a file's ordinary tests, `tests` a long test's own
+# time. Only the proportions matter. `record-durations` writes it from JUnit reports.
+DURATIONS_PATH = Path(__file__).with_name("test_durations.json")
+_UNMEASURED_MS = 100
+_LONG_TEST_MS = 5000
 
 
 def _digest_lines(values: Iterable[str]) -> str:
@@ -77,12 +68,50 @@ class _ExecutionState:
     completed_nodeids: set[str] = field(default_factory=set)
 
 
+@lru_cache(maxsize=1)
+def _durations() -> tuple[dict[str, int], dict[str, int]]:
+    recorded = _read_json(DURATIONS_PATH)
+    for key in ("files", "tests"):
+        entries = recorded.get(key)
+        if not isinstance(entries, dict) or not all(
+            type(milliseconds) is int and milliseconds > 0 for milliseconds in entries.values()
+        ):
+            raise ValueError(f"invalid test durations: {key}")
+    return recorded["files"], recorded["tests"]
+
+
 def _estimated_weight(nodeid: str) -> int:
+    files, tests = _durations()
     normalized = nodeid.replace("\\", "/")
-    for prefix, weight in _WEIGHTED_NODE_PREFIXES:
-        if normalized.startswith(prefix):
-            return weight
-    return 1
+    return tests.get(normalized) or files.get(normalized.partition("::")[0], _UNMEASURED_MS)
+
+
+def record_durations(root: Path, reports: Sequence[Path], output: Path) -> dict[str, dict[str, int]]:
+    """Write the durations of one complete test run from its JUnit reports."""
+
+    measured: dict[str, dict[str, float]] = {}
+    for report in reports:
+        for case in ElementTree.parse(report).iter("testcase"):  # noqa: S314 - pytest's own report
+            parts = case.get("classname", "").split(".")
+            for length in range(len(parts), 0, -1):
+                path = "/".join(parts[:length]) + ".py"
+                if (root / path).is_file():
+                    nodeid = "::".join([path, *parts[length:], case.get("name", "")])
+                    measured.setdefault(path, {})[nodeid] = float(case.get("time") or 0) * 1000
+                    break
+    files: dict[str, int] = {}
+    tests: dict[str, int] = {}
+    for path, times in sorted(measured.items()):
+        ordinary = [milliseconds for milliseconds in times.values() if milliseconds < _LONG_TEST_MS]
+        if ordinary:
+            files[path] = max(1, round(sum(ordinary) / len(ordinary)))
+        tests.update({
+            nodeid: round(milliseconds)
+            for nodeid, milliseconds in sorted(times.items()) if milliseconds >= _LONG_TEST_MS
+        })
+    recorded = {"files": files, "tests": tests}
+    output.write_text(json.dumps(recorded, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    return recorded
 
 
 def build_plan(nodeids: Sequence[str], shard_count: int) -> dict[str, Any]:
@@ -426,8 +455,37 @@ def validate_results(plan_dir: Path, results_dir: Path, shard_count: int) -> dic
     return summary
 
 
+def _select_test_shard(config: pytest.Config, items: list[pytest.Item], value: str) -> None:
+    """Keep part `index/count` of the collection; every part of the same tests uses the same plan."""
+
+    index_text, separator, count_text = value.partition("/")
+    if not (separator and index_text.isascii() and index_text.isdigit() and count_text.isascii() and count_text.isdigit()):
+        raise pytest.UsageError("--test-shard needs INDEX/COUNT, such as 0/12")
+    index, count = int(index_text), int(count_text)
+    if index >= count:
+        raise pytest.UsageError("--test-shard index must be below its count")
+    try:
+        plan = build_plan(tuple(item.nodeid for item in items), count)
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
+    selected_nodeids = set(plan["shards"][index]["nodeids"])
+    deselected = [item for item in items if item.nodeid not in selected_nodeids]
+    items[:] = [item for item in items if item.nodeid in selected_nodeids]
+    config.hook.pytest_deselected(items=deselected)
+    config._test_shard_summary = (  # type: ignore[attr-defined]
+        f"test shard {value}: {len(items)} of {plan['collection_count']} tests, "
+        f"collection {plan['collection_set_sha256']}"
+    )
+
+
+def pytest_report_collectionfinish(config: pytest.Config) -> list[str]:
+    summary = getattr(config, "_test_shard_summary", None)
+    return [summary] if summary else []
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("branch-coverage")
+    group.addoption("--test-shard", metavar="INDEX/COUNT")
     group.addoption("--branch-coverage-plan-dir")
     group.addoption("--branch-coverage-manifest")
     group.addoption("--branch-coverage-ledger")
@@ -445,6 +503,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     manifest_value = config.getoption("--branch-coverage-manifest")
     ledger_value = config.getoption("--branch-coverage-ledger")
     shard_index = config.getoption("--branch-coverage-shard-index")
+    test_shard = config.getoption("--test-shard")
+    if test_shard is not None:
+        if plan_dir_value or manifest_value or ledger_value:
+            raise pytest.UsageError("--test-shard runs without a branch-coverage plan")
+        _select_test_shard(config, items, test_shard)
+        return
     if ledger_value and not manifest_value:
         raise pytest.UsageError("branch-coverage ledgers require a shard manifest")
     numprocesses = config.getoption("numprocesses", default=None)
@@ -556,6 +620,10 @@ def _build_parser() -> argparse.ArgumentParser:
     finalize.add_argument("--receipt", type=Path, required=True)
     finalize.add_argument("--shard-count", type=int, default=DEFAULT_SHARD_COUNT)
     finalize.add_argument("--shard-index", type=int, required=True)
+    record = subparsers.add_parser("record-durations")
+    record.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    record.add_argument("--output", type=Path, default=DURATIONS_PATH)
+    record.add_argument("reports", type=Path, nargs="+", help="JUnit reports of one complete test run")
     return parser
 
 
@@ -573,6 +641,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.shard_index,
             )
             print(json.dumps(receipt, sort_keys=True))
+            return 0
+        if args.command == "record-durations":
+            recorded = record_durations(args.root, args.reports, args.output)
+            print(json.dumps({key: len(entries) for key, entries in recorded.items()}, sort_keys=True))
             return 0
         if args.command != "validate-results":
             raise AssertionError(f"unexpected command: {args.command}")

@@ -14,6 +14,7 @@ from bundleInspector.config import (
     ParserConfig,
     RuleConfig,
     ScopeConfig,
+    ServerInfoConfig,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +27,7 @@ CONFIG_MODELS = (
     RuleConfig,
     OutputConfig,
     Base64RescanConfig,
+    ServerInfoConfig,
 )
 MCP_TOOLS = {"list_jobs", "get_job_status", "get_report_page"}
 MCP_PAGE_KINDS = {"findings", "assets", "correlations", "clusters"}
@@ -921,10 +923,12 @@ def test_docs_reject_stale_mcp_parallel_and_browser_guard_guidance() -> None:
 
     english_guide = _squash(_read("docs/USER_GUIDE.md"))
     korean_guide = _squash(_read("docs/USER_GUIDE.ko.md"))
-    assert "Local `analyze` is currently serial and does not read this variable" in english_guide
+    assert "local `analyze` does not read it" in english_guide
+    assert "`performance.execution` (`auto`, `isolated`, `legacy`)" in english_guide
     assert "guard remains armed for the rest of that page lifetime" in english_guide
     assert "workers are always blocked in the headless context" in english_guide
-    assert "로컬 `analyze`는 현재 serial이며 이 변수를 읽지 않습니다" in korean_guide
+    assert "로컬 `analyze`는 이 변수를 읽지 않습니다" in korean_guide
+    assert "`performance.execution`(`auto`, `isolated`, `legacy`)" in korean_guide
     assert "page lifetime의 나머지 동안 유지됩니다" in korean_guide
     assert "service worker를 항상 차단합니다" in korean_guide
     assert "raw asset bytes require `include_raw_content`" not in english_guide
@@ -964,7 +968,9 @@ def test_config_reference_covers_every_runtime_field_and_storage_contract() -> N
         assert required in auth_section
     example = _read("examples/yaml-configs/default.yml")
     assert "Unknown or legacy fields are rejected" in example
-    assert "analysis_worker_timeout: 30.0" in example
+    parser = Config().parser
+    assert f"analysis_worker_timeout: {parser.analysis_worker_timeout}" in example
+    assert f"analysis_worker_timeout_per_mib: {parser.analysis_worker_timeout_per_mib}" in example
     assert "build_call_graph: true" in example
 
 
@@ -1213,3 +1219,43 @@ def test_detection_governance_docs_match_committed_artifacts() -> None:
 def test_corpus_readme_keeps_the_visible_frozen_set_disclosure() -> None:
     corpus_readme = _squash(_read("tests/corpus/README.md"))
     assert "must not be described as an unseen statistical test set" in corpus_readme
+
+
+def test_every_scan_option_has_a_row_in_both_guides() -> None:
+    import click
+
+    from bundleInspector.cli import main
+
+    scan = main.commands["scan"]
+    names = [max(param.opts, key=len) for param in scan.params if isinstance(param, click.Option)]
+    assert "--server-probes" in names
+    for guide, heading in (("docs/USER_GUIDE.md", "### `scan <urls…>` — remote"),
+                           ("docs/USER_GUIDE.ko.md", "### `scan <urls…>` — 원격")):
+        text = (REPO_ROOT / guide).read_text(encoding="utf-8")
+        table = text.split(heading, 1)[1].split("\n### ", 1)[0]
+        rows = [line.split("|")[1] for line in table.splitlines() if line.startswith("| `-")]
+        missing = [name for name in names if not any(f"`{name}" in row or f" {name}" in row for row in rows)]
+        assert missing == [], guide
+
+
+def test_guides_state_the_probe_groups_and_their_most_requests() -> None:
+    from bundleInspector.config import SERVER_PROBE_GROUPS, SERVER_PROBE_PRESETS
+    from bundleInspector.core.server_info.probes.origin_leads import MAX_CONTACTS
+    from bundleInspector.core.server_info.probes.plan import ORIGIN_GROUPS
+
+    most = {spec.name: spec.maximum for spec in ORIGIN_GROUPS} | {"origin": MAX_CONTACTS}
+    for guide, heading in (("docs/USER_GUIDE.md", "### Server probes (default OFF)"),
+                           ("docs/USER_GUIDE.ko.md", "### 서버 탐침 (기본 OFF)")):
+        section = (REPO_ROOT / guide).read_text(encoding="utf-8").split(heading, 1)[1].split("\n### ", 1)[0]
+        rows = {}
+        for line in section.splitlines():
+            if line.startswith("| `"):
+                name, _, limit, preset = (cell.strip().strip("`") for cell in line.strip("|").split("|"))
+                rows[name] = (limit, preset)
+        assert tuple(rows) == SERVER_PROBE_GROUPS, guide
+        for name, (limit, preset) in rows.items():
+            assert preset == next(key for key, names in SERVER_PROBE_PRESETS.items() if name in names), (guide, name)
+            assert limit == str(most[name]) if name in most else "400" in limit, (guide, name)
+        for preset in ("basic", "extended"):
+            total = sum(most[name] for name in SERVER_PROBE_PRESETS[preset])
+            assert re.search(rf"`{preset}`\D{{1,20}}{total}\D", section), (guide, preset, total)

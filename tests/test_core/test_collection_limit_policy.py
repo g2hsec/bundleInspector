@@ -34,7 +34,7 @@ from bundleInspector.collector.headless import HeadlessCollector
 from bundleInspector.collector.local import LocalCollector
 from bundleInspector.collector.scope import ScopePolicy
 from bundleInspector.config import Config, CrawlerConfig, ScopeConfig, ThirdPartyPolicy
-from bundleInspector.core import collection_limits
+from bundleInspector.core import collection_limits, execution_policy
 from bundleInspector.core import orchestrator as orchestrator_module
 from bundleInspector.core.analysis_deadline import effective_work_timeout
 from bundleInspector.core.asset_analyzer import virtual_source_limits
@@ -808,6 +808,25 @@ async def test_first_party_asset_over_the_memory_budget_runs_alone(tmp_path: Pat
         outcomes[unbounded] = (asset.parse_success, "asset_memory_admission_limit" in codes)
 
     assert outcomes == {True: (True, False), False: (False, True)}
+
+
+async def test_an_asset_over_the_automatic_budget_runs_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The budget of the machine orders the work; only a configured budget refuses an asset."""
+    monkeypatch.setattr(execution_policy, "_automatic_job_memory", lambda _settings: 3 * MiB)
+    config = _isolated_config(tmp_path, "automatic")
+    config.performance.controller_reserve_mib = 1
+    config.performance.worker_reserve_mib = 1
+    config.performance.job_memory_mib = "auto"
+    config.performance.input_memory_multiplier = "auto"
+    config.crawler.first_party_unbounded = False
+    owner = Orchestrator(config)
+    asset = _isolated_asset(content=b"/*" + b"x" * 100_000 + b"*/const value = 1;")
+    assert await owner._persist_asset(asset)
+    await owner._stage_parse([asset])
+    assert asset.parse_success
+    assert "asset_memory_admission_limit" not in {issue.code for issue in owner._completeness_issues}
 
 
 def test_first_party_analysis_window_is_held_to_its_own_ceiling() -> None:

@@ -39,7 +39,11 @@ from bundleInspector.core.correlation_quality import (
 )
 from bundleInspector.core.finding_identity import FindingMergeKey, finding_merge_key
 from bundleInspector.core.informational_events import status_issues
-from bundleInspector.core.report_budget import fit_report_for_projection
+from bundleInspector.core.report_budget import (
+    FILE_METADATA_REF_KEY,
+    file_level_metadata,
+    fit_report_for_projection,
+)
 from bundleInspector.core.report_finalizer import (
     FINALIZATION_CONFIG_KEY,
     LEGACY_MASKING_WARNING_PREFIX,
@@ -72,6 +76,7 @@ from bundleInspector.storage.models import (
     Report,
     RiskTier,
     ScanTarget,
+    ServerInfoReport,
     Severity,
 )
 
@@ -410,6 +415,7 @@ class _ReportMerger:
         """Merge one report's findings; return its finding id -> merged finding id."""
         by_identity, by_url = _asset_lookup(report)
         ids: dict[str, str] = {}
+        file_values = file_level_metadata(report.findings)
         for finding in report.findings:
             asset = by_identity.get((finding.evidence.file_url, finding.evidence.file_hash))
             if asset is None:
@@ -424,7 +430,14 @@ class _ReportMerger:
                     else asset.is_first_party if asset is not None else None
                 ),
             }
-            copy = finding.model_copy(deep=True)
+            # Every copy holds its file's values again (the same objects, never changed); the merged
+            # report keeps them once per file (`_fit_merged_report`).
+            values = file_values.get(finding.id, {})
+            copy = finding.model_copy(update={"metadata": {
+                key: value for key, value in finding.metadata.items()
+                if key not in values and not (values and key == FILE_METADATA_REF_KEY)
+            }}).model_copy(deep=True)
+            copy.metadata.update(values)
             copy.dashboard_join_context = None
             _stamp_absolute_targets(copy.metadata, tid)
             correlation_ids = [f"{tid}:{value}" for value in finding.correlation_ids]
@@ -672,6 +685,7 @@ def merge_reports(
             status=CompletenessStatus.PARTIAL if partial else CompletenessStatus.COMPLETE,
             issues=merger.issues,
         ),
+        server_info=_merged_server_info(plan, outcomes, config),
     )
     _merged_correlation_quality(report, merger.correlation_markers)
     _merged_runtime_observation(report, merger.runtime_markers)
@@ -683,8 +697,23 @@ def merge_reports(
     return report
 
 
+def _merged_server_info(
+    plan: TargetPlan, outcomes: Mapping[str, SubJobOutcome], config: Mapping[str, Any],
+) -> ServerInfoReport | None:
+    """Judge the merged evidence again. A failure costs this field only."""
+    from bundleInspector.core.server_info.report import merge_server_info
+
+    try:
+        return merge_server_info([
+            (spec.id, outcome.report.server_info) for spec in plan.targets
+            if (outcome := outcomes.get(spec.id)) is not None and outcome.report is not None
+        ], min_level=config.get("server_info", {}).get("min_level", "low"))
+    except Exception:
+        return ServerInfoReport(state="partial", reason_code="internal_error")
+
+
 def _fit_merged_report(report: Report) -> None:
-    """Fit the merged report into the projection budget (fairly per target, F01 §9.6)."""
+    """Give the merged report its stored form within the projection budget (fairly per target, F01 §9.6)."""
     def record_issue(**issue: Any) -> None:
         report.completeness.issues.append(CompletenessIssue(stage="report", **issue))
 

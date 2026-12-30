@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import uuid
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 from rich.console import Console
 
@@ -83,29 +85,45 @@ def test_analyze_no_banner_suppresses_ascii_banner(monkeypatch):
     assert "Local analysis" in no_banner_result.output
 
 
+@pytest.mark.parametrize("execution", ["legacy", "isolated", "auto"])
 def test_scan_publishes_the_primary_report_with_the_atomic_output_contract(
     tmp_path: Path,
     monkeypatch,
+    execution: str,
 ) -> None:
     async def fake_run_scan(*args, **kwargs):
         return _build_report()
 
-    published: list[tuple[Path, str]] = []
+    # The in-process mode writes one text; the worker mode, which `auto` chooses, writes pieces.
+    published: list[tuple[str, Path, str]] = []
+    monkeypatch.delenv("BUNDLEINSPECTOR_PARALLEL", raising=False)
     monkeypatch.setattr(cli_module, "_run_scan", fake_run_scan)
     monkeypatch.setattr(
         cli_module,
         "atomic_publish_text",
-        lambda path, payload: published.append((Path(path), payload)),
+        lambda path, payload: published.append(("text", Path(path), payload)),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "atomic_publish_text_chunks",
+        lambda path, chunks, **_options: published.append(("chunks", Path(path), "".join(chunks))),
     )
     output_path = tmp_path / "scan.json"
+    config_path = tmp_path / "config.yml"
+    config_path.write_text(f"performance:\n  execution: {execution}\n", encoding="utf-8")
 
     result = CliRunner().invoke(
         cli_module.main,
-        ["scan", "https://example.com", "--quiet", "--output", str(output_path)],
+        [
+            "scan", "https://example.com", "--quiet", "--config", str(config_path),
+            "--format", "json", "--output", str(output_path),
+        ],
     )
 
     assert result.exit_code == 0, result.output
-    assert [path for path, _ in published] == [output_path]
+    ((writer, path, payload),) = published
+    assert (writer, path) == ("text" if execution == "legacy" else "chunks", output_path)
+    assert json.loads(payload)["id"]
 
 
 def test_analyze_publishes_the_primary_report_with_the_atomic_output_contract(

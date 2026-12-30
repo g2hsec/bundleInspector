@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 import copy
+import inspect
 import json
 import re
+from importlib.resources import files
+from types import ModuleType
 
 import pytest
 from pydantic import ValidationError
 
 from bundleInspector.config import OutputConfig, normalize_output_locale
+from bundleInspector.reporter import poc
 from bundleInspector.reporter.dashboard_i18n import (
     DashboardCatalogError,
     build_i18n_contract,
@@ -22,6 +27,7 @@ from bundleInspector.reporter.dashboard_i18n import (
 )
 from bundleInspector.reporter.dashboard_reporter import DashboardReporter
 from bundleInspector.reporter.explain import BUILTIN_EXPLANATION_IDS, BUILTIN_FLOW_SOURCE_KINDS
+from bundleInspector.rules import location_urls, request_reconstruction
 from bundleInspector.storage.models import Report
 
 _REPORT_RE = re.compile(
@@ -99,6 +105,43 @@ def test_packaged_catalogs_cover_all_builtin_explanations_sources_and_titles() -
     for locale in ("en", "ko"):
         assert expected <= set(catalogs[locale])
         assert all(catalogs[locale][key] for key in expected)
+
+
+def _spelled_reasons(module: ModuleType) -> set[str]:
+    """The reasons a module spells for a placeholder: `reason=...`, `"reason": ...`, `unknown(node, ...)`."""
+    values: list[ast.expr] = []
+    for node in ast.walk(ast.parse(inspect.getsource(module))):
+        if isinstance(node, ast.Call):
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            values += [item.value for item in node.keywords if item.arg == "reason"]
+            if name == "unknown":
+                values += node.args[1:2]
+            elif name == "Placeholder":
+                values += node.args[2:3]
+        elif isinstance(node, ast.Dict):
+            keys = [getattr(key, "value", None) for key in node.keys]
+            if "token" in keys and "reason" in keys:
+                values.append(node.values[keys.index("reason")])
+        elif isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "reason":
+            values.append(node.value)
+    found: set[str] = set()
+    for value in values:
+        for part in ast.walk(value):
+            text = getattr(module, part.id, None) if isinstance(part, ast.Name) else getattr(part, "value", None)
+            if isinstance(text, str):
+                found.add(text)
+    return found - {"reason"}  # `node.get("reason")` passes one on
+
+
+def test_every_reason_of_a_placeholder_has_a_text() -> None:
+    script = (files("bundleInspector.reporter.dashboard") / "assets/js/request.js").read_text("utf-8")
+    body = script[script.index("function reasonLabel("):script.index("function readerKindLabel(")]
+    labels = dict(re.findall(r'^      (\w+): msg\(\s*"(request\.reason\.\w+)"', body, re.MULTILINE))
+    spelled = set().union(*map(_spelled_reasons, (request_reconstruction, location_urls, poc)))
+    # `parameter_of:<function>#<index>` has a pattern of its own.
+    assert spelled - set(labels) == {"parameter_of:", "#"}
+    assert {"external_value", "location_condition", "rpc_action", "body_serialization"} <= spelled
+    assert set(labels.values()) <= set(load_dashboard_catalogs()["ko"])
 
 
 @pytest.mark.parametrize(

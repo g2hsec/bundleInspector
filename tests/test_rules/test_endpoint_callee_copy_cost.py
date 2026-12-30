@@ -122,7 +122,14 @@ def test_complete_callee_rule_results_match_materialized_copy(monkeypatch, case_
         "conditional-callee": set(), "optional-callee": set(),
         "constructor": {"/constructed"},
     }
-    assert {row["extracted_value"] for row in optimized["rows"]} == expected[case_id]
+    # A callee that is `fetch` on one side of an unrelated test is a candidate, never a request.
+    candidates = {"conditional-callee": {"/conditional"}, "optional-callee": {"/optional"}}
+    unproven = [row for row in optimized["rows"] if row["value_type"] == "request_site_candidate"]
+    assert {row["extracted_value"] for row in unproven} == candidates.get(case_id, set())
+    assert all(
+        row["metadata"]["projection_assumptions"] == ["callee_replacement_unverified"] for row in unproven
+    )
+    assert {row["extracted_value"] for row in optimized["rows"] if row not in unproven} == expected[case_id]
     if case_id in {"conditional-callee", "optional-callee"}:
         assert "ambient_property_read_unresolved" in {
             event["reason"] for event in optimized["metadata"]["analysis_incomplete"]

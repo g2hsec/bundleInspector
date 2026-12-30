@@ -146,7 +146,7 @@ def test_guarded_initialization_does_not_excuse_other_replacements(setup):
     'globalThis.$fetch||(globalThis.$fetch=factory.create({}));window[key]=custom;',
     'globalThis.$fetch||(globalThis.$fetch=factory.create({}));const key=config;window[key]=window[other]||[];',
     'globalThis.$fetch||(globalThis.$fetch=factory.create({}));window[getKey()]=window[getKey()]||[];',
-    'globalThis.$fetch||(globalThis.$fetch=factory.create({}));let key=config;key=other;window[key]=window[key]||[];',
+    'globalThis.$fetch||(globalThis.$fetch=factory.create({}));let key=config;if(other)key=other;window[key]=window[key]||[];',
 ])
 def test_computed_global_write_that_may_replace_the_client_keeps_an_unverified_candidate(setup):
     # A computed write may or may not target the client. The call is never promoted to

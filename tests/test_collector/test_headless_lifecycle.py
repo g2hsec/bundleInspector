@@ -17,6 +17,7 @@ import bundleInspector.collector.headless as headless_mod
 from bundleInspector.collector.headless import HeadlessCollector
 from bundleInspector.collector.scope import ScopePolicy
 from bundleInspector.config import CrawlerConfig, ScopeConfig
+from tests.fixtures.runtime_traits import originally_raised
 
 
 @pytest.mark.parametrize("value", [0, -1, 10.01, float("inf"), float("nan"), True, "1"])
@@ -226,8 +227,9 @@ async def test_cancelled_setup_owns_startup_until_late_driver_stop(monkeypatch, 
     if not late_start:
         release.set()
 
-    with pytest.raises(asyncio.CancelledError, match="cancel startup"):
+    with pytest.raises(asyncio.CancelledError) as cancelled:
         await asyncio.wait_for(setup, timeout=0.5)
+    assert originally_raised(cancelled.value).args == ("cancel startup",)
 
     assert collector._playwright is None
     assert not owner.task.cancelled()
@@ -362,8 +364,9 @@ async def test_context_close_remains_owned_until_its_single_late_completion(inte
     try:
         if interrupt == "cancel":
             waiter.cancel("cancel context wait")
-            with pytest.raises(asyncio.CancelledError, match="cancel context wait"):
+            with pytest.raises(asyncio.CancelledError) as interrupted:
                 await asyncio.wait_for(waiter, timeout=0.5)
+            assert originally_raised(interrupted.value).args == ("cancel context wait",)
         else:
             with pytest.raises(asyncio.TimeoutError, match="cleanup deadline"):
                 await asyncio.wait_for(waiter, timeout=0.5)

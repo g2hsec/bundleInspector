@@ -11,6 +11,7 @@ import bundleInspector.cli as cli_module
 from bundleInspector.core import performance_cli
 from bundleInspector.core.performance_metrics import current_collector
 from bundleInspector.storage.finding_store import FindingStore
+from tests.fixtures.runtime_traits import originally_raised
 
 
 def test_disabled_receipt_preserves_return_and_does_not_construct_collector(monkeypatch):
@@ -81,7 +82,7 @@ def test_receipt_preserves_native_exception_identity(tmp_path, error):
 
     with pytest.raises(type(error)) as observed:
         command(performance_receipt=receipt)
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     payload = receipt.read_text(encoding="utf-8")
     expected_status = "cancelled" if isinstance(error, KeyboardInterrupt) else "failed"
     assert json.loads(payload)["terminal"]["analysis"] == expected_status
@@ -100,7 +101,7 @@ def test_successful_system_exit_is_preserved(tmp_path, exit_code):
 
     with pytest.raises(SystemExit) as observed:
         command(performance_receipt=tmp_path / "exit.json")
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     assert current_collector() is None
     decoded = json.loads((tmp_path / "exit.json").read_text(encoding="utf-8"))
     assert decoded["terminal"]["analysis"] is None
@@ -127,7 +128,7 @@ def test_receipt_write_failure_does_not_mask_native_exception(tmp_path, capsys):
 
     with pytest.raises(RuntimeError) as observed:
         command(performance_receipt=receipt)
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     assert not receipt.exists()
     assert capsys.readouterr().err == "Performance receipt was not written.\n"
     assert current_collector() is None
@@ -153,7 +154,7 @@ def test_later_failure_does_not_replace_observed_analysis_terminal(tmp_path, mon
 
     with pytest.raises(RuntimeError) as caught:
         command(performance_receipt=tmp_path / "receipt.json")
-    assert caught.value is error
+    assert originally_raised(caught.value) is error
     assert observed == [("analysis", "completed")]
 
 
@@ -171,7 +172,7 @@ def test_translated_cancellation_keeps_command_and_analysis_truth(tmp_path, anal
 
     with pytest.raises(SystemExit) as observed:
         command(performance_receipt=receipt)
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     decoded = json.loads(receipt.read_text(encoding="utf-8"))
     assert decoded["terminal"]["analysis"] == ("completed" if analysis_completed else "cancelled")
     assert "command_cancelled" in decoded["incomplete_codes"]
@@ -337,7 +338,7 @@ def test_native_local_parse_cancellation_preserves_exception_and_asset_accountin
     receipt = tmp_path / "cancelled.performance.json"
     with pytest.raises(asyncio.CancelledError) as observed:
         command(performance_receipt=receipt)
-    assert observed.value is error
+    assert originally_raised(observed.value) is error
     payload = receipt.read_text(encoding="utf-8")
     decoded = json.loads(payload)
     expected_work = {"count": 1, "bytes": len(source.read_bytes())}
@@ -401,7 +402,7 @@ def test_native_checkpoint_failure_does_not_advance_durable_generation(
     if cancelled:
         with pytest.raises(type(error)) as caught:
             command(performance_receipt=receipt_path)
-        assert caught.value is error
+        assert originally_raised(caught.value) is error
         assert attempts == list(range(1, fail_at + 1))
         assert committed == list(range(1, fail_at))
     else:

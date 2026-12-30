@@ -39,6 +39,11 @@ from bundleInspector.core.safe_http import (
     response_html_text,
 )
 from bundleInspector.core.security import is_session_ending_target
+from bundleInspector.core.server_info.observer import (
+    ServerInfoObserver,
+    observe_response_body,
+    response_hooks,
+)
 from bundleInspector.core.text_decode import loads_json_text
 from bundleInspector.core.url_utils import safe_urlparse as urlparse
 from bundleInspector.core.web_encoding import is_web_encoding_name, web_encoding_name
@@ -648,6 +653,11 @@ class StaticCollector(BaseCollector):
         # F-05: the scan's limit policy (shared bypass ledger); without one the collector judges
         # with a policy of its own crawler configuration and the scope it is given.
         self._limit_policy: CollectionLimitPolicy | None = None
+        self._response_observer: ServerInfoObserver | None = None
+
+    def bind_response_observer(self, observer: ServerInfoObserver) -> None:
+        """Report every response of this collector to the scan's server information."""
+        self._response_observer = observer
 
     def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
         """Use the scan's limit policy for every request of this collector."""
@@ -699,6 +709,7 @@ class StaticCollector(BaseCollector):
             max_redirects=self.config.max_redirects,
             transport=build_pinned_transport(max_connections=self.config.max_concurrent),
             trust_env=False,
+            **response_hooks(self._response_observer, "static"),
         )
 
     async def teardown(self) -> None:
@@ -809,6 +820,7 @@ class StaticCollector(BaseCollector):
 
         try:
             response = await self._request(url, scope)
+            observe_response_body(self._response_observer, "static", response)
             if self._is_redirect_http_status(response.status_code):
                 self._record_terminal_failure(
                     url,
@@ -1145,6 +1157,10 @@ class MultiPageStaticCollector(BaseCollector):
     def bind_limit_policy(self, policy: CollectionLimitPolicy) -> None:
         """Use the scan's limit policy for every page request."""
         self._collector.bind_limit_policy(policy)
+
+    def bind_response_observer(self, observer: ServerInfoObserver) -> None:
+        """Report every page response to the scan's server information."""
+        self._collector.bind_response_observer(observer)
 
     async def setup(self) -> None:
         await self._collector.setup()
@@ -1548,6 +1564,7 @@ class MultiPageStaticCollector(BaseCollector):
 
                 try:
                     response = await self._collector._request(url, scope)
+                    observe_response_body(self._collector._response_observer, "static", response)
                     if self._is_redirect_http_status(response.status_code):
                         self._record_terminal_failure(
                             url,

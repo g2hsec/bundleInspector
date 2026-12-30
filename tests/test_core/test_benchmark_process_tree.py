@@ -15,6 +15,7 @@ import pytest
 
 from bundleInspector.core import performance_metrics as metrics
 from scripts import benchmark_pipeline as benchmark
+from tests.fixtures.helper_processes import running_resource_trackers
 from tests.fixtures.wpbf_condition_wait import GENEROUS_WAIT_SECONDS, wait_until
 
 
@@ -334,6 +335,7 @@ def test_native_sampler_observes_owned_child_and_grandchild_and_releases_thread(
         "creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)); "
         f"sys.stdin.readline(); child.communicate('stop\\n',timeout={GENEROUS_WAIT_SECONDS})"
     )
+    without_children = 1 + running_resource_trackers()
     backend = CapturingBackend()
     collector = CapturingCollector()
     sampler = benchmark.ProcessTreeSampler(collector, backend=backend)
@@ -355,10 +357,10 @@ def test_native_sampler_observes_owned_child_and_grandchild_and_releases_thread(
             )
             assert child.poll() is None, "owned child exited before readiness"
             wait_until(
-                lambda: max(backend.counts, default=0) >= 3,
+                lambda: max(backend.counts, default=0) >= without_children + 2,
                 "the native backend never observed the owned child and grandchild",
             )
-            assert max(backend.counts) >= 3
+            assert max(backend.counts) >= without_children + 2
             child.communicate("stop\n", timeout=GENEROUS_WAIT_SECONDS)
             assert child.returncode == 0
             # An exit is recorded only by a complete sample (snapshot window within the 100 ms
@@ -366,7 +368,7 @@ def test_native_sampler_observes_owned_child_and_grandchild_and_releases_thread(
             # sample instead of sleeping for a fixed time.
             after_exit = len(collector.samples)
             wait_until(
-                lambda: (1, True) in collector.samples[after_exit:],
+                lambda: (without_children, True) in collector.samples[after_exit:],
                 "no complete sample recorded the exits of the owned processes",
             )
     finally:
@@ -386,7 +388,7 @@ def test_native_sampler_observes_owned_child_and_grandchild_and_releases_thread(
     assert receipt["memory"]["sample_count"] >= 2
     assert receipt["memory"]["peak_process_tree_rss_bytes"] > 0
     assert sum(row["exited_observed_ns"] is not None for row in summary["lifetimes"]) >= 2
-    assert sum(row["alive_at_stop"] for row in summary["lifetimes"]) == 1
+    assert sum(row["alive_at_stop"] for row in summary["lifetimes"]) == without_children
     assert "memory_cap_unobserved" in receipt["invalid_reasons"]
     serialized = json.dumps([summary, receipt])
     assert "PRIVATE_PROCESS_PATH_CANARY" not in serialized

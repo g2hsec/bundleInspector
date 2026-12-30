@@ -10,11 +10,17 @@ where a generational young collection reclaims it at once.
 ``ZLIB_NG``: CPython 3.14's Windows builds link zlib-ng (``zlib.ZLIBNG_VERSION`` is set). Its
 DEFLATE streams decode to the same bytes as stock zlib's but are encoded differently, so a test
 that pins stock-zlib compressed bytes can only reproduce them when this is false.
+
+``originally_raised``: asyncio of Python 3.10 delivers the ``CancelledError`` of a task as a new
+object without the message and keeps the one the task raised as its context. From 3.11 on the
+awaiter receives the object itself.
 """
 
 from __future__ import annotations
 
+import asyncio
 import gc
+import sys
 import zlib
 
 
@@ -37,3 +43,15 @@ def reported_thresholds(thresholds: tuple[int, int, int]) -> tuple[int, int, int
     if INCREMENTAL_GC:
         return (thresholds[0], thresholds[1], 0)
     return thresholds
+
+
+def originally_raised(delivered: BaseException) -> BaseException:
+    """The exception a task raised, given the one its awaiter received."""
+    error = delivered
+    if sys.version_info < (3, 11):
+        while (
+            type(error) is asyncio.CancelledError and not error.args
+            and type(error.__context__) is asyncio.CancelledError
+        ):
+            error = error.__context__
+    return error

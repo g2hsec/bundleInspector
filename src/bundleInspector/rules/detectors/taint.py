@@ -530,6 +530,13 @@ _EVENT_CONSTRUCTOR_NAMES = {
     "PointerEvent",
 }
 
+# Slots of native callables: a branch without the slot still holds the native one, so a join
+# decides them by comparison with it (`_merge_env`).
+_NATIVE_STATE_FAMILIES = frozenset({
+    "web-ajax-method", "web-global-ajax", "web-global-event-constructor",
+    "web-global-xhr-constructor", "web-xhr-method",
+})
+
 # Callee node types that can wrap or be the result of another call: `f()()`, `new F()()`,
 # `(f())()`, `(0, f())()`.
 _CALL_RESULT_CALLEE_TYPES = frozenset(
@@ -6968,9 +6975,25 @@ class TaintFlowDetector(BaseRule):
         self._charge_env_work(sum(len(branch) for branch in branch_envs))
         n = len(branch_envs)
         marker_labels = _STATE_LABELS
-        keys = {key for branch in branch_envs for key in branch}
         merged: dict = {}
-        for k in keys:
+        # Nearly every entry is the value from before the fork, which every branch still holds.
+        differing: dict = {}
+        first = branch_envs[0]
+        last_get = branch_envs[-1].get
+        between = branch_envs[1:-1]
+        for k, shared in first.items():
+            if (
+                last_get(k) is shared
+                and type(k) is tuple and k and k[0] not in _NATIVE_STATE_FAMILIES
+                and type(shared) is dict and shared.get("conditions", True)
+                and (not between or all(branch.get(k) is shared for branch in between))
+            ):
+                merged[k] = shared
+            else:
+                differing[k] = None
+        for branch in branch_envs[1:]:
+            differing.update((k, None) for k in branch if k not in first)
+        for k in differing:
             if k == _STATIC_EVAL_ABSTAIN_KEY:
                 # An unresolved eval on ANY joined path may have run before what follows, so the
                 # ambiguity survives the join (union, never intersection).

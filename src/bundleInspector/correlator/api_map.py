@@ -320,13 +320,13 @@ class APIMapBuilder:
             else _UNKNOWN_METHOD
         )
         family = metadata.get("request_family")
-        evidence = finding.evidence
+        source, line = finding.evidence.reported_location
         return UnverifiedRequestSite(
             method=method,
             url=url,
             request_family=family if isinstance(family, str) and family else "unknown",
-            source=evidence.file_url or "",
-            line=evidence.line if isinstance(evidence.line, int) else 0,
+            source=source,
+            line=line,
             finding_index=finding_index,
         )
 

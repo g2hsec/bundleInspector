@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from bundleInspector.config import Config, CredentialSet
+from bundleInspector.core import execution_policy
 from bundleInspector.core.multi_target import (
     MANIFEST_NAME,
     MAX_PARENT_JOB_ID_CHARS,
@@ -218,6 +219,27 @@ async def test_targets_run_concurrently_up_to_the_limit(tmp_path: Path) -> None:
     assert [target.label for target in report.targets] == [
         f"site{index}.example" for index in range(4)
     ]
+
+
+async def test_concurrent_targets_share_the_automatic_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(execution_policy, "effective_cpu_count", lambda: 8)
+    seen: list[int] = []
+    native = _Recorder().factory()
+
+    def factory(config: Config, spec: TargetSpec) -> Any:
+        seen.append(execution_policy.automatic_worker_count())
+        return native(config, spec)
+
+    plan = build_targets([f"https://site{index}.example/" for index in range(3)])
+    for concurrency, workers in ((1, 4), (2, 2), (8, 1)):
+        seen.clear()
+        await MultiTargetRunner(
+            plan, _config(tmp_path / str(concurrency)), concurrency=concurrency, inspector_factory=factory,
+        ).run()
+        assert seen == [workers] * 3
+    assert execution_policy.automatic_worker_count() == 4
 
 
 async def test_the_parent_job_stores_a_publishable_report(tmp_path: Path) -> None:

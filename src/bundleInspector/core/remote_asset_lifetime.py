@@ -258,7 +258,7 @@ class RemoteInputFailure:
 
 def initialize_remote_analysis_worker(config: Config, artifact_path: Path | None) -> None:
     global _artifacts
-    _artifacts = ArtifactStore(artifact_path) if artifact_path is not None else None
+    _artifacts = ArtifactStore.attach(artifact_path) if artifact_path is not None else None
     init_worker(config, _artifacts)
 
 

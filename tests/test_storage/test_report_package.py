@@ -238,7 +238,12 @@ def test_new_file_descriptor_is_closed_when_adoption_fails(tmp_path, monkeypatch
         captured.append(descriptor)
         return descriptor
 
-    def fail(*_args, **_kwargs):
+    native_operation = getattr(os, failed_operation)
+
+    def fail(descriptor, *args, **kwargs):
+        # The module is shared with the test process: only the new file fails.
+        if descriptor not in captured:
+            return native_operation(descriptor, *args, **kwargs)
         raise OSError("adoption failure")
 
     monkeypatch.setattr(package.os, "open", opened)

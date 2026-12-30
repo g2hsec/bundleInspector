@@ -36,6 +36,9 @@ rules:
   min_confidence: medium
   mask_secrets: false  # Legacy option; original values are always retained.
 
+server_info:
+  probes: []  # read only the responses the scan receives anyway
+
 output:
   format: html
   output_dir: artifacts/ultra-safe

@@ -11,6 +11,7 @@ import pytest
 
 from bundleInspector.core import performance_cli as hooks
 from bundleInspector.core.performance_metrics import PerformanceCollector, activate_collector
+from tests.fixtures.runtime_traits import originally_raised
 
 
 def _asset(content=b"abc", url="file:///private/input.js"):
@@ -103,7 +104,7 @@ def test_abort_preserves_exception_identity_and_closes_only_started_work(error, 
 
     with activate_collector(collector), pytest.raises(type(error)) as caught:
         asyncio.run(hooks.observe_local_analysis(native)())
-    assert caught.value is error
+    assert originally_raised(caught.value) is error
     receipt = collector.finish()
     assert receipt["work"]["asset"][status] == {"count": 1, "bytes": 1}
     assert receipt["work"]["asset"]["not_started"] == {"count": 1, "bytes": 2}
@@ -230,7 +231,7 @@ def test_stage_cleanup_ignores_parse_and_preserves_cancellation():
 
     with activate_collector(collector), pytest.raises(asyncio.CancelledError) as caught:
         asyncio.run(hooks.observe_local_analysis(native)())
-    assert caught.value is error
+    assert originally_raised(caught.value) is error
     receipt = collector.finish()
     assert receipt["phases"]["normalize"]["completed"] == 1
     assert receipt["phases"]["analyze"]["cancelled"] == 1
@@ -253,7 +254,7 @@ def test_telemetry_exceptions_do_not_replace_native_failure(monkeypatch):
 
     with activate_collector(collector), pytest.raises(ValueError) as caught:
         asyncio.run(hooks.observe_local_analysis(native)())
-    assert caught.value is error
+    assert originally_raised(caught.value) is error
     receipt = collector.finish()
     assert "incomplete_instrumentation" in receipt["invalid_reasons"]
     assert "telemetry-private" not in json.dumps(receipt)
@@ -285,7 +286,7 @@ def test_failed_checkpoint_preserves_last_durable_generation_and_exception(gener
 
     with activate_collector(collector), pytest.raises(type(error)) as caught:
         asyncio.run(hooks.observe_local_analysis(native)())
-    assert caught.value is error
+    assert originally_raised(caught.value) is error
     receipt = collector.finish()
     assert receipt["checkpoint_generation"] == generation
     status = "cancelled" if isinstance(error, asyncio.CancelledError) else "failed"
@@ -322,7 +323,7 @@ def test_checkpoint_telemetry_failure_preserves_success_and_native_failure(monke
         with pytest.raises(RuntimeError) as caught:
             with hooks.observe_local_checkpoint(2):
                 raise error
-        assert caught.value is error
+        assert originally_raised(caught.value) is error
         return sentinel
 
     result, receipt = _run(native, collector)

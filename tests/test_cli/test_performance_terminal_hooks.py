@@ -12,6 +12,7 @@ import pytest
 
 from bundleInspector.core import performance_cli as hooks
 from bundleInspector.core.performance_metrics import PerformanceCollector, activate_collector
+from tests.fixtures.runtime_traits import originally_raised
 
 
 class _Iterator:
@@ -48,7 +49,7 @@ def _failure(flow, error):
     collector = PerformanceCollector()
     with activate_collector(collector), pytest.raises(type(error)) as caught:
         asyncio.run(hooks.observe_local_analysis(flow)())
-    assert caught.value is error
+    assert originally_raised(caught.value) is error
     receipt = collector.finish()
     assert "private-native-error" not in json.dumps(receipt)
     return receipt
@@ -276,7 +277,7 @@ def test_pending_repair_failure_can_be_replaced_before_single_flush(monkeypatch)
         with pytest.raises(ValueError) as caught, hooks.observe_local_publication(start=False):
             hooks.record_local_terminal("publication", "started")
             raise error
-        assert caught.value is error
+        assert originally_raised(caught.value) is error
         assert hooks._local_observation.get().axis_outcomes["publication"] == "failed"
         assert emitted == []
         with hooks.observe_local_publication():
@@ -407,7 +408,7 @@ def test_span_failure_does_not_replace_native_exception(monkeypatch):
 
     with activate_collector(collector), pytest.raises(ValueError) as caught:
         asyncio.run(hooks.observe_local_analysis(native)())
-    assert caught.value is error
+    assert originally_raised(caught.value) is error
     receipt = collector.finish()
     assert receipt["terminal"]["publication"] == "failed"
     assert "incomplete_instrumentation" in receipt["invalid_reasons"]

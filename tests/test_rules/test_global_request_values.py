@@ -807,4 +807,4 @@ def test_an_encoded_location_part_is_concretized_per_page() -> None:
 
 def test_null_never_completes_a_url() -> None:
     finding = _request('window.APP_N = null;\nfetch(location.origin + "/a/" + window.APP_N);')
-    assert finding.metadata["url_resolution"]["template"] == "{{location.origin}}/a/{{expr#1}}"
+    assert finding.metadata["url_resolution"]["template"] == "{{location.origin}}/a/{{window.APP_N}}"

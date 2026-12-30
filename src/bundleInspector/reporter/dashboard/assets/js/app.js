@@ -818,7 +818,7 @@
     search.setAttribute("data-testid", "global-search");
     function commitSearch() {
       state.query = search.value.trim().toLowerCase();
-      if (state.query && ["findings", "attack", "secrets", "infra", "client"].indexOf(state.active) < 0) {
+      if (state.query && ["server", "findings", "attack", "secrets", "infra", "client"].indexOf(state.active) < 0) {
         state.active = "findings";
       }
       onStateChange();
@@ -895,6 +895,28 @@
     return bar;
   }
 
+  // The server panel reads the scope through host indexes; null means every host.
+  function serverContext() {
+    var ids = scopeTargetIds(), byTarget = (model.server_info || {}).by_target || {}, wanted = null;
+    if (ids) {
+      wanted = [];
+      if (ids.indexOf(UNATTRIBUTED) >= 0) {
+        (((report.server_info || {}).hosts) || []).forEach(function (host, index) {
+          if (!knownTargets(host.target_ids).length) { wanted.push(index); }
+        });
+      }
+      ids.forEach(function (id) {
+        (byTarget[id] || []).forEach(function (index) { if (wanted.indexOf(index) < 0) { wanted.push(index); } });
+      });
+      wanted.sort(function (a, b) { return a - b; });
+    }
+    var target = ids && ids.length === 1 && scopeData.byId.get(ids[0]);
+    return { report: report, model: model, state: state.server, query: state.query, printing: state.printing,
+      hostIndexes: wanted, targetIds: ids, seedUrl: target ? (target.entry_urls || [])[0] : (report.seed_urls || [])[0],
+      targetChips: scopeData ? targetChips : null, openFinding: openFinding,
+      show: function () { state.active = "server"; renderSection(); } };
+  }
+
   function scopedRailCount(id) {
     var rollup = scopeRollup() || {}, byCategory = rollup.findings_by_category || {};
     switch (id) {
@@ -902,6 +924,7 @@
         return tid !== UNATTRIBUTED;
       }).length;
       case "overview": return rollup.findings_total || 0;
+      case "server": return BI.server.count(serverContext());
       case "findings": return Math.max(0, (rollup.findings_total || 0) - (rollup.demoted || 0));
       case "attack": return (byCategory.endpoint || 0) + (byCategory.debug || 0);
       case "secrets": return byCategory.secret || 0;
@@ -918,6 +941,7 @@
     switch (id) {
       case "targets": return scopeData ? scopeData.targets.length : null;
       case "overview": return model.meta.total_findings || 0;
+      case "server": return BI.server.count(serverContext());
       case "findings": return (report.findings || []).filter(function (finding) {
         return !noiseOf(finding);
       }).length;
@@ -933,6 +957,7 @@
   var SECTIONS = [
     { id: "targets", key: "nav.targets", label: "Targets", multiTarget: true },
     { id: "overview", key: "nav.overview", label: "Overview" },
+    { id: "server", key: "nav.server", label: "Server Info" },
     { id: "findings", key: "nav.findings", label: "Findings" },
     { id: "attack", key: "nav.attack_surface", label: "Attack Surface" },
     { id: "secrets", key: "nav.secrets", label: "Secrets" },
@@ -1508,7 +1533,10 @@
         var cell = el("div"); cell.appendChild(el("div", "k", pair[0]));
         cell.appendChild(el("div", "v", pair[1])); strip.appendChild(cell);
       });
-    overview.appendChild(strip); fragment.appendChild(overview);
+    overview.appendChild(strip);
+    var serverLine = BI.server.overviewLine(serverContext());
+    if (serverLine) { overview.appendChild(serverLine); }
+    fragment.appendChild(overview);
 
     var risk = el("section", "bi-section");
     risk.appendChild(el("h3", "bi-sub", msg("overview.risk_posture", "Risk posture")));
@@ -2196,6 +2224,7 @@
         categories: ["sink", "upload"], extras: renderClientExtras });
     }
     if (state.active === "correlation") { return renderCorrelation(); }
+    if (state.active === "server") { return BI.server.render(serverContext()); }
     return renderAccess();
   }
 
@@ -2236,7 +2265,9 @@
     var dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
     state = { active: "overview", query: "", firstPartyOnly: true, railOpen: true,
       compact: false, dark: dark, printing: false, pendingFacets: null,
-      scope: allScope(), collapsedGroups: new Set() };
+      scope: allScope(), collapsedGroups: new Set(),
+      server: { category: "", product: "", level: "", conflicts: false, sort: null } };
+    if (!scopeData && readHash().view === "server") { state.active = "server"; }
     if (scopeData) {
       // Two or more targets open on the Targets page unless the link names a scope or view.
       var linked = stateFromHash();

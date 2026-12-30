@@ -32,6 +32,12 @@ _KEY = bytes(range(32))
 _MODULE_TABLES = ("call_graph", "scoped_calls", "scope_parents")
 
 
+@pytest.fixture(autouse=True)
+def small_row_cache(monkeypatch):
+    """Sixteen decoded rows, so that these tests' few rows are evicted and rebuilt."""
+    monkeypatch.setattr(journal_module, "_READER_CACHE_MAX_RECORDS", 16)
+
+
 def _deep_size(value: object) -> int:
     """Measured independently of the module under test, so the peak test runs on any reader."""
     seen: set[int] = set()
@@ -297,6 +303,24 @@ def test_rows_of_one_file_share_their_tables_beyond_the_resident_tier(tmp_path, 
     assert reader._decoded.held_bytes == 0
 
 
+def _referenced(row):
+    """The page values a compact row refers to (a value may lie in the page without being used)."""
+    used = set()
+
+    class Seen:
+        def __init__(self, entry):
+            self.entry = entry
+
+        def value(self):
+            used.add(self.entry)
+            return self.entry.decode()
+
+    journal_module._rebuild_record(journal_module._CompactRow(
+        row.flag, row.data, row.substitutions, tuple(map(Seen, row.values)),
+    ))
+    return used
+
+
 def test_the_lru_counts_shared_values_a_rebuilt_row_keeps_alive(tmp_path, monkeypatch):
     rows = _module_rows(files=12, per_file=2, scopes=60)  # more rows than the LRU holds
     source = _journal(tmp_path, rows, "lru")
@@ -311,7 +335,8 @@ def test_the_lru_counts_shared_values_a_rebuilt_row_keeps_alive(tmp_path, monkey
         resident = reader._decoded._resident
 
         def transient(index: int) -> int:
-            entries = {entry for _offset, entry in reader._compact[index].substitutions}
+            row = reader._compact[index]
+            entries = {entry for _offset, entry in row.substitutions} | _referenced(row)
             return sum(entry.decoded_size for entry in entries if entry not in resident)
 
         for index, (_row, size_bytes) in reader._cache.items():
@@ -342,7 +367,8 @@ def test_correlate_journal_peak_is_bounded_by_the_decoded_budget(tmp_path, monke
     files = 40
     source = _journal(tmp_path, _dense_rows(files=files, per_file=2, width=250), "peak")
     page_sizes = [
-        sum(map(len, source.journal._authenticated_records(block))) for block in source.blocks
+        sum(map(len, (*records, *values)))
+        for records, values in map(source.journal._authenticated_records, source.blocks)
     ]
     block_bytes = max(block.size_bytes for block in source.blocks)
     journal_bytes, page_bytes = sum(page_sizes), max(page_sizes)

@@ -27,6 +27,7 @@ from bundleInspector.core.static_cache_runtime import (
     register_static_fact_producer,
     static_facts_session,
 )
+from bundleInspector.parser.ast_identity import exact_tree_digest, parsed_tree
 from bundleInspector.parser.eval_scope import (
     DirectEvalVarBindingAnalysis,
     _materialize_authenticated_eval_program,
@@ -41,8 +42,8 @@ from bundleInspector.parser.js_string_codec import (
     AST_STRUCTURAL_SHA256_METADATA_KEY,
     JS_STRING_CODEC_VERSION,
     MAX_AST_STRUCTURAL_DIGEST_WORK,
+    ast_structural_digest,
     authoritative_ast_source_coordinate_space,
-    canonical_ast_structural_digest,
     decode_js_string_literal,
     decode_js_template_element,
     shift_decoded_source_spans,
@@ -50,6 +51,8 @@ from bundleInspector.parser.js_string_codec import (
 )
 from bundleInspector.parser.language import LanguageHint, language_hint_from_path
 from bundleInspector.parser.static_intrinsics import decode_browser_atob
+from bundleInspector.parser.text_mode import recorded_text_analysis, text_only_analysis
+from bundleInspector.rules.analysis_lease import active_lease
 from bundleInspector.rules.base import AnalysisContext, BaseRule, RuleResult
 from bundleInspector.rules.eval_projection import (
     EVAL_PROJECTION_CONTRACT_VERSION,
@@ -1203,6 +1206,9 @@ class _Binding:
     declaration_start: int
     declaration_node: dict[str, Any] | None = field(default=None, repr=False)
     mutable: bool = False
+    # Declared more than once and some declaration carries a value: `init` cannot name one
+    # value, and the binding is not provably `undefined` either.
+    redeclared_with_value: bool = False
     function_scope: _Scope | None = None
     class_node: dict[str, Any] | None = None
     writes: list[tuple[_Scope, _EffectPosition]] = field(default_factory=list)
@@ -2286,6 +2292,19 @@ class _StaticStringAnalyzer:
             return "initialized"
         if binding.init is not None and binding.declaration_start < self._range_start(node):
             return "initialized"
+        if binding.redeclared_with_value:
+            return "unknown"
+        if (
+            binding.scope.kind == "function_body" and binding.scope.parent is not None
+            and name in binding.scope.parent.bindings
+            and binding.scope.parent.bindings[name].kind == "parameter"
+        ):
+            # With parameter expressions the body has its own `var` frame, whose `var p` starts
+            # with the value of parameter `p`.
+            return "unknown"
+        if self._written_in_a_shared_loop(binding, node):
+            # The write of an earlier iteration runs before this read.
+            return "unknown"
         if any(write_scope is not execution_scope for write_scope, _position in binding.writes):
             return "unknown"
         cutoff = self._effect_position(node, at_end=False)
@@ -2300,6 +2319,30 @@ class _StaticStringAnalyzer:
             # hoisting does not reset: until the file writes it, it holds the page's `fetch`.
             return "unknown"
         return "undefined"
+
+    def _written_in_a_shared_loop(self, binding: _Binding, node: dict[str, Any]) -> bool:
+        """Whether a loop around ``node`` also holds a write of ``binding``."""
+        if not binding.write_nodes:
+            return False
+        loops: set[int] = set()
+        current = self.parents.get(id(node))
+        while current is not None and current.get("type") not in {
+            "FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression",
+        }:
+            if current.get("type") in {
+                "ForStatement", "ForInStatement", "ForOfStatement", "WhileStatement", "DoWhileStatement",
+            }:
+                loops.add(id(current))
+            current = self.parents.get(id(current))
+        if not loops:
+            return False
+        for write in binding.write_nodes:
+            current = self.parents.get(id(write))
+            while current is not None:
+                if id(current) in loops:
+                    return True
+                current = self.parents.get(id(current))
+        return False
 
     def _callee_reference_barrier(
         self,
@@ -2463,6 +2506,14 @@ class _StaticStringAnalyzer:
         )
         if target is not None:
             return not target.constructable
+        constructor = self._unwrap_parenthesized(node)
+        if isinstance(constructor, dict) and constructor.get("type") == "Identifier":
+            name = constructor.get("name")
+            binding = self._lookup_binding(name, scope) if isinstance(name, str) else None
+            if binding is not None and binding.class_node is not None:
+                # A class cannot be called but can be constructed; a read before its declaration
+                # in the same function is the TDZ barrier of the callee phase.
+                return False
         return self._callee_is_definitely_noncallable(node, scope)
 
     def _collect_call_no_normal_completion_barriers(self) -> None:
@@ -2579,6 +2630,7 @@ class _StaticStringAnalyzer:
             identifier = node.get("id")
             if node_type == "FunctionDeclaration" and isinstance(identifier, dict):
                 self._declare_pattern(identifier, scope, kind="function", init=None)
+                self._declare_block_function_var(node, identifier, scope)
             function_scope = _Scope(parent=scope, kind="function")
             self.function_node_scopes[id(node)] = function_scope
             self.function_scope_nodes[id(function_scope)] = node
@@ -3047,6 +3099,11 @@ class _StaticStringAnalyzer:
                     declaration_scope,
                     kind=kind,
                     init=static_init,
+                    # A pattern element or loop variable holds a value no single node names.
+                    valued=static_init is not None or (
+                        isinstance(parent, dict) and parent.get("left") is node
+                        and parent.get("type") in {"ForInStatement", "ForOfStatement"}
+                    ),
                 )
             for declaration in declarations:
                 if not isinstance(declaration, dict):
@@ -4018,6 +4075,33 @@ class _StaticStringAnalyzer:
             current = current.parent
         return current
 
+    def _declare_block_function_var(
+        self, node: dict[str, Any], identifier: dict[str, Any], scope: _Scope,
+    ) -> None:
+        """Declare the `var` that a function in a block of sloppy code sets (`parser.block_functions`).
+
+        It holds the function only once the declaration is reached: its value stays open.
+        """
+        target = self._nearest_var_scope(scope)
+        name = identifier.get("name")
+        if (
+            scope is target or not isinstance(name, str) or node.get("async") or node.get("generator")
+            or id(self._nearest_function_scope(scope)) in self.strict_execution_scope_ids
+            or self._scope_has_class_strictness(scope)
+        ):
+            return
+        around = scope.parent
+        while around is not None and around is not target:
+            if name in around.bindings:
+                return
+            around = around.parent
+        existing = target.bindings.get(name)
+        if existing is not None and existing.kind not in {"var", "function"}:
+            return
+        if target.kind == "function_body" and target.parent is not None and name in target.parent.bindings:
+            return
+        self._declare_pattern(identifier, target, kind="var", init=None, valued=True)
+
     def _declare_pattern(
         self,
         pattern: Any,
@@ -4025,6 +4109,7 @@ class _StaticStringAnalyzer:
         *,
         kind: str,
         init: dict[str, Any] | None,
+        valued: bool = False,
     ) -> None:
         if not isinstance(pattern, dict):
             return
@@ -4034,6 +4119,7 @@ class _StaticStringAnalyzer:
                 scope,
                 kind=kind,
                 init=init,
+                valued=valued,
             )
             return
         if pattern.get("type") == "ObjectPattern" and isinstance(init, dict):
@@ -4046,6 +4132,7 @@ class _StaticStringAnalyzer:
                         scope,
                         kind=kind,
                         init=None,
+                        valued=valued,
                     )
                     continue
                 property_name = _static_property_name(prop)
@@ -4056,6 +4143,7 @@ class _StaticStringAnalyzer:
                         scope,
                         kind=kind,
                         init=None,
+                        valued=valued,
                     )
                     continue
                 synthetic_member: dict[str, Any] = {
@@ -4077,6 +4165,7 @@ class _StaticStringAnalyzer:
                     scope,
                     kind=kind,
                     init=synthetic_member,
+                    valued=valued,
                 )
             return
         names = self._pattern_names(pattern)
@@ -4090,8 +4179,14 @@ class _StaticStringAnalyzer:
                 declaration_start=declaration_start,
                 declaration_node=self._pattern_identifier_node(pattern, name),
             )
+            binding.redeclared_with_value = valued and binding.init is None
             if existing is not None:
                 existing.mutable = True
+                if (
+                    existing.init is not None or binding.init is not None or valued
+                    or {existing.kind, kind} & {"function", "parameter"}
+                ):
+                    existing.redeclared_with_value = True
                 existing.init = None
             else:
                 scope.bindings[name] = binding
@@ -28154,6 +28249,8 @@ def _authenticated_reparse_fast_inputs_match(
 ) -> bool:
     if context.source_content != source:
         return False
+    if active_lease(ir, context) is not None:
+        return True
     post_fingerprint = (
         grant.memoized(
             (
@@ -28262,6 +28359,8 @@ def _authenticated_reparse_inputs_match(
 ) -> bool:
     if ir.raw_ast is not raw_ast or context.source_content != source:
         return False
+    if active_lease(ir, context) is not None:
+        return True
     current_payload = context.source_content.encode("utf-8", errors="surrogatepass")
     if len(current_payload) > _MAX_AUTHENTICATED_REPARSE_SOURCE_BYTES:
         return False
@@ -28496,6 +28595,19 @@ def _authenticated_source_reparse_reason(
             ir.__dict__[_AUTHENTICATED_REPARSE_CACHE_ATTRIBUTE] = entry
             return reason
 
+        if structure_digest_matches:
+            tree = parsed_tree(raw_ast, seal=AST_STRUCTURAL_SHA256_METADATA_KEY)
+            if (
+                tree is not None and tree.source_sha256 == source_digest
+                and tree.language_hint in hints
+                # The re-parses below would stay within their work limit (a semantic digest costs
+                # no more than the structural one, and there is one per hint and one for the tree).
+                and tree.structural_work * (len(hints) + 1) <= _MAX_AUTHENTICATED_REPARSE_GRAPH_WORK
+            ):
+                # The parser of this process built exactly this tree from exactly this text with
+                # one of these hints: parsing again would build it again.
+                return finish(None)
+
         raw_digest = _authenticated_ast_semantic_digest(
             raw_ast,
             source=source,
@@ -28513,12 +28625,16 @@ def _authenticated_source_reparse_reason(
         retained_projection: _AuthenticatedReparseProjection | None = None
         retained_agreement_digest: str | None = None
         projection_unavailable = False
+        text_reason = recorded_text_analysis(raw_ast)
         for hint in hints:
             try:
-                parsed = parse_js(
-                    source,
-                    language_hint=hint,
-                )
+                # A tree of the text-only analysis is compared with another one: a full parse is
+                # what the source did not allow.
+                with nullcontext() if text_reason is None else text_only_analysis(text_reason):
+                    parsed = parse_js(
+                        source,
+                        language_hint=hint,
+                    )
             except Exception:
                 continue
             if not parsed.success or not isinstance(parsed.ast, dict):
@@ -28600,12 +28716,9 @@ def _authenticated_source_reparse_projection(
 
     with _AUTHENTICATED_REPARSE_LOCKS[lock_index]:
         hints = _authenticated_reparse_hints(raw_ast, context)
-        fast_fingerprint, fast_snapshot = _authenticated_reparse_fast_snapshot(
-            raw_ast,
-            max_work=_MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_WORK,
-            max_bytes=_MAX_AUTHENTICATED_REPARSE_FAST_FINGERPRINT_BYTES,
-        )
-        if fast_fingerprint.reason is not None or fast_snapshot is None:
+        # The identity `public_static_analysis` keyed its verdict and the projection with.
+        fast_fingerprint, fast_snapshot_available = _snapshot_identity(raw_ast, ir, context)
+        if fast_fingerprint.reason is not None or not fast_snapshot_available:
             return None
         fast_key = _authenticated_reparse_fast_key(
             raw_ast,
@@ -29086,9 +29199,9 @@ def _sealed_structure_verified(
             and _MAX_STATIC_AUTHORITY_WORK >= MAX_AST_STRUCTURAL_DIGEST_WORK
         ):
             return None
-        probe = canonical_ast_structural_digest(raw_ast, max_work=MAX_AST_STRUCTURAL_DIGEST_WORK)
+        probe = ast_structural_digest(raw_ast, max_work=MAX_AST_STRUCTURAL_DIGEST_WORK)
         return None if probe.reason == "work_cap" else False
-    structural = canonical_ast_structural_digest(raw_ast, max_work=_MAX_SEALED_STRUCTURE_WORK)
+    structural = ast_structural_digest(raw_ast, max_work=_MAX_SEALED_STRUCTURE_WORK)
     if structural.reason == "work_cap":
         return None
     return structural.reason is None and structural.sha256 == sealed_structure
@@ -29112,7 +29225,11 @@ def _static_full_authority_reason(
 def _static_atob_cache_fingerprint(
     raw_ast: dict[str, Any],
 ) -> _AuthorityFingerprint:
-    structural_digest = canonical_ast_structural_digest(
+    if current_ast_count_capture() is None:
+        tree = parsed_tree(raw_ast, seal=AST_STRUCTURAL_SHA256_METADATA_KEY)
+        if tree is not None and tree.structural_work <= _MAX_STATIC_AUTHORITY_WORK:
+            return _AuthorityFingerprint(tree.structural_sha256, tree.structural_work, None)
+    structural_digest = ast_structural_digest(
         raw_ast,
         max_work=_MAX_STATIC_AUTHORITY_WORK,
     )
@@ -29130,7 +29247,7 @@ def _static_atob_cache_fingerprint(
 
 
 def _static_atob_authority_work(raw_ast: dict[str, Any]) -> int:
-    structural_digest = canonical_ast_structural_digest(raw_ast, max_work=None)
+    structural_digest = ast_structural_digest(raw_ast, max_work=None)
     if structural_digest.reason is not None:
         raise ValueError(structural_digest.reason)
     return structural_digest.work
@@ -29308,6 +29425,23 @@ def _observe_public_cache_inventory(context: AnalysisContext | None) -> None:
         pass
 
 
+def _snapshot_identity(
+    raw_ast: dict[str, Any], ir: IntermediateRepresentation, context: AnalysisContext,
+) -> tuple[_FastGraphFingerprint, bool]:
+    """What names the tree in the verdict and projection caches, and whether they can be used.
+
+    Under a lease it is the exact state, without the detached copy; the caches are dropped with it.
+    """
+    lease = active_lease(ir, context)
+    if lease is None:
+        return _fast_snapshot_availability(raw_ast)
+    lease.at_end["authenticated_reparse"] = lambda: _clear_authenticated_reparse_cache(context, ir)
+    digest = exact_tree_digest(raw_ast, AST_STRUCTURAL_SHA256_METADATA_KEY)
+    if digest is None:
+        return _FastGraphFingerprint("", 0, 0, "invalid_structure"), False
+    return _FastGraphFingerprint(digest.hex(), 0, 0, None), True
+
+
 def _fast_snapshot_availability(
     raw_ast: dict[str, Any],
 ) -> tuple[_FastGraphFingerprint, bool]:
@@ -29321,6 +29455,26 @@ def public_static_analysis(
     context: AnalysisContext | None = None,
 ) -> PublicStaticAnalysis:
     """Return bounded static-string facts, cached per AST/context for detector parity."""
+    lease = active_lease(ir, context)
+    if lease is None or context is None:
+        return _verified_public_static_analysis(ir, context)
+    known = lease.facts.get("public_static_analysis")
+    if type(known) is PublicStaticAnalysis and (
+        known._eval_projection_snapshot is None
+        or _registered_eval_snapshot(known, ir, context) is not None
+    ):
+        _observe_public_cache_inventory(context)
+        record_counter_observation("public_static_analysis.cache", hits=1, misses=0, bypasses=0, reuses=1)
+        return known
+    analysis = lease.facts["public_static_analysis"] = _verified_public_static_analysis(ir, context)
+    return analysis
+
+
+def _verified_public_static_analysis(
+    ir: IntermediateRepresentation,
+    context: AnalysisContext | None,
+) -> PublicStaticAnalysis:
+    """`public_static_analysis` after the tree was verified against the source."""
     _observe_public_cache_inventory(context)
     raw_ast = ir.raw_ast or {}
     source = context.source_content if context is not None else None
@@ -29371,7 +29525,9 @@ def public_static_analysis(
                 )
                 return sealed_analysis
         hints = _authenticated_reparse_hints(raw_ast, context) if context is not None else ()
-        if context is not None:
+        if context is not None and active_lease(ir, context) is not None:
+            fast_fingerprint, fast_snapshot_available = _snapshot_identity(raw_ast, ir, context)
+        elif context is not None:
             fast_fingerprint, fast_snapshot_available = grant.memoized(
                 (
                     "fast_snapshot",
@@ -29921,7 +30077,7 @@ def _source_bound_ir_signatures(
         if flat is not None:
             work += flat[1]
             return flat[0]
-        result = canonical_ast_structural_digest(
+        result = ast_structural_digest(
             payload,
             max_work=remaining,
         )
@@ -30091,6 +30247,15 @@ def source_bound_ir_view(
 ) -> SourceBoundIRView | None:
     """Return an exact original/rebuilt IR intersection after source binding succeeds."""
 
+    lease = active_lease(ir, context)
+    if lease is None:
+        return _verified_source_bound_ir_view(ir, context)
+    return lease.fact("source_bound_ir_view", lambda: _verified_source_bound_ir_view(ir, context))
+
+
+def _verified_source_bound_ir_view(
+    ir: IntermediateRepresentation, context: AnalysisContext,
+) -> SourceBoundIRView | None:
     analysis = public_static_analysis(ir, context)
     raw_ast = ir.raw_ast
     if not analysis.source_binding_valid or not isinstance(raw_ast, dict):

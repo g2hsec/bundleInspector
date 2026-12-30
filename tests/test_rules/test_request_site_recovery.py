@@ -114,7 +114,8 @@ def test_unpublished_sample_is_bounded() -> None:
 
 
 def test_network_call_argument_is_a_path_clue_without_api_shape() -> None:
-    results, _ = analyze('function load(d){return $.post("service/extdirect",d)}window.x=load;')
+    # `$` may be any object here: its call argument stays a clue, not a request.
+    results, _ = analyze('function load($,d){return $.post("service/extdirect",d)}window.x=load;')
     (clue,) = [item for item in results if item.value_type == "api_path"]
     assert clue.extracted_value == "service/extdirect"
     assert clue.metadata["literal_context"] == "network_call_argument"

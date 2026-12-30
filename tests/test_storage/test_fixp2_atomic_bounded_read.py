@@ -179,8 +179,9 @@ def test_a_journal_page_read_allocates_the_page_not_the_page_limit(tmp_path):
     source = journal_module.JournalFindings(journal, journal.append([_finding(i) for i in range(20)]))
     (block,) = source.blocks
     assert block.size_bytes < 64 * 1024 < journal_module.MAX_BLOCK_BYTES
-    records = journal._authenticated_records(block)
-    assert [journal._decode(record).id for record in records] == [f"fixp2-page-{i}" for i in range(20)]
+    records, values = journal._authenticated_records(block)
+    assert len(records) == 20 and values == []
+    assert [finding.id for finding in journal.iter_findings((block,))] == [f"fixp2-page-{i}" for i in range(20)]
     # Reading the page holds the page, its records and the decrypted copies, never the
     # 8 MiB page limit.
     peak = _traced_peak(lambda: journal._authenticated_records(block))

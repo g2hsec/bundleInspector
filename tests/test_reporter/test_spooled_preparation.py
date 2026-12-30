@@ -65,6 +65,13 @@ def _config():
     return config
 
 
+def _own_policy_config():
+    """An output that needs records of its own: the default one reads the stored records."""
+    config = Config()
+    config.output.snippet_context_lines = 1
+    return config
+
+
 def _reporter(kind):
     if kind == "json":
         return JSONReporter(recordwise_redaction=True)
@@ -258,6 +265,7 @@ async def test_filtered_policy_records_are_shared_across_native_formats(
     report = _ready_report()
     config = _config()
     config.output.include_ast = False
+    config.output.snippet_context_lines = 1
     reporters = [_reporter(kind) for kind in ("json", "sarif", "html")]
     expected = [reporter.generate(_apply_output_filters(report, config)) for reporter in reporters]
     _snapshots, spools, replacements = observed_preparation
@@ -283,6 +291,7 @@ async def test_each_policy_field_has_a_distinct_reusable_spool(
 ):
     report = _ready_report()
     baseline = Config()
+    assert _OutputPolicy.from_output(baseline.output).omits_only_ast
     changed = baseline.model_copy(deep=True)
     first, second = _reporter("json"), _reporter("json")
     if field == "visible_chars":
@@ -300,8 +309,8 @@ async def test_each_policy_field_has_a_distinct_reusable_spool(
             for (config, reporter), output in zip(variants, expected, strict=True):
                 with closing(_chunks(report, reporter, config)) as chunks:
                     assert "".join(chunks) == output
-        # Enabling AST restores the already committed passthrough policy.
-        count = 2 if field == "include_ast" else 3
+        # Both the default output and one with AST read the stored records.
+        count = 1 if field == "include_ast" else 2
         assert len(replacements) == count and len(spools) == count * 2
     assert all(spool.closed for spool in spools)
 
@@ -339,7 +348,7 @@ async def test_stale_policy_spools_retire_with_their_storage_generation(
     tmp_path, monkeypatch, observed_preparation, change,
 ):
     report = _ready_report()
-    config = Config()
+    config = _own_policy_config()
     reporter = _reporter("json")
     _snapshots, spools, replacements = observed_preparation
     with report_source_session():
@@ -366,7 +375,7 @@ async def test_policy_lru_and_session_close_keep_active_output_leased(
 ):
     monkeypatch.setattr(spooled_preparation, "_MAX_POLICY_GENERATIONS", 1)
     report = _ready_report()
-    config = Config()
+    config = _own_policy_config()
     _snapshots, spools, _replacements = observed_preparation
     active = None
     try:
@@ -407,7 +416,7 @@ async def test_journal_policy_cache_checks_raw_rows_and_does_not_cache_another_i
     tmp_path, observed_preparation,
 ):
     report = _ready_report()
-    config = Config()
+    config = _own_policy_config()
     reporter = _reporter("json")
     expected = reporter.generate(_apply_output_filters(report, config))
     store = FindingStore(tmp_path, stream_reports=True)
@@ -447,7 +456,7 @@ async def test_raw_report_expiry_retires_idle_spool(tmp_path, observed_preparati
     _snapshots, spools, _replacements = observed_preparation
     with report_source_session():
         await FindingStore(tmp_path, stream_reports=True).store_report(report)
-        with closing(_chunks(report, _reporter("json"), Config())) as chunks:
+        with closing(_chunks(report, _reporter("json"), _own_policy_config())) as chunks:
             assert "".join(chunks)
         assert len(spools) == 4 and not spools[1].closed and not spools[3].closed
         del report
@@ -499,7 +508,7 @@ async def test_source_change_during_active_policy_output_retires_all_generations
     _snapshots, spools, _replacements = observed_preparation
     with report_source_session():
         await FindingStore(tmp_path, stream_reports=True).store_report(report)
-        with closing(_chunks(report, _reporter("json"), Config())) as chunks:
+        with closing(_chunks(report, _reporter("json"), _own_policy_config())) as chunks:
             assert next(chunks)
             assert len(spools) == 4
             report.warnings.append("changed while rendering policy records")

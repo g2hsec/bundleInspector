@@ -11,13 +11,15 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field, replace
+from operator import itemgetter
 from typing import Any, Literal
 
 from bundleInspector.core.analysis_deadline import deadline_checkpoint
+from bundleInspector.parser.block_functions import block_function_vars, is_strict_body
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.parser.js_string_codec import AST_SOURCE_SHA256_METADATA_KEY
 from bundleInspector.rules.base import AnalysisContext
@@ -117,6 +119,14 @@ _TRANSPARENT_EXPRESSIONS = frozenset({
     "ParenthesizedExpression", "ChainExpression", "TSAsExpression", "TSNonNullExpression",
     "TSTypeAssertion", "TSSatisfiesExpression",
 })
+
+
+_ARRAY_MUTATORS = frozenset({
+    "copyWithin", "fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift",
+})
+# `$.extend(target, …)`, `_.merge(target, …)`: each stores the members of the others in the first.
+_MERGE_METHODS = frozenset({"assign", "assignIn", "defaults", "defaultsDeep", "extend", "merge", "mixin"})
+_MAX_WRITTEN_LITERAL_DEPTH = 64
 
 
 class SyntaxBudgetExceeded(Exception):
@@ -297,15 +307,26 @@ class SourceSyntax:
         # Static key that `const {key: name} = source` reads into the binding `name`.
         self.destructured_keys: dict[tuple[int, str], str] = {}
         self._object_writes: dict[int, set[str]] | None = None
+        self._direct_object_writes: dict[int, set[str]] = {}
+        # The write targets and defining calls behind `_object_writes`, by (literal, key).
+        self._object_write_sites: dict[tuple[int, str], list[dict[str, Any]]] = {}
+        self._filled_literals: frozenset[int] | None = None
         self._escaped_literals: set[int] | None = None
         self._methods_by_name: dict[str, list[dict[str, Any]]] | None = None
         # Arguments bound to the parameters of the function whose return is being projected.
         self._shape_arguments: dict[tuple[int, str], dict[str, Any]] = {}
+        # Reads of the names of function declarations, by (owning scope, name).
+        self._function_references: dict[tuple[int, str], list[dict[str, Any]]] | None = None
+        # The block of a written variable's declaration and writes, and their (end, value) in order.
+        self._straight_writes: dict[
+            tuple[int, str], tuple[dict[str, Any], list[tuple[int, dict[str, Any]]]] | None
+        ] = {}
         self._class_fields: dict[int, dict[str, list[dict[str, Any]]]] = {}
         self._global_effects: dict[str, Any] | None = None
         self._prototype_exposure: dict[str, PrototypeExposure] = {}
         self._dead_nodes: dict[int, bool] = {}
         self._block_exits: dict[int, tuple[dict[int, int], int | None]] = {}
+        self._exiting_statements: dict[int, bool] = {}
         self._constant_conditions: dict[int, bool | None] = {}
         self._execution_units: dict[int, dict[str, Any] | None] = {}
         self._reaching_writes: dict[tuple[int, tuple[int, tuple[str, ...]]], bool] = {}
@@ -323,8 +344,12 @@ class SourceSyntax:
         self.writes: set[tuple[int, str]] = set()
         self._mutable_declarations: dict[tuple[int, str], dict[str, Any]] = {}
         self.reference_writes: set[tuple[int, tuple[str, ...]]] = set()
+        # Writes of the script's top-level variables spelled through the global object: `window.x.y`.
+        self.global_object_writes: set[tuple[str, ...]] = set()
         self.reference_write_sites: dict[int, dict[str, list[tuple[tuple[str, ...], Any]]]] = {}
         self.root_scope = SyntaxScope(None, function=True)
+        # The scope of the `var` that a function declaration in a block of sloppy code also binds.
+        self._block_function_scopes: dict[int, SyntaxScope] = {}
         self.work = 0
         self.decoders: dict[int, _Decoder] = {}
         self.dynamic_scope = False
@@ -338,6 +363,7 @@ class SourceSyntax:
                 self.reference_writes.add(reference)
                 owner, path = reference
                 self.reference_write_sites.setdefault(owner, {}).setdefault(path[0] if path else "", []).append((path, target))
+        self._index_global_object_writes()
         self.build_work = self.work
         # A directly constructed instance is its own first session.
         self._begin_session(work_limit)
@@ -358,14 +384,18 @@ class SourceSyntax:
         self.work_limit = self.query_allowance() if work_limit is None else work_limit
         self.asset_suffixes = ()
         self._object_writes = None
+        self._filled_literals = None
         self._escaped_literals = None
         self._methods_by_name = None
         self._shape_arguments = {}
+        self._straight_writes = {}
+        self._function_references = None
         self._class_fields = {}
         self._global_effects = None
         self._prototype_exposure = {}
         self._dead_nodes = {}
         self._block_exits = {}
+        self._exiting_statements = {}
         self._constant_conditions = {}
         self._execution_units = {}
         self._reaching_writes = {}
@@ -390,6 +420,48 @@ class SourceSyntax:
             # Past the work deadline's finish instant the consumer is interrupted
             # (AnalysisDeadlineReached), so the other rules' findings are still returned.
             deadline_checkpoint()
+
+    def _index_global_object_writes(self) -> None:
+        """Index `window.x = v` and `window.x.y = v` as writes of the script's top-level `var x`.
+
+        Left out: a write that keeps the variable's value (`window.x = x`, the wrapper in
+        `window.load = debounce(load)`) and `delete`, which does not remove a declared variable.
+        A computed name (`window[k] = v`) is evidence about every global (`callee_evidence`), not
+        a write of this one.
+        """
+        written = self.reference_write_sites.get(0, {})
+        if not written or self.is_module():
+            return
+        for identifier in sorted(written.keys() & self._top_level_var_names):
+            definitions = self.root_scope.bindings.get(identifier) or ()
+            if any(isinstance(item, dict) and item.get("type") == "FunctionDeclaration" for item in definitions):
+                continue
+            binding = (id(self.root_scope), identifier)
+            for path, target in written[identifier]:
+                self.spend()
+                if self.parents.get(id(target), {}).get("type") == "UnaryExpression" or (
+                    self._writes_own_binding(path, target, identifier)
+                    or path == (identifier,) and self._wraps_own_binding(target, identifier)
+                ):
+                    continue
+                self.global_object_writes.add(path)
+                self.reference_writes.add((id(self.root_scope), path))
+                self.reference_write_sites.setdefault(id(self.root_scope), {}).setdefault(identifier, []).append(
+                    (path, target)
+                )
+                if path == (identifier,):
+                    self.writes.add(binding)
+
+    def _wraps_own_binding(self, target: Any, identifier: str) -> bool:
+        """Whether a write stores a call that is given the variable's own value: `debounce(load)`."""
+        value = self.unwrap(self._written_value(target, identifier))
+        if not isinstance(value, dict) or value.get("type") != "CallExpression":
+            return False
+        own = ((id(self.root_scope), (identifier,)), (0, (identifier,)))
+        return any(
+            isinstance(argument, dict) and self._reference(argument) in own
+            for argument in value.get("arguments") or []
+        )
 
     def _index_dynamic_code_writes(self) -> None:
         """Count program text run by `Function` or indirect eval as top-level writes.
@@ -476,6 +548,8 @@ class SourceSyntax:
         seen: set[int] = set()
         writes = []
         reference_targets: list[Any] = []
+        valueless: list[tuple[SyntaxScope, str]] = []
+        block_functions: list[dict[str, Any]] = []
         while pending:
             self.spend()
             node, scope, parent = pending.pop()
@@ -492,6 +566,11 @@ class SourceSyntax:
                     scope.bindings.setdefault(name(node.get("id")), []).append(node)
                     if scope is self.root_scope:
                         self._top_level_var_names.add(name(node.get("id")))
+                    elif not (
+                        isinstance(parent, dict) and parent.get("type") == "BlockStatement"
+                        and self.parents.get(id(parent), {}).get("type") in _FUNCTIONS
+                    ):
+                        block_functions.append(node)
                 scope = SyntaxScope(scope, function=True)
                 for param in node.get("params") or []:
                     for identifier in self.pattern_names(param):
@@ -535,6 +614,16 @@ class SourceSyntax:
                             ):
                                 self.destructured_keys[id(owner), name(prop["value"])] = name(prop.get("key"))
                     for identifier in self.pattern_names(ident):
+                        if (
+                            node.get("kind") == "var" and ident.get("type") == "Identifier" and decl.get("init") is None
+                            and not (
+                                isinstance(parent, dict) and parent.get("type") in {"ForInStatement", "ForOfStatement"}
+                                and parent.get("left") is node
+                            )
+                        ):
+                            # `var x;` stores nothing: a definition only when the name has no other.
+                            valueless.append((owner, identifier))
+                            continue
                         owner.bindings.setdefault(identifier, []).append(decl.get("init") if ident.get("type") == "Identifier" else None)
                         if isinstance(destructured, dict):
                             self.pattern_sources[id(owner), identifier] = destructured
@@ -575,8 +664,53 @@ class SourceSyntax:
                     pending.append((value, scope, node))
                 elif isinstance(value, list):
                     pending.extend((item, scope, node) for item in reversed(value) if isinstance(item, dict) and "type" in item)
+        if block_functions:
+            self._bind_block_functions(block_functions)
+        for owner, identifier in valueless:
+            owner.bindings.setdefault(identifier, [None])
         self.writes = {(id(scope.owner(identifier) or self.root_scope), identifier) for scope, identifier in writes}
         return reference_targets
+
+    def _bind_block_functions(self, functions: list[dict[str, Any]]) -> None:
+        """Bind the functions declared in blocks where sloppy code also reads them (`block_functions`)."""
+        bodies: dict[int, dict[str, Any]] = {}
+        for function in functions:
+            holder = self._function_of(function) or self.root
+            bodies[id(holder)] = holder
+        for holder in bodies.values():
+            if self._is_strict_code(holder):
+                continue
+            body = holder if holder is self.root else holder.get("body") or {}
+            parameters = [item for param in holder.get("params") or [] for item in self.pattern_names(param)]
+            scope = self.root_scope if holder is self.root else self.scopes[id(holder)]
+            for function in block_function_vars(body.get("body") or (), parameters):
+                identifier = name(function.get("id"))
+                if self.scopes[id(function)].parent is scope:
+                    # `if (q) function f() {}`: indexed there already.
+                    continue
+                self._block_function_scopes[id(function)] = scope
+                scope.bindings.setdefault(identifier, []).append(function)
+                if scope is self.root_scope:
+                    self._top_level_var_names.add(identifier)
+
+    def _is_strict_code(self, node: dict[str, Any]) -> bool:
+        """Whether the code of a function or of the program is strict."""
+        current: dict[str, Any] | None = node
+        while current is not None:
+            self.spend()
+            kind = current.get("type")
+            if kind in {"ClassDeclaration", "ClassExpression"}:
+                return True
+            body = current if current is self.root else current.get("body") if kind in _FUNCTIONS else None
+            if isinstance(body, dict) and is_strict_body(body.get("body") or ()):
+                return True
+            current = self.parents.get(id(current))
+        return self.is_module()
+
+    def declaration_scopes(self, function: dict[str, Any]) -> list[SyntaxScope]:
+        """The scopes in which a function declaration's name is bound to it."""
+        scopes = [self.scopes[id(function)].parent, self._block_function_scopes.get(id(function))]
+        return [scope for scope in scopes if scope is not None]
 
     def _reference(self, node: Any, depth: int = 0) -> tuple[int, tuple[str, ...]] | None:
         self.spend()
@@ -710,15 +844,36 @@ class SourceSyntax:
         return found
 
     def initializer(self, node: Any) -> dict[str, Any] | None:
+        """The expression a variable declared once holds where ``node`` reads it, or None.
+
+        A variable no code writes holds its initializer; any other, the last value straight-line
+        code gives it before the read (`_straight_line_value`). `window.x = v` writes a script's
+        top-level `var x`.
+        """
         self.spend()
         if not isinstance(node, dict) or node.get("type") != "Identifier":
             return None
         identifier = name(node)
-        owner = self.scopes[id(node)].owner(identifier)
-        definitions = owner.bindings[identifier] if owner is not None else []
-        if owner is None or len(definitions) != 1 or (id(owner), identifier) in self.writes:
+        return self._declared_value(node, self.scopes[id(node)].owner(identifier), identifier)
+
+    def _global_spelling_value(self, node: Any) -> dict[str, Any] | None:
+        """`initializer` for a script's top-level `var x` read as `window.x`."""
+        if not isinstance(node, dict) or node.get("type") != "MemberExpression":
+            return None
+        owner, path = self._reference(node) or (None, ())
+        if owner != 0 or len(path) != 1 or not self.global_object_binding(path[0]):
+            return None
+        return self._declared_value(node, self.root_scope, path[0])
+
+    def _declared_value(
+        self, node: dict[str, Any], owner: SyntaxScope | None, identifier: str,
+    ) -> dict[str, Any] | None:
+        definitions = owner.bindings.get(identifier) or [] if owner is not None else []
+        if owner is None or len(definitions) != 1:
             return None
         value = definitions[0]
+        if (id(owner), identifier) in self.writes:
+            value = self._straight_line_value(node, owner, identifier, value)
         # This is a declaration relationship, never a live binding proof. Avoid
         # forward references even for this weaker projection.
         value_span, node_span = span(value), span(node)
@@ -726,48 +881,235 @@ class SourceSyntax:
             return None
         return value
 
-    def straight_line_string(self, node: dict[str, Any]) -> dict[str, Any] | None:
-        """Find the string at a read when all writes are plain assignments in its block."""
-        identifier = name(node)
-        owner = self.scopes[id(node)].owner(identifier)
-        if owner is None or len(owner.bindings[identifier]) != 1:
-            return None
-        binding = (id(owner), identifier)
-        declaration = self._mutable_declarations.get(binding)
-        if declaration is None or binding not in self.writes:
-            return None
-        read_range, declared_range = span(node), span(declaration)
-        if read_range is None or declared_range is None or declared_range[1] > read_range[0]:
-            return None
-        statement = self.parents[id(declaration)]
-        block = self.parents.get(id(statement))
-        if not block or block.get("type") not in {"BlockStatement", "Program"}:
-            return None
-        # A closure or class field can run long after its textual position.
-        ancestor = node
-        while ancestor is not block:
-            self.spend()
-            if ancestor["type"] in _FUNCTIONS or ancestor["type"] in {"ClassBody", "BlockStatement", "Program"}:
-                return None
-            ancestor = self.parents[id(ancestor)]
+    def undeclared_value(self, node: Any) -> dict[str, Any] | None:
+        """The last value straight-line code gives an undeclared name before ``node`` reads it.
 
-        value = declaration.get("init")
-        latest = declared_range[1]
-        for target in self.direct_write_sites(node):
+        `f = fetch; f(u)` in a script creates a property of the global object. Code of other files
+        can replace it as well: the caller publishes that assumption.
+        """
+        identifier = name(node) if isinstance(node, dict) and node.get("type") == "Identifier" else ""
+        if not identifier or self.scopes[id(node)].owner(identifier) is not None or self.is_module():
+            return None
+        if identifier not in self.reference_write_sites.get(0, {}):
+            return None
+        return self._straight_line_value(node, self.root_scope, identifier, None)
+
+    def reassigned_script_globals(self, clients: Collection[str]) -> frozenset[str]:
+        """Global names whose values, all from straight-line code, this index reads at a call.
+
+        A written top-level `var`, and an undeclared name that is only given a global of ``clients``
+        (`f = fetch`, `f = window.fetch`).
+        """
+        root = self.root_scope
+        found = {
+            identifier for owner, identifier in self.writes
+            if owner == id(root) and identifier in self._top_level_var_names
+            and len(root.bindings.get(identifier) or ()) == 1
+            and self._straight_line_writes(root, identifier, root.bindings[identifier][0]) is not None
+        }
+        for identifier in self.reference_write_sites.get(0, {}):
+            straight = None if identifier in root.bindings else self._straight_line_writes(root, identifier, None)
+            if straight is not None and all(
+                (self._reference(self.unwrap(value)) or (1, ())) in {(0, (client,)) for client in clients}
+                for _, value in straight[1]
+            ):
+                found.add(identifier)
+        return frozenset(found)
+
+    def _straight_line_value(
+        self, node: dict[str, Any], owner: SyntaxScope, identifier: str, definition: Any,
+    ) -> dict[str, Any] | None:
+        """The value of a written variable at a read, or None when it is open.
+
+        The declaration and every write must be plain statements of one block: they then run in
+        source order, and a read in that block sees the last one before it. A read in a nested
+        function runs at another time: it has a known value only when that time is after the last
+        write (`_runs_after`).
+        """
+        binding = (id(owner), identifier)
+        if binding not in self._straight_writes:
+            self._straight_writes[binding] = self._straight_line_writes(owner, identifier, definition)
+        home, writes = self._straight_writes[binding] or (None, ())
+        if home is None or not self._is_inside(node, home):
+            return None
+        for end, value in reversed(writes):
+            follows = self._runs_after(node, end, home)
+            if follows is None:
+                return None
+            if follows:
+                return value
+        return None
+
+    def _straight_line_writes(
+        self, owner: SyntaxScope, identifier: str, definition: Any,
+    ) -> tuple[dict[str, Any], list[tuple[int, dict[str, Any]]]] | None:
+        """The block that holds a variable's declaration and writes, and their (end, value) in order."""
+        if (
+            self.dynamic_scope or (id(owner), identifier) in self.dynamic_code_writes
+            or self._declared_const(owner, identifier)
+        ):
+            return None
+        values = [(definition, definition)] if isinstance(definition, dict) else []
+        function = self._function_scope(owner)
+        # A name without a declaration is indexed under the global object.
+        written = self.reference_write_sites.get(id(owner) if identifier in owner.bindings else 0, {})
+        for path, target in written.get(identifier, ()):
+            self.spend()
+            if path != (identifier,):
+                # A member write changes the object, not the variable.
+                continue
             assignment = self.parents.get(id(target), {})
-            statement = self.parents.get(id(assignment), {})
-            bounds = span(assignment)
+            value = assignment.get("right")
             if (
                 assignment.get("type") != "AssignmentExpression" or assignment.get("operator") != "="
-                or assignment.get("left") is not target or statement.get("type") != "ExpressionStatement"
-                or self.parents.get(id(statement)) is not block or bounds is None or bounds[0] < declared_range[1]
+                or assignment.get("left") is not target or not isinstance(value, dict)
+                or self._function_scope(self.scopes[id(target)]) is not function
             ):
                 return None
-            if latest < bounds[1] <= read_range[0]:
-                value, latest = assignment.get("right"), bounds[1]
-        if isinstance(value, dict) and value.get("type") == "Literal" and isinstance(value.get("value"), str):
-            return value
+            values.append((assignment, value))
+        home: dict[str, Any] | None = None
+        found: list[tuple[int, dict[str, Any]]] = []
+        for written_at, value in values:
+            block, bounds = self._straight_line_home(written_at), span(written_at)
+            if block is None or bounds is None or home is not None and block is not home:
+                return None
+            home = block
+            found.append((bounds[1], value))
+        return (home, sorted(found, key=itemgetter(0))) if home is not None else None
+
+    def runs_before(self, write: dict[str, Any], start: dict[str, Any], read: Any) -> bool | None:
+        """Whether an assignment to a part of the value ``start`` makes has run at ``read``.
+
+        None when the order is open: the assignment is no plain statement of the block that makes
+        the value, or ``read`` is outside that block or runs at another time (`_runs_after`).
+        """
+        written, begun, home = span(write), span(start), self._straight_line_home(write)
+        if (
+            written is None or begun is None or written[0] < begun[1] or home is None
+            or self._enclosing_block(start) is not home or not self._is_inside(read, home)
+        ):
+            return None
+        return self._runs_after(read, written[1], home)
+
+    def _runs_after(self, read: Any, position: int, home: dict[str, Any]) -> bool | None:
+        """Whether ``read``, inside the block ``home``, runs after its code up to ``position``.
+
+        None for a read in a nested function that may be called on either side of it: one made
+        before ``position``, a hoisted declaration that code before ``position`` can reach, or any
+        function of a block that can run again.
+        """
+        reading = span(read)
+        if reading is None:
+            return None
+        holder = self.parents.get(id(home))
+        function = holder if holder is not None and holder.get("type") in _FUNCTIONS else None
+        body = function is not None or home.get("type") == "Program"
+        nested = self._nested_function(read, function if body else self._function_of(home))
+        if nested is None:
+            return position <= reading[0]
+        return None if not body or self._may_be_called_before(nested, position, function) else True
+
+    def _nested_function(self, node: Any, home: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The outermost function below the body ``home`` that holds ``node``; None at its own level."""
+        outermost: dict[str, Any] | None = None
+        current = self._function_of(node)
+        while current is not None and current is not home:
+            outermost = current
+            current = self._function_of(current)
+        return outermost
+
+    def _may_be_called_before(self, function: dict[str, Any], position: int, home: dict[str, Any] | None) -> bool:
+        """Whether a function of the body ``home`` can run before its code reaches ``position``.
+
+        A function expression exists from its own place on. A declaration is hoisted: it can run as
+        soon as any code before ``position`` names it, or names a declaration that names it.
+        """
+        pending, seen = [function], {id(function)}
+        while pending:
+            current = pending.pop()
+            bounds = span(current)
+            if bounds is None:
+                return True
+            if current.get("type") != "FunctionDeclaration":
+                if bounds[0] < position:
+                    return True
+                continue
+            for reference in self._declaration_references(current):
+                self.spend()
+                holder = self._nested_function(reference, home)
+                if holder is None:
+                    location = span(reference)
+                    if location is None or location[0] < position:
+                        return True
+                elif id(holder) not in seen:
+                    seen.add(id(holder))
+                    pending.append(holder)
+        return False
+
+    def _declaration_references(self, function: dict[str, Any]) -> list[dict[str, Any]]:
+        """The identifiers that read the name of a function declaration."""
+        if self._function_references is None:
+            declared = {
+                name(node.get("id")) for node in self.nodes_by_type.get("FunctionDeclaration", ())
+            }
+            found: dict[tuple[int, str], list[dict[str, Any]]] = {}
+            for reference in self.nodes_by_type.get("Identifier", ()):
+                identifier = name(reference)
+                if identifier not in declared or not self._is_reference_identifier(reference):
+                    continue
+                self.spend()
+                holder = self.parents.get(id(reference), {})
+                scope = self.scopes.get(id(reference))
+                if scope is None or holder.get("type") in _FUNCTIONS and holder.get("id") is reference:
+                    continue
+                found.setdefault((id(scope.owner(identifier)), identifier), []).append(reference)
+            self._function_references = found
+        identifier = name(function.get("id"))
+        return [
+            reference for scope in self.declaration_scopes(function)
+            for reference in self._function_references.get((id(scope), identifier), ())
+        ]
+
+    def _function_scope(self, scope: SyntaxScope) -> SyntaxScope:
+        while not scope.function and scope.parent is not None:
+            self.spend()
+            scope = scope.parent
+        return scope
+
+    def _straight_line_home(self, node: dict[str, Any]) -> dict[str, Any] | None:
+        """The block whose statement always evaluates an expression; None where a branch decides."""
+        current = node
+        for _ in range(4_096):
+            self.spend()
+            parent = self.parents.get(id(current), {})
+            kind = parent.get("type")
+            if kind in {"Program", "BlockStatement"}:
+                return parent
+            if kind == "AssignmentExpression":
+                if current is parent.get("right") and parent.get("operator") in {"&&=", "||=", "??="}:
+                    return None
+            elif kind not in {"ExpressionStatement", "SequenceExpression", "VariableDeclarator", "VariableDeclaration"}:
+                return None
+            current = parent
         return None
+
+    def _enclosing_block(self, node: dict[str, Any]) -> dict[str, Any] | None:
+        """The nearest block or program around a node, within its own function."""
+        current: dict[str, Any] | None = node
+        for _ in range(4_096):
+            self.spend()
+            current = self.parents.get(id(current))
+            if current is None or current.get("type") in {"Program", "BlockStatement"}:
+                return current
+            if current.get("type") in _FUNCTIONS:
+                return None
+        return None
+
+    def _is_inside(self, node: Any, block: dict[str, Any]) -> bool:
+        if block.get("type") == "Program":
+            return True
+        inner, outer = span(node), span(block)
+        return inner is not None and outer is not None and outer[0] <= inner[0] and inner[1] <= outer[1]
 
     def binding_written_elsewhere(self, node: Any) -> bool:
         """Whether an identifier read may see a value this file assigns at another time.
@@ -1284,11 +1626,11 @@ class SourceSyntax:
         return node
 
     def declaration_origin(self, node: Any) -> dict[str, Any]:
-        """Follow only unique, unwritten identifier declarations."""
+        """Follow only unique, unwritten declarations of variables (a script's also as `window.x`)."""
         current = self.unwrap(node)
         for _ in range(24):
             self.spend()
-            initial = self.initializer(current)
+            initial = self.initializer(current) or self._global_spelling_value(current)
             if initial is None:
                 break
             current = self.unwrap(initial)
@@ -1298,7 +1640,19 @@ class SourceSyntax:
         """Property names written through any declaration alias of a literal object."""
         if self._object_writes is None:
             indexed: dict[int, set[str]] = {}
+            direct: dict[int, set[str]] = {}
+            sites: dict[tuple[int, str], list[dict[str, Any]]] = {}
             seen: set[int] = set()
+
+            def add(site: dict[str, Any], owner: dict[str, Any], key: str) -> None:
+                written = self._written_literal(owner, key)
+                if written is None:
+                    return
+                indexed.setdefault(id(written[0]), set()).add(written[1])
+                sites.setdefault((id(written[0]), written[1]), []).append(site)
+                if written[0] is self.declaration_origin(owner):
+                    direct.setdefault(id(written[0]), set()).add(written[1])
+
             for groups in self.reference_write_sites.values():
                 for writes in groups.values():
                     for _, target in writes:
@@ -1309,20 +1663,66 @@ class SourceSyntax:
                         owner, member, _ = self.member(target)
                         if not isinstance(owner, dict):
                             continue
-                        origin = self.declaration_origin(owner)
-                        if origin.get("type") in {"ObjectExpression", "ArrayExpression"}:
-                            indexed.setdefault(id(origin), set()).add(member or "*")
+                        add(target, owner, member)
             for call in self.nodes_by_type.get("CallExpression", ()):
                 self.spend()
-                definer = self._definer_call(call)
-                if definer is None:
-                    continue
-                target_node, key = definer
-                origin = self.declaration_origin(target_node)
-                if origin.get("type") in {"ObjectExpression", "ArrayExpression"}:
-                    indexed.setdefault(id(origin), set()).add(key or "*")
+                definer = self._definer_call(call) or self._array_mutator_call(call)
+                if definer is not None:
+                    add(call, *definer)
             self._object_writes = indexed
+            self._direct_object_writes = direct
+            self._object_write_sites = sites
         return self._object_writes
+
+    def _written_literal(self, owner: Any, key: str, *, depth: int = 0) -> tuple[dict[str, Any], str] | None:
+        """The literal a write to ``owner[key]`` changes, with the key it changes there.
+
+        ``config.headers.accept = x`` changes the literal of ``headers``. A step whose key is not
+        known may reach every element, so the literal before it counts as written as a whole.
+        """
+        origin = self.declaration_origin(owner)
+        if origin.get("type") in {"ObjectExpression", "ArrayExpression"}:
+            return origin, key or "*"
+        parent, step, conditional = self.member(origin)
+        position = origin.get("property")
+        if isinstance(position, dict) and position.get("type") == "Literal" and type(position.get("value")) is int:
+            step = str(position["value"])
+        if not isinstance(parent, dict) or depth >= _MAX_WRITTEN_LITERAL_DEPTH:
+            return None
+        outer = self._written_literal(parent, "" if conditional else step, depth=depth + 1)
+        if outer is None or outer[1] == "*":
+            return outer
+        value = self._literal_member(*outer)
+        return self._written_literal(value, key, depth=depth + 1) if value is not None else None
+
+    @staticmethod
+    def _literal_member(literal: dict[str, Any], key: str) -> dict[str, Any] | None:
+        """The value node one literal spells for a key; None when it spells none or may replace it."""
+        if literal.get("type") == "ArrayExpression":
+            elements = literal.get("elements") or []
+            position = int(key) if key.isascii() and key.isdigit() and len(key) < 10 else len(elements)
+            before = elements[: position + 1]
+            if position >= len(elements) or any(
+                isinstance(item, dict) and item.get("type") == "SpreadElement" for item in before
+            ):
+                return None
+            value = elements[position]
+            return value if isinstance(value, dict) else None
+        for prop in reversed(literal.get("properties") or []):
+            if not isinstance(prop, dict) or prop.get("type") != "Property" or prop.get("computed"):
+                return None
+            if name(prop.get("key")) == key:
+                value = prop.get("value")
+                return value if isinstance(value, dict) and prop.get("kind", "init") == "init" else None
+        return None
+
+    def _array_mutator_call(self, call: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
+        """Return the array literal's reference changed by a native mutator such as `push`."""
+        owner, method, _ = self.member(self.unwrap(call.get("callee")))
+        if method not in _ARRAY_MUTATORS or not isinstance(owner, dict):
+            return None
+        written = self._written_literal(owner, "")
+        return (owner, "") if written is not None and written[0].get("type") == "ArrayExpression" else None
 
     def _definer_call(self, call: dict[str, Any]) -> tuple[dict[str, Any], str] | None:
         """Return the target and static key of a property-defining intrinsic call."""
@@ -1342,7 +1742,48 @@ class SourceSyntax:
             ("Object", "assign"), ("Object", "defineProperties"), ("Object", "setPrototypeOf"),
         }:
             return arguments[0], ""
+        if method in _MERGE_METHODS:
+            # `$.extend(true, target, source)` merges deeply.
+            deep = arguments[0].get("type") == "Literal" and isinstance(arguments[0].get("value"), bool)
+            target = arguments[1] if deep and len(arguments) > 1 else arguments[0]
+            if len(arguments) > 1 + deep and isinstance(target, dict):
+                return target, ""
         return None
+
+    def filled_by_call(self, literal: dict[str, Any]) -> bool:
+        """Whether a function gets an empty literal before other code reads it: `collect(rows, ids)`.
+
+        The function fills it, or the call would have no use for it.
+        """
+        if self._filled_literals is None:
+            given: dict[int, int] = {}  # literal -> where the first call that gets it ends
+            names: set[str] = set()
+
+            def empty_literal(node: Any) -> dict[str, Any] | None:
+                origin = self.unwrap(self.initializer(node))
+                kind = origin.get("type") if isinstance(origin, dict) else None
+                members = {"ArrayExpression": "elements", "ObjectExpression": "properties"}.get(str(kind))
+                return origin if members and not origin.get(members) else None
+
+            for call in self.nodes_by_type.get("CallExpression", ()):
+                self.spend()
+                location = span(call)
+                if location is None or (self.unwrap(call.get("callee")) or {}).get("type") != "Identifier":
+                    continue
+                for argument in call.get("arguments") or ():
+                    origin = empty_literal(argument)
+                    if origin is not None:
+                        given[id(origin)] = min(location[1], given.get(id(origin), location[1]))
+                        names.add(name(argument))
+            filled: set[int] = set()
+            for reference in self.nodes_by_type.get("Identifier", ()) if given else ():
+                location = span(reference)
+                if name(reference) in names and location is not None and id(reference) in self.scopes:
+                    origin = empty_literal(reference)
+                    if origin is not None and location[0] >= given.get(id(origin), location[1]):
+                        filled.add(id(origin))
+            self._filled_literals = frozenset(filled)
+        return id(literal) in self._filled_literals
 
     def object_fields(self, node: Any) -> tuple[dict[str, dict[str, Any]], bool]:
         """Static own data properties of an unmutated literal object, plus an uncertainty flag."""
@@ -1374,15 +1815,28 @@ class SourceSyntax:
             values.pop(key, None)
         return values, uncertain or bool(writes)
 
-    def object_member(self, node: dict[str, Any], *, depth: int = 0) -> dict[str, Any] | None:
-        """Value expression of a static member read from an unmutated literal object."""
+    def object_member(
+        self, node: dict[str, Any], *, depth: int = 0, nested_writes: bool = True,
+    ) -> dict[str, Any] | None:
+        """Value expression of a static member read from a literal object.
+
+        A member no code writes has its spelled value, one that is written the only value
+        straight-line code has given it (`_assigned_member`). ``nested_writes=False`` also keeps
+        the spelled value of a member that is only written through the literal that holds the
+        object (`config.api.base = x`): the caller publishes an assumption.
+        """
         owner, key, conditional = self.member(node)
         if not key or conditional or not isinstance(owner, dict) or depth > 24:
             return None
         origin = self.value_node(owner, depth=depth + 1)
         if origin.get("type") != "ObjectExpression":
             return None
-        writes = self._object_write_index().get(id(origin), ())
+        indexed = self._object_write_index()
+        writes = (indexed if nested_writes else self._direct_object_writes).get(id(origin), ())
+        if key in indexed.get(id(origin), ()) and "*" not in writes:
+            assigned = self._assigned_member(origin, key, node)
+            if assigned is not None:
+                return assigned
         if "*" in writes or key in writes:
             return None
         found: Any = None
@@ -1402,6 +1856,22 @@ class SourceSyntax:
                     return None
                 found = prop.get("value")
         return found if isinstance(found, dict) else None
+
+    def _assigned_member(
+        self, literal: dict[str, Any], key: str, read: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """The value of `o.key = value` at a read it certainly precedes, when it is the only write."""
+        sites = self._object_write_sites.get((id(literal), key), ())
+        if len(sites) != 1 or self.dynamic_scope:
+            return None
+        assignment = self.parents.get(id(sites[0]), {})
+        if (
+            assignment.get("type") != "AssignmentExpression" or assignment.get("operator") != "="
+            or assignment.get("left") is not sites[0]
+        ):
+            return None
+        value = assignment.get("right")
+        return value if isinstance(value, dict) and self.runs_before(assignment, literal, read) else None
 
     def _enclosing_class_body(self, node: dict[str, Any]) -> dict[str, Any] | None:
         """Class body whose instance is the `this` value at `node`."""
@@ -1722,10 +2192,17 @@ class SourceSyntax:
             if location is not None:
                 return location
         if kind == "BinaryExpression" and node.get("operator") == "+":
-            return StringProjection.compose([
-                self.request_shape(operand, depth=depth + 1, stable=stable)
-                for operand in self._concatenation_operands(node)
-            ])
+            operands = self._concatenation_operands(node)
+            shapes = [self.request_shape(operand, depth=depth + 1, stable=stable) for operand in operands]
+            text = False
+            for index, shape in enumerate(shapes):
+                # A number is written as text after a string or right before one; `1 + n` is a sum.
+                if shape.shape_kind == "dynamic" and (
+                    text or (index == 0 and len(shapes) > 1 and shapes[1].shape_kind != "dynamic")
+                ):
+                    shapes[index] = self._number_operand_shape(operands[index], stable) or shape
+                text = text or shapes[index].shape_kind != "dynamic"
+            return StringProjection.compose(shapes)
         if kind == "TemplateLiteral":
             quasis, expressions = node.get("quasis") or [], node.get("expressions") or []
             if len(quasis) != len(expressions) + 1:
@@ -1738,7 +2215,10 @@ class SourceSyntax:
                     return UNKNOWN_STRING
                 parts.append(StringProjection(cooked, ()))
                 if index < len(expressions):
-                    parts.append(self.request_shape(expressions[index], depth=depth + 1, stable=stable))
+                    shape = self.request_shape(expressions[index], depth=depth + 1, stable=stable)
+                    if shape.shape_kind == "dynamic":
+                        shape = self._number_operand_shape(expressions[index], stable) or shape
+                    parts.append(shape)
             return StringProjection.compose(parts)
         if kind == "Identifier":
             if self._shape_arguments:
@@ -1756,7 +2236,9 @@ class SourceSyntax:
             if isinstance(receiver, dict) and receiver.get("type") == "ThisExpression":
                 value = self.this_member(node)
             else:
-                value = self.object_member(node, depth=depth + 1)
+                value = self._global_spelling_value(node) or self.object_member(
+                    node, depth=depth + 1, nested_writes=False,
+                )
             if value is None:
                 return UNKNOWN_STRING
             return self._heap_marked(node, value, depth=depth, stable=stable)
@@ -1806,6 +2288,22 @@ class SourceSyntax:
                 return self._url_builder_argument(callee, arguments, depth) or projection
             return projection
         return UNKNOWN_STRING
+
+    def number_text(self, node: Any) -> str | None:
+        """The text of a number the code fixes: a numeric literal, or a name or member that holds one."""
+        found, value = self._primitive_literal(self.value_node(node))
+        if not found or isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return js_number_to_string(value)
+
+    def _number_operand_shape(self, node: Any, stable: bool) -> StringProjection | None:
+        """The projection of a known number that is joined to text; None for anything else."""
+        text = self.number_text(node)
+        if text is None:
+            return None
+        node = self.unwrap(node)
+        heap_state = node.get("type") == "MemberExpression" and self.reads_heap_state(node)
+        return None if heap_state and stable else StringProjection(text, (), heap_state=heap_state)
 
     def _string_method_shape(self, node: Any, depth: int, stable: bool) -> StringProjection | None:
         """A String built-in call on a projected receiver (F02 §7.2, `rules.string_ops`).
@@ -2811,6 +3309,38 @@ class SourceSyntax:
             current = parent
         return False
 
+    def _always_exits(self, statement: Any, *, depth: int = 0) -> bool:
+        """Whether no path runs what follows ``statement`` in its list.
+
+        A label, a loop and a `switch` can end a `break` inside them, so they count as passable.
+        """
+        if not isinstance(statement, dict):
+            return False
+        kind = statement.get("type")
+        if kind in {"ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"}:
+            return True
+        if kind not in {"BlockStatement", "IfStatement", "TryStatement"}:
+            return False
+        cached = self._exiting_statements.get(id(statement))
+        if cached is not None or depth > 64:
+            return bool(cached)
+        self.spend()
+
+        def exits(part: Any) -> bool:
+            return self._always_exits(part, depth=depth + 1)
+
+        if kind == "BlockStatement":
+            result = any(map(exits, statement.get("body") or ()))
+        elif kind == "IfStatement":
+            result = exits(statement.get("consequent")) and exits(statement.get("alternate"))
+        else:
+            handler = statement.get("handler")
+            result = exits(statement.get("finalizer")) or exits(statement.get("block")) and (
+                handler is None or exits((handler or {}).get("body"))
+            )
+        self._exiting_statements[id(statement)] = result
+        return result
+
     def _follows_exit(self, block: dict[str, Any], statement: dict[str, Any]) -> bool:
         """Whether a statement comes after an unconditional exit of its own statement list."""
         cached = self._block_exits.get(id(block))
@@ -2824,9 +3354,7 @@ class SourceSyntax:
                     if not isinstance(item, dict):
                         continue
                     positions[id(item)] = position
-                    if first_exit is None and item.get("type") in {
-                        "ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement",
-                    }:
+                    if first_exit is None and self._always_exits(item):
                         first_exit = position
             cached = (positions, first_exit)
             self._block_exits[id(block)] = cached
@@ -3028,26 +3556,36 @@ class SourceSyntax:
         first, second = self._reference(left), self._reference(right)
         return first is not None and first == second and "*" not in first[1] and bool(first[1])
 
-    def _is_absence_test(self, test: Any, target: dict[str, Any]) -> bool:
-        """`!X`, `typeof X === "undefined"`, `X == null`, `!("x" in G)` for the written reference."""
+    def existence_test(self, test: Any, target: dict[str, Any]) -> bool | None:
+        """What a true test says about a reference: it exists, it is missing, or nothing (None).
+
+        `X`, `typeof X === "function"`, `X != null` and `"x" in G` say that it exists; `!X`,
+        `typeof X === "undefined"`, `typeof X > "u"` and `X == null` that it is missing.
+        """
+        self.spend()
         test = self.unwrap(test)
         if not isinstance(test, dict):
-            return False
-        kind = test.get("type")
-        if kind == "UnaryExpression" and test.get("operator") == "!":
-            inner = self.unwrap(test.get("argument"))
-            if self._same_reference(inner, target):
-                return True
-            if isinstance(inner, dict) and inner.get("type") == "BinaryExpression" and inner.get("operator") == "in":
-                owner, member, _ = self.member(target)
-                key = self.project(inner.get("left"))
-                return (
-                    key is not None and bool(member) and key.value == member
-                    and isinstance(owner, dict) and self._same_reference(self.unwrap(inner.get("right")), owner)
-                )
-            return False
-        if kind == "BinaryExpression" and test.get("operator") in {"==", "===", ">"}:
-            for value, other in ((test.get("left"), test.get("right")), (test.get("right"), test.get("left"))):
+            return None
+        kind, operator = test.get("type"), test.get("operator")
+        if kind == "UnaryExpression" and operator == "!":
+            inner = self.existence_test(test.get("argument"), target)
+            return None if inner is None else not inner
+        if kind == "LogicalExpression" and operator == "&&":
+            left = self.existence_test(test.get("left"), target)
+            return left if left is not None else self.existence_test(test.get("right"), target)
+        if kind == "BinaryExpression" and operator == "in":
+            owner, member, _ = self.member(target)
+            key = self.project(test.get("left"))
+            return True if (
+                key is not None and bool(member) and key.value == member
+                and isinstance(owner, dict) and self._same_reference(self.unwrap(test.get("right")), owner)
+            ) else None
+        if kind == "BinaryExpression" and operator in {"==", "===", "!=", "!==", "<", ">"}:
+            equal = operator in {"==", "==="}
+            for value, other, compared in (
+                (test.get("left"), test.get("right"), operator),
+                (test.get("right"), test.get("left"), {"<": ">", ">": "<"}.get(str(operator), operator)),
+            ):
                 value, other = self.unwrap(value), self.unwrap(other)
                 if not isinstance(value, dict) or not isinstance(other, dict):
                     continue
@@ -3055,16 +3593,20 @@ class SourceSyntax:
                     value.get("type") == "UnaryExpression" and value.get("operator") == "typeof"
                     and self._same_reference(self.unwrap(value.get("argument")), target)
                     and other.get("type") == "Literal" and isinstance(other.get("value"), str)
-                    and other["value"] in {"undefined", "u"}
                 ):
-                    return True
-                if test.get("operator") != ">" and self._same_reference(value, target) and (
+                    if compared in {"<", ">"}:
+                        return compared == "<" if other["value"] == "u" else None
+                    if other["value"] == "undefined":
+                        return not equal
+                    return equal if other["value"] == "function" else (True if equal else None)
+                if compared not in {"<", ">"} and self._same_reference(value, target) and (
                     (other.get("type") == "Literal" and other.get("value") is None and "regex" not in other)
                     or name(other) == "undefined"
                     or (other.get("type") == "UnaryExpression" and other.get("operator") == "void")
                 ):
-                    return True
-        return False
+                    return not equal
+            return None
+        return True if self._same_reference(test, target) else None
 
     def is_absence_guarded_write(self, target: Any) -> bool:
         """A default that only runs when the written global is missing (polyfill shape)."""
@@ -3097,11 +3639,12 @@ class SourceSyntax:
                 if parent.get("operator") in {"||", "??"}:
                     return self._same_reference(self.unwrap(parent.get("left")), written)
                 return bool(
-                    parent.get("operator") == "&&" and self._is_absence_test(parent.get("left"), written)
+                    parent.get("operator") == "&&" and self.existence_test(parent.get("left"), written) is False
                 )
             if kind == "IfStatement":
                 return bool(
-                    parent.get("consequent") is current and self._is_absence_test(parent.get("test"), written)
+                    parent.get("consequent") is current
+                    and self.existence_test(parent.get("test"), written) is False
                 )
             if kind not in _TRANSPARENT_EXPRESSIONS and kind not in {
                 "ExpressionStatement", "BlockStatement", "SequenceExpression",
@@ -3131,6 +3674,28 @@ class SourceSyntax:
             reference, candidates, ambiguous,
             absence_guards=absence_guards, factory_guards=factory_guards,
         )
+
+    def alias_evidence(self, node: Any) -> str:
+        """`callee_evidence` of a variable read as an alias of its value (`f = fetch; f(u)`).
+
+        The straight-line writes that decide the value (`_straight_line_value`) are no evidence
+        against it; every other write is.
+        """
+        collected = self._callee_write_candidates(node)
+        if collected is None:
+            return "ambiguous"
+        reference, candidates, ambiguous = collected
+        identifier = name(node)
+        owner = self.scopes[id(node)].owner(identifier) or self.root_scope
+        _, followed = self._straight_writes.get((id(owner), identifier)) or (None, ())
+        values = {id(value) for _, value in followed}
+        candidates = [
+            (path, target) for path, target in candidates
+            if path != (identifier,) or id(self._written_value(target, identifier)) not in values
+        ]
+        return self._write_evidence(
+            reference, candidates, ambiguous, absence_guards=False, factory_guards=False,
+        )[0]
 
     def replacement_reaches_original(self, reference_node: Any) -> bool:
         """Whether this file replaces a callee reference only with values that reach it.
@@ -3188,10 +3753,13 @@ class SourceSyntax:
 
     def _writes_own_binding(self, written_path: tuple[str, ...], target: Any, identifier: str) -> bool:
         """Whether a write through the global object stores a top-level binding's own value back
-        (`window.api = api`), which replaces nothing."""
+        (`window.api = api`), which replaces nothing. A stand-in for a missing value does not
+        change that (`var fetch = window.fetch || polyfill`)."""
         if written_path != (identifier,):
             return False
         value = self.unwrap(self._written_value(target, identifier))
+        if isinstance(value, dict) and value.get("type") == "LogicalExpression" and value.get("operator") in {"||", "??"}:
+            value = self.unwrap(value.get("left"))
         found = self._reference(value) if isinstance(value, dict) else None
         return found in ((id(self.root_scope), (identifier,)), (0, (identifier,)))
 

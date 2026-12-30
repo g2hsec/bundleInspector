@@ -17,7 +17,7 @@ from bundleInspector.core.report_finalizer import (
 )
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.reporter.streaming import ProjectedArray, iter_json_chunks
-from bundleInspector.storage.models import Cluster, Finding, JSAsset, Report
+from bundleInspector.storage.models import Cluster, Finding, JSAsset, Report, report_field_type
 
 if TYPE_CHECKING:
     from bundleInspector.storage.report_source_reader import ReportSourceReader
@@ -28,7 +28,7 @@ class _SanitizationSources(TypedDict, total=False):
 
 
 _ARRAY_ADAPTERS: dict[str, TypeAdapter[Any]] = {
-    name: TypeAdapter(Report.model_fields[name].annotation)
+    name: TypeAdapter(report_field_type(name))
     for name in ("assets", "findings", "correlations", "clusters")
 }
 _NATIVE_ARRAY_ADAPTERS = tuple(_ARRAY_ADAPTERS.items())

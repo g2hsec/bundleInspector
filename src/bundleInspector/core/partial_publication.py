@@ -19,6 +19,7 @@ from bundleInspector.storage.models import (
     Finding,
     JSAsset,
     Report,
+    ServerInfoReport,
 )
 from bundleInspector.storage.source_reference import SourceReference, SourceUnavailable
 
@@ -33,6 +34,20 @@ _REQUIRED_ASSET_FIELDS = frozenset({"id", "url", "content_hash", "size"})
 
 class PartialPublicationUnavailable(ValueError):
     """Authenticated checkpoint data cannot safely describe the partial report."""
+
+
+def _checkpoint_server_info(value: object) -> ServerInfoReport | None:
+    """Judge the facts an interrupted scan had stored; nothing when there are none."""
+    from bundleInspector.config import ServerInfoConfig
+    from bundleInspector.core.server_info.report import build_server_info
+    from bundleInspector.core.server_info.state import ServerInfoState
+
+    try:
+        state = ServerInfoState(ServerInfoConfig())
+        state.restore(value)
+        return build_server_info(state) if state.facts.hosts else None
+    except Exception:
+        return None
 
 
 async def adapt_partial_checkpoint(
@@ -129,6 +144,7 @@ async def adapt_partial_checkpoint(
         ],
         warnings=[issue.message for issue in completeness.issues],
         completeness=completeness,
+        server_info=_checkpoint_server_info(checkpoint.stage_state.get("server_info")),
     )
     report.compute_summary()
     return report, tuple(references)

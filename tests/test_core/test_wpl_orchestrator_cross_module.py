@@ -20,6 +20,7 @@ from bundleInspector.core.remote_asset_lifetime import (
 )
 from bundleInspector.correlator.cross_module_taint import SUMMARY_STATE_KEY
 from bundleInspector.storage.models import Finding, JSAsset, JSReference, Report
+from tests.fixtures.report_rows import comparable_metadata
 
 _BASE = "https://example.com/assets/"
 _ORIGIN = "export const selected = location.hash.slice(1);\n"
@@ -113,8 +114,12 @@ def _flows(report: Report) -> list[Finding]:
     return [finding for finding in report.findings if finding.metadata.get("cross_module") is True]
 
 
-def _stable(finding: Finding) -> dict[str, Any]:
-    return finding.model_dump(mode="json", exclude={"created_at", "correlation_ids", "cluster_id"})
+def _stable(report: Report, finding: Finding) -> dict[str, Any]:
+    # `correlation_ids` name the (random) ids of other findings of the same run.
+    return {
+        **finding.model_dump(mode="json", exclude={"created_at", "correlation_ids", "cluster_id"}),
+        "metadata": comparable_metadata(finding, report.findings),
+    }
 
 
 def _cross_module_issues(report: Report) -> list[tuple[str, Any]]:
@@ -157,7 +162,7 @@ async def test_worker_and_serial_paths_link_the_same_single_flow(
     assert flow.metadata["load_context"] == indicator.metadata["load_context"]
     assert flow.metadata["is_first_party"] is indicator.metadata["is_first_party"]
     for other in (inverted, serial):
-        assert [_stable(item) for item in _flows(other)] == [_stable(flow)]
+        assert [_stable(other, item) for item in _flows(other)] == [_stable(worker, flow)]
         assert len(other.findings) == len(worker.findings)
         assert _cross_module_issues(other) == []
     assert _cross_module_issues(worker) == []
@@ -184,7 +189,7 @@ async def test_isolated_executor_links_the_same_flow_and_resumes_without_duplica
     assert resumed_run._cross_module_summaries.to_state() == summaries
     (flow,) = _flows(worker)
     for report in (isolated, resumed):
-        assert [_stable(item) for item in _flows(report)] == [_stable(flow)]
+        assert [_stable(report, item) for item in _flows(report)] == [_stable(worker, flow)]
         assert sorted(finding.value_type for finding in report.findings) == [
             "dom_html_sink",
             "taint_flow",
@@ -218,7 +223,7 @@ async def test_resume_links_from_the_checkpointed_summaries_without_duplicates(
 
     (flow,) = _flows(fresh)
     for report in resumed_reports:
-        assert [_stable(item) for item in _flows(report)] == [_stable(flow)]
+        assert [_stable(report, item) for item in _flows(report)] == [_stable(fresh, flow)]
         assert len(report.findings) == len(fresh.findings)
 
 

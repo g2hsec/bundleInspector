@@ -13,6 +13,7 @@ from bundleInspector.config import Config
 from bundleInspector.mcp_server.service import MCPService
 from bundleInspector.reporter.public_view import PublicPageKind
 from bundleInspector.storage.job_repository import JobRepository
+from bundleInspector.utils.process_tuning import tune_garbage_collection
 
 PublicPageLimit = Annotated[int, Field(strict=True, ge=1, le=100)]
 
@@ -79,6 +80,7 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--transport", choices=("stdio",), default="stdio")
     args = parser.parse_args()
+    tune_garbage_collection()
     repository = JobRepository(args.cache_dir or Config().cache_dir)
     server = create_server(MCPService(repository))
     server.run(transport="stdio")

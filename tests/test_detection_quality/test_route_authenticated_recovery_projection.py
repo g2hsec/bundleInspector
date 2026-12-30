@@ -14,6 +14,7 @@ import pytest
 
 import bundleInspector.rules.detectors.public_config as public_config_module
 import bundleInspector.rules.detectors.routes as route_module
+from bundleInspector.parser import ast_identity
 from bundleInspector.parser.ir_builder import build_ir
 from bundleInspector.parser.js_parser import parse_js
 from bundleInspector.parser.js_string_codec import AST_STRUCTURAL_SHA256_METADATA_KEY
@@ -30,6 +31,9 @@ _PRIVATE_PARSER_PATH = "/parser-private-route"
 _PRIVATE_PARSER_ERROR = f"private parser failure with {_PRIVATE_PARSER_PATH}"
 _VERDICT_CACHE_ATTRIBUTE = "_authenticated_source_reparse_cache"
 _PROJECTION_CACHE_FALLBACK = "_authenticated_source_reparse_projection_cache"
+# The worker process imports the whole scanner before it can begin; only its work has the hard deadline.
+_WORKER_START_SECONDS = 60
+_WORK_DEADLINE_SECONDS = 5
 
 _ProjectionMode = Literal[
     "mutated-value",
@@ -781,6 +785,9 @@ def _projection_worker(
     mixed_case: _MixedCase | None,
     connection: Any,
 ) -> None:
+    # No tree counts as one this process parsed, so every verdict here comes from a re-parse.
+    ast_identity._MAX_PARSED_TREES = 0
+    connection.send({"started": True})
     original_parse: Callable[..., Any] | None = None
     original_source_cap: int | None = None
     original_graph_cap: int | None = None
@@ -1002,14 +1009,18 @@ def _run_projection_worker(
     process.start()
     child_connection.close()
     try:
-        if not parent_connection.poll(5):
-            process.terminate()
-            process.join(timeout=2)
-            if process.is_alive():
-                process.kill()
+        for seconds, problem in (
+            (_WORKER_START_SECONDS, "did not start"),
+            (_WORK_DEADLINE_SECONDS, "exceeded its hard deadline"),
+        ):
+            if not parent_connection.poll(seconds):
+                process.terminate()
                 process.join(timeout=2)
-            raise AssertionError("isolated projection authority exceeded its hard deadline")
-        payload = parent_connection.recv()
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=2)
+                raise AssertionError(f"isolated projection authority {problem}")
+            payload = parent_connection.recv()
         process.join(timeout=2)
         if process.is_alive():
             process.terminate()

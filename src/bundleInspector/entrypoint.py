@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 import click
 
 from bundleInspector.utils.console_encoding import force_utf8_console
+from bundleInspector.utils.process_tuning import tune_garbage_collection
 
 if TYPE_CHECKING:
     from bundleInspector.core.command_host_boundary import HostBoundary
@@ -51,7 +52,7 @@ def _cache_roots(config_path: Path | None, *, forbid_worker_cap: bool = False) -
         content = payload.decode("utf-8-sig")
         data = load_yaml(content) if config_path.suffix in (".yaml", ".yml") else json.loads(content)
         config = Config.model_validate(data)
-    if forbid_worker_cap and config.performance.worker_memory_limit_mib is not None:
+    if forbid_worker_cap and isinstance(config.performance.worker_memory_limit_mib, int):
         raise ValueError("command_nested_worker_limit_unavailable")
     return config.cache_dir, default_config.cache_dir, Path.cwd() / ".bundleInspector" / "cache"
 
@@ -269,6 +270,7 @@ def _decode_preflight(payload: bytes) -> tuple[Path, ...]:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Keep normal CLI behavior and dispatch explicit bounded mode before parsing."""
+    tune_garbage_collection()
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "bounded":
         # The CLI group sets the console up for its commands; this one is dispatched before it

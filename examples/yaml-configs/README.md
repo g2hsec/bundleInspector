@@ -1,13 +1,13 @@
 # YAML Configuration Examples
 
-> Reviewed 2026-12-01. `default.yml` also shows the collection options `crawler.route_param_placeholder`, `crawler.probe_chunk_directories` and `parser.probe_sourcemaps` and the per-asset work deadline `parser.analysis_worker_timeout` / `parser.analysis_worker_timeout_per_mib` with their defaults. See the [current configuration reference](../../docs/CONFIG_REFERENCE.md).
+> Reviewed 2026-12-28. `default.yml` also shows the `server_info` section with its probe groups switched off, the collection options `crawler.route_param_placeholder`, `crawler.probe_chunk_directories` and `parser.probe_sourcemaps` and the per-asset work deadline `parser.analysis_worker_timeout` / `parser.analysis_worker_timeout_per_mib` with their defaults. See the [current configuration reference](../../docs/CONFIG_REFERENCE.md).
 
 
 These YAML files are reference examples for a declarative rule configuration format.
 
 ## Files
 
-- `default.yml` - Example configuration covering the common `scope` / `crawler` / `parser` / `rules` / `output` sections (a curated subset of the full `Config` schema — see [docs/CONFIG_REFERENCE.md](../../docs/CONFIG_REFERENCE.md) for every field; the `auth` section is intentionally omitted)
+- `default.yml` - Example configuration covering the common `scope` / `crawler` / `parser` / `rules` / `server_info` / `output` sections (a curated subset of the full `Config` schema — see [docs/CONFIG_REFERENCE.md](../../docs/CONFIG_REFERENCE.md) for every field; the `auth` section is intentionally omitted)
 - `rulesets/meta.yml` - Ruleset metadata format
 - `rulesets/rules/*.yml` - Rule definition examples per category
 

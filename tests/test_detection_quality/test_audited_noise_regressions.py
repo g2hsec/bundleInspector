@@ -165,7 +165,7 @@ def test_public_corpus_baseline_matches_session_zero_snapshot() -> None:
             assert case_labels == labels
         additional_labels += len(labels)
     assert len({extension["case_id"] for extension in extensions}) == len(extensions)
-    assert additional_labels == 77
+    assert additional_labels == 127
     for field in ("label_count", "prediction_count"):
         assert baseline[field] == expected[field] + additional_labels
 

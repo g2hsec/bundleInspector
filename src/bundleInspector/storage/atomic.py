@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast
@@ -227,6 +228,56 @@ class AtomicFileTransaction:
         )
 
 
+class _WindowsFiles:
+    """The Windows calls of this module, declared once.
+
+    Every library handle and structure class that `ctypes` builds costs time, and it keeps the
+    pointer type of each structure class for good.
+    """
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+
+        class Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        class FileTime(ctypes.Structure):
+            _fields_ = [
+                ("dwLowDateTime", wintypes.DWORD),
+                ("dwHighDateTime", wintypes.DWORD),
+            ]
+
+        self.overlapped, self.file_time = Overlapped, FileTime
+        kernel32 = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True)
+        handle, number = wintypes.HANDLE, wintypes.DWORD
+        position, moment = ctypes.POINTER(Overlapped), ctypes.POINTER(FileTime)
+        self.move = kernel32.MoveFileExW
+        self.move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, number]
+        self.lock = kernel32.LockFileEx
+        self.lock.argtypes = [handle, number, number, number, number, position]
+        self.unlock = kernel32.UnlockFileEx
+        self.unlock.argtypes = [handle, number, number, number, position]
+        self.set_times = kernel32.SetFileTime
+        self.set_times.argtypes = [handle, moment, moment, moment]
+        for function in (self.move, self.lock, self.unlock, self.set_times):
+            function.restype = wintypes.BOOL
+        self.current_time = kernel32.GetSystemTimeAsFileTime
+        self.current_time.argtypes = [moment]
+        self.current_time.restype = None
+
+
+@lru_cache(maxsize=1)
+def _windows_files() -> _WindowsFiles:
+    return _WindowsFiles()
+
+
 def _call_windows_move_file_ex(
     source: str,
     destination: str,
@@ -234,12 +285,8 @@ def _call_windows_move_file_ex(
 ) -> tuple[bool, int]:
     """Call MoveFileExW and return its success state plus the captured last-error code."""
     import ctypes
-    from ctypes import wintypes
 
-    move_file_ex = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True).MoveFileExW
-    move_file_ex.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
-    move_file_ex.restype = wintypes.BOOL
-    succeeded = bool(move_file_ex(source, destination, flags))
+    succeeded = bool(_windows_files().move(source, destination, flags))
     return succeeded, 0 if succeeded else cast("WindowsCTypes", ctypes).get_last_error()
 
 
@@ -308,42 +355,14 @@ def _windows_file_lock(
     import msvcrt
     from ctypes import wintypes
 
-    class Overlapped(ctypes.Structure):
-        _fields_ = [
-            ("Internal", ctypes.c_void_p),
-            ("InternalHigh", ctypes.c_void_p),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
-
-    kernel32 = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True)
-    overlapped = Overlapped()
+    files = _windows_files()
+    position = ctypes.byref(files.overlapped())
     os_handle = wintypes.HANDLE(cast("WindowsCRT", msvcrt).get_osfhandle(handle.fileno()))
     if unlock:
-        operation = kernel32.UnlockFileEx
-        operation.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            ctypes.POINTER(Overlapped),
-        ]
-        operation.restype = wintypes.BOOL
-        succeeded = operation(os_handle, 0, 1, 0, ctypes.byref(overlapped))
+        succeeded = files.unlock(os_handle, 0, 1, 0, position)
     else:
-        operation = kernel32.LockFileEx
-        operation.argtypes = [
-            wintypes.HANDLE,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            wintypes.DWORD,
-            ctypes.POINTER(Overlapped),
-        ]
-        operation.restype = wintypes.BOOL
         flags = 0x00000002 | (0 if blocking else 0x00000001)
-        succeeded = operation(os_handle, flags, 0, 1, 0, ctypes.byref(overlapped))
+        succeeded = files.lock(os_handle, flags, 0, 1, 0, position)
     if not succeeded:
         error = cast("WindowsCTypes", ctypes).get_last_error()
         raise OSError(error, cast("WindowsCTypes", ctypes).FormatError(error))
@@ -585,26 +604,11 @@ def _touch_open_file(handle: BinaryIO) -> None:
     import msvcrt
     from ctypes import wintypes
 
-    class FileTime(ctypes.Structure):
-        _fields_ = [
-            ("dwLowDateTime", wintypes.DWORD),
-            ("dwHighDateTime", wintypes.DWORD),
-        ]
-
-    kernel32 = cast("WindowsCTypes", ctypes).WinDLL("kernel32", use_last_error=True)
-    now = FileTime()
-    kernel32.GetSystemTimeAsFileTime.argtypes = [ctypes.POINTER(FileTime)]
-    kernel32.GetSystemTimeAsFileTime.restype = None
-    kernel32.SetFileTime.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(FileTime),
-        ctypes.POINTER(FileTime),
-        ctypes.POINTER(FileTime),
-    ]
-    kernel32.SetFileTime.restype = wintypes.BOOL
-    kernel32.GetSystemTimeAsFileTime(ctypes.byref(now))
+    files = _windows_files()
+    now = files.file_time()
+    files.current_time(ctypes.byref(now))
     os_handle = wintypes.HANDLE(cast("WindowsCRT", msvcrt).get_osfhandle(handle.fileno()))
-    if not kernel32.SetFileTime(os_handle, None, ctypes.byref(now), ctypes.byref(now)):
+    if not files.set_times(os_handle, None, ctypes.byref(now), ctypes.byref(now)):
         error = cast("WindowsCTypes", ctypes).get_last_error()
         raise OSError(error, cast("WindowsCTypes", ctypes).FormatError(error))
 
@@ -741,6 +745,10 @@ def atomic_file_transaction(
 
 def _replace_with_writer(path: Path, writer: Callable[[BinaryIO], None]) -> None:
     """Prepare, sync and replace *path*; callers choose whether serialization is required."""
+    _replace_file(path, writer, durable=True)
+
+
+def _replace_file(path: Path, writer: Callable[[BinaryIO], None], *, durable: bool) -> None:
     tmp_name = ""
     temporary_stat: os.stat_result | None = None
     try:
@@ -759,7 +767,8 @@ def _replace_with_writer(path: Path, writer: Callable[[BinaryIO], None]) -> None
             writer(handle)
             handle.flush()
             _set_private_mode(handle.fileno(), Path(tmp_name))
-            os.fsync(handle.fileno())
+            if durable:
+                os.fsync(handle.fileno())
             temporary_stat = os.fstat(handle.fileno())
             _validate_regular_stat(temporary_stat, Path(tmp_name), kind="temporary file")
         try:
@@ -768,7 +777,10 @@ def _replace_with_writer(path: Path, writer: Callable[[BinaryIO], None]) -> None
             pass
         else:
             _validate_regular_stat(existing, path, kind="persistent file")
-        _replace_path(tmp_name, path)
+        if durable:
+            _replace_path(tmp_name, path)
+        else:
+            os.replace(tmp_name, path)
         try:
             published = os.lstat(path)
             _validate_regular_stat(published, path, kind="persistent file")
@@ -781,9 +793,11 @@ def _replace_with_writer(path: Path, writer: Callable[[BinaryIO], None]) -> None
                     "persistent file",
                     "published file does not match the prepared temporary file",
                 )
-            _fsync_parent_directory(path.parent)
+            if durable:
+                _fsync_parent_directory(path.parent)
         except Exception as exc:
             raise AtomicCommitError(path, operation="replace", cause=exc) from exc
+        tmp_name = ""
     finally:
         if tmp_name:
             try:
@@ -853,6 +867,18 @@ def atomic_publish_bytes(path: Path, payload: bytes) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     _write_payload_locked(path, payload)
+
+
+def atomic_publish_copy(path: Path, payload: bytes) -> None:
+    """Publish a copy of data that is stored durably elsewhere: whole or not at all, not synced.
+
+    Readers see the whole old or the whole new file, but a power failure may lose it.
+    """
+
+    def write(handle: BinaryIO) -> None:
+        handle.write(payload)
+
+    _replace_file(path, write, durable=False)
 
 
 def atomic_publish_text(path: Path, payload: str) -> None:

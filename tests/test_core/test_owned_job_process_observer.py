@@ -1,6 +1,7 @@
 """An explicit owned Job narrows sampling without weakening lifetime checks."""
 
 import ctypes
+import sys
 import threading
 
 import pytest
@@ -250,8 +251,14 @@ def test_native_faults_raise_even_when_root_exits(backend, fault):
 
 
 @pytest.mark.parametrize("kind", ["valid", "growth", "duplicate", "zero", "short", "truncated", "overflow", "error"])
-def test_native_variable_pid_list_validates_full_buffer(kind):
+def test_native_variable_pid_list_validates_full_buffer(kind, monkeypatch):
     calls = []
+    if sys.platform != "win32":
+        # The error code of the last call, which ctypes keeps itself on Windows only.
+        errors = [0]
+        monkeypatch.setattr(ctypes, "set_last_error", lambda code: errors.__setitem__(0, code), raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: errors[0], raising=False)
+
     class Kernel:
         def QueryInformationJobObject(self, job, information, buffer, size, returned):
             assert job == 71 and information == 3

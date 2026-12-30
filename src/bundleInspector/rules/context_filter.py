@@ -8,6 +8,7 @@ in secret and other detection rules.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -457,6 +458,7 @@ class ContextFilter:
             self._lc_lines = lines
             self._lc_offsets = offsets
             self._lc_signal: dict[int, ContextSignal | None] = {}
+            self._lc_comments: tuple[list[int], list[int]] | None = None
         return self._lc_lines, self._lc_offsets
 
     def _is_known_provider_secret(self, finding: Finding) -> bool:
@@ -544,7 +546,9 @@ class ContextFilter:
 
     # Line caches of the file being filtered (`_ensure_line_cache`). They hold the file's whole
     # source and its lines, so they are forgotten when `filter_findings` begins and ends (R4 S-1).
-    _PER_FILE_STATE: tuple[str, ...] = ("_lc_src", "_lc_lines", "_lc_offsets", "_lc_signal")
+    _PER_FILE_STATE: tuple[str, ...] = (
+        "_lc_src", "_lc_lines", "_lc_offsets", "_lc_signal", "_lc_comments",
+    )
 
     def _forget_previous_file(self) -> None:
         """Remove the per-file line caches; the containers themselves are never mutated."""
@@ -1007,22 +1011,33 @@ class ContextFilter:
         target_start = line_start_offsets[line_idx]
         target_end = target_start + len(lines[line_idx])
 
-        # Pair /* ... */ with str.find (linear) instead of re.finditer(r"/\*[\s\S]*?\*/", ...):
-        # the regex is O(n^2) on a source with many unterminated `/*` (e.g. "/*a" repeated), because
-        # finditer re-scans to EOF from every `/*` start. Same match set (each `/*` binds to the next
-        # `*/`), reached per-finding on attacker-controlled source_content -- a ReDoS otherwise.
-        pos = 0
-        while True:
-            start = source_content.find("/*", pos)
-            if start == -1:
-                return False
-            end = source_content.find("*/", start + 2)
-            if end == -1:
-                return False
-            end += 2  # include the closing */
-            if start <= target_start and end >= target_end:
-                return True
-            pos = end
+        starts, ends = self._block_comments(source_content)
+        # The comments are disjoint and in order: only the last one that starts at or before the
+        # line can reach over it.
+        index = bisect_right(starts, target_start) - 1
+        return index >= 0 and ends[index] >= target_end
+
+    def _block_comments(self, source_content: str) -> tuple[list[int], list[int]]:
+        r"""Start and end offsets of the source's block comments, found once per file.
+
+        Pairs /* ... */ with str.find (linear) instead of re.finditer(r"/\*[\s\S]*?\*/", ...):
+        the regex is O(n^2) on a source with many unterminated `/*` (e.g. "/*a" repeated), because
+        finditer re-scans to EOF from every `/*` start. Same match set (each `/*` binds to the next
+        `*/`), on attacker-controlled source_content -- a ReDoS otherwise.
+        """
+        if self._lc_comments is None:
+            starts: list[int] = []
+            ends: list[int] = []
+            start = source_content.find("/*")
+            while start != -1:
+                end = source_content.find("*/", start + 2)
+                if end == -1:
+                    break
+                starts.append(start)
+                ends.append(end + 2)
+                start = source_content.find("/*", end + 2)
+            self._lc_comments = starts, ends
+        return self._lc_comments
 
     def _apply_confidence_adjustment(
         self,

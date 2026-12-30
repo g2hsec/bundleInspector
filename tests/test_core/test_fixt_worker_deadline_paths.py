@@ -37,16 +37,20 @@ def _sleep_forever(payload: object) -> object:
     return payload
 
 
-def _wait_for_soft_instant(payload: object) -> tuple[object, bool]:
-    """Cooperative task: polls the soft instant and returns as soon as it has passed."""
+def _wait_for_soft_instant(payload: object) -> tuple[object, bool, int, int, int]:
+    """Cooperative task: polls the soft instant and returns as soon as it has passed, with the
+    instant of its return and the soft and stop instants of its deadline."""
     from bundleInspector.core.analysis_deadline import soft_deadline_passed
 
+    deadline = current_deadline()
+    assert deadline is not None
     started = time.monotonic()
-    while time.monotonic() - started < 30:
-        if soft_deadline_passed():
-            return payload, True
-        time.sleep(0.01)
-    return payload, False
+    passed = False
+    while not passed and time.monotonic() - started < 30:
+        passed = soft_deadline_passed()
+        if not passed:
+            time.sleep(0.01)
+    return payload, passed, time.monotonic_ns(), deadline.soft_ns, deadline.hard_ns
 
 
 @pytest.mark.asyncio
@@ -73,7 +77,7 @@ async def test_legacy_pool_child_sees_the_parents_window_per_payload() -> None:
 
 @pytest.mark.asyncio
 async def test_legacy_pool_cooperative_task_returns_before_the_stop() -> None:
-    begin = time.monotonic()
+    begin = time.monotonic_ns()
     results = await _run_bounded_process_batches(
         _wait_for_soft_instant,
         ["x"],
@@ -82,9 +86,16 @@ async def test_legacy_pool_cooperative_task_returns_before_the_stop() -> None:
         initializer=_noop_initializer,
         initargs=(),
     )
-    assert results == [("x", True)]
-    # soft instant = 75 % of 8 s (reserve clamp 3 s -> 5 s after submission); returned before 8 s.
-    assert time.monotonic() - begin < 8.0
+    finished = time.monotonic_ns()
+    [(payload, passed, returned, soft, stop)] = results
+    assert (payload, passed) == ("x", True)
+    # The window starts when the worker begins the item, so starting the process is not part of it.
+    # Soft instant = 5 s into the window (75 % of 8 s, reserve clamped to 3 s).
+    assert stop - soft == 3_000_000_000
+    assert begin + 8_000_000_000 <= stop
+    # Both the task and the pool that waited for it were done before the stop.
+    assert soft <= returned < stop
+    assert finished < stop
 
 
 @pytest.mark.asyncio
@@ -185,18 +196,18 @@ async def test_configured_slots_derive_windows_from_work_bytes(tmp_path: Path) -
 
 def test_asset_work_timeout_uses_the_content_size() -> None:
     config = Config()
-    assert _asset_work_timeout(config, b"") == 30.0
+    assert _asset_work_timeout(config, b"") == 150.0
     assert _asset_work_timeout(config, b"x" * 643_042) == pytest.approx(
-        effective_work_timeout(30.0, 90.0, 643_042)
+        effective_work_timeout(150.0, 600.0, 643_042)
     )
-    assert _asset_work_timeout(config, None) == 30.0
+    assert _asset_work_timeout(config, None) == 150.0
     flat = Config.model_validate({"parser": {"analysis_worker_timeout_per_mib": 0}})
-    assert _asset_work_timeout(flat, b"x" * 10_000_000) == 30.0
+    assert _asset_work_timeout(flat, b"x" * 10_000_000) == 150.0
 
 
 def test_size_allowance_option_is_sparse_and_validated() -> None:
     default = Config()
-    assert default.parser.analysis_worker_timeout_per_mib == 90.0
+    assert default.parser.analysis_worker_timeout_per_mib == 600.0
     assert "analysis_worker_timeout_per_mib" not in default.to_dict()["parser"]
     changed = Config.model_validate({"parser": {"analysis_worker_timeout_per_mib": 15}})
     assert changed.to_dict()["parser"]["analysis_worker_timeout_per_mib"] == 15.0
@@ -213,9 +224,9 @@ def test_release_evidence_accepts_the_optional_parser_key() -> None:
 
 def test_execution_plan_reports_the_size_allowance_only_where_a_window_applies() -> None:
     config = Config()
-    assert resolve_execution_plan(config, remote=True).per_asset_timeout_per_mib == 90.0
+    assert resolve_execution_plan(config, remote=True).per_asset_timeout_per_mib == 600.0
     assert resolve_execution_plan(config).per_asset_timeout_per_mib is None
     flat = Config.model_validate({"parser": {"analysis_worker_timeout_per_mib": 0}})
     assert resolve_execution_plan(flat, remote=True).per_asset_timeout_per_mib is None
     isolated = Config.model_validate({"performance": {"execution": "isolated"}})
-    assert resolve_execution_plan(isolated).per_asset_timeout_per_mib == 90.0
+    assert resolve_execution_plan(isolated).per_asset_timeout_per_mib == 600.0

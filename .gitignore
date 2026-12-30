@@ -64,6 +64,5 @@ bundleInspector_*report*.json
 bundleInspector_*report*.html
 bundleInspector_local_report.*
 
-# Ad-hoc target scan reports (e.g. grammarly_app_g2h_*.html) — never commit target scan data
-*_g2h_*.html
-grammarly_*.html
+# Ad-hoc scan reports in the repository root — never commit target scan data
+/*.html

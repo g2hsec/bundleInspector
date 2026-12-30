@@ -71,6 +71,7 @@ _PUBLIC_ISSUE_CODES = (
             "analysis_parse_result_missing",
             "asset_analysis_failed",
             "asset_analysis_incomplete",
+            "asset_analyzed_as_text",
             "ast_persistence_skipped_large",
             "browser_response_too_large",
             "collector_cap_events_truncated",
@@ -138,6 +139,7 @@ _PUBLIC_ISSUE_CODES = (
             "report_persistence_failed",
             "resume_cap_loss_ledger_invalid",
             "resume_parse_source_missing",
+            "server_info_incomplete",
             "sourcemap_mapping_truncated",
             "sourcemap_provenance_bases_truncated",
             "sourcemap_provenance_resolution_failed",
@@ -174,6 +176,7 @@ _PUBLIC_ISSUE_STAGES = frozenset(
 _PUBLIC_NUMERIC_DETAIL_KEYS = frozenset(
     {
         "affected_count",
+        "affected_hosts",
         "analyzed_bytes",
         "analyzed_count",
         "assets_over_default_size",
@@ -1502,6 +1505,15 @@ class PublicReportProjector:
                 public_details["reason"] = reason
             if code == "first_party_asset_storage_ceiling" and reason == "storage_ceiling":
                 public_details["reason"] = reason
+            if code == "server_info_incomplete" and stage == "collect" and reason in (
+                "probe_deadline", "probe_budget", "evidence_limit", "blocked_by_edge",
+                "resolver_unavailable", "internal_error",
+            ):
+                public_details["reason"] = reason
+            if code == "asset_analyzed_as_text" and stage == "analyze" and reason in (
+                "memory_limit", "time_limit", "worker_lost", "input_size",
+            ):
+                public_details["reason"] = reason
             if (code == "rule_analysis_incomplete" and stage == "analyze"
                     and raw_details.get("component") == "base64_rescan" and raw_details.get("partial_results") is True
                     and raw_details.get("phase") in ("decode", "analyze") and reason in (
@@ -1532,6 +1544,10 @@ class PublicReportProjector:
         message = ("Analysis completed without caching the oversized AST" if code == "ast_persistence_skipped_large"
                    else "First-party assets were collected beyond the default limits"
                    if code == "first_party_limits_bypassed"
+                   else "Server information was collected only in part"
+                   if code == "server_info_incomplete"
+                   else "A JavaScript file was analyzed as text only, without a syntax tree"
+                   if code == "asset_analyzed_as_text"
                    else f"Analysis coverage was reduced ({code})")
         return {"code": code, "stage": stage, "message": message, "retryable": bool(issue.retryable),
                 "affected_count": issue.affected_count, "details": public_details}

@@ -74,11 +74,29 @@ from bundleInspector.storage.models import (
     JSReference,
     JSReferenceBodyRef,
     LoadMethod,
+    OriginCandidate,
     PipelineCheckpoint,
     Report,
     ReportSummary,
     RiskTier,
     ScanTarget,
+    ServerAddress,
+    ServerCnameChain,
+    ServerDmarc,
+    ServerDnsName,
+    ServerDomain,
+    ServerEvidence,
+    ServerHost,
+    ServerInfoCounts,
+    ServerInfoDropped,
+    ServerInfoReport,
+    ServerProbeRecord,
+    ServerProduct,
+    ServerSpf,
+    ServerSupport,
+    ServerTakeoverCandidate,
+    ServerTls,
+    ServerVersion,
     Severity,
     SourceProtectedInterval,
     SourceRedactionAuthority,
@@ -192,6 +210,15 @@ _SAFE_RESPONSE_HEADERS = {
 _MODEL_STRUCTURAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
         ScanTarget: frozenset({"id"}),
+        ServerHost: frozenset({"target_ids"}),
+        ServerProduct: frozenset({"product_id", "evidence_ids"}),
+        ServerEvidence: frozenset({"id", "signature_id"}),
+        ServerDomain: frozenset({"target_ids"}),
+        OriginCandidate: frozenset({"target_ids"}),
+        # At the sanitizer's depth limit only structural fields keep their text: any other string
+        # there becomes the redaction marker without an error.
+        ServerSupport: frozenset({"product_id", "layer", "weight"}),
+        ServerDnsName: frozenset({"name", "product_id"}),
         CompletenessIssue: frozenset({"code", "stage"}),
         DashboardAnalysisJoinContext: frozenset(
             {"context_id", "analysis_ref", "report_id", "job_id"}
@@ -269,6 +296,15 @@ _MODEL_STRUCTURAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProx
 _MODEL_LITERAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
         ScanTarget: frozenset({"status"}),
+        ServerInfoReport: frozenset({"schema_version", "state", "reason_code", "probes"}),
+        ServerHost: frozenset({"notes"}),
+        ServerProduct: frozenset({"categories", "layer", "level", "families", "notes"}),
+        ServerVersion: frozenset({"basis"}),
+        ServerEvidence: frozenset({"family", "kind", "source", "probe"}),
+        ServerProbeRecord: frozenset({"group", "outcome", "reason_code"}),
+        ServerDmarc: frozenset({"issues"}),
+        ServerTakeoverCandidate: frozenset({"state"}),
+        OriginCandidate: frozenset({"source", "outcome"}),
         DashboardAnalysisJoinContext: frozenset({"version"}),
         DashboardFindingJoinContext: frozenset({"version"}),
         FindingSourceProtectionInterval: frozenset({"coordinate_space", "version"}),
@@ -282,6 +318,8 @@ _MODEL_LITERAL_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyTy
 _MODEL_URI_FIELDS: Mapping[type[BaseModel], frozenset[str]] = MappingProxyType(
     {
         ScanTarget: frozenset({"entry_urls", "final_urls", "origin"}),
+        ServerHost: frozenset({"origin"}),
+        ServerEvidence: frozenset({"url"}),
         JSReference: frozenset({"url", "initiator", "load_context", "document_base_url"}),
         AssetProvenance: frozenset({"url", "initiator", "load_context", "document_base_url"}),
         JSAsset: frozenset({"url", "sourcemap_url", "initiator", "load_context"}),
@@ -296,6 +334,36 @@ _TRUSTED_MODEL_CHILD_FIELDS: Mapping[
 ] = MappingProxyType(
     {
         AnalysisCompleteness: MappingProxyType({"issues": CompletenessIssue}),
+        ServerInfoReport: MappingProxyType(
+            {
+                "counts": ServerInfoCounts,
+                "domains": ServerDomain,
+                "dropped": ServerInfoDropped,
+                "hosts": ServerHost,
+                "origin_candidates": OriginCandidate,
+            }
+        ),
+        ServerHost: MappingProxyType(
+            {
+                "addresses": ServerAddress,
+                "evidence": ServerEvidence,
+                "probes": ServerProbeRecord,
+                "products": ServerProduct,
+                "tls": ServerTls,
+            }
+        ),
+        ServerProduct: MappingProxyType({"version": ServerVersion}),
+        ServerEvidence: MappingProxyType({"supports": ServerSupport}),
+        ServerDomain: MappingProxyType(
+            {
+                "cname_chains": ServerCnameChain,
+                "dmarc": ServerDmarc,
+                "mail_exchangers": ServerDnsName,
+                "nameservers": ServerDnsName,
+                "spf": ServerSpf,
+                "takeover_candidates": ServerTakeoverCandidate,
+            }
+        ),
         Finding: MappingProxyType({"evidence": Evidence}),
         JSAsset: MappingProxyType({"provenance": AssetProvenance}),
         JSReference: MappingProxyType(
@@ -318,6 +386,7 @@ _TRUSTED_MODEL_CHILD_FIELDS: Mapping[
                 "completeness": AnalysisCompleteness,
                 "correlations": Correlation,
                 "findings": Finding,
+                "server_info": ServerInfoReport,
                 "summary": ReportSummary,
                 "targets": ScanTarget,
             }
@@ -330,6 +399,36 @@ _STORAGE_MODEL_CHILD_FIELDS: Mapping[
 ] = MappingProxyType(
     {
         AnalysisCompleteness: MappingProxyType({"issues": CompletenessIssue}),
+        ServerInfoReport: MappingProxyType(
+            {
+                "counts": ServerInfoCounts,
+                "domains": ServerDomain,
+                "dropped": ServerInfoDropped,
+                "hosts": ServerHost,
+                "origin_candidates": OriginCandidate,
+            }
+        ),
+        ServerHost: MappingProxyType(
+            {
+                "addresses": ServerAddress,
+                "evidence": ServerEvidence,
+                "probes": ServerProbeRecord,
+                "products": ServerProduct,
+                "tls": ServerTls,
+            }
+        ),
+        ServerProduct: MappingProxyType({"version": ServerVersion}),
+        ServerEvidence: MappingProxyType({"supports": ServerSupport}),
+        ServerDomain: MappingProxyType(
+            {
+                "cname_chains": ServerCnameChain,
+                "dmarc": ServerDmarc,
+                "mail_exchangers": ServerDnsName,
+                "nameservers": ServerDnsName,
+                "spf": ServerSpf,
+                "takeover_candidates": ServerTakeoverCandidate,
+            }
+        ),
         Finding: MappingProxyType(
             {
                 "dashboard_join_context": DashboardFindingJoinContext,
@@ -359,6 +458,7 @@ _STORAGE_MODEL_CHILD_FIELDS: Mapping[
                 "correlations": Correlation,
                 "dashboard_join_context": DashboardAnalysisJoinContext,
                 "findings": Finding,
+                "server_info": ServerInfoReport,
                 "summary": ReportSummary,
                 "targets": ScanTarget,
             }
@@ -4932,6 +5032,11 @@ class _FinalizedSpooledReport:
     header: Report
     _spool: ReportRecordSpool
     _counts: Mapping[str, int]
+    _transform: Callable[[Finding], None] | None = None
+
+    def project(self, transform: Callable[[Finding], None]) -> _FinalizedSpooledReport:
+        """The same records, each finding changed by *transform* while it is read."""
+        return _FinalizedSpooledReport(self.header, self._spool, self._counts, transform)
 
     def validate_completed(self) -> None:
         from bundleInspector.storage.report_record_spool import ReportRecordSpool
@@ -4961,6 +5066,8 @@ class _FinalizedSpooledReport:
                 raise _UnsafeModelProjection("finalized report record shape changed")
             observed += 1
             if kind == "findings":
+                if self._transform is not None:
+                    self._transform(cast(Finding, record))
                 # The inert codec omits process-local proof bytes. Reissue only
                 # after the finalized record has passed authenticated decoding.
                 _mark_finding_redaction_proof(cast(Finding, record))

@@ -46,7 +46,10 @@ _SOURCE_DIGEST = "B93D443030919465B5B0B983D017D512084DB611BFAC20EED231BEEFF5EB97
 # `fetch(endpoint)` (modify_plan F02 §14.2, `_RECONSTRUCTION`). In 32 of the 40 cases only that
 # metadata changes; work counts and body activations are unchanged, and all 40 engine snapshots
 # still equal their expected rows (previous digest 364A4930...7D97).
-_EXPECTED_SEMANTIC_DIGEST = "CF1566B526E588CB46B09CC8FFD8D5C72A70EFF27B73374FC05842D755A18D74"
+# Re-frozen 2026-12-28: a URL known without an absolute URL is written as its value
+# (`/api/admin-export`) where the reconstruction wrote the name `{{endpoint}}`; nothing else
+# changes in any case (previous digest CF1566B5...8D74).
+_EXPECTED_SEMANTIC_DIGEST = "2C282216F95BEAC45BEB7AB2FF490ED1C07BD46EB5829A7E81F6AC8A31A901E0"
 _CURRENT_SEMANTIC_DIGEST = "D1660150E0D6435A7F10F597B49793B915B2C224A590279499A4F09E13C55441"
 _NODE_TRACE_DIGEST = "A9FA42AC2462DA33F4D7FA127A85E50F955E11416942D01993095CBAA462F6BD"
 _NODE_CASE_DIGEST = "F4AA32DF4994FAD03A4115FFBE6DFCDE539A499290D8ABE081DD80A19D368C53"
@@ -944,8 +947,8 @@ _RECONSTRUCTION: dict[str, Any] = {
     "version": 1,
     "method": {"value": "GET", "source": "default"},
     "url": {
-        "template": "{{endpoint}}",
-        "parts": [{"kind": "placeholder", "token": "{{endpoint}}", "expr": "endpoint"}],
+        "template": "/api/admin-export",
+        "parts": [{"kind": "literal", "text": "/api/admin-export"}],
         "resolution": "page_relative",
         "variants": [],
         "variants_truncated": False,

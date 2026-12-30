@@ -24,6 +24,7 @@ from bundleInspector.storage.atomic import UnsafePathError
 from bundleInspector.storage.models import JSAsset, JSReference, PipelineCheckpoint
 from bundleInspector.storage.source_reference import SourceReference, SourceUnavailable
 from bundleInspector.storage.sourcemap_reference import SourceMapUnavailable
+from tests.fixtures.report_rows import comparable_metadata
 
 
 def _config(tmp_path, name, *, isolated=True, workers=1):
@@ -97,7 +98,8 @@ def _signature(findings):
         # Preserve their count and compare all other public fields and values.
         [json.dumps({**finding.model_dump(
             mode="json", exclude={"id", "created_at", "correlation_ids"},
-        ), "correlation_count": len(finding.correlation_ids)}, sort_keys=True)
+        ), "metadata": comparable_metadata(finding, findings),
+            "correlation_count": len(finding.correlation_ids)}, sort_keys=True)
          for finding in findings],
     )
 

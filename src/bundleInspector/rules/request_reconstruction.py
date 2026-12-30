@@ -34,19 +34,28 @@ JSON, percent or form encoding), so a value known later is written in as the req
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal
 from urllib.parse import quote, unquote_plus
 
 from bundleInspector.core.analysis_deadline import deadline_checkpoint
+from bundleInspector.core.text_decode import has_surrogate_code_point, usv_text
 from bundleInspector.core.url_program import JsArray, JsObject
 from bundleInspector.core.url_program import RequestValue as RequestValue
 from bundleInspector.rules import string_ops
-from bundleInspector.rules.client_urls import DYNAMIC_TEXT, ky_join_text, ufo_with_base
+from bundleInspector.rules.client_urls import (
+    AXIOS_HEADER_GROUPS,
+    DYNAMIC_TEXT,
+    AxiosBase,
+    axios_joins_base,
+    ky_join_text,
+    ufo_with_base,
+)
 from bundleInspector.rules.source_syntax import SourceSyntax, SyntaxBudgetExceeded
 
 Node = dict[str, Any]
@@ -72,7 +81,9 @@ REQUEST_WORK_LIMIT = 50_000
 # Walk steps between two deadline checks of the file-level scans.
 _DEADLINE_STRIDE = 4_096
 
+_LONE_SURROGATE = re.compile(r"[\ud800-\udfff]")
 BUDGET_EXHAUSTED_REASON = "request_reconstruction_budget_exhausted"
+COMPONENT_FAILED_REASON = "request_reconstruction_component_failed"
 
 ValueSource = Literal[
     "literal", "binding", "module_export", "member_path", "caller_argument", "default",
@@ -691,7 +702,25 @@ def to_js_string(value: Value, placeholders: Placeholders) -> str:
 
 
 def _json_string(text: str) -> str:
-    return json.dumps(text, ensure_ascii=False)
+    """`JSON.stringify` of a string."""
+    return _json_surrogates(json.dumps(text, ensure_ascii=False))
+
+
+def _json_surrogates(written: str) -> str:
+    """JSON text with each surrogate pair as one character and each lone surrogate as `\\udXXX`."""
+    if not has_surrogate_code_point(written):
+        return written
+    paired = written.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+    return _LONE_SURROGATE.sub(lambda match: f"\\u{ord(match.group(0)):04x}", paired)
+
+
+def _uri_component(value: str, safe: str) -> str | None:
+    """`encodeURIComponent` / `encodeURI` of a known string; None where it throws (URIError)."""
+    try:
+        text = value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
+    return quote(text, safe=safe)
 
 
 def _json_string_parts(parts: Sequence[str | Unknown], prefix: str = "") -> Parts:
@@ -793,7 +822,7 @@ def json_parts(value: Value, state: RenderState, *, depth: int = 0, in_array: bo
 
 def _form_component(value: str) -> str:
     """application/x-www-form-urlencoded serialization of one known component."""
-    return quote(value, safe=_FORM_ENCODE_SAFE).replace("%20", "+")
+    return quote(usv_text(value), safe=_FORM_ENCODE_SAFE).replace("%20", "+")
 
 
 def _field_value_parts(value: str | Unknown | Value, *, encode: bool) -> Parts:
@@ -827,35 +856,37 @@ def text_parts(value: Value) -> tuple[str | Unknown, ...]:
     return tuple(js_string_parts(value))
 
 
+# A string's delimiter, an escape, a structural character, or a run of any other text.
+_JSON_PIECE = re.compile(r'\\.|["{}\[\],:]|[^\\"{}\[\],:]+', re.DOTALL)
 
-def reindented_json(parts: Sequence[str | Unknown], indent: str, placeholders: Placeholders) -> Parts | None:
-    """`JSON.stringify(value, null, indent)` from the compact parts of the same value."""
-    # Occurrences of one token in order: the spaced text keeps the compact text's order, and each
-    # occurrence keeps its own encoding.
-    tokens: dict[str, list[Unknown]] = {}
-    compact: list[str] = []
-    for part in parts:
-        if isinstance(part, str):
-            compact.append(part)
-        else:
-            token = placeholders.token(part, register=False)
-            tokens.setdefault(token, []).append(part)
-            compact.append(token)
-    try:
-        spaced = json.dumps(json.loads("".join(compact)), ensure_ascii=False, indent=indent)
-    except ValueError:
-        return None
+
+def reindented_json(parts: Sequence[str | Unknown], indent: str) -> Parts:
+    """`JSON.stringify(value, null, indent)` from the compact parts `json_parts` wrote.
+
+    Only white space is added: numbers (`1e-7`), strings and placeholders, which stand inside
+    strings, keep the text of the compact form.
+    """
     result: Parts = []
-    position = 0
-    for match in _TOKEN.finditer(spaced):
-        occurrences = tokens.get(match.group(0))
-        if not occurrences:
+    depth = 0
+    quoted = opened = False
+    for part in parts:
+        if not isinstance(part, str):
+            result.append(part)
             continue
-        unknown = occurrences.pop(0) if len(occurrences) > 1 else occurrences[0]
-        result.append(spaced[position:match.start()])
-        result.append(unknown)
-        position = match.end()
-    result.append(spaced[position:])
+        for piece in _JSON_PIECE.findall(part):
+            if quoted:
+                quoted = piece != '"'
+                result.append(piece)
+                continue
+            closing = piece in "}]"
+            depth -= closing
+            if closing != opened:
+                # Before the first member, and before the bracket that ends a non-empty list.
+                result.append("\n" + indent * depth)
+            opened = piece in "{["
+            depth += opened
+            quoted = piece == '"'
+            result.append(piece + "\n" + indent * depth if piece == "," else ": " if piece == ":" else piece)
     return result
 
 
@@ -997,6 +1028,48 @@ def static_string(node: Node) -> str | None:
     return None
 
 
+# Operators whose result is a number (or a BigInt), whatever the operands are.
+_ARITHMETIC_OPERATORS = frozenset({"-", "*", "/", "%", "**", "|", "&", "^", "<<", ">>", ">>>"})
+
+
+def _is_numeric_operand(node: Any, value: Value) -> bool:
+    if isinstance(value, (int, float)):
+        return True
+    root = unwrap(node)
+    if not isinstance(root, dict):
+        return False
+    kind = root.get("type")
+    return (
+        kind == "UpdateExpression"
+        or kind == "BinaryExpression" and root.get("operator") in _ARITHMETIC_OPERATORS
+        or kind == "UnaryExpression" and root.get("operator") in {"-", "+", "~"}
+    )
+
+
+def may_be_sum(node: Node, left: Value, right: Value) -> bool:
+    """Whether a `+` that is not fully known can add numbers instead of joining text.
+
+    `page + 1` is a sum unless `page` holds a string, which nothing in the code says: joining
+    the two (`{{page}}1`) would send another value. One operand is a number here and no text is
+    seen in the other; `a + b` with two unknown operands is taken as joined text.
+    """
+    numeric_left = _is_numeric_operand(node.get("left"), left)
+    numeric_right = _is_numeric_operand(node.get("right"), right)
+    if numeric_left and numeric_right:
+        return True
+    if not (numeric_left or numeric_right):
+        return False
+    other = right if numeric_left else left
+    if isinstance(other, Unknown):
+        return not other.encoding
+    # `a + b + 1`: the text of `a + b` is itself only assumed.
+    inner = unwrap(node.get("right") if numeric_left else node.get("left"))
+    return (
+        isinstance(other, Text) and not any(isinstance(part, str) for part in other.parts)
+        and isinstance(inner, dict) and inner.get("type") == "BinaryExpression"
+    )
+
+
 def is_base_name(name: str) -> bool:
     lowered = name.lower()
     return any(word in lowered for word in _BASE_NAME_WORDS)
@@ -1065,6 +1138,17 @@ def first_unknown(value: Value, *, depth: int = 0) -> Unknown | None:
         if found is not None:
             return found
     return None
+
+
+def holds_empty_container(value: Value, *, depth: int = 0) -> bool:
+    """Whether a value is, or has inside it, an object or an array without members."""
+    if depth > MAX_BODY_DEPTH + 2:
+        return False
+    if isinstance(value, Text):
+        return value.json and ("{}" in (value.known or "") or "[]" in (value.known or ""))
+    if isinstance(value, ObjectValue) and not value.entries or isinstance(value, ArrayValue) and not value.items:
+        return True
+    return any(holds_empty_container(child, depth=depth + 1) for child in _children(value))
 
 
 # ------------------------------------------------------------------------- evaluation
@@ -1229,11 +1313,7 @@ class Evaluator:
                 return self.unknown(node, "external_value", name=identifier)
             position = syntax.parameter_position(node)
             if position is None:
-                definition = (
-                    syntax.initializer(node)
-                    or syntax.destructured_member(node)
-                    or syntax.straight_line_string(node)
-                )
+                definition = syntax.initializer(node) or syntax.destructured_member(node)
         except SyntaxBudgetExceeded:
             self.scope.note_syntax_budget()
             return self._flat(node, identifier, trace)
@@ -1308,7 +1388,7 @@ class Evaluator:
             if key == "length" and isinstance(receiver_value, ArrayValue):
                 return len(receiver_value.items)
             if key == "length" and isinstance(receiver_value, Text) and receiver_value.known is not None:
-                return len(receiver_value.known.encode("utf-16-le")) // 2
+                return len(receiver_value.known.encode("utf-16-le", "surrogatepass")) // 2
         if path is not None and syntax is None:
             return self._flat(node, path, trace)
         reason = "unresolved_binding"
@@ -1352,7 +1432,7 @@ class Evaluator:
                 return left - right
             if operator == "*":
                 return left * right
-        if operator != "+" or numbers:
+        if operator != "+" or numbers or may_be_sum(node, left, right):
             return self.unknown(node, "dynamic_expression")
         return _join_texts([
             *text_parts(left), *text_parts(right),
@@ -1443,6 +1523,9 @@ class Evaluator:
             source: ValueSource
             if prop.get("kind") in {"get", "set"} or prop.get("type") != "Property":
                 value, source = self.unknown(value_node, "accessor"), "unresolved"
+            elif value_node is None:
+                # The interpreter's object: a property was written, with a value it could not follow.
+                value, source = self.unknown(value_node, "dynamic_expression"), "unresolved"
             elif isinstance(key, str) and key in writes:
                 owner = self.scope.declared_name(node)
                 value = self.unknown(value_node, "written_elsewhere", name=f"{owner}.{key}" if owner else "")
@@ -1549,9 +1632,13 @@ class Evaluator:
             if path == "String":
                 return _join_texts(list(parts))
             safe = _JS_ENCODE_URI_COMPONENT_SAFE + ("" if path == "encodeURIComponent" else ";,/?:@&=+$#")
-            return _join_texts([
-                quote(part, safe=safe) if isinstance(part, str) else _encoded(part, path) for part in parts
-            ])
+            encoded: Parts = []
+            for part in parts:
+                piece = _uri_component(part, safe) if isinstance(part, str) else _encoded(part, path)
+                if piece is None:
+                    return self.unknown(node, "call_result")
+                encoded.append(piece)
+            return _join_texts(encoded)
         if isinstance(callee, dict) and callee.get("type") == "MemberExpression":
             method = callee_name(callee)
             if method == "join" or method in string_ops.STRING_METHODS:
@@ -1646,10 +1733,7 @@ class Evaluator:
         if parts is None:
             return UNDEFINED
         if indent:
-            spaced = reindented_json(parts, indent, self.placeholders)
-            if spaced is None:
-                return self.unknown(node, "call_result")
-            parts = spaced
+            parts = reindented_json(parts, indent)
         return _join_texts(parts, json_text=True)
 
     def _new(
@@ -1784,6 +1868,8 @@ class RequestReconstructor:
         self.url_literal_filter = url_literal_filter
         self.syntax_unusable = False
         self.budget_exhausted = False
+        # Exception type of a request component that could not be built (`RequestSite._guard`).
+        self.component_failure = ""
         self._work = 0
         self._parents: dict[int, Node] | None = None
         self._walked: dict[str, list[Node]] | None = None
@@ -1941,6 +2027,8 @@ class RequestReconstructor:
         if syntax is None:
             return frozenset()
         try:
+            if not (node.get("elements") or node.get("properties")) and syntax.filled_by_call(node):
+                return frozenset({"*"})
             return frozenset(syntax._object_write_index().get(id(node), ()))
         except SyntaxBudgetExceeded:
             self.note_syntax_budget()
@@ -2253,6 +2341,18 @@ class RequestReconstructor:
             left = static_member_path(parent.get("left")) or ""
             if left.startswith(("process.env.", "import.meta.env.")):
                 return "env_default"
+        branch = literal
+        while kind == "ConditionalExpression" and parent.get("test") is not branch:
+            # `baseURL: dev ? "https://a" : "https://b"`: either branch may be the base.
+            branch, parent = parent, self.parent(parent) or {}
+            kind = parent.get("type")
+        if branch is not literal:
+            if (
+                kind == "Property" and parent.get("value") is branch
+                and property_key(parent) in {"baseURL", "baseUrl"}
+            ):
+                return "client_config"
+            return self._url_literal(value)
         if kind == "Property" and parent.get("value") is literal:
             key = property_key(parent) or ""
             if key in {"baseURL", "baseUrl"}:
@@ -2340,9 +2440,10 @@ class InterpreterFacts:
     unknown_method: str
     extract_headers: bool
     extract_parameters: bool
-    # The static defaults objects of the ky or ofetch instance the call goes through, oldest
-    # first (`rules.request_sites.RequestSite.client_defaults`).
+    # The static defaults objects of the ky, ofetch or axios instance the call goes through,
+    # oldest first (`rules.request_sites.RequestSite.client_defaults`).
     client_defaults: tuple[Any, ...] = ()
+    axios_base: AxiosBase | None = None
 
 
 @dataclass
@@ -2443,11 +2544,25 @@ def _returned_value(node: Any) -> Any:
 @dataclass
 class _Part:
     kind: str
+    # The text of a literal; for a placeholder the text it stands for, when that is known.
     text: str = ""
     token: str = ""
     expr: str = ""
     node: Any = None
     name: str = ""
+    # The unresolved value itself, when the part is not an expression of the call.
+    unknown: Unknown | None = None
+
+
+def _merged_literals(parts: Sequence[_Part]) -> list[_Part]:
+    """The parts with neighbouring literals joined and empty ones dropped."""
+    merged: list[_Part] = []
+    for part in parts:
+        if part.kind == "literal" and merged and merged[-1].kind == "literal":
+            merged[-1] = _Part("literal", text=merged[-1].text + part.text)
+        elif part.kind != "literal" or part.text:
+            merged.append(part)
+    return merged
 
 
 class RequestSite:
@@ -2474,6 +2589,10 @@ class RequestSite:
         # Assumptions the reconstruction itself makes (`analysis_assumptions`).
         self.assumptions: set[str] = set()
         self.url_confidence = "low"
+        # Whether text of the URL was read through a name (`_with_known_values`).
+        self.url_reads_names = False
+        # The literal pieces of the URL expression itself.
+        self.url_literal_text = ""
         self.shape = self._guard(
             lambda: _call_shape(scope, kind, name, self.call, call_arguments), _Shape,
         )
@@ -2485,7 +2604,7 @@ class RequestSite:
         self.default_values: tuple[Value, ...] = self._guard(
             lambda: tuple(self._evaluate(node)[0] for node in facts.client_defaults),
             lambda: (),
-        ) if kind in CLIENT_KINDS else ()
+        ) if kind in CLIENT_KINDS or kind == "axios" else ()
         # `QUERY_MERGE_SET` for a client whose query option replaces the URL's own pairs.
         self.query_merge: str | None = None
         self.url = self._guard(self._build_url, self._fallback_url)
@@ -2514,6 +2633,11 @@ class RequestSite:
         except BudgetExhausted:
             self.scope.budget_exhausted = True
             # Tokens of the discarded partial output name nothing in the result.
+            self.placeholders.restore(mark)
+            return fallback()
+        except ValueError as error:
+            # One unreadable value costs its component, never the other findings of the file.
+            self.scope.component_failure = type(error).__name__
             self.placeholders.restore(mark)
             return fallback()
         finally:
@@ -2595,6 +2719,10 @@ class RequestSite:
             if literal:
                 out.append(_Part("literal", text=literal))
             return
+        number = node.get("value") if kind == "Literal" else None
+        if isinstance(number, (int, float)) and not isinstance(number, bool):
+            out.append(_Part("literal", text=js_number_text(number)))
+            return
         if kind == "TemplateLiteral":
             quasis = node.get("quasis") or []
             expressions = node.get("expressions") or []
@@ -2606,6 +2734,14 @@ class RequestSite:
                     self._template_parts(expressions[index], out, depth + 1)
             return
         if kind == "BinaryExpression" and node.get("operator") == "+":
+            if not self._joins_text(node):
+                # A sum is one value: its operands are not neighbours in the URL.
+                value = self._evaluate(node)[0]
+                out.append(
+                    _Part("literal", text=self._render(value)) if value_is_known(value)
+                    else self._placeholder_part(node)
+                )
+                return
             self._template_parts(node.get("left"), out, depth + 1)
             self._template_parts(node.get("right"), out, depth + 1)
             return
@@ -2626,6 +2762,57 @@ class RequestSite:
                     self._template_parts(argument, out, depth + 1)
                 return
         out.append(self._placeholder_part(node))
+
+    def _joins_text(self, node: Node) -> bool:
+        """Whether a `+` joins text rather than adding numbers."""
+        for side in ("left", "right"):
+            operand = unwrap(node.get(side))
+            if isinstance(operand, dict) and (
+                operand.get("type") == "TemplateLiteral" or static_string(operand) is not None
+            ):
+                return True
+        return isinstance(self._evaluate(node)[0], Text)
+
+    def _known_pieces(self, node: Any) -> tuple[str | Unknown, ...] | None:
+        """The text an expression's value holds, with the unresolved values inside it.
+
+        None when no text of it is known, or when it reads the page's location: the location lane
+        composes that.
+        """
+        value = self._evaluate(node)[0]
+        if not (isinstance(value, Text) or value_is_known(value)):
+            return None
+        pieces = text_parts(value)
+        if any(isinstance(piece, Unknown) and piece.reason == "page_location" for piece in pieces):
+            return None
+        return None if pieces and not any(isinstance(piece, str) for piece in pieces) else pieces
+
+    def _with_known_values(self, parts: Sequence[_Part]) -> list[_Part]:
+        """The parts with the text the analysis knows in place of the names that hold it.
+
+        A name whose value is partly known (`const base = "/api/" + version`) gives its text and
+        the unresolved values inside it.
+        """
+        written: list[_Part] = []
+        for part in parts:
+            if part.kind == "placeholder" and part.text:
+                written.append(_Part("literal", text=part.text))
+                self.url_reads_names = True
+                continue
+            pieces = self._known_pieces(part.node) if part.kind == "placeholder" and part.node is not None else None
+            if pieces is None:
+                written.append(part)
+                continue
+            self.url_reads_names = True
+            written.extend(
+                _Part("literal", text=piece) if isinstance(piece, str)
+                else _Part(
+                    "placeholder", token=self.placeholders.token(piece, register=False),
+                    expr=piece.expr, name=piece.name, unknown=piece,
+                )
+                for piece in pieces
+            )
+        return _merged_literals(written)
 
     def _placeholder_part(self, node: Any) -> _Part:
         path = static_member_path(node) if isinstance(node, dict) else None
@@ -2660,7 +2847,8 @@ class RequestSite:
 
         ``fetch(u)`` for ``const u = new URL("/api/search", base); u.searchParams.set("q", t)``
         templates to ``{{u}}`` while the detector proved ``/api/search?q=${...}``; its own text
-        then names more of the request than the single placeholder.
+        then names more of the request than the single placeholder. A value that is opened
+        (``const u = base + "/x"``) keeps the names of its unknown parts, which that text lacks.
         """
         if len(parts) != 1 or parts[0].kind != "placeholder" or final.known is not None:
             return False
@@ -2673,13 +2861,17 @@ class RequestSite:
         if not detector or "${" not in detector or string_ops.has_location_token(detector):
             # A fully known text is the interpreter's own; a location token stays the lane's.
             return False
-        return any(isinstance(part, str) and part for part in from_legacy_text(detector).parts)
+        opened, proven = (
+            sum(len(part) for part in text.parts if isinstance(part, str))
+            for text in (final, from_legacy_text(detector))
+        )
+        return proven > opened
 
     def _legacy_parts(self, text: Text) -> list[_Part]:
         """Template parts of a text in the ``extracted_value`` notation; each hole is registered."""
         return [
             _Part("literal", text=part) if isinstance(part, str)
-            else _Part("placeholder", token=self.placeholders.token(part), expr=part.expr)
+            else _Part("placeholder", token=self.placeholders.token(part), expr=part.expr, unknown=part)
             for part in text.parts
         ]
 
@@ -2715,28 +2907,26 @@ class RequestSite:
             self._template_parts(node, parts)
         if not parts:
             return self._fallback_url()
-        merged: list[_Part] = []
-        for part in parts:
-            if part.kind == "literal" and merged and merged[-1].kind == "literal":
-                merged[-1] = _Part("literal", text=merged[-1].text + part.text)
-            else:
-                merged.append(part)
-        parts = merged
+        parts = _merged_literals(parts)
+        self.url_literal_text = "".join(part.text for part in parts if part.kind == "literal")
         interpreter = self.facts.url if self.facts.url and "${" not in self.facts.url else None
         client_joined = False
-        client_parts = self._client_url_parts(parts) if self.kind in CLIENT_KINDS else None
+        client_parts = (
+            self._client_url_parts(parts) if self.kind in CLIENT_KINDS else self._axios_url_parts(parts)
+        )
         if client_parts is not None:
             # The client joined its own base option with the call's target.
             parts, client_joined = client_parts, True
+            if self.kind == "axios" and self.facts.axios_base is not None and self.facts.axios_base.unresolved:
+                # The detector's text leaves out a base URL it does not know.
+                interpreter = None
         elif (
             self.kind not in CLIENT_KINDS
             and interpreter is not None and _ABSOLUTE_URL.match(interpreter)
             and parts[0].kind == "literal" and parts[0].text.startswith("/")
         ):
             # The detector joined an HTTP client's configured base URL with the call's path.
-            receiver = self.shape.receiver or "client"
-            path = receiver + ".defaults.baseURL"
-            parts.insert(0, _Part("placeholder", token="{{" + path + "}}", expr=path, name=path))
+            parts.insert(0, self._base_placeholder())
             client_joined = True
         if interpreter is not None:
             final: Text = _text(interpreter)
@@ -2745,7 +2935,7 @@ class RequestSite:
         else:
             value = self._evaluate(node)[0]
             final = value if isinstance(value, Text) else Text(text_parts(value))
-        all_literal = all(part.kind == "literal" for part in parts)
+        all_literal = not self.url_reads_names and all(part.kind == "literal" for part in parts)
         known = final.known is not None
         first = final.parts[0] if final.parts else ""
         if self._opaque_partial_url(parts, final):
@@ -2755,6 +2945,12 @@ class RequestSite:
             all_literal, known = False, False
             first = final.parts[0] if final.parts else ""
         absolute: list[dict[str, Any]] = []
+        if final.known:
+            if not _ABSOLUTE_URL.match(final.known):
+                parts = [_Part("literal", text=final.known)]
+        elif not (isinstance(first, str) and _ABSOLUTE_URL.match(first)):
+            # The names of known values stay only beside an absolute URL, which holds the values.
+            parts = self._with_known_values(parts)
         if not known:
             self._register_unresolved_parts(parts)
         if isinstance(first, str) and first:
@@ -2767,7 +2963,6 @@ class RequestSite:
                 self.url_confidence = "high" if known else "medium"
                 absolute.append(_absolute(self._render(final), basis, self.url_confidence))
                 return self._url_dict(parts, resolution, absolute, len(absolute))
-            self._render(final)
             if _URL_SCHEME.match(first) and not first.startswith("//"):
                 # A scheme whose host the analysis could not resolve.
                 return self._url_dict(parts, "unresolved", [], 0)
@@ -2778,11 +2973,13 @@ class RequestSite:
                 self._render(final)
                 self.url_confidence = "medium"
                 return self._url_dict(parts, "location", [], 0)
-            rest = render_text(Text(final.parts[1:]), self.placeholders)
+            following = final.parts[1] if len(final.parts) > 1 else None
             candidates = (
-                self.scope.base_candidates()[:MAX_PLACEHOLDER_CANDIDATES] if rest.startswith("/") else []
+                self.scope.base_candidates()[:MAX_PLACEHOLDER_CANDIDATES]
+                if isinstance(following, str) and following.startswith("/") else []
             )
             if candidates:
+                rest = render_text(Text(final.parts[1:]), self.placeholders)
                 token = parts[0].token if parts[0].kind == "placeholder" else self.placeholders.token(first)
                 self.placeholders.add_candidates(token, [candidate.value for candidate in candidates])
                 for candidate in candidates:
@@ -2793,6 +2990,53 @@ class RequestSite:
                     absolute.append(item)
                 return self._url_dict(parts, "candidate", absolute, len(absolute))
         return self._url_dict(parts, "unresolved", [], 0)
+
+    def _base_placeholder(self, known: str = "") -> _Part:
+        """The base URL of the client the call goes through, by its name in axios.
+
+        ``known`` is its text as the client joins it, when the analysis knows it.
+        """
+        path = (self.shape.receiver or "client") + ".defaults.baseURL"
+        return _Part("placeholder", text=known, token="{{" + path + "}}", expr=path, name=path)
+
+    def _axios_url_parts(self, parts: list[_Part]) -> list[_Part] | None:
+        """The URL template joined with the axios base URL (`AxiosBase`), as axios joins it.
+
+        A base known to be absolute that the client holds is written as the client's
+        `defaults.baseURL`, whose value the absolute URL shows. Any other base is written as its
+        own expression, and as `defaults.baseURL` when no single expression gives it. None when no
+        base applies or axios may not join this target.
+        """
+        base = self.facts.axios_base if self.kind == "axios" else None
+        if base is None or not (base.text or base.unresolved):
+            return None
+        # What the target starts with decides whether axios joins it.
+        parts = self._with_known_values(parts)
+        if not parts or parts[0].kind != "literal" or not axios_joins_base(parts[0].text):
+            return None
+        absolute = "" if base.unresolved or not _ABSOLUTE_URL.match(base.text) else base.text.rstrip("/")
+        head: list[_Part] = []
+        if base.unresolved or base.origin == "call" or not _ABSOLUTE_URL.match(base.text):
+            if base.node is not None:
+                self._template_parts(base.node, head)
+                if absolute and len(head) == 1 and head[0].kind == "placeholder":
+                    # The name stays beside the absolute URL, which holds its value.
+                    head = [replace(head[0], text=absolute)]
+                else:
+                    head = self._with_known_values(head)
+            elif not base.unresolved:
+                head.append(_Part("literal", text=base.text))
+        if not head:
+            head.append(self._base_placeholder(absolute))
+            if base.unresolved:
+                self.placeholders.token(Unknown(
+                    expr=head[0].expr, name=head[0].name, reason="unresolved_binding",
+                ))
+        if head[-1].kind == "literal":
+            head[-1] = replace(head[-1], text=head[-1].text.rstrip("/"))
+        return _merged_literals(
+            (*head, _Part("literal", text="/" + parts[0].text.lstrip("/")), *parts[1:]),
+        )
 
     def _client_url_parts(self, parts: list[_Part]) -> list[_Part] | None:
         """The URL template joined with the client's base option, as the client joins it.
@@ -2820,6 +3064,7 @@ class RequestSite:
 
         texts: list[str | None] = []
         exact = True
+        named: _Part | None = None
         for entry in entries:
             if entry is None or entry.value is UNDEFINED or entry.value is None:
                 texts.append(None)
@@ -2828,9 +3073,16 @@ class RequestSite:
                 return None
             base_parts: list[_Part] = []
             self._template_parts(entry.node, base_parts)
-            exact = exact and all(part.kind == "literal" for part in base_parts)
-            texts.append(encode(base_parts))
-        path = encode(parts)
+            known_parts = self._with_known_values(base_parts)
+            exact = exact and all(part.kind == "literal" for part in known_parts)
+            if (
+                len(base_parts) == 1 and base_parts[0].kind == "placeholder"
+                and len(known_parts) == 1 and _ABSOLUTE_URL.match(known_parts[0].text)
+            ):
+                named = replace(base_parts[0], text=known_parts[0].text.rstrip("/"))
+            texts.append(encode(known_parts))
+        # The client joins the values, so the names that hold them are read first.
+        path = encode(self._with_known_values(parts))
         joined = (
             ufo_with_base(path, texts[0] or "") if self.kind == "ofetch"
             else ky_join_text(path, texts[0], texts[1], texts[2], exact=exact)
@@ -2847,30 +3099,35 @@ class RequestSite:
             position = match.end()
         if position < len(text):
             result.append(_Part("literal", text=text[position:]))
-        merged: list[_Part] = []
-        for part in result:
-            if part.kind == "literal" and merged and merged[-1].kind == "literal":
-                merged[-1] = _Part("literal", text=merged[-1].text + part.text)
-            else:
-                merged.append(part)
+        merged = _merged_literals(result)
+        if named is not None and merged and merged[0].text.startswith(named.text + "/"):
+            # The base keeps its name beside the absolute URL, which holds its value.
+            merged = [named, _Part("literal", text=merged[0].text[len(named.text):]), *merged[1:]]
         return merged or None
 
     def _parts_text(self, parts: list[_Part]) -> Text:
         """The string value of URL template parts, each placeholder evaluated where it stands."""
         pieces: list[str | Unknown] = []
         for part in parts:
-            if part.kind == "literal":
+            if part.text:
                 pieces.append(part.text)
+            elif part.unknown is not None:
+                pieces.append(part.unknown)
             elif part.node is not None:
                 pieces.extend(text_parts(self._evaluate(part.node)[0]))
             else:
                 pieces.append(Unknown(expr=part.expr, name=part.name, reason="unresolved_binding"))
-        return Text(tuple(pieces))
+        return _join_texts(pieces)
 
     def _register_unresolved_parts(self, parts: list[_Part]) -> None:
         """Every placeholder of an unresolved template names its unresolved value."""
         for part in parts:
-            if part.kind != "placeholder" or part.node is None:
+            if part.kind != "placeholder" or part.text:
+                continue
+            if part.unknown is not None or part.node is None:
+                self.placeholders.token(
+                    part.unknown or Unknown(expr=part.expr, name=part.name, reason="unresolved_binding"),
+                )
                 continue
             value = self._evaluate(part.node)[0]
             if value_is_known(value):
@@ -2946,9 +3203,9 @@ class RequestSite:
     def _default_headers_opaque(self) -> bool:
         """Whether the instance defaults may set headers the analysis cannot name.
 
-        ofetch reads the `headers` of the last layer that sets them, ky merges every layer's: a
-        value there that is not a known object, or one with a spread or computed member, hides
-        headers (and, for ky, headers it deletes).
+        ofetch reads the `headers` of the last layer that sets them, ky and axios merge every
+        layer's: a value there that is not a known object, or one with a spread or computed
+        member, hides headers (and, for ky, headers it deletes).
         """
         layers = [
             entry for entry in (
@@ -2967,11 +3224,54 @@ class RequestSite:
                 return True
         return False
 
+    def _axios_header_entries(self, call_entries: list[Entry]) -> tuple[list[Entry], bool]:
+        """The headers axios sends for the instance's config and the call's, and whether some are hidden.
+
+        `headers.common`, then the group of the request's method, then the headers outside a
+        group; inside each, the call's entry replaces the instance's. A group whose members are
+        not known hides headers.
+        """
+        entry = self._default_entry("headers")
+        layers = [
+            [replace(item, source="default") for item in entry.value.entries if not item.spread]
+            if entry is not None and isinstance(entry.value, ObjectValue) else [],
+            call_entries,
+        ]
+        hidden = False
+        ranked: dict[str, list[Entry]] = {"common": [], self.facts.method.lower(): [], "": []}
+        for layer, origin in zip(layers, ("default", None), strict=True):
+            for item in layer:
+                if item.key not in AXIOS_HEADER_GROUPS:
+                    ranked[""].append(item)
+                elif item.key in ranked:
+                    if isinstance(item.value, ObjectValue):
+                        for member in item.value.entries:
+                            if member.spread:
+                                hidden = True
+                            else:
+                                ranked[str(item.key)].append(
+                                    member if origin is None else replace(member, source="default")
+                                )
+                    elif isinstance(item.value, Unknown):
+                        hidden = True
+        named: dict[str, Entry] = {}
+        unnamed: list[Entry] = []
+        for group in ranked.values():
+            for item in group:
+                if isinstance(item.key, str):
+                    named[item.key.lower()] = item
+                else:
+                    unnamed.append(item)
+        return [*named.values(), *unnamed], hidden
+
     def _build_headers(self) -> tuple[list[dict[str, Any]], bool, str]:
         if not self.facts.extract_headers:
             return [], False, "high"
         source_entries, opaque = self._source_headers()
         opaque = opaque or self._default_headers_opaque()
+        if self.kind == "axios":
+            source_entries, hidden = self._axios_header_entries(source_entries)
+            opaque = opaque or hidden
         by_name: dict[str, Entry] = {}
         for item in source_entries:
             if isinstance(item.key, str):
@@ -3000,7 +3300,7 @@ class RequestSite:
                     leaf = first_unknown(value)
                     value = _text(text)
                     source = (
-                        "caller_argument" if leaf is not None and leaf.reason.startswith("parameter_of:")
+                        source if source == "default" else "caller_argument" if leaf is not None and leaf.reason.startswith("parameter_of:")
                         else "binding"
                     )
                 record: dict[str, Any] = {"name": str(name), "value": self._render(value), "source": source}
@@ -3047,10 +3347,7 @@ class RequestSite:
         """One query entry per pair of the URL's own query, in URL order."""
         exact = self.url.get("resolution") == "exact"
         # A pair spelled inside one literal piece of the URL expression is a literal.
-        literal_text = "".join(
-            str(part.get("text") or "") for part in self.url.get("parts") or ()
-            if part.get("kind") == "literal"
-        )
+        literal_text = self.url_literal_text
         return [
             {
                 "name": name, "value": value,
@@ -3071,6 +3368,9 @@ class RequestSite:
             return self._ky_query()
         query = self._url_query_records()
         names: set[str] = {str(record["name"]) for record in query}
+        if query:
+            # The URL's own text names what the detector's text of the same query leaves open.
+            names |= {str(name) for name in self.facts.query if "${" in str(name)}
         # `fetch` has no `params` option: a `params` member of its init object is never sent.
         entry = self._config_entry("params") if self.kind != "fetch" else None
         cut = False
@@ -3455,7 +3755,7 @@ class RequestSite:
             parts = json_parts(value, state)
             if parts is None:
                 return None
-            text = render_parts(parts, self.placeholders)
+            text = usv_text(render_parts(parts, self.placeholders))
             truncated = truncated or state.truncated
             encoded = text.encode("utf-8")
             if len(encoded) > MAX_BODY_TEXT:
@@ -3525,6 +3825,7 @@ class RequestSite:
             kind, text = "text", to_js_string(value, self.placeholders)
         truncated = truncated or state.truncated
         if text is not None:
+            text = usv_text(text)
             encoded = text.encode("utf-8")
             if len(encoded) > MAX_BODY_TEXT:
                 text = encoded[:MAX_BODY_TEXT].decode("utf-8", errors="ignore")
@@ -3549,8 +3850,13 @@ class RequestSite:
             not value_is_known(value) and isinstance(interpreter, dict) and interpreter is not node
         ):
             interpreted, _, interpreted_truncated = self._evaluate(interpreter)
-            if value_is_known(interpreted) and interpreted is not UNDEFINED:
-                leaf = first_unknown(value)
+            leaf = first_unknown(value)
+            # Code elsewhere fills an object that the interpreter still shows as it was created.
+            unfilled = (
+                leaf is not None and leaf.reason == "written_elsewhere"
+                and "".join(leaf.expr.split()) in {"{}", "[]"} and holds_empty_container(interpreted)
+            )
+            if value_is_known(interpreted) and interpreted is not UNDEFINED and not unfilled:
                 source = (
                     "caller_argument" if leaf is not None and leaf.reason.startswith("parameter_of:")
                     else "binding"
@@ -3850,7 +4156,10 @@ def _spelled(value: RequestValue, chain: Sequence[str]) -> _Spelling | None:
                 current = _escaped(_value_string(current))
             elif step in {"encodeURIComponent", "encodeURI"}:
                 safe = _JS_ENCODE_URI_COMPONENT_SAFE + ("" if step == "encodeURIComponent" else ";,/?:@&=+$#")
-                current = quote(_value_string(current), safe=safe)
+                component = _uri_component(_value_string(current), safe)
+                if component is None:
+                    return None
+                current = component
             elif step == "form":
                 current = _form_component(_value_string(current))
             else:
@@ -3958,6 +4267,7 @@ def _filled_text(text: str, spellings: Mapping[str, _Spelling | None]) -> tuple[
 
 
 def _bounded_body(text: str) -> tuple[str, bool]:
+    text = usv_text(text)
     encoded = text.encode("utf-8")
     if len(encoded) <= MAX_BODY_TEXT:
         return text, False
@@ -4157,6 +4467,180 @@ def query_from_replaced_url(
         item["value"] = new_value
         item["source"] = MEMBER_PATH_SOURCE
         _complete_contract_value(contract_values, name, new_value)
+
+
+_ANONYMOUS_TOKEN = re.compile(r"\{\{expr#(\d+)\}\}")
+
+
+def _token_pieces(text: str) -> list[tuple[bool, str]]:
+    """The non-empty pieces of a template, each with whether it is a placeholder token."""
+    pieces: list[tuple[bool, str]] = []
+    end = 0
+    for match in _TOKEN.finditer(text):
+        if match.start() > end:
+            pieces.append((False, text[end:match.start()]))
+        pieces.append((True, match.group(0)))
+        end = match.end()
+    if end < len(text):
+        pieces.append((False, text[end:]))
+    return pieces
+
+
+def _tokens_in(value: object) -> Iterator[str]:
+    """Every placeholder token written in the texts of a JSON value, in reading order."""
+    if isinstance(value, str):
+        yield from _TOKEN.findall(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _tokens_in(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _tokens_in(item)
+
+
+def _token_exprs(placeholders: object) -> dict[str, str]:
+    """``token -> expression`` of a placeholder list, without the parts of the page location."""
+    return {
+        item["token"]: str(item.get("expr") or "")
+        for item in (placeholders if isinstance(placeholders, list) else ())
+        if isinstance(item, dict) and isinstance(item.get("token"), str) and item.get("reason") != "page_location"
+    }
+
+
+def _aligned_tokens(
+    old_text: str, new_text: str, old_exprs: Mapping[str, str], new_exprs: Mapping[str, str],
+) -> dict[str, str]:
+    """The unnamed tokens of a rewritten URL that stand for a value the replaced URL had a token for.
+
+    When only tokens changed, each token stands where the replaced one stood. Otherwise a value
+    is recognized by its expression *and* its place: the n-th of as many occurrences, or the same
+    distance from either end. The expression alone is not enough: two calls ``f()`` are two values.
+    """
+    old, new = _token_pieces(old_text), _token_pieces(new_text)
+    pairs: list[tuple[str, str]] = []
+    if len(old) == len(new) and all(a[0] == b[0] and (a[0] or a == b) for a, b in zip(old, new, strict=True)):
+        pairs = [(a[1], b[1]) for a, b in zip(old, new, strict=True) if a[0]]
+    else:
+        def occurrences(pieces: list[tuple[bool, str]], exprs: Mapping[str, str]) -> dict[str, list[str]]:
+            found: dict[str, list[str]] = {}
+            for token, text in pieces:
+                if token and exprs.get(text):
+                    found.setdefault(exprs[text], []).append(text)
+            return found
+
+        before, after = occurrences(old, old_exprs), occurrences(new, new_exprs)
+        for expr, tokens in after.items():
+            if len(before.get(expr, ())) == len(tokens):
+                pairs.extend(zip(before[expr], tokens, strict=True))
+        for step in (1, -1):
+            for a, b in zip(old[::step], new[::step], strict=False):
+                same = a[0] and b[0] and old_exprs.get(a[1]) and old_exprs[a[1]] == new_exprs.get(b[1])
+                if not same and a != b:
+                    break
+                if same:
+                    pairs.append((a[1], b[1]))
+    aligned: dict[str, str] = {}
+    for left, right in pairs:
+        if left in old_exprs and _ANONYMOUS_TOKEN.fullmatch(right):
+            aligned.setdefault(right, left)
+    return aligned
+
+
+def reconcile_url_placeholders(
+    metadata: dict[str, Any], replaced_url: object, foreign: Iterable[str] = (),
+) -> None:
+    """Give a rewritten URL and the rest of its request one numbering of placeholders (in place).
+
+    ``metadata["request_reconstruction"]["url"]`` is already the new URL, which numbered its own
+    unnamed values; ``replaced_url`` is the one it replaced. An unnamed value that already had a
+    token keeps it (`_aligned_tokens`), any other gets the number after the highest one in use.
+    ``foreign`` names tokens of the new URL that are variables of another file: where this
+    request uses the same name for its own variable, the foreign one is numbered too. Query
+    entries the URL gives follow it, tokens nothing uses leave the list and the URL's own join
+    it. ``extracted_value`` and `request_contract` keep their numbering: it is part of the
+    finding's identity.
+    """
+    reconstruction = metadata.get("request_reconstruction")
+    if not isinstance(reconstruction, dict):
+        return
+    url, entries = reconstruction.get("url"), reconstruction.get("placeholders")
+    if not isinstance(url, dict) or not isinstance(entries, list) or not isinstance(replaced_url, Mapping):
+        return
+    old_exprs, new_exprs = _token_exprs(entries), _token_exprs(url.get("placeholders"))
+    template = str(url.get("template") or "")
+    aligned: dict[str, str] = {}
+    for old_text in dict.fromkeys((
+        *(str(item.get("url") or "") for item in (replaced_url.get("absolute") or [])[:1] if isinstance(item, Mapping)),
+        str(replaced_url.get("template") or ""),
+    )):
+        for token, known in _aligned_tokens(old_text, template, old_exprs, new_exprs).items():
+            aligned.setdefault(token, known)
+    query = reconstruction.get("query")
+    old_pairs = url_query_pairs(_query_url_text(replaced_url))
+    new_pairs = url_query_pairs(template)
+    given: list[tuple[dict[str, Any], int]] = []
+    if isinstance(query, list) and len(old_pairs) == len(new_pairs) <= len(query):
+        given = [
+            (item, index) for index, (item, old, new) in enumerate(zip(query, old_pairs, new_pairs, strict=False))
+            if isinstance(item, dict) and item.get("name") == old[1] == new[1] and item.get("value") == old[2]
+            and "{{" in new[2]
+        ]
+    for item, index in given:
+        item["value"] = new_pairs[index][2]
+    # The tokens other parts of the request use; the entries above now spell the URL's own.
+    mirrored = {id(item) for item, _ in given}
+    rest = {key: value for key, value in reconstruction.items() if key not in {"placeholders", "url", "query"}}
+    others = [item for item in query if id(item) not in mirrored] if isinstance(query, list) else query
+    in_use = set(_tokens_in([rest, others])) | set(aligned.values())
+    highest = max((int(match.group(1)) for token in in_use if (match := _ANONYMOUS_TOKEN.fullmatch(token))), default=0)
+    renamed: dict[str, str] = {}
+    outsiders = {"{{" + name + "}}" for name in foreign}
+    for token in dict.fromkeys(_tokens_in(url)):
+        if token in aligned:
+            renamed[token] = aligned[token]
+        elif _ANONYMOUS_TOKEN.fullmatch(token) or token in outsiders and token in in_use:
+            highest += 1
+            renamed[token] = "{{expr#" + str(highest) + "}}"
+
+    def rename(node: Any, key: str = "") -> Any:
+        if isinstance(node, dict):
+            own = node.get("op") == "placeholder"
+            return {
+                name: renamed.get("{{" + item + "}}", "{{" + item + "}}")[2:-2]
+                if own and name == "token" and isinstance(item, str) else rename(item, name)
+                for name, item in node.items()
+            }
+        if isinstance(node, list):
+            return [rename(item, key) for item in node]
+        if isinstance(node, str) and key != "expr":
+            return _TOKEN.sub(lambda match: renamed.get(match.group(0), match.group(0)), node)
+        return node
+
+    if any(old != new for old, new in renamed.items()):
+        url = rename(url)
+        reconstruction["url"] = url
+        metadata["url_resolution"] = copy.deepcopy(url)
+        for item, _ in given:
+            item["value"] = rename(item["value"])
+    used = set(_tokens_in({key: value for key, value in reconstruction.items() if key != "placeholders"}))
+    kept = [item for item in entries if not isinstance(item, dict) or item.get("token") in used]
+    listed = {item.get("token") for item in kept if isinstance(item, dict)}
+    # A part of the page location is spelled by its own name, so the URL carries no entry for it.
+    locations = [
+        {"token": token, "expr": token[2:-2], "reason": "page_location", "candidates": []}
+        for token in dict.fromkeys(_tokens_in(url)) if token.startswith("{{location.")
+    ]
+    for item in [*(url.get("placeholders") or []), *locations]:
+        if not isinstance(item, dict) or item.get("token") in listed:
+            continue
+        if len(kept) >= MAX_PLACEHOLDERS:
+            limits = reconstruction.get("limits")
+            if isinstance(limits, dict):
+                limits["placeholders_truncated"] = True
+            break
+        listed.add(item.get("token"))
+        kept.append(copy.deepcopy(item))
+    reconstruction["placeholders"] = kept
 
 
 def _literal_body_contract(contract_body: dict[str, Any], text: str, truncated: bool) -> None:

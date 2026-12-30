@@ -1389,6 +1389,61 @@ def build_corpus(root: Path) -> tuple[int, int]:
             "line": snapshot_line,
         }
     )
+    # F-10 (F10-d): request URLs composed of values the same file writes to globals, of replaced
+    # values, numbers and sums; then the same shapes with a value the file does not tell, where the
+    # request stays and nothing is filled in. Writing globals costs coverage of the proven lane, so
+    # they extend this case, which is a reviewed partial one already.
+    def composed_row(line: str, *labels: tuple[str, str, str]) -> None:
+        modern_route_lines.append(line)
+        for subtype, value, method in labels:
+            label: dict[str, object] = {"category": "endpoint", "subtype": subtype, "value": value}
+            if method:
+                label["method"] = method
+            modern_route_labels.append({**label, "line": len(modern_route_lines)})
+
+    for index in range(5):
+        number = f"{index:03d}"
+        host = f"https://api-{number}.example.com"
+        composed_row(
+            f'window.BASE_{number}="{host}";fetch(window.BASE_{number}+"/v1/orders/{number}",'
+            '{method:"PUT"});',
+            ("api_endpoint", f"{host}/v1/orders/{number}", "PUT"), ("full_url", host, ""),
+        )
+        composed_row(
+            f'function user{number}(id){{return fetch(window.BASE_{number}+"/v1/users/"+id)}}',
+            ("api_endpoint", f"{host}/v1/users/${{id}}", "GET"),
+        )
+        composed_row(
+            f'var path{number}="/api/old/{number}";path{number}="/api/current/{number}";'
+            f'fetch(path{number});',
+            ("api_endpoint", f"/api/current/{number}", "GET"), ("api_path", f"/api/old/{number}", ""),
+        )
+        composed_row(
+            f'function page{number}(p){{return fetch("/api/pages/{number}?size="+20+"&page="+(p+1),'
+            '{method:"DELETE"})}',
+            ("api_endpoint", f"/api/pages/{number}?size=20&page=${{...}}", "DELETE"),
+        )
+    for index in range(5):
+        number = f"{index:03d}"
+        first, second = f"https://a-{number}.example.com", f"https://b-{number}.example.com"
+        for name, written in (
+            ("COUNT", "17"),
+            ("CALL", "readBase()"),
+            ("TWO", f'pick()?"{first}":"{second}"'),
+        ):
+            path = f"/v1/{name.lower()}/{number}"
+            composed_row(
+                f'window.{name}_{number}={written};fetch(window.{name}_{number}+"{path}");',
+                ("api_endpoint", "${...}" + path, "GET"),
+            )
+            modern_route_forbidden.append({
+                "category": "endpoint", "subtype": "api_endpoint", "value": path,
+                "line": len(modern_route_lines),
+            })
+        composed_row(
+            f'window.HERE_{number}=location.origin;fetch(window.HERE_{number}+"/v1/here/{number}");',
+            ("api_endpoint", f"${{location.origin}}/v1/here/{number}", "GET"),
+        )
     cases.append(
         _case(
             "route-browser-router-positive",
@@ -1400,17 +1455,21 @@ def build_corpus(root: Path) -> tuple[int, int]:
             ],
             evaluated_categories=["endpoint", "flag"],
             evaluated_subtypes={
-                "endpoint": ["client_route"],
+                "endpoint": ["api_endpoint", "api_path", "client_route", "full_url"],
                 "flag": ["config_endpoint"],
             },
             negative_opportunities={
                 "endpoint": len(modern_route_forbidden),
-                "endpoint/client_route": len(modern_route_forbidden),
+                **{
+                    f"endpoint/{subtype}": sum(item["subtype"] == subtype for item in modern_route_forbidden)
+                    for subtype in ("api_endpoint", "client_route")
+                },
                 "flag": len(modern_route_flag_forbidden),
                 "flag/config_endpoint": len(modern_route_flag_forbidden),
             },
             tags=[
                 "final-state",
+                "global-composed",
                 "manual-adjudication",
                 "react-router",
                 "structural-route",

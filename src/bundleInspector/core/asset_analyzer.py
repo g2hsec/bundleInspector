@@ -30,6 +30,10 @@ from bundleInspector.core.analysis_deadline import (
     soft_deadline_passed,
 )
 from bundleInspector.core.dedup import SOURCE_ALIAS_URLS_METADATA_KEY, source_alias_urls
+from bundleInspector.core.delivered_positions import (
+    deliver_finding_positions,
+    deliver_summary_positions,
+)
 from bundleInspector.core.informational_events import is_informational_event, status_events
 from bundleInspector.core.ir_cache_runtime import build_cached_ir
 from bundleInspector.core.parse_cache_runtime import ir_cache_access
@@ -56,7 +60,9 @@ from bundleInspector.parser.export_scopes import (
     build_re_export_bindings,
 )
 from bundleInspector.parser.language import language_hint_from_path
+from bundleInspector.rules.analysis_lease import analysis_lease
 from bundleInspector.rules.base import AnalysisContext
+from bundleInspector.storage.ast_json import ast_json_sha256
 from bundleInspector.storage.models import (
     Category,
     Confidence,
@@ -351,12 +357,14 @@ class AssetFindings(list[Finding]):
     It is an ordinary list of findings for every existing consumer (worker tuples, pickling,
     extending an aggregate); `cross_module_summary` rides along for the callers that connect DOM
     flows across ES modules (`correlator.cross_module_taint`), `module_export_summary` for the
-    callers that resolve bundler module exports across chunks (`correlator.module_export_linker`).
+    callers that resolve bundler module exports across chunks (`correlator.module_export_linker`),
+    and `technology_summary` for the server information of the scan (`core.server_info`).
     Only an asset that has such a summary is returned as this type.
     """
 
     cross_module_summary: dict[str, Any] | None = None
     module_export_summary: dict[str, Any] | None = None
+    technology_summary: dict[str, Any] | None = None
 
 
 def _cross_module_summary_event() -> dict[str, Any]:
@@ -698,6 +706,8 @@ class AssetAnalyzer:
                 )
                 finding.metadata["original_snippet"] = snippet
                 finding.metadata["original_snippet_lines"] = list(snippet_lines)
+        if line_mapper is not None:
+            deliver_finding_positions(findings, line_mapper)
 
     def _analyze_one_virtual_source(
         self,
@@ -1155,9 +1165,7 @@ class AssetAnalyzer:
                     asset.parse_errors.append(summary)
             return findings
         with measured_span("ast_serialize"):
-            asset.ast_hash = self.dedup.compute_hash(
-                json.dumps(result.ast, separators=(",", ":"), sort_keys=True).encode()
-            )[:16]
+            asset.ast_hash = ast_json_sha256(result.ast)[:16]
         with measured_span("ir"):
             ir = build_cached_ir(
                 self.ir_builder, result, asset.url, asset.content_hash,
@@ -1181,75 +1189,96 @@ class AssetAnalyzer:
         context.metadata[SOURCE_ALIAS_URLS_METADATA_KEY] = source_alias_urls(
             asset.url, (item.url for item in asset.provenance)
         )
-        with measured_span("rules"):
-            findings = self.rule_engine.analyze(ir, context)
-        if (
-            semantic_sarg_sink is not None
-            and context.semantic_sarg_materialization is not None
-        ):
-            semantic_sarg_sink.append(context.semantic_sarg_materialization)
-        canary_telemetry = context.metadata.get("secret_suppression_canary_v1")
-        if canary_telemetry_sink is not None and isinstance(canary_telemetry, dict):
-            # The canary contract exposes aggregate, raw-free counters only. Keep the ephemeral
-            # request and its proof/key material out of findings, assets, and report payloads.
-            canary_telemetry_sink.update(canary_telemetry)
-        events = context.metadata.get("analysis_incomplete", [])
-        if incomplete_events is not None and isinstance(events, list):
-            incomplete_events.extend(dict(event) for event in events if isinstance(event, dict))
-        # Secure findings BEFORE enrichment: a failure annotating metadata or
-        # applying line maps must degrade metadata, never discard the findings
-        # already extracted for this asset (previously it dropped all of them).
+        with analysis_lease(ir, context, self.rule_engine.rules):
+            with measured_span("rules"):
+                findings = self.rule_engine.analyze(ir, context)
+            if (
+                semantic_sarg_sink is not None
+                and context.semantic_sarg_materialization is not None
+            ):
+                semantic_sarg_sink.append(context.semantic_sarg_materialization)
+            canary_telemetry = context.metadata.get("secret_suppression_canary_v1")
+            if canary_telemetry_sink is not None and isinstance(canary_telemetry, dict):
+                # The canary contract exposes aggregate, raw-free counters only. Keep the ephemeral
+                # request and its proof/key material out of findings, assets, and report payloads.
+                canary_telemetry_sink.update(canary_telemetry)
+            events = context.metadata.get("analysis_incomplete", [])
+            if incomplete_events is not None and isinstance(events, list):
+                incomplete_events.extend(dict(event) for event in events if isinstance(event, dict))
+            # Secure findings BEFORE enrichment: a failure annotating metadata or
+            # applying line maps must degrade metadata, never discard the findings
+            # already extracted for this asset (previously it dropped all of them).
+            try:
+                with measured_span("annotate"):
+                    self._annotate_finding_metadata(asset, ir, findings)
+                with measured_span("map"):
+                    self._apply_mappings(findings, line_mapper, sourcemap)
+            except AnalysisDeadlineReached:
+                # The work deadline's finish instant stopped the file-level annotation: the findings
+                # are kept without it, as after a failed enrichment, and are still mapped.
+                _append_unique_analysis_event(virtual_events, _asset_enrichment_event())
+                self._apply_mappings_after_deadline(findings, line_mapper, sourcemap, asset.url)
+            except Exception as e:
+                logger.warning(
+                    "finding_enrichment_error",
+                    url=asset.url[:120],
+                    exception_type=type(e).__name__,
+                )
+                _append_unique_analysis_event(virtual_events, _asset_enrichment_event())
+            cross_module = self._recorded_cross_module_summary(
+                asset, ir, context, findings, line_mapper, sourcemap, virtual_events
+            )
+            module_exports = self.module_export_summary(
+                asset, ir, context, virtual_events, findings, line_mapper,
+            )
+            # DQ-P08: also analyze the sourcemap's sourcesContent as virtual sources (appended AFTER
+            # mapping the real findings, since these are already in original coords). Deduped vs the
+            # bundle findings above so shared string literals are not double-reported.
+            virtual_kwargs = {}
+            if semantic_sarg_sink is not None:
+                virtual_kwargs["semantic_sarg_sink"] = semantic_sarg_sink
+            if virtual_source_outcomes is not None:
+                virtual_kwargs["outcomes"] = virtual_source_outcomes
+            findings.extend(
+                self._analyze_virtual_sources(
+                    sourcemap,
+                    asset.is_first_party,
+                    findings,
+                    incomplete_events=virtual_events,
+                    **virtual_kwargs,
+                )
+            )
+            self._absolutize_request_urls(
+                findings, self.execution_pages(asset, asset.url), asset.url, virtual_events,
+            )
+            if getattr(ir, "partial", False):
+                _append_unique_analysis_event(virtual_events, _ir_incomplete_event())
+            for event in virtual_events[initial_event_count:]:
+                summary = _virtual_event_summary(event)
+                if summary and summary not in asset.parse_errors:
+                    asset.parse_errors.append(summary)
+            for error in getattr(ir, "errors", ()) or ():
+                if error not in asset.parse_errors:
+                    asset.parse_errors.append(error)
+            technology = self.technology_summary(asset, content, ir, findings, sourcemap)
+            return self._with_cross_module_summary(findings, cross_module, module_exports, technology)
+
+    @staticmethod
+    def technology_summary(
+        asset: JSAsset, content: str, ir: IntermediateRepresentation, findings: Sequence[Finding],
+        sourcemap: SourceMapInfo | None,
+    ) -> dict[str, Any] | None:
+        """What a first-party script shows of its page's software; a failure costs only this."""
+        if not asset.is_first_party:
+            return None
+        from bundleInspector.core.server_info.script_facts import technology_summary
+
         try:
-            with measured_span("annotate"):
-                self._annotate_finding_metadata(asset, ir, findings)
-            with measured_span("map"):
-                self._apply_mappings(findings, line_mapper, sourcemap)
-        except AnalysisDeadlineReached:
-            # The work deadline's finish instant stopped the file-level annotation: the findings
-            # are kept without it, as after a failed enrichment, and are still mapped.
-            _append_unique_analysis_event(virtual_events, _asset_enrichment_event())
-            self._apply_mappings_after_deadline(findings, line_mapper, sourcemap, asset.url)
-        except Exception as e:
+            return technology_summary(content, ir, findings, sourcemap)
+        except (Exception, AnalysisDeadlineReached) as error:
             logger.warning(
-                "finding_enrichment_error",
-                url=asset.url[:120],
-                exception_type=type(e).__name__,
-            )
-            _append_unique_analysis_event(virtual_events, _asset_enrichment_event())
-        cross_module = self._recorded_cross_module_summary(
-            asset, ir, context, findings, line_mapper, sourcemap, virtual_events
-        )
-        module_exports = self.module_export_summary(asset, ir, context, virtual_events, findings)
-        # DQ-P08: also analyze the sourcemap's sourcesContent as virtual sources (appended AFTER
-        # mapping the real findings, since these are already in original coords). Deduped vs the
-        # bundle findings above so shared string literals are not double-reported.
-        virtual_kwargs = {}
-        if semantic_sarg_sink is not None:
-            virtual_kwargs["semantic_sarg_sink"] = semantic_sarg_sink
-        if virtual_source_outcomes is not None:
-            virtual_kwargs["outcomes"] = virtual_source_outcomes
-        findings.extend(
-            self._analyze_virtual_sources(
-                sourcemap,
-                asset.is_first_party,
-                findings,
-                incomplete_events=virtual_events,
-                **virtual_kwargs,
-            )
-        )
-        self._absolutize_request_urls(
-            findings, self.execution_pages(asset, asset.url), asset.url, virtual_events,
-        )
-        if getattr(ir, "partial", False):
-            _append_unique_analysis_event(virtual_events, _ir_incomplete_event())
-        for event in virtual_events[initial_event_count:]:
-            summary = _virtual_event_summary(event)
-            if summary and summary not in asset.parse_errors:
-                asset.parse_errors.append(summary)
-        for error in getattr(ir, "errors", ()) or ():
-            if error not in asset.parse_errors:
-                asset.parse_errors.append(error)
-        return self._with_cross_module_summary(findings, cross_module, module_exports)
+                "technology_summary_error", url=asset.url[:120], exception_type=type(error).__name__)
+            return None
 
     def analyze_prebuilt_ir(
         self,
@@ -1267,6 +1296,17 @@ class AssetAnalyzer:
         local files carry no network load-context. Enrichment failures degrade metadata
         but never discard findings.
         """
+        with analysis_lease(ir, context, self.rule_engine.rules):
+            return self._analyze_prebuilt_ir(ir, context, line_mapper, sourcemap, virtual_source_outcomes)
+
+    def _analyze_prebuilt_ir(
+        self,
+        ir: IntermediateRepresentation,
+        context: AnalysisContext,
+        line_mapper: LineMapper | None,
+        sourcemap: SourceMapInfo | None,
+        virtual_source_outcomes: Mapping[tuple[str, str], VirtualSourceOutcome] | None,
+    ) -> list[Finding]:
         with measured_span("rules"):
             findings = self.rule_engine.analyze(ir, context)
         try:
@@ -1298,7 +1338,9 @@ class AssetAnalyzer:
         cross_module = self._recorded_cross_module_summary(
             None, ir, context, findings, line_mapper, sourcemap, summary_events
         )
-        module_exports = self.module_export_summary(None, ir, context, summary_events, findings)
+        module_exports = self.module_export_summary(
+            None, ir, context, summary_events, findings, line_mapper,
+        )
         if summary_events:
             events = context.metadata.setdefault("analysis_incomplete", [])
             if isinstance(events, list):
@@ -1339,12 +1381,14 @@ class AssetAnalyzer:
         findings: list[Finding],
         summary: dict[str, Any] | None,
         module_exports: dict[str, Any] | None = None,
+        technology: dict[str, Any] | None = None,
     ) -> list[Finding]:
-        if summary is None and module_exports is None:
+        if summary is None and module_exports is None and technology is None:
             return findings
         carried = AssetFindings(findings)
         carried.cross_module_summary = summary
         carried.module_export_summary = module_exports
+        carried.technology_summary = technology
         return carried
 
     def module_export_summary(
@@ -1354,6 +1398,7 @@ class AssetAnalyzer:
         context: AnalysisContext,
         incomplete_events: list[dict[str, Any]],
         findings: Sequence[Finding] = (),
+        line_mapper: LineMapper | None = None,
     ) -> dict[str, Any] | None:
         """The file's link summary: bundler module exports and unresolved references (F02-5).
 
@@ -1361,6 +1406,7 @@ class AssetAnalyzer:
         rides along under ``MEMBER_PATH_SUMMARY_KEY`` when the file ran as a script in a page
         (``member_path_pages``); ``findings`` are the file's own findings, whose unresolved
         requests it records. The same summary carries both through workers and checkpoints.
+        Its positions are those of the delivered file (``line_mapper``).
 
         None when endpoint detection is off or the file has nothing to link. A failure never
         touches the findings: it is disclosed as an event.
@@ -1389,11 +1435,14 @@ class AssetAnalyzer:
             _append_unique_analysis_event(incomplete_events, _module_export_summary_event())
             summary = None
         member_paths = self._member_path_summary(asset, ir, context, findings, incomplete_events)
-        if member_paths is None:
-            return summary
         if summary is None:
+            if member_paths is None:
+                return None
             summary = {"version": SUMMARY_VERSION, "file_url": context.file_url, "file_hash": context.file_hash}
-        summary[MEMBER_PATH_SUMMARY_KEY] = member_paths
+        if member_paths is not None:
+            summary[MEMBER_PATH_SUMMARY_KEY] = member_paths
+        if line_mapper is not None:
+            deliver_summary_positions(summary, member_paths, line_mapper)
         return summary
 
     def member_path_pages(self, asset: JSAsset | None, file_url: str) -> tuple[ExecutionPage, ...]:
@@ -1612,6 +1661,8 @@ class AssetAnalyzer:
             return
         metadata = self._file_metadata(asset, ir)
         function_defs = metadata.function_defs
+        # One object per file, like the other values: the journal stores what findings share once.
+        call_names = metadata.call_names[:50]
         for finding in findings:
             # A decoded carrier only establishes its own static contents and its
             # source position. The parent program's imports/calls are a different context.
@@ -1625,7 +1676,7 @@ class AssetAnalyzer:
             finding.metadata.setdefault("export_scopes", metadata.export_scopes)
             finding.metadata.setdefault("default_object_exports", metadata.default_object_exports)
             finding.metadata.setdefault("named_object_exports", metadata.named_object_exports)
-            finding.metadata.setdefault("call_names", metadata.call_names[:50])
+            finding.metadata.setdefault("call_names", call_names)
             finding.metadata.setdefault("scoped_calls", metadata.scoped_calls)
             finding.metadata.setdefault("call_graph", metadata.call_graph)
             finding.metadata.setdefault("scope_parents", metadata.scope_parents)

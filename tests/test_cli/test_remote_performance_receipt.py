@@ -16,10 +16,10 @@ from bundleInspector.storage.finding_store import FindingStore
 from bundleInspector.storage.models import PipelineCheckpoint, Report
 
 
-def _pipeline(tmp_path, monkeypatch, *, error=None):
+def _pipeline(tmp_path, monkeypatch, *, error=None, execution="auto"):
     config = Config(
         cache_dir=tmp_path / "cache", job_id="remote-receipt",
-        crawler={"use_headless": False}, quiet=True,
+        crawler={"use_headless": False}, quiet=True, performance={"execution": execution},
     )
 
     async def crawl(owner, *_args):
@@ -110,9 +110,10 @@ async def test_remote_store_failure_does_not_replace_completed_analysis(tmp_path
     assert "private-storage-error" not in json.dumps(receipt)
 
 
+@pytest.mark.parametrize("execution", ["legacy", "isolated"])
 @pytest.mark.parametrize("cancelled", [False, True])
-def test_remote_output_failure_keeps_storage_and_analysis_complete(tmp_path, monkeypatch, cancelled):
-    config = _pipeline(tmp_path, monkeypatch)
+def test_remote_output_failure_keeps_storage_and_analysis_complete(tmp_path, monkeypatch, cancelled, execution):
+    config = _pipeline(tmp_path, monkeypatch, execution=execution)
     monkeypatch.setattr(cli, "_build_config", lambda **_kwargs: config)
     receipt_path = tmp_path / "receipt.json"
     output_path = tmp_path / "report.json"
@@ -121,10 +122,11 @@ def test_remote_output_failure_keeps_storage_and_analysis_complete(tmp_path, mon
     config.output.format = OutputFormat.JSON
     error = KeyboardInterrupt("private-output-error") if cancelled else OSError("private-output-error")
 
-    def failed(*_args):
+    def failed(*_args, **_options):
         raise error
 
-    monkeypatch.setattr(cli, "atomic_publish_text", failed)
+    writer = "atomic_publish_text" if execution == "legacy" else "atomic_publish_text_chunks"
+    monkeypatch.setattr(cli, writer, failed)
     result = CliRunner().invoke(cli.main, [
         "scan", "https://example.test", "-q", "--performance-receipt", str(receipt_path),
     ])

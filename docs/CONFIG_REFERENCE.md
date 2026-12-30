@@ -24,6 +24,7 @@ therefore fails closed instead of being silently ignored.
 | `rules` | `RuleConfig()` | Built-in and custom detection behavior |
 | `output` | `OutputConfig()` | CLI report rendering and destination |
 | `performance` | `PerformanceConfig()` | Opt-in isolated execution and resource reservations |
+| `server_info` | `ServerInfoConfig()` | Identification of servers, frameworks and services; a saved configuration leaves the section out while all its fields have the default |
 | `log_level` | `info` | `debug`, `info`, `warning`, or `error` |
 | `verbose` | `false` | Verbose CLI output |
 | `quiet` | `false` | Minimal CLI output |
@@ -319,13 +320,39 @@ record itself supplies no checkpoint or publication authority.
 
 ## Performance execution
 
-`performance.execution` defaults to `legacy`; `isolated` opts into bounded worker
-slots, resource reservations, and streaming report output. Reservation amounts
-are estimates, not whole-application RSS limits. `workers` accepts 1–64 or `auto`.
+`performance.execution` is `auto` (default), `isolated` or `legacy`. `isolated` analyzes in
+bounded worker processes with resource reservations and streaming report output, `legacy` in the
+command's own process. `auto` chooses for each command:
+
+| Command | `auto` runs |
+|---|---|
+| `scan` | `isolated`; `legacy` while the environment variable `BUNDLEINSPECTOR_PARALLEL` is set |
+| `analyze` | `isolated` when at least 64 KiB of code can run beside the largest input file and more than one CPU is available, or when the largest file may need more memory than one worker is allowed; else `legacy`, which saves the start of a worker process |
+| either, with a number for `worker_memory_limit_mib`, or with `admission_profile`, `checkpoint_interval_s`, `report_package_enabled` or a cache | `isolated`, the only execution that honors them |
+
+The startup summary and the report's configuration show the choice. A program that embeds the
+engine runs it in its own process unless it asks for `isolated`.
+
+A run keeps its idle workers from one stage to the next. A worker that read a file above 256 KiB,
+failed, or has a memory limit set as a number ends with its stage.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `workers` | `auto` | 1–64 worker processes; `auto` = one, and one more for every 64 KiB of code the run analyzes, at most four |
+| `job_memory_mib` | `auto` | Memory the running analyses may be estimated to need together. `auto` = three quarters of the machine's memory while at least 4 GiB stay free (half of it on a machine with less than 8 GiB), and no more than 90 % of what is available when the run starts. A container's memory limit counts as the machine's memory |
+| `input_memory_multiplier` | `auto` | Estimated memory per byte of input, 1–4,096. `auto` = 1,536, or 32 beside a configured `job_memory_mib` |
+| `worker_memory_limit_mib` | `auto` | Memory one worker may take. `auto` = three quarters of the machine's memory while at least 4 GiB stay free (half of it on a machine with less than 8 GiB), at most 64 GiB; a number is an exact limit of the operating system; `null` = no limit. See [below](#memory-limit-of-a-worker) |
+| `worker_start_timeout_s`, `result_timeout_s`, `commit_timeout_s` | `60`, `60`, `120` | Stop a worker that hangs while it starts, returns or stores a result |
+
+These amounts are estimates for scheduling, not whole-application RSS limits. An input estimated
+above the automatic budget is analyzed alone; one above a configured `job_memory_mib` is refused
+(`asset_memory_admission_limit`), except first-party code collected without limits, which runs
+alone too. Values taken from the machine are never written to the configuration, so a job can be
+resumed on another machine. Targets scanned at the same time (`--target-concurrency`) divide the
+automatic workers and budget between them.
 
 Isolated execution resolves the worker ceiling from the requested count, effective
-CPU availability, and configured memory reservations. `auto` requests at most four
-workers. Effective CPU availability includes process affinity and visible Linux
+CPU availability, and memory reservations. Effective CPU availability includes process affinity and visible Linux
 cgroup CPU quotas, including ancestor quotas; fractional quotas round up. This
 selects concurrency and does not enforce a CPU usage limit. The startup summary
 shows requested and effective workers, the applicable per-asset timeout and worker
@@ -361,8 +388,30 @@ transformation and are authenticated before reuse. Failed groups are replaced;
 changed, missing or older unbound inputs are reanalyzed conservatively. Retained
 raw pages share the existing journal quota.
 
-`performance.worker_memory_limit_mib` defaults to `null`; an integer from 1 to
-65,536 requests a native limit for each isolated worker tree. Windows uses Job
+<a id="memory-limit-of-a-worker"></a>
+
+`performance.worker_memory_limit_mib` limits each isolated worker. A script whose analysis
+reaches the limit does not stop the run and is not lost: a new worker reads it **as text**. That
+takes little memory and reports the secrets, URLs and paths in its string literals (up to 80,000
+of them), but no requests and no data flows, and the report names the file with the issue
+`asset_analyzed_as_text`. The same happens to a script that exceeds its work deadline without an
+answer or whose worker process ends twice. A script that certainly needs more than the limit is
+read as text at once.
+
+With the default `auto` the command itself reads the worker's memory 20 times a second (once a
+second on macOS and the BSDs, through `ps`) and stops the worker above the limit. This needs no
+privileges and works on every system, but it is not exact: a worker can pass the limit between two
+readings, and helper processes that it starts are not counted. The limit is computed for each run
+from the machine's memory, or from the limit of its container or Windows job; the startup summary
+shows it.
+
+An integer from 1 to 65,536 (MiB) requests an exact native limit for each worker process tree
+instead. Both work only with isolated execution, which a number makes `auto` select: `legacy`
+execution ignores a configured limit and the CLI says so. To limit a `legacy` run, start the whole command with
+`bundleInspector bounded --memory-limit-mib N --job-id ID --status FILE -- scan ...`. The number of workers is at
+most `(job_memory_mib - controller_reserve_mib) / worker_memory_limit_mib`: with
+`job_memory_mib: 8192` and the default reserve of 512, a limit above 7,680 leaves no
+worker; the CLI refuses such settings and names the value to raise. Windows uses Job
 Object committed-memory accounting. The Linux implementation requires an
 existing cgroup-v2 parent explicitly delegated to the current user, selected by
 `performance.worker_cgroup_parent` (default `null`). That value must be an
@@ -1278,14 +1327,15 @@ nothing through a scan browser.
 | `resolve_sourcemaps` | `true` | Resolve available inline/external source maps |
 | `probe_sourcemaps` | `true` | For a first-party script without a `sourceMappingURL` directive or `SourceMap`/`X-SourceMap` response header, request `<script>.map` once; only effective while `resolve_sourcemaps` is `true` |
 | `beautify_max_bytes` | `1000000` | For a positive value, use identity normalization above this byte count; `0` disables the size cap; integer >= 0 |
-| `analysis_worker_timeout` | `30.0` | Base per-asset process-worker deadline in seconds; finite and in `[0.1, 600]` |
-| `analysis_worker_timeout_per_mib` | `90.0` | Size allowance in seconds per MiB of asset input added to the base deadline; finite and in `[0, 600]`; `0` keeps a flat deadline. Omitted from the resolved configuration at its default |
+| `analysis_worker_timeout` | `150.0` | Base per-asset process-worker deadline in seconds; finite and in `[0.1, 600]` |
+| `analysis_worker_timeout_per_mib` | `600.0` | Size allowance in seconds per MiB of asset input added to the base deadline; finite and in `[0, 600]`; `0` keeps a flat deadline. Omitted from the resolved configuration at its default |
 | `first_party_analysis_timeout_ceiling` | `1800.0` | Upper bound in seconds of the deadline of a first-party asset collected under `crawler.first_party_unbounded`; finite and in `[30, 7200]`. Omitted from the resolved configuration at its default |
 
 **Per-asset work deadline.** Isolated execution and the legacy process pool analyze one asset
 inside a window: the effective deadline is
 `max(base, min(600, base + per_mib x size_in_MiB, 4 x base))` (base = `analysis_worker_timeout`,
-per_mib = `analysis_worker_timeout_per_mib`); it never exceeds 600 s or four times the base. The
+per_mib = `analysis_worker_timeout_per_mib`); it never exceeds 600 s or four times the base. It
+stops work that hangs: minified code takes 75 to 100 s per MiB on a fast desktop CPU. The
 size counts the script. Each original source of its source map that analysis covers as a virtual
 source (its nonblank `sourcesContent`, within the 512-source / 20 MiB limit per asset, or 4,096 sources /
 256 MiB with application sources first for a first-party asset collected under
@@ -1518,6 +1568,42 @@ are available only through JSON with `include_raw_content: true`.
 
 An explicit CLI `-o/--output` path wins over `output_file`; `output_dir` is
 used for the generated default name when neither explicit path is present.
+
+## Server Information
+
+A remote scan reads the responses it receives anyway and names the CDN, web server, language,
+framework, CMS and services behind them. This adds no request. The result is `server_info` in the
+report, one line in the console summary, and `run.properties.bundleInspector.serverInfo` in SARIF.
+It never creates or changes a finding, a severity or the exit code.
+
+| Field | Default | Meaning and validation |
+|---|---|---|
+| `enabled` | `true` | Collect server information (`--server-info` / `--no-server-info`) |
+| `probes` | `[]` | Groups of extra requests, in this order: `icon`, `notfound`, `range`, `tls`, `methods`, `rawhttp`, `h2`, `tls_anomaly`, `confirm`, `graphql`, `waf`, `dns`, `origin`. Empty means none; the order and duplicates in the file do not matter. Name groups only for systems you are authorized to test |
+| `max_requests_per_origin` | `40` | Most requests all groups together may send to one origin, integer in `[1, 64]` |
+| `max_origins` | `10` | Most origins that are probed in one scan, integer in `[1, 64]` |
+| `probe_interval_s` | `1.0` | Pause between two probe requests to one origin, in `[0.5, 60]` seconds |
+| `probe_timeout_s` | `10.0` | Limit of one probe request, greater than `0` and at most `60` seconds |
+| `probe_deadline_s` | `300.0` | Limit of all probes of a scan, greater than `0` and at most `3600` seconds |
+| `doh_resolver` | `cloudflare` | DNS-over-HTTPS service of the `dns` group: `cloudflare` or `google`. It learns the scanned names |
+| `min_level` | `low` | `low`, `medium` or `high`; a weaker product is left out of the report, its evidence stays |
+
+On the command line `--server-probes` accepts the group names separated by commas, or one of
+`none`, `basic` (`icon` to `tls`), `extended` (`icon` to `confirm`) and `all`.
+`--server-probe-budget` sets `max_requests_per_origin`. The options win over a configuration file.
+`analyze` reads local files only, so it has no server information and ignores this section.
+
+Each product has a level. `confirmed` (shown as "strong evidence") needs two independent kinds of
+evidence that agree, one of them behaviour or an outside source, and no serious competitor. `high`
+needs two kinds. A name that only the server itself states stays at `medium` at most, and at `low`
+when its behaviour contradicts the name. `score_per_mille` orders the products; it is not a
+probability. A version is an interval with a `basis`: `declared` is what a banner says, and a
+distribution may have patched that version without changing it.
+
+Values are kept as observed only where a signature needs the text, such as `Server`. Cookies,
+identifiers and unknown headers are recorded by name or by the shape of the value. Internal addresses
+are replaced by `<internal-ip>`. If something could not be collected or kept, `state` is `partial` and
+the note `server_info_incomplete` names the reason; analysis coverage does not change.
 
 ## Persistent Storage and MCP Contract
 
@@ -1767,18 +1853,21 @@ existing field selection; this does not imply arbitrary cache or source access. 
 one self-contained `file://` artifact; 32 MiB is telemetry only and never starts a server.
 
 The maintained operational pipeline gate is repository-tested PASS for the same
-53 committed cases after the reviewed 2026-12-14 re-freeze of its frozen profile:
-2,870 adjudicated predictions
-plus 437 unadjudicated findings, 3,307 total findings, shard counts 712 / 1,148 / 549 / 898,
+53 committed cases after the reviewed 2026-12-28 re-freeze of its frozen profile:
+2,920 adjudicated predictions
+plus 437 unadjudicated findings, 3,357 total findings, shard counts 842 / 1,224 / 370 / 921,
 four shards x two discovery orders, and eight local plus eight real-loopback remote
-persisted reports. All 16 lanes completed in 562.54 seconds with direct/local/remote semantic
-SHA-256 `73e86bac80796ab46253bb7081829cffc9ddce1dea87d71e5a0dcc8309a48bca` (canonicalizer 4).
-The re-freeze follows the request reconstruction, the location-composed URL examples added to
-the endpoint cases, and the page-location model. A remote lane serves each shard as the
-scripts of one page, so five cases also carry the `member_path_budget_exhausted` note that a
+persisted reports. All 16 lanes completed in 237.97 seconds with direct/local/remote semantic
+SHA-256 `9db0bf26e25626c4b81330c70fe5049e76456bb6a1b3f870c952aac3a21b89e2` (canonicalizer 5).
+The re-freeze follows URLs composed from global values, numbers and known values written into
+request URLs, and 40 examples of both added to a route case. A remote lane serves each shard as the
+scripts of one page, so some cases also carry the `member_path_budget_exhausted` note that a
 page's member-path summary adds for a global path written more than 8 times; the frozen
-profile lists these page-only notes separately. The 2026-12-01 re-freeze recorded 2,815
-adjudicated predictions, 3,252 total findings and shard counts 991 / 917 / 588 / 756.
+profile lists these page-only notes separately. The 2026-12-14 re-freeze recorded 2,870
+adjudicated predictions, 3,307 total findings, shard counts 712 / 1,148 / 549 / 898, 562.54 seconds and
+SHA-256 `73e86bac80796ab46253bb7081829cffc9ddce1dea87d71e5a0dcc8309a48bca`; the 2026-12-01
+re-freeze recorded 2,815 adjudicated predictions, 3,252 total findings and shard counts
+991 / 917 / 588 / 756.
 The historical run recorded 2,765 adjudicated predictions plus 383 unadjudicated findings,
 3,148 total findings, shard counts 1,228 / 780 / 537 / 603, and 16 lanes in 190.38 seconds with
 SHA-256 `e5ab51fde7dd9af2d4aadedd1a011829ec6a9ea4c3002b6dd7e1b12e06275717`.

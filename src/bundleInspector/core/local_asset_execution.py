@@ -36,6 +36,7 @@ from bundleInspector.core.collection_limits import analysis_unbounded
 from bundleInspector.core.completeness_semantics import (
     ANALYSIS_NOTE,
     COVERAGE_PRESERVED_KEY,
+    analysis_event_issue,
     coverage_class,
 )
 from bundleInspector.core.dedup import SOURCE_ALIAS_URLS_METADATA_KEY, source_alias_urls
@@ -216,17 +217,7 @@ def asset_aggregate_issue_details(
         summary = _virtual_event_summary(event)
         if summary is None:
             continue
-        # The issue code `_promote_analysis_events` gives the event's component (the summarized
-        # components: enrichment, virtual sources, and the rules a work deadline left incomplete).
-        component = str(event.get("component", ""))
-        if component == "asset_enrichment":
-            code = "finding_enrichment_failed"
-        elif component.startswith("virtual_source"):
-            code = "virtual_source_analysis_incomplete"
-        elif component.startswith("custom_rule"):
-            code = "custom_rule_analysis_incomplete"
-        else:
-            code = "rule_analysis_incomplete"
+        code, _message = analysis_event_issue(event)
         if coverage_class({"code": code, "details": event}) == ANALYSIS_NOTE:
             note_summaries.add(summary)
         else:
@@ -241,7 +232,7 @@ def asset_aggregate_issue_details(
 
 def initialize_local_asset_worker(config: Config, artifact_path: Path | None) -> None:
     global _analyzer, _artifacts
-    _artifacts = ArtifactStore(artifact_path) if artifact_path is not None else None
+    _artifacts = ArtifactStore.attach(artifact_path) if artifact_path is not None else None
     _analyzer = _build_analyzer(config, _artifacts)
 
 
@@ -568,7 +559,7 @@ async def run_local_isolated_analysis(
         checkpoint.stage_state.get(VIRTUAL_SOURCE_STATE_KEY) if checkpoint is not None else None,
         finding_journal, pending_hashes,
     )
-    planning_store = ArtifactStore(artifact_path) if artifact_path is not None else None
+    planning_store = ArtifactStore.attach(artifact_path) if artifact_path is not None else None
     budget = VirtualSourceBudget()
     source_items: list[VirtualSourceItem] = []
     source_plans: dict[int, tuple[dict[tuple[str, str], VirtualSourceOutcome], int]] = {}
@@ -832,6 +823,7 @@ async def run_local_isolated_analysis(
             input_dimensions=lambda _request: AdmissionDimensions(virtual_sources=1),
             work_bytes=lambda request: request.item.size,
             unbounded=lambda _request: local_unbounded,
+            text_fallback=True,
         )
         if len(received_sources) != len(source_items):
             raise WorkerFailure("virtual_source_result_missing")
@@ -850,6 +842,7 @@ async def run_local_isolated_analysis(
         ),
         work_bytes=work_bytes,
         unbounded=lambda _payload: local_unbounded,
+        text_fallback=True,
     )
     await publish(force=True)
     return flattened()

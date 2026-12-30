@@ -24,6 +24,7 @@ from bundleInspector.storage.models import (
     LoadMethod,
 )
 from bundleInspector.storage.source_reference import SourceUnavailable
+from tests.fixtures.runtime_traits import originally_raised
 from tests.test_core.test_terminal_analysis import _checkpoint, _terminal_report
 
 
@@ -208,8 +209,9 @@ async def test_terminal_checkpoint_cancellation_settles_before_propagating(tmp_p
         assert not task.done()
         assert owner._checkpoint_lock.locked() and store._checkpoint_lock.locked()
         release.set()
-        with pytest.raises(asyncio.CancelledError, match="terminal cancellation"):
+        with pytest.raises(asyncio.CancelledError) as cancelled:
             await task
+        assert originally_raised(cancelled.value).args == ("terminal cancellation",)
         assert not owner._checkpoint_lock.locked() and not store._checkpoint_lock.locked()
         checkpoint = await store.get_checkpoint()
         assert checkpoint.terminal_analysis_snapshot is not None

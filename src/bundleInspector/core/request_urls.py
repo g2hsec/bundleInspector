@@ -369,8 +369,9 @@ def _plain_reference(value: object) -> str | None:
 def _proven_relative_reference(finding: Finding, container: dict[str, Any]) -> str | None:
     """A page-relative request URL whose template names the bindings it was resolved through.
 
-    The template keeps a resolved binding's name (``{{p}}`` for ``const p = "/api/x"``, F-02
-    §14.2), so its parts are not all literal although the URL is known. The reconstruction then
+    A finding an earlier version stored (a resumed checkpoint) keeps a resolved binding's name
+    (``{{p}}`` for ``const p = "/api/x"``), so its parts are not all literal although the URL is
+    known; the reconstruction now writes the value. The stored reconstruction then
     states ``page_relative``, and the URL it resolved is the detector's proven request URL, the
     request contract's ``url``; a URL with an unresolved part keeps its ``${...}`` there.
     """
@@ -515,7 +516,8 @@ def _absolute_order(entry: dict[str, Any]) -> tuple[int, str, str]:
 def _store(target: dict[str, Any], computed: list[dict[str, Any]]) -> None:
     """Replace the page-derived entries of ``target["absolute"]`` with ``computed``.
 
-    Entries of other bases are kept. The list holds the first `MAX_ABSOLUTE_URLS` entries in
+    Entries of other bases are kept; one that names how a URL was resolved also stands for the
+    ``literal`` entry of the same URL. The list holds the first `MAX_ABSOLUTE_URLS` entries in
     README §4.3 order (basis rank, then page URL, then URL); ``absolute_total`` counts all of
     them, including entries another producer counted but did not list.
     """
@@ -530,8 +532,17 @@ def _store(target: dict[str, Any], computed: list[dict[str, Any]]) -> None:
     previous_total = target.get("absolute_total")
     if len(kept) == len(previous) and type(previous_total) is int:
         unlisted = max(0, previous_total - len(previous))
+    established = {
+        entry.get("url"): entry for entry in kept
+        if entry.get("basis") not in {"literal", "base_candidate"} and "condition" not in entry
+    }
     unique: dict[tuple[Any, ...], dict[str, Any]] = {}
     for entry in (*kept, *computed):
+        proven = established.get(entry.get("url")) if entry.get("basis") == "literal" else None
+        if proven is not None:
+            # The text of the URL is known because of how it was resolved: one entry says so.
+            proven["target_ids"] = sorted({*(proven.get("target_ids") or []), *(entry.get("target_ids") or [])})
+            continue
         key = (entry.get("basis"), entry.get("url"), entry.get("page_url"), entry.get("condition"))
         unique.setdefault(key, entry)
     ordered = sorted(unique.values(), key=_absolute_order)

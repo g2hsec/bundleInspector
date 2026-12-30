@@ -68,7 +68,7 @@ def initialize_normalization_worker(
     beautify: bool, max_bytes: int, artifact_path: Path | None,
 ) -> None:
     global _artifacts, _beautifier, _beautify, _max_bytes
-    _artifacts = ArtifactStore(artifact_path) if artifact_path is not None else None
+    _artifacts = ArtifactStore.attach(artifact_path) if artifact_path is not None else None
     _beautifier = Beautifier()
     _beautify, _max_bytes = beautify, max_bytes
 

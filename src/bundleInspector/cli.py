@@ -19,10 +19,12 @@ from itertools import islice
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from urllib.parse import urlsplit
 
 import click
 import structlog
 from click.core import ParameterSource
+from pydantic import BaseModel, ValidationError
 from rich import box
 from rich.console import Console
 from rich.markup import escape
@@ -33,11 +35,14 @@ from rich.table import Table
 from bundleInspector import __version__
 from bundleInspector.collector.local import LocalCollector
 from bundleInspector.config import (
+    SERVER_PROBE_GROUPS,
+    SERVER_PROBE_PRESETS,
     Config,
     CrawlerConfig,
     CredentialSet,
     LogLevel,
     OutputFormat,
+    ServerProbeGroup,
     normalize_output_locale,
     origin_key,
 )
@@ -48,6 +53,7 @@ from bundleInspector.core.collection_limits import BYPASS_NOTE_CODE, CollectionL
 from bundleInspector.core.completeness_semantics import (
     CHECKPOINT_PERSISTENCE_FAILED_CODE,
     COVERAGE_PRESERVED_KEY,
+    analysis_event_issue,
     confidence_threshold_summary,
     coverage_signal,
     merge_coverage_preserved,
@@ -69,6 +75,7 @@ from bundleInspector.core.download_surface import (
     iter_download_surfaces,
     risk_label,
 )
+from bundleInspector.core.execution_policy import automatic_execution, resolve_execution_plan
 from bundleInspector.core.informational_events import status_events, status_issues
 from bundleInspector.core.isolated_sourcemap import (
     run_local_sourcemap_preparation,
@@ -117,6 +124,7 @@ from bundleInspector.core.resume_policy import (
     build_stage_state_with_resume_signature,
     checkpoint_matches_resume_signature,
     embed_report_resume_signature,
+    local_input_sizes,
     report_matches_resume_signature,
 )
 from bundleInspector.core.runtime_observation import (
@@ -124,6 +132,7 @@ from bundleInspector.core.runtime_observation import (
     runtime_observation_marker,
 )
 from bundleInspector.core.safe_http import normalized_origin
+from bundleInspector.core.source_limits import SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX
 from bundleInspector.core.targets import (
     TARGET_MODES,
     TargetInputError,
@@ -140,6 +149,7 @@ from bundleInspector.core.triage import (
     finding_effective_severity,
     finding_is_noise,
 )
+from bundleInspector.core.worker_reserve import current_worker_reserve, shares_workers
 from bundleInspector.entrypoint import bounded_command
 from bundleInspector.reporter.base import BaseReporter
 from bundleInspector.reporter.command_output import (
@@ -187,6 +197,7 @@ if TYPE_CHECKING:
     from bundleInspector.core.asset_executor import SlotOutcome
     from bundleInspector.reporter.package_output import StoredPackageSnapshot
     from bundleInspector.storage.analysis_finding_journal import AnalysisFindingJournal
+    from bundleInspector.storage.models import ServerInfoReport
 
 
 class _LocalJournalOptions(TypedDict, total=False):
@@ -215,6 +226,19 @@ _FAIL_ON_TIER_HELP = (
     "CI gate on the EFFECTIVE RISK TIER (the P0-P3 ranking shown in the console and dashboard): "
     "exit with code 2 if any finding's effective tier is at or above this tier (P0 is the most "
     "severe). Independent of --fail-on; when both are given, either gate can fail the run."
+)
+
+
+_SERVER_PROBES_HELP = (
+    "Send a small number of extra requests to identify server software. Off by default. "
+    f"Use {', '.join(SERVER_PROBE_PRESETS)}, or a comma-separated list of {', '.join(SERVER_PROBE_GROUPS)}. "
+    "Use only on systems you are authorized to test. Requests go only to first-party, in-scope hosts "
+    "that this scan already contacted. No cookies or credentials are attached. "
+    '"extended" sends malformed requests to random paths and may cause error log entries. '
+    '"waf" sends harmless strings that filters may block; it can trigger alerts or a temporary block of '
+    'your address. "dns" sends the names of the scanned hosts to a public DNS-over-HTTPS resolver '
+    "(Cloudflare or Google, see server_info.doh_resolver); do not use it if the names are confidential. "
+    '"origin" contacts an address only if that address is written in the scope.'
 )
 
 
@@ -432,6 +456,35 @@ def _configure_cli_logging(*, debug: bool, verbose: bool, quiet: bool) -> None:
     )
 
 
+def _check_worker_memory_settings(config: Config, *, quiet: bool) -> None:
+    """Refuse a plan without a worker; say when the configured worker limit does nothing."""
+    settings = config.performance
+    limit = settings.worker_memory_limit_mib
+    plan = resolve_execution_plan(config)
+    if settings.execution != "isolated":
+        if isinstance(limit, int) and not quiet:
+            console.print(
+                "[yellow]performance.worker_memory_limit_mib works only with performance.execution: isolated "
+                f"and is ignored here. Set that, or run the command under 'bundleInspector bounded --memory-limit-mib {limit}'."
+                "[/yellow]")
+        return
+    if plan.effective_workers > 0:
+        return
+    job_memory = plan.job_memory_bytes // (1024 * 1024)
+    available = max(0, job_memory - settings.controller_reserve_mib)
+    name, needed = (
+        ("worker_memory_limit_mib", limit)
+        if isinstance(limit, int) and limit >= settings.worker_reserve_mib
+        else ("worker_reserve_mib", settings.worker_reserve_mib)
+    )
+    raise click.UsageError(
+        f"No analysis worker fits the memory settings: performance.{name} is {needed} MiB, and "
+        f"job_memory_mib ({job_memory}) minus controller_reserve_mib ({settings.controller_reserve_mib}) "
+        f"leaves {available} MiB for all workers. Raise performance.job_memory_mib to at least "
+        f"{needed + settings.controller_reserve_mib}, or lower performance.{name}."
+    )
+
+
 def _print_runtime_context(
     *,
     mode: str,
@@ -451,6 +504,8 @@ def _print_runtime_context(
                 f"rate={config.crawler.rate_limit}s",
             ]
         )
+        if config.server_info.enabled and config.server_info.probes:
+            summary_bits.append(f"server_probes={','.join(config.server_info.probes)}")
 
     if config.resume:
         summary_bits.append("resume=on")
@@ -461,8 +516,6 @@ def _print_runtime_context(
         summary_bits.extend(f"{key}={value}" for key, value in extra_fields.items())
 
     console.print(" | ".join(summary_bits))
-
-    from bundleInspector.core.execution_policy import resolve_execution_plan
 
     plan = resolve_execution_plan(config, remote=mode == "Remote scan")
     work_timeout = (
@@ -485,7 +538,7 @@ def _print_runtime_context(
     if plan.execution_mode == "isolated":
         settings = config.performance
         plan_bits.extend([
-            f"admission_memory={settings.job_memory_mib}MiB",
+            f"admission_memory={plan.job_memory_bytes // (1024 * 1024)}MiB",
             "worker_memory_limit=" + (
                 f"{plan.worker_memory_limit_bytes // (1024 * 1024)}MiB"
                 if plan.worker_memory_limit_bytes is not None else "none"
@@ -599,7 +652,7 @@ def _normalize_locale_option(
 @click.option(
     "--config",
     "config_file",
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
     help="Load YAML/JSON configuration file",
 )
 @click.option(
@@ -644,7 +697,7 @@ def _normalize_locale_option(
 )
 @click.option(
     "--max-asset-size",
-    type=int,
+    type=click.IntRange(0, SOURCE_ARTIFACT_PLAINTEXT_BYTES_MAX // (1024 * 1024)),
     default=None,
     help="Largest third-party or out-of-scope asset to collect, in MiB (default: 10, ceiling 64). "
          "First-party, in-scope assets are collected up to the storage ceiling instead; "
@@ -720,8 +773,28 @@ def _normalize_locale_option(
     help="Generate API map reconstruction",
 )
 @click.option(
+    "--server-info/--no-server-info",
+    "server_info",
+    default=None,
+    help="Identify the servers, frameworks and services behind the responses this scan receives "
+         "anyway. No request is added. On by default.",
+)
+@click.option(
+    "--server-probes",
+    default=None,
+    metavar="GROUPS",
+    help=_SERVER_PROBES_HELP,
+)
+@click.option(
+    "--server-probe-budget",
+    type=click.IntRange(1, 64),
+    default=None,
+    help="Maximum number of extra requests or connections per origin (default 40, enough for every "
+         "group). With a lower value some groups are shortened or skipped, and the report says so.",
+)
+@click.option(
     "--headers-file",
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
     help="Load HTTP headers from file (txt 'Name: Value' or JSON)",
 )
 @click.option(
@@ -738,7 +811,7 @@ def _normalize_locale_option(
 )
 @click.option(
     "--cookies-file",
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
     help="Import cookies from file (JSON, Netscape, header string)",
 )
 @click.option(
@@ -799,7 +872,7 @@ def _normalize_locale_option(
 )
 @click.option(
     "--rules-file",
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
     help="Load custom regex rules from JSON/YAML",
 )
 @click.option(
@@ -857,6 +930,9 @@ def scan(
     no_banner: bool,
     wordlist: str | None,
     api_map: bool,
+    server_info: bool | None,
+    server_probes: str | None,
+    server_probe_budget: int | None,
     headers_file: str | None,
     bearer_token: str | None,
     basic_auth: str | None,
@@ -945,6 +1021,8 @@ def scan(
             raise click.BadParameter(str(error), param_hint="'--job-id'") from error
     if bounded_first_party:
         config.crawler.first_party_unbounded = False
+    _apply_server_info_options(config, server_info, server_probes, server_probe_budget)
+    config.performance.execution = automatic_execution(config)
 
     quiet = config.quiet
     verbose = config.verbose
@@ -956,6 +1034,7 @@ def scan(
 
     if not quiet and not no_banner:
         print_banner()
+    _check_worker_memory_settings(config, quiet=quiet)
     if not quiet:
         _print_runtime_context(
             mode="Remote scan",
@@ -965,6 +1044,7 @@ def scan(
         )
         for warning in plan.warnings:
             console.print(f"[yellow]{escape(warning)}[/yellow]")
+        _print_probe_notices(config)
 
     # Display configured headers in verbose mode
     if (verbose or debug) and not quiet:
@@ -1004,7 +1084,7 @@ def scan(
                     atomic_publish_text(output_path, content)
 
         if not quiet:
-            _print_summary(report, show_chains=chains, first_party_only=first_party_only)
+            _print_summary(report, show_chains=chains, first_party_only=first_party_only, verbose=verbose)
             console.print(f"\n[green]Report saved to: {output_path}[/green]")
         _print_legacy_masking_warning(masking_warning)
 
@@ -1042,8 +1122,7 @@ def _scan_target_plan(
         raise click.UsageError("Missing argument 'URLS...' (or give --targets-file).")
     try:
         rows = (
-            read_targets_file(targets_file, stdin=click.get_binary_stream("stdin"))
-            if targets_file is not None else []
+            read_targets_file(targets_file) if targets_file is not None else []
         )
         plan = build_targets(list(urls), rows, mode=target_mode, group=target_group)
     except TargetInputError as error:
@@ -1396,7 +1475,7 @@ def _build_config(
             )
 
     if _param_supplied(ctx, "scope"):
-        config.scope.allowed_domains = list(scope_domains)
+        _assign_option(config.scope, "allowed_domains", list(scope_domains), "--scope")
     seed_origins = _distinct_seed_origins(urls)
     single_site = len(seed_origins) <= 1
     if single_site and attributed_cookies:
@@ -1407,11 +1486,11 @@ def _build_config(
         merged.update(cookie_dict)
         cookie_dict = merged
     if _param_supplied(ctx, "cookie") or extra_cookies:
-        _assign_auth_option(config, "cookies", cookie_dict, "'--cookie'")
+        _assign_option(config.auth, "cookies", cookie_dict, "--cookie")
     if _param_supplied(ctx, "header") or extra_headers:
-        _assign_auth_option(config, "headers", header_dict, "'--header'")
+        _assign_option(config.auth, "headers", header_dict, "--header")
     if _param_supplied(ctx, "depth"):
-        config.crawler.max_depth = depth
+        _assign_option(config.crawler, "max_depth", depth, "--depth")
     # An explicit count wins over the blanket lift, so `--no-collection-limits --max-pages 500`
     # means "lift what I did not pin".
     if no_collection_limits:
@@ -1419,15 +1498,15 @@ def _build_config(
         config.crawler.max_js_files = None
         config.crawler.max_route_exploration = None
     if max_pages is not None:
-        config.crawler.max_pages = max_pages
+        _assign_option(config.crawler, "max_pages", max_pages, "--max-pages")
     if max_js_files is not None:
-        config.crawler.max_js_files = max_js_files
+        _assign_option(config.crawler, "max_js_files", max_js_files, "--max-js-files")
     if max_routes is not None:
-        config.crawler.max_route_exploration = max_routes
+        _assign_option(config.crawler, "max_route_exploration", max_routes, "--max-routes")
     if max_asset_size is not None:
         config.crawler.max_file_size = max_asset_size * 1024 * 1024
     if _param_supplied(ctx, "rate_limit"):
-        config.crawler.rate_limit = rate_limit
+        _assign_option(config.crawler, "rate_limit", rate_limit, "--rate-limit")
     if _param_supplied(ctx, "no_headless"):
         config.crawler.use_headless = headless
     if _param_supplied(ctx, "format"):
@@ -1447,15 +1526,15 @@ def _build_config(
     if _param_supplied(ctx, "quiet"):
         config.quiet = quiet
     if _param_supplied(ctx, "bearer_token"):
-        _assign_auth_option(config, "bearer_token", bearer_token, "'--bearer-token'")
+        _assign_option(config.auth, "bearer_token", bearer_token, "--bearer-token")
     if _param_supplied(ctx, "basic_auth"):
-        _assign_auth_option(config, "basic_auth", basic_auth_tuple, "'--basic-auth'")
+        _assign_option(config.auth, "basic_auth", basic_auth_tuple, "--basic-auth")
     if _param_supplied(ctx, "user_agent") and user_agent:
         config.crawler.user_agent = user_agent
     if _param_supplied(ctx, "resume"):
         config.resume = resume
     if _param_supplied(ctx, "job_id"):
-        config.job_id = job_id
+        _assign_option(config, "job_id", job_id, "--job-id")
     if _param_supplied(ctx, "rules_file") and rules_file:
         config.rules.custom_rules_file = Path(rules_file)
 
@@ -1600,7 +1679,7 @@ def _build_local_config(
     if _param_supplied(ctx, "resume"):
         config.resume = resume
     if _param_supplied(ctx, "job_id"):
-        config.job_id = job_id
+        _assign_option(config, "job_id", job_id, "--job-id")
     if _param_supplied(ctx, "rules_file") and rules_file:
         config.rules.custom_rules_file = Path(rules_file)
 
@@ -1629,16 +1708,81 @@ def _resolve_base_flag(
     return bool(getattr(base_config, name))
 
 
-def _assign_auth_option(config: Config, field: str, value: object, param_hint: str) -> None:
-    """Set one validated ``auth`` field from a command-line option.
+def _option_error(error: Exception) -> str:
+    """What is wrong with a value, in the validator's own words.
 
-    A value the validator rejects (an empty cookie name, a transport-controlled header, a control
-    character) is a usage error naming the option, not a traceback.
+    The text of a pydantic error also repeats the rejected input, which may be a credential.
+    """
+    if not isinstance(error, ValidationError):
+        return str(error)
+    found = error.errors(include_url=False, include_context=False, include_input=False)
+    problems = []
+    for problem in found[:5]:
+        message = problem["msg"].removeprefix("Value error, ")
+        place = ".".join(str(part) for part in problem["loc"])
+        problems.append(message if place.rpartition(".")[2] in message else f"{place}: {message}")
+    if len(found) > len(problems):
+        problems.append(f"and {len(found) - len(problems)} more")
+    return "; ".join(problems)
+
+
+def _assign_option(section: BaseModel, field: str, value: object, option: str) -> None:
+    """Set one validated configuration field from a command-line option.
+
+    A value the validator rejects (a negative count, an empty cookie name, a transport-controlled
+    header) is a usage error naming the option, not a traceback.
     """
     try:
-        setattr(config.auth, field, value)
+        setattr(section, field, value)
     except ValueError as error:
-        raise click.BadParameter(str(error), param_hint=param_hint) from error
+        raise click.BadParameter(_option_error(error), param_hint=f"'{option}'") from error
+
+
+def _server_probe_groups(value: str) -> list[str]:
+    """The probe groups a preset or a comma-separated list names."""
+    names = [name.strip().lower() for name in value.split(",") if name.strip()]
+    if len(names) == 1 and names[0] in SERVER_PROBE_PRESETS:
+        return list(SERVER_PROBE_PRESETS[names[0]])
+    unknown = [name for name in names if name not in SERVER_PROBE_GROUPS]
+    if unknown or not names:
+        raise click.BadParameter(
+            (f"unknown probe group {unknown[0]!r}; " if unknown else "no probe group named; ")
+            + f"choose one of {', '.join(SERVER_PROBE_PRESETS)}, or a comma-separated list of "
+            f"{', '.join(SERVER_PROBE_GROUPS)}",
+            param_hint="'--server-probes'",
+        )
+    return names
+
+
+def _apply_server_info_options(
+    config: Config, enabled: bool | None, probes: str | None, budget: int | None,
+) -> None:
+    """The command line decides over the configuration file, in both directions."""
+    section = config.server_info
+    if enabled is not None:
+        section.enabled = enabled
+    if probes is not None:
+        section.probes = cast("list[ServerProbeGroup]", _server_probe_groups(probes))
+    if budget is not None:
+        section.max_requests_per_origin = budget
+    if enabled is False and probes is not None and section.probes:
+        raise click.BadParameter("--server-probes needs --server-info", param_hint="'--server-probes'")
+
+
+def _print_probe_notices(config: Config) -> None:
+    """What the chosen server probes tell others about this scan."""
+    section = config.server_info
+    if not section.enabled or not section.probes:
+        return
+    if "dns" in section.probes:
+        from bundleInspector.core.server_info.probes.doh import DOH_ENDPOINTS
+
+        resolver = urlsplit(DOH_ENDPOINTS[section.doh_resolver][0]).hostname
+        console.print(f"[yellow]DNS lookups for scanned hosts are sent to {resolver}[/yellow]")
+    if "waf" in section.probes:
+        console.print(
+            "[yellow]The waf probe sends harmless strings that filters may block; it can trigger alerts "
+            "or a temporary block of your address[/yellow]")
 
 
 def _load_cli_config(config_file: str | None) -> Config | None:
@@ -1653,9 +1797,9 @@ def _load_cli_config(config_file: str | None) -> Config | None:
 
     try:
         return Config.from_file(Path(config_file))
-    except (ValueError, yaml.YAMLError) as error:
+    except (ValueError, RecursionError, yaml.YAMLError) as error:
         # ValueError covers pydantic's ValidationError, JSONDecodeError and the option checks.
-        raise click.BadParameter(f"{config_file}: {error}", param_hint="'--config'") from error
+        raise click.BadParameter(f"{config_file}: {_option_error(error)}", param_hint="'--config'") from error
 
 
 def _build_reporter(config: Config) -> BaseReporter:
@@ -1860,10 +2004,24 @@ def _resolve_output_path(
     return Path(filename)
 
 
+def _print_server_evidence(info: ServerInfoReport) -> None:
+    """The products of every host with the strongest evidence for each (`--verbose`)."""
+    from bundleInspector.core.server_info.summary import probe_line, server_rows
+
+    table = Table("Host", "Layer", "Product", "Evidence", title="Server evidence")
+    for row in server_rows(info):
+        table.add_row(*map(escape, row))
+    if table.row_count:
+        console.print(table)
+    if info.probes:
+        console.print(escape(probe_line(info)))
+
+
 def _print_summary(
     report: Report | JournalCommandReport,
     show_chains: bool = False,
     first_party_only: bool = False,
+    verbose: bool = False,
 ) -> None:
     """Print scan summary."""
     console.print()
@@ -1921,8 +2079,15 @@ def _print_summary(
     threshold = confidence_threshold_summary(report.completeness)
     if threshold is not None:
         grid.add_row("Threshold", f"[yellow]{escape(threshold.summary_text())}[/yellow]")
+    server_info = report.server_info
+    if server_info is not None:
+        from bundleInspector.core.server_info.summary import server_line
+
+        grid.add_row("Server", escape(server_line(server_info, report.seed_urls)))
     console.print(Panel(grid, title="[bold]Scan Summary[/bold]", border_style="blue",
                         box=box.ROUNDED, expand=False, padding=(0, 1)))
+    if server_info is not None and verbose:
+        _print_server_evidence(server_info)
     if isinstance(report, Report) and attributed:
         from bundleInspector.core.targets import target_rollups
 
@@ -2127,10 +2292,12 @@ def _finding_display_location(finding: Finding) -> tuple[str, int]:
     filter records the strongest location (a non-test copy when one exists) on each finding
     (FIX-C2). Every copy has the same bytes, so the line is the same in each copy."""
     ev = finding.evidence
+    url, line = ev.reported_location if ev else ("", 0)
     md = finding.metadata if isinstance(finding.metadata, dict) else {}
     strongest = md.get(STRONGEST_CONTENT_LOCATION_METADATA_KEY)
-    url = strongest if isinstance(strongest, str) and strongest else (ev.file_url if ev else "")
-    return (url.rsplit("/", 1)[-1] if url else "?"), (ev.line if ev else 0)
+    if isinstance(strongest, str) and strongest and not (ev and ev.original_file_url):
+        url = strongest
+    return (url.rsplit("/", 1)[-1] if url else "?"), line
 
 
 def _finding_row(finding: Finding) -> tuple[str, str, str, str]:
@@ -2210,7 +2377,7 @@ def _format_cli_finding_line(finding: Finding) -> str:
 @click.option(
     "--config",
     "config_file",
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
     help="Load YAML/JSON configuration file",
 )
 @click.option(
@@ -2281,7 +2448,7 @@ def _format_cli_finding_line(finding: Finding) -> str:
 )
 @click.option(
     "--rules-file",
-    type=click.Path(exists=True),
+    type=click.Path(exists=True, dir_okay=False),
     help="Load custom regex rules from JSON/YAML",
 )
 @click.option(
@@ -2384,6 +2551,10 @@ def analyze(
             raise click.BadParameter("expected an absolute HTTP(S) page URL", param_hint="--base-url") from exc
     if bounded_first_party:
         config.crawler.first_party_unbounded = False
+    config.performance.execution = automatic_execution(
+        config,
+        input_sizes=local_input_sizes(paths, recursive=recursive, include_json=include_json),
+    )
     quiet = config.quiet
     verbose = config.verbose
     debug = config.log_level == LogLevel.DEBUG
@@ -2394,6 +2565,7 @@ def analyze(
 
     if not quiet and not no_banner:
         print_banner()
+    _check_worker_memory_settings(config, quiet=quiet)
     if not quiet:
         _print_runtime_context(
             mode="Local analysis",
@@ -2494,6 +2666,7 @@ def _prepare_local_job_storage(
 
 
 @observe_local_analysis
+@shares_workers
 async def _run_local_analysis(
     paths: list[str],
     recursive: bool,
@@ -2539,9 +2712,11 @@ async def _run_local_analysis(
     from bundleInspector.rules.base import AnalysisContext
     from bundleInspector.storage.analysis_finding_journal import JournalFindings
     from bundleInspector.storage.artifact_store import ArtifactStore
+    from bundleInspector.storage.ast_json import ast_json_sha256
     from bundleInspector.storage.finding_store import (
         CheckpointSizeLimitError,
         FindingStore,
+        store_finding_copies,
         supports_analysis_finding_journal,
         supports_journal_report_storage,
         supports_report_source_reader,
@@ -2728,23 +2903,7 @@ async def _run_local_analysis(
             )
         )
         for event in normalized:
-            component = str(event.get("component", "rule"))
-            reason = str(event.get("reason", "analysis_cap"))
-            if component == "asset_enrichment":
-                code = "finding_enrichment_failed"
-                message = "Finding source metadata could not be fully enriched"
-            elif component == "intermediate_representation":
-                code = "ir_truncated"
-                message = "Intermediate representation was truncated by an analysis cap"
-            elif component.startswith("custom_rule"):
-                code = "custom_rule_analysis_incomplete"
-                message = f"Rule analysis was incomplete ({component}: {reason})"
-            elif component.startswith("virtual_source"):
-                code = "virtual_source_analysis_incomplete"
-                message = f"Rule analysis was incomplete ({component}: {reason})"
-            else:
-                code = "rule_analysis_incomplete"
-                message = f"Rule analysis was incomplete ({component}: {reason})"
+            code, message = analysis_event_issue(event)
             _add_issue(
                 code,
                 "analyze",
@@ -3022,9 +3181,7 @@ async def _run_local_analysis(
 
     async def _store_ast(asset: JSAsset, ast: dict[str, Any]) -> bool:
         if not artifact_store:
-            asset.ast_hash = hashlib.sha256(
-                json.dumps(ast, separators=(",", ":"), sort_keys=True).encode()
-            ).hexdigest()[:16]
+            asset.ast_hash = ast_json_sha256(ast)[:16]
             return True
         try:
             asset.ast_hash = await artifact_store.store_ast(ast, asset.content_hash)
@@ -3061,19 +3218,6 @@ async def _run_local_analysis(
         if findings is not None and not journal_storage:
             report.findings = list(findings)
 
-        async def _store_finding(finding: Finding) -> AtomicCommitError | UnsafePathError | None:
-            try:
-                await finding_store.store_finding(finding)
-            except (AtomicCommitError, UnsafePathError) as exc:
-                return exc
-            except Exception as e:
-                logger.warning(
-                    "local_finding_store_error",
-                    finding_id=finding.id,
-                    error=str(e),
-                )
-            return None
-
         finding_batch_size = 16
 
         def _finding_batches() -> Iterator[list[Finding]]:
@@ -3087,12 +3231,10 @@ async def _run_local_analysis(
                     yield report.findings[offset : offset + finding_batch_size]
 
         for finding_batch in _finding_batches():
-            errors = await asyncio.gather(
-                *(_store_finding(finding) for finding in finding_batch)
-            )
-            for error in errors:
-                if error is not None:
+            for finding, error in await store_finding_copies(finding_store, finding_batch):
+                if isinstance(error, (AtomicCommitError, UnsafePathError)):
                     raise error
+                logger.warning("local_finding_store_error", finding_id=finding.id, error=str(error))
             del finding_batch
         try:
             if defer_report_sources:
@@ -3850,6 +3992,8 @@ async def _run_local_analysis(
                 from bundleInspector.core.isolated_normalization import run_isolated_normalization
                 from bundleInspector.storage.worker_transport import WorkerResourceError
 
+                if (worker_processes := current_worker_reserve()) is not None:
+                    worker_processes.expect(sum(asset.size for asset in assets))
                 pending_normalization = [
                     asset for asset in assets if _asset_key(asset) not in processed_normalized_keys
                 ]
@@ -4280,6 +4424,9 @@ async def _run_local_analysis(
                 **journal_options,
                 **summary_options,
             )
+            if (worker_processes := current_worker_reserve()) is not None:
+                # The remaining stages work in this process and can use the memory of the workers.
+                await worker_processes.close()
             _complete_stage("Analyze", f"({len(findings)} findings)")
         elif checkpoint and _local_stage_at_least(checkpoint.stage, "analyze"):
             for restored_asset in assets:
@@ -5172,7 +5319,7 @@ def replay(
 
 
 @main.command()
-@click.argument("report_file", type=click.Path(exists=True))
+@click.argument("report_file", type=click.Path(exists=True, dir_okay=False))
 @click.option(
     "--format", "-f",
     type=click.Choice(["json", "html"]),
@@ -5197,7 +5344,10 @@ def convert(report_file: str, format: str, output: str | None, locale: str | Non
 
         bundleInspector convert report.json --format html -o report.html
     """
-    report = _load_report_for_convert(report_file)
+    try:
+        report = _load_report_for_convert(report_file)
+    except (ValueError, RecursionError) as error:
+        raise click.BadParameter(f"{report_file}: {_option_error(error)}", param_hint="'REPORT_FILE'") from error
 
     # Re-apply the presentation-layer noise annotation so a converted report gets the same
     # vendor/likely-FP demotion as a fresh scan (non-destructive; nothing is dropped).
@@ -5282,7 +5432,10 @@ def _load_headers_file(path: str) -> dict[str, str]:
     """
     import json as _json
 
-    content = Path(path).read_text(encoding="utf-8-sig")  # tolerate a Windows-authored BOM
+    try:
+        content = Path(path).read_text(encoding="utf-8-sig")  # tolerate a Windows-authored BOM
+    except UnicodeDecodeError as error:
+        raise click.BadParameter(f"{path} is not UTF-8 text: {error}", param_hint="'--headers-file'") from error
 
     # Try JSON first
     stripped = content.strip()

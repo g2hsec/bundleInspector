@@ -13,13 +13,13 @@ from typing import TYPE_CHECKING, Any
 from pydantic import TypeAdapter
 
 from bundleInspector.reporter.streaming import ProjectedArray, iter_json_chunks
-from bundleInspector.storage.models import Finding, Report
+from bundleInspector.storage.models import Finding, Report, report_field_type
 
 if TYPE_CHECKING:
     from bundleInspector.reporter.redaction import _FinalizedSpooledReport, _SpooledSanitizedReport
 
 _ARRAY_ADAPTERS: dict[str, TypeAdapter[Any]] = {
-    name: TypeAdapter(Report.model_fields[name].annotation)
+    name: TypeAdapter(report_field_type(name))
     for name in ("assets", "findings", "correlations", "clusters")
 }
 

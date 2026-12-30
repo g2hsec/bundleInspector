@@ -75,7 +75,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert len(cases) == EXPECTED_CASE_COUNT
     assert sum(len(case.labels) for case in cases) == EXPECTED_LABEL_COUNT
     assert tuple(shard.source_bytes for shard in shards) == EXPECTED_SHARD_BYTES
-    assert [len(shard.cases) for shard in shards] == [11, 16, 12, 14]
+    assert [len(shard.cases) for shard in shards] == [16, 12, 13, 12]
     assert sorted(case.case_id for shard in shards for case in shard.cases) == sorted(
         case.case_id for case in cases
     )
@@ -86,7 +86,7 @@ def test_operational_profile_freezes_current_corpus_and_balanced_shards() -> Non
     assert PIPELINE_PROFILE_FINGERPRINT == pipeline_module.EXPECTED_PIPELINE_PROFILE_FINGERPRINT
     assert (
         PIPELINE_PROFILE_FINGERPRINT
-        == "a2c129b37cb70c3c787adf06fe39ee81da16aecb3ca04744cbd3e0a4983bfb57"
+        == "cc4ced81c7a1517d39ef9ccdcd38c919c9e3b0e5610fe8ff7f0f7987515b1124"
     )
 
 
@@ -149,7 +149,13 @@ def test_operational_profile_accepts_only_frozen_case_incompleteness(
         "flag-prose-negative": (ambient_event,),
         "flag-generic-method-negative": (ambient_event,),
         "upload-formdata-positive": (ambient_event,),
-        "route-browser-router-positive": (endpoint_event("exposed_array_state_unresolved"),),
+        "route-browser-router-positive": (
+            endpoint_event("exposed_array_state_unresolved"),
+            endpoint_event("ambient_property_write_unresolved"),
+            ambient_event,
+            implicit_event,
+            member_event,
+        ),
         "modern-tsx-multidetector-positive": (member_event,),
         "minified-multidetector-positive": (ambient_event, member_event),
         "dom-sink-safe-attribute-negative": (ambient_event,),
@@ -640,10 +646,10 @@ def test_cap_quality_projection_is_order_invariant_and_rejects_drift() -> None:
 
 
 def test_remote_cap_refresh_leaves_direct_and_local_semantic_oracles_unchanged() -> None:
-    assert EXPECTED_SHARD_FINDINGS == (712, 1_148, 549, 898)
-    assert EXPECTED_ALL_FINDING_COUNT == 3_307
+    assert EXPECTED_SHARD_FINDINGS == (842, 1_224, 370, 921)
+    assert EXPECTED_ALL_FINDING_COUNT == 3_357
     assert EXPECTED_DIRECT_SEMANTIC_SHA256 == (
-        "73e86bac80796ab46253bb7081829cffc9ddce1dea87d71e5a0dcc8309a48bca"
+        "9db0bf26e25626c4b81330c70fe5049e76456bb6a1b3f870c952aac3a21b89e2"
     )
 
 
@@ -836,6 +842,7 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
         "enclosing_scope",
         "export_scopes",
         "exports",
+        "file_metadata_ref",
         "fp_reason",
         "fp_reason_code",
         "import_bindings",
@@ -884,7 +891,18 @@ def test_finding_signature_v2_has_strict_ordered_ijson_metadata_policy() -> None
         pipeline_module._LANE_DERIVED_METADATA_KEYS
     )
     # Canonicalizer 4 also leaves out page-derived absolute request URLs (F02 §13.2).
-    assert pipeline_module.PIPELINE_CANONICALIZER_VERSION == 4
+    # Canonicalizer 5 leaves out the name of the finding that holds its file's shared metadata.
+    referring = finding.model_copy(deep=True)
+    referring.metadata["file_metadata_ref"] = "another-finding"
+    assert pipeline_module._finding_signature(referring) == expected
+    # It also reads numbers to 12 digits: `math.log2(26)` ends in 2 or in 3, depending on the C library.
+    measured, other_library, other_value = (finding.model_copy(deep=True) for _ in range(3))
+    measured.metadata["normalized_entropy"] = 0.9748277184531515
+    other_library.metadata["normalized_entropy"] = 0.9748277184531513
+    other_value.metadata["normalized_entropy"] = 0.97482771846
+    assert pipeline_module._finding_signature(other_library) == pipeline_module._finding_signature(measured)
+    assert pipeline_module._finding_signature(other_value) != pipeline_module._finding_signature(measured)
+    assert pipeline_module.PIPELINE_CANONICALIZER_VERSION == 5
 
 
 @pytest.mark.parametrize(

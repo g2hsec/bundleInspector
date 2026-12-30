@@ -7,6 +7,7 @@ import pytest
 
 from bundleInspector.core import performance_cli as hooks
 from bundleInspector.core.performance_metrics import PerformanceCollector, activate_collector
+from tests.fixtures.runtime_traits import originally_raised
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -50,8 +51,8 @@ def test_collection_wrapper_allocation_failure_preserves_native_lifetime(monkeyp
         else:
             with pytest.raises(type(native_error)) as caught:
                 asyncio.run(hooks.observe_local_analysis(native)())
-            assert caught.value is native_error
-            assert caught.value.__context__ is None
+            assert originally_raised(caught.value) is native_error
+            assert native_error.__context__ is None
     assert calls == (["observer"] if enabled else []) + ["iterate", "close"]
     assert ("incomplete_instrumentation" in collector.finish()["invalid_reasons"]) is enabled
 
@@ -112,7 +113,7 @@ def test_terminal_bookkeeping_failure_preserves_exact_native_exception(
 
     with activate_collector(collector), pytest.raises(type(error)) as caught:
         asyncio.run(hooks.observe_local_analysis(native)())
-    assert caught.value is error and error.__context__ is None
+    assert originally_raised(caught.value) is error and error.__context__ is None
     assert calls == ["native"] and observer_faults
     assert "incomplete_instrumentation" in collector.finish()["invalid_reasons"]
 
