@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -506,7 +507,7 @@ def test_installed_mcp_smoke_script_agrees_with_the_product(tmp_path: Path, job:
     run = next(item["run"] for item in workflow["jobs"][job]["steps"] if item.get("name") == step)
     found = re.findall(script, run, re.DOTALL)
     assert len(found) == 1 and "ClientSession" in found[0]
-    entrypoint = shutil.which("bundleInspector-mcp", path=str(Path(sys.executable).parent))
+    entrypoint = shutil.which("bundleInspector-mcp", path=sysconfig.get_path("scripts"))
     assert entrypoint, "the mcp extra installs this command"
 
     result = subprocess.run(
