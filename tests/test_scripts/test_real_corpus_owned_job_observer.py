@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -290,7 +291,9 @@ def _wait_for_file(path: Path, owner=None) -> dict[str, int]:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         if path.is_file():
-            return json.loads(path.read_text(encoding="utf-8"))
+            # The file has its name a moment before the writer's rename lets others open it.
+            with suppress(PermissionError):
+                return json.loads(path.read_text(encoding="utf-8"))
         if owner is not None:
             assert owner.wait(0) is None, "owned fixture root exited before publishing its ready file"
         time.sleep(0.01)
