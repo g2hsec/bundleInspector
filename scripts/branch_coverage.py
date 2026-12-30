@@ -20,8 +20,11 @@ from coverage.exceptions import CoverageException
 PLAN_VERSION = 1
 DEFAULT_SHARD_COUNT = 24
 # Measured milliseconds: `files` is the mean of a file's ordinary tests, `tests` a long test's own
-# time. Only the proportions matter. `record-durations` writes it from JUnit reports.
+# time. Only the proportions matter. `record-durations` writes it from JUnit reports. Coverage
+# slows a test that works in its own process about fourfold and one that waits for child processes
+# hardly at all, so a run with coverage has its own times.
 DURATIONS_PATH = Path(__file__).with_name("test_durations.json")
+_PLAIN, _COVERED = "plain", "covered"
 _UNMEASURED_MS = 100
 _LONG_TEST_MS = 5000
 
@@ -68,26 +71,30 @@ class _ExecutionState:
     completed_nodeids: set[str] = field(default_factory=set)
 
 
-@lru_cache(maxsize=1)
-def _durations() -> tuple[dict[str, int], dict[str, int]]:
-    recorded = _read_json(DURATIONS_PATH)
+@lru_cache(maxsize=2)
+def _durations(run: str) -> tuple[dict[str, int], dict[str, int]]:
+    recorded = _read_json(DURATIONS_PATH).get(run)
+    if not isinstance(recorded, dict):
+        raise ValueError(f"invalid test durations: {run}")
     for key in ("files", "tests"):
         entries = recorded.get(key)
         if not isinstance(entries, dict) or not all(
             type(milliseconds) is int and milliseconds > 0 for milliseconds in entries.values()
         ):
-            raise ValueError(f"invalid test durations: {key}")
+            raise ValueError(f"invalid test durations: {run} {key}")
     return recorded["files"], recorded["tests"]
 
 
-def _estimated_weight(nodeid: str) -> int:
-    files, tests = _durations()
+def _estimated_weight(nodeid: str, run: str = _PLAIN) -> int:
+    files, tests = _durations(run)
     normalized = nodeid.replace("\\", "/")
     return tests.get(normalized) or files.get(normalized.partition("::")[0], _UNMEASURED_MS)
 
 
-def record_durations(root: Path, reports: Sequence[Path], output: Path) -> dict[str, dict[str, int]]:
-    """Write the durations of one complete test run from its JUnit reports."""
+def record_durations(
+    root: Path, reports: Sequence[Path], output: Path, *, covered: bool = False,
+) -> dict[str, dict[str, int]]:
+    """Write the durations of one complete test run from its JUnit reports; keep the other run's."""
 
     measured: dict[str, dict[str, float]] = {}
     for report in reports:
@@ -110,11 +117,13 @@ def record_durations(root: Path, reports: Sequence[Path], output: Path) -> dict[
             for nodeid, milliseconds in sorted(times.items()) if milliseconds >= _LONG_TEST_MS
         })
     recorded = {"files": files, "tests": tests}
-    output.write_text(json.dumps(recorded, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    runs = _read_json(output) if output.exists() else {}
+    runs[_COVERED if covered else _PLAIN] = recorded
+    output.write_text(json.dumps(runs, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     return recorded
 
 
-def build_plan(nodeids: Sequence[str], shard_count: int) -> dict[str, Any]:
+def build_plan(nodeids: Sequence[str], shard_count: int, *, covered: bool = False) -> dict[str, Any]:
     """Return a deterministic, exhaustive, disjoint weighted shard plan."""
 
     if shard_count < 2:
@@ -127,13 +136,15 @@ def build_plan(nodeids: Sequence[str], shard_count: int) -> dict[str, Any]:
     if shard_count > len(ordered):
         raise ValueError("shard count exceeds collected test count")
 
+    run = _COVERED if covered else _PLAIN
+    weights = {nodeid: _estimated_weight(nodeid, run) for nodeid in ordered}
     buckets: list[list[str]] = [[] for _ in range(shard_count)]
     totals = [0] * shard_count
     queue = [(0, 0, index) for index in range(shard_count)]
     heapq.heapify(queue)
-    for nodeid in sorted(ordered, key=lambda value: (-_estimated_weight(value), value)):
+    for nodeid in sorted(ordered, key=lambda value: (-weights[value], value)):
         total, count, index = heapq.heappop(queue)
-        weight = _estimated_weight(nodeid)
+        weight = weights[nodeid]
         buckets[index].append(nodeid)
         totals[index] = total + weight
         heapq.heappush(queue, (total + weight, count + 1, index))
@@ -175,7 +186,7 @@ def write_plan(plan_dir: Path, nodeids: Sequence[str], shard_count: int) -> dict
 
     if plan_dir.exists() and any(plan_dir.iterdir()):
         raise ValueError(f"branch-coverage plan directory is not empty: {plan_dir}")
-    plan = build_plan(nodeids, shard_count)
+    plan = build_plan(nodeids, shard_count, covered=True)
     descriptors: list[dict[str, Any]] = []
     for shard in plan["shards"]:
         index = shard["index"]
@@ -623,6 +634,7 @@ def _build_parser() -> argparse.ArgumentParser:
     record = subparsers.add_parser("record-durations")
     record.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     record.add_argument("--output", type=Path, default=DURATIONS_PATH)
+    record.add_argument("--covered", action="store_true", help="the run measured coverage")
     record.add_argument("reports", type=Path, nargs="+", help="JUnit reports of one complete test run")
     return parser
 
@@ -643,7 +655,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(receipt, sort_keys=True))
             return 0
         if args.command == "record-durations":
-            recorded = record_durations(args.root, args.reports, args.output)
+            recorded = record_durations(args.root, args.reports, args.output, covered=args.covered)
             print(json.dumps({key: len(entries) for key, entries in recorded.items()}, sort_keys=True))
             return 0
         if args.command != "validate-results":

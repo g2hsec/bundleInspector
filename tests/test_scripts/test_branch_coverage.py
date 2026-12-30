@@ -23,7 +23,7 @@ def durations(monkeypatch: pytest.MonkeyPatch) -> None:
         "tests/test_validation/test_detection_metrics.py": 24,
         "tests/test_scripts/test_heldout_governance_artifact.py": 48,
     }
-    monkeypatch.setattr(branch_coverage, "_durations", lambda: (files, {}))
+    monkeypatch.setattr(branch_coverage, "_durations", lambda _run: (files, {}))
 
 
 def _nodeids() -> list[str]:
@@ -240,12 +240,25 @@ def test_plan_rejects_invalid_shard_counts(shard_count: int) -> None:
 
 def test_a_long_test_counts_with_its_own_time(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        branch_coverage, "_durations", lambda: ({"tests/test_a.py": 7}, {"tests/test_a.py::test_long[x]": 9000}),
+        branch_coverage, "_durations", lambda _run: ({"tests/test_a.py": 7}, {"tests/test_a.py::test_long[x]": 9000}),
     )
     weigh = branch_coverage._estimated_weight  # noqa: SLF001
     assert weigh("tests/test_a.py::test_long[x]") == weigh("tests\\test_a.py::test_long[x]") == 9000
     assert weigh("tests/test_a.py::test_short") == 7
     assert weigh("tests/test_new.py::test_short") == 100
+
+
+def test_only_the_branch_coverage_plan_uses_the_times_measured_with_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    times = {"plain": {"tests/test_a.py": 10, "tests/test_b.py": 10}, "covered": {"tests/test_a.py": 30, "tests/test_b.py": 10}}
+    monkeypatch.setattr(branch_coverage, "_durations", lambda run: (times[run], {}))
+    nodeids = ["tests/test_a.py::test_slow_with_coverage", *(f"tests/test_b.py::test_{index}" for index in range(3))]
+    ordinary = branch_coverage.build_plan(nodeids, 2)["shards"]
+    assert [part["estimated_weight"] for part in ordinary] == [20, 20]
+    written = branch_coverage.write_plan(tmp_path / "plan", nodeids, 2)["shards"]
+    assert [part["estimated_weight"] for part in written] == [30, 30]
+    assert [part["count"] for part in written] == [1, 3]
 
 
 def test_durations_are_recorded_from_a_complete_run(tmp_path: Path) -> None:
@@ -261,19 +274,27 @@ def test_durations_are_recorded_from_a_complete_run(tmp_path: Path) -> None:
         '</testsuite></testsuites>', encoding="utf-8",
     )
     output = tmp_path / "durations.json"
-    assert branch_coverage.main(["record-durations", "--root", str(tmp_path), "--output", str(output), str(report)]) == 0
-    assert json.loads(output.read_text(encoding="utf-8")) == {
+    record = ["record-durations", "--root", str(tmp_path), "--output", str(output)]
+    assert branch_coverage.main([*record, str(report)]) == 0
+    plain = {
         "files": {"tests/part/test_a.py": 20},
         "tests": {"tests/part/test_a.py::TestGroup::test_long[a.b::c]": 7500},
     }
+    assert json.loads(output.read_text(encoding="utf-8")) == {"plain": plain}
+    report.write_text(report.read_text(encoding="utf-8").replace("7.5", "30"), encoding="utf-8")
+    assert branch_coverage.main([*record, "--covered", str(report)]) == 0
+    covered = {**plain, "tests": {"tests/part/test_a.py::TestGroup::test_long[a.b::c]": 30000}}
+    assert json.loads(output.read_text(encoding="utf-8")) == {"plain": plain, "covered": covered}
 
 
 def test_committed_durations_describe_the_test_files() -> None:
-    recorded = json.loads(branch_coverage.DURATIONS_PATH.read_text(encoding="utf-8"))
+    runs = json.loads(branch_coverage.DURATIONS_PATH.read_text(encoding="utf-8"))
+    assert set(runs) == {"plain", "covered"}
     present = {path.relative_to(REPO_ROOT).as_posix() for path in (REPO_ROOT / "tests").rglob("test_*.py")}
     # A new file counts with a default; a run whose times are mostly unknown is split at random.
-    assert len(present & set(recorded["files"])) >= 0.8 * len(present)
-    assert all(type(value) is int and value > 0 for part in recorded.values() for value in part.values())
+    for recorded in runs.values():
+        assert len(present & set(recorded["files"])) >= 0.8 * len(present)
+        assert all(type(value) is int and value > 0 for part in recorded.values() for value in part.values())
 
 
 def _collect(directory: Path, *options: str) -> subprocess.CompletedProcess[str]:
